@@ -18,7 +18,7 @@ use crate::admission::InstallRefusal;
 use crate::definition::PackageDefinition;
 use crate::package_validator::ArchiveNode;
 
-mod frontmatter;
+pub(crate) mod frontmatter;
 pub mod local;
 
 /// What a converter hands over: the package definition and the content of every file it lists.

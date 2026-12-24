@@ -68,6 +68,8 @@ use crate::runtime::resource_registry::DataRootKey;
 /// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
 const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
 const FIRST_EPOCH: AccountEpoch = AccountEpoch::new(1);
+/// The publication of the plugin catalog this version comes with, as `release-prep.ts` took it.
+const SHIPPED_CATALOG: &[u8] = include_bytes!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
 
 // ── what lies outside ────────────────────────────────────────────────────────────────────────
 
@@ -808,7 +810,8 @@ pub fn production_ports(
     let customization = CustomizationServices {
         http,
         catalog: web.and_then(|origin| {
-            CatalogSource::published(&origin, Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier))))
+            let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier)));
+            Some(CatalogSource::published(&origin, verifier)?.shipping(SHIPPED_CATALOG))
         }),
         authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
         launcher: connectors

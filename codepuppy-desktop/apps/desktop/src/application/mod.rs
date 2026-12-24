@@ -149,7 +149,7 @@ mod web_views;
 mod window;
 mod workspace;
 
-pub(crate) use customization::CustomizationWindow;
+pub(crate) use customization::{CustomizationWindow, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub(crate) use settings::WindowMemory;

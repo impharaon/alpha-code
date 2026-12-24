@@ -162,6 +162,8 @@ pub(crate) enum PageTextField {
     Elicitation(usize),
     /// The path of a file to import into the extensions.
     Import,
+    /// The search of the Customization Center.
+    PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
     /// is never shown.
     Option {
@@ -183,6 +185,7 @@ impl PageTextField {
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
+            Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::ChatName => dialog::NAME_KEY,
         }
@@ -295,8 +298,15 @@ impl WindowState {
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
             Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
                 .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
-            Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
-                .then_some((PageTextField::Import, self.parts.extensions().import_input())),
+            Surface::Customization => match key {
+                feature_customization::IMPORT_INPUT_KEY => {
+                    Some((PageTextField::Import, self.parts.extensions().import_input()))
+                }
+                feature_customization::SEARCH_KEY => {
+                    Some((PageTextField::PackageSearch, self.parts.extensions().search()))
+                }
+                _ => None,
+            },
             Surface::Settings | Surface::Account => None,
         }
     }

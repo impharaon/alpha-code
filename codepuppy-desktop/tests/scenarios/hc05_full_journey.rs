@@ -265,28 +265,28 @@ fn a_chat_about_a_clip_that_may_use_the_computer(world: &World, rt: &mut Runtime
 /// A package of the catalog, whose connector is really disconnected when nobody uses it and connected
 /// again by the next use.
 fn a_connector_is_let_go_and_comes_back(world: &World, rt: &mut Runtime<WindowShell>) {
-    go(rt, Surface::Customization);
-    press(rt, "customization/tab-connectors");
     world.platform.state().offline = true;
-    press(rt, "customization/refresh");
-    assert!(alert(rt), "no catalog could be had");
+    go(rt, Surface::Customization);
+    show_catalog(rt);
+    let install = install_key(rt, "Audio and video");
+    press(rt, &install);
+    assert!(alert(rt), "no package could be had");
     world.platform.state().offline = false;
-    press(rt, "customization/refresh");
-    assert!(!alert(rt));
     install_offered(rt, "Audio and video", &pid("package:video"));
+    assert!(!alert(rt));
     world.engine.offers_local("codepuppy-video");
     let asked = |what: &str| world.engine.asked(&format!("POST /api/experimental/mcp/codepuppy-video/{what}"));
-    let healthy = Some(Message::CustomizationConnectorHealthy.key());
-    press(rt, "customization/detail-test");
-    assert_eq!((says(rt, "customization/notice"), asked("connect"), asked("disconnect")), (healthy, 1, 0));
+    let healthy = Some(Message::CustomizationConnectorHealthy.key().to_owned());
+    choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!((page_says(rt), asked("connect"), asked("disconnect")), (healthy.clone(), 1, 0));
     world.clock.advance_millis(300_000);
     until(rt, "the end of the idle connector", |_| {
         world.clock.advance_millis(1_000);
         asked("disconnect") == 1
     });
     assert_eq!(world.engine.state().connectors["codepuppy-video"], "disabled");
-    press(rt, "customization/detail-test");
-    assert_eq!((says(rt, "customization/notice"), asked("connect")), (healthy, 2));
+    choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!((page_says(rt), asked("connect")), (healthy, 2));
 }
 
 /// The first task, written on the page itself.

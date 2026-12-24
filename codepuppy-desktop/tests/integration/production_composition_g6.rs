@@ -1091,10 +1091,7 @@ fn no_profile_starts_anything_but_the_engine_by_starting() {
         idle("with a window", &[]);
         let _rt = runtime(shell, false);
         assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
-        poll_until(&host, "the restore", |host| {
-            host.poll_background();
-            host.pending_background_jobs() == 0
-        });
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         // The engine is warmed up, which signs nobody in, reads no key and asks nobody outside. The profile of
         // the tests has everything before its first frame, and warms nothing up.
         let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
@@ -1273,7 +1270,8 @@ fn asking_engine(questions: &Value) -> String {
         waiting.push({{ left: asked.length, received: [], answers }})
         asked.forEach((message) => port.postMessage(message))
         answers.promise.then(({{ received }}) => {{
-          received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+          // A line of the log is not longer than what the catalog has.
+          received.forEach((reply) => console.log("told", JSON.stringify(reply, (key, value) => key === "rows" ? value.slice(0, 1) : value)))
           {ready}
         }})"#
     );
@@ -2098,7 +2096,7 @@ fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
 /// The Customization Center of Production asks the published catalog when the user does and not
 /// before, and signs in to connectors on the engine: without one it says so.
 #[test]
-fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
+fn the_customization_center_asks_the_published_catalog_as_it_opens() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let composed =
@@ -2110,14 +2108,17 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
     let (window, _rt) = open_drawn(&host, Surface::Customization);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    assert_eq!(outside.http.sent(), []);
-
-    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
-    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    let is_asked = || !outside.http.sent().is_empty();
+    poll_until(&host, "the page's own refresh", |host| is_asked() && host.pending_background_jobs() == 0);
     let web = HostEnvironment::registry().unwrap();
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
     let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
     assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    assert_eq!(host.job_error(window), None, "nobody pressed anything");
+
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    assert_eq!(outside.http.sent().len(), 2);
     let failure = host.job_error(window);
     let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
     assert!(unreachable, "the network is down, and the page says it: {failure:?}");

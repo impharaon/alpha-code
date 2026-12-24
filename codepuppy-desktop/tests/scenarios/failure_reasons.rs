@@ -650,15 +650,13 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     publish_catalog(&world.platform);
     let host = world.start();
     let mut rt = window(&host, Surface::Customization);
-    press(&mut rt, "customization/tab-connectors");
-    press(&mut rt, "customization/refresh");
+    show_catalog(&mut rt);
     let video = pid("package:video");
     let packages = stored(&world, LayoutKey::Packages);
     std::fs::create_dir_all(&packages).unwrap();
     allow(&packages, 0o500);
-    let offered = entries(&rt, "customization/catalog");
-    let at = offered.iter().position(|name| name == "Audio and video").unwrap();
-    press(&mut rt, &action_list_key("customization/catalog", at, "install"));
+    let install = install_key(&rt, "Audio and video");
+    press(&mut rt, &install);
     until(&mut rt, "the refusal", |rt| host_of(rt).job_error(id_of(rt)).is_some());
     allow(&packages, 0o700);
     assert_eq!(failure(&rt), Some(Message::AppDataNoPermission));
@@ -667,10 +665,8 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     assert_eq!(failure(&rt), None);
 
     let mut other = window(&host, Surface::Customization);
-    press(&mut other, "customization/tab-connectors");
-    choose(&mut other, "customization/installed-item", video.as_str());
-    press_only(&mut rt, "customization/detail-uninstall");
-    settle_writes(&mut rt);
+    open_installed(&mut other, &video);
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
     // This window was pressed before it drew that.
     let item = ItemRef { id: video.clone(), scope: InstallScope::Global };
     host.customization_action(id_of(&other), CustomizationAction::Uninstall(item)).unwrap();

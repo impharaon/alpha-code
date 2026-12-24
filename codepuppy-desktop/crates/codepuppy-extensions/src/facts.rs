@@ -2,9 +2,10 @@
 //! parts it is made of. All of it is what the signed definition says, for a package of the catalog and for an
 //! installed one alike; nothing here decides anything.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::admission::{self, LedgerEntryKind};
+use crate::conversion::frontmatter::frontmatter;
 
 /// How far the publisher stands behind a package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -13,6 +14,43 @@ pub enum SupportTier {
     Curated,
     #[default]
     Community,
+}
+
+/// What a skill or an agent says about a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolRule {
+    Allowed,
+    /// It may be used, and is asked for each time.
+    Asked,
+    Denied,
+}
+
+/// The rule of one tool, or of what of it `pattern` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleFacts {
+    pub tool: String,
+    pub pattern: Option<String>,
+    pub rule: ToolRule,
+}
+
+/// How an agent runs, as far as it says so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentFacts {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub memory: Option<String>,
+    pub turns: Option<u64>,
+    /// The skills it starts with.
+    pub skills: Vec<String>,
+}
+
+/// How a connector is reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// By the command that starts it.
+    Program(String),
+    /// At this address.
+    Address(String),
 }
 
 /// One part of a package.
@@ -28,12 +66,15 @@ pub struct ComponentFacts {
     pub description: String,
     /// What the model is told: the text of a skill or an agent without its front matter.
     pub instruction: String,
-    /// The files that come with a skill, below its folder.
-    pub files: Vec<String>,
-    /// What an agent must not use.
-    pub denied_tools: Vec<String>,
+    /// The files that come with a skill beside its text, below its folder, with their bytes.
+    pub files: Vec<(String, u64)>,
+    pub rules: Vec<RuleFacts>,
+    pub agent: AgentFacts,
+    pub reach: Option<Reach>,
     /// What leaves this computer when a cloud task runs.
     pub sends: Vec<String>,
+    /// How many minutes a cloud task takes at the most.
+    pub minutes: Option<u64>,
 }
 
 /// What a page tells of one package.
@@ -52,6 +93,8 @@ pub struct PackageFacts {
     pub programs: Vec<String>,
     /// The tools it says it brings; which it really has shows once it is connected.
     pub tools: Vec<String>,
+    /// The keys it needs, by what they are called.
+    pub keys: Vec<String>,
     pub components: Vec<ComponentFacts>,
 }
 
@@ -67,9 +110,30 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     list(value).filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-/// A kernel `Text` as it reads: what stands in for a value that is only known later is left out.
+/// A kernel `Text` as it reads, with the name of each value that is only known later (`renderPluginText`).
 fn read(text: Option<&Value>) -> String {
-    list(text).filter_map(Value::as_str).collect()
+    let named = |part: &Value| {
+        let of = |field: &str| part.get(field).and_then(Value::as_str);
+        if let Some(secret) = of("secret") {
+            return format!("{{secret:{secret}}}");
+        }
+        if let Some(option) = of("option") {
+            return format!("${{user_config.{option}}}");
+        }
+        if let Some(program) = of("executable") {
+            return format!("${{executable:{program}}}");
+        }
+        let name = match of("binding") {
+            Some("pluginRoot") => "CLAUDE_PLUGIN_ROOT",
+            Some("projectDir") => "CLAUDE_PROJECT_DIR",
+            Some("skillDir") => "CLAUDE_SKILL_DIR",
+            Some("pluginData") => "CLAUDE_PLUGIN_DATA",
+            Some(other) => other,
+            None => part.pointer("/environment/name").and_then(Value::as_str).unwrap_or_default(),
+        };
+        format!("${{{name}}}")
+    };
+    list(text).map(|part| part.as_str().map_or_else(|| named(part), str::to_owned)).collect()
 }
 
 /// `text` behind the front matter it may begin with.
@@ -78,24 +142,73 @@ fn without_front_matter(text: &str) -> &str {
     rest.split_once("\n---\n").map_or(text, |(_, body)| body.trim_start())
 }
 
+/// What `entry` says about tools: what it allows, then what it only names, then what it forbids.
+fn rules(entry: &Value) -> Vec<RuleFacts> {
+    let of = |field: &str, rule: ToolRule| {
+        let rules = list(entry.pointer("/invocation").and_then(|invocation| invocation.get(field)));
+        let facts = rules.map(move |own| {
+            let pattern = own.get("pattern").and_then(Value::as_str).map(str::to_owned);
+            RuleFacts { tool: string(own.get("tool")), pattern, rule }
+        });
+        facts.collect::<Vec<_>>()
+    };
+    let (mut rules, denied) = (of("allowedTools", ToolRule::Allowed), of("deniedTools", ToolRule::Denied));
+    let is_ruled = |own: &RuleFacts, rules: &[RuleFacts]| {
+        rules.iter().any(|rule| (&rule.tool, &rule.pattern) == (&own.tool, &own.pattern))
+    };
+    let mut named = of("availableTools", ToolRule::Asked);
+    named.retain(|own| !is_ruled(own, &rules) && !is_ruled(own, &denied));
+    rules.extend(named);
+    rules.extend(denied);
+    rules
+}
+
+fn agent(invocation: &Value) -> AgentFacts {
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    let model = invocation.get("model");
+    let named = |model: &Value| Some(format!("{}/{}", text(model.get("providerID"))?, text(model.get("modelID"))?));
+    AgentFacts {
+        model: model.and_then(|model| text(model.get("alias")).or_else(|| named(model))),
+        effort: text(invocation.get("effort")),
+        memory: text(invocation.get("memory")),
+        turns: invocation.get("maxTurns").and_then(Value::as_u64),
+        skills: strings(invocation.get("preloadSkills")),
+    }
+}
+
 impl ComponentFacts {
-    fn of(entry: &Value, tree: &[&str]) -> Option<Self> {
+    fn of(entry: &Value, tree: &[(&str, u64)]) -> Option<Self> {
         let of = |pointer: &str| entry.pointer(pointer);
-        let folder = of("/directory").and_then(Value::as_str).map(|folder| format!("{folder}/"));
+        let folder = of("/directory").and_then(Value::as_str);
+        let folder = folder.map(|folder| if folder.is_empty() { String::new() } else { format!("{folder}/") });
         let below = |folder: String| {
-            let files = tree.iter().filter_map(|path| path.strip_prefix(folder.as_str()));
-            files.map(str::to_owned).collect()
+            let files = tree.iter().filter_map(|(path, bytes)| Some((path.strip_prefix(folder.as_str())?, *bytes)));
+            files.filter(|(path, _)| *path != "SKILL.md").map(|(path, bytes)| (path.to_owned(), bytes)).collect()
         };
+        let instruction = read(of("/instruction"));
+        let said = || {
+            let fields: Option<Map<String, Value>> = frontmatter(&instruction);
+            fields.map(|fields| string(fields.get("description"))).unwrap_or_default()
+        };
+        let description = string(of("/display/shortDescription"));
+        let command = || list(of("/command")).map(|word| read(Some(word))).collect::<Vec<_>>().join(" ");
         Some(Self {
             id: string(of("/id")),
             kind: admission::ledger_entry_kind(of("/kind")?.as_str()?)?,
             name: string(of("/sourceName")),
             title: of("/display/displayName").and_then(Value::as_str).map(str::to_owned),
-            description: string(of("/display/shortDescription")),
-            instruction: without_front_matter(&read(of("/instruction"))).to_owned(),
+            description: if description.is_empty() { said() } else { description },
+            instruction: without_front_matter(&instruction).to_owned(),
             files: folder.map(below).unwrap_or_default(),
-            denied_tools: list(of("/invocation/deniedTools")).map(|rule| string(rule.get("tool"))).collect(),
+            rules: rules(entry),
+            agent: of("/invocation").map(agent).unwrap_or_default(),
+            reach: match of("/transport").and_then(Value::as_str) {
+                None => None,
+                Some("stdio") => Some(Reach::Program(command())),
+                Some(_) => Some(Reach::Address(read(of("/url")))),
+            },
             sends: strings(of("/behavior/upstreamData")),
+            minutes: of("/behavior/budgetDefaults/max_wall_clock_sec").and_then(Value::as_u64).map(|most| most / 60),
         })
     }
 }
@@ -104,7 +217,9 @@ impl PackageFacts {
     /// Those of the definition `value`. What it does not say stays empty.
     pub fn of(value: &Value) -> Self {
         let of = |pointer: &str| value.pointer(pointer);
-        let tree: Vec<&str> = list(of("/tree")).filter_map(|entry| entry.get("path")?.as_str()).collect();
+        let files = list(of("/tree")).filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("file"));
+        let bytes = |entry: &Value| entry.get("bytes").and_then(Value::as_u64).unwrap_or_default();
+        let tree: Vec<_> = files.filter_map(|entry| Some((entry.get("path")?.as_str()?, bytes(entry)))).collect();
         let programs = string(of("/presentation/runtimeDep"));
         Self {
             version: string(of("/version")),
@@ -119,6 +234,7 @@ impl PackageFacts {
             licence: string(of("/presentation/license")),
             programs: programs.split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
             tools: strings(of("/presentation/tools")),
+            keys: list(of("/secrets")).map(|need| string(need.get("label"))).collect(),
             components: list(of("/entries")).filter_map(|entry| ComponentFacts::of(entry, &tree)).collect(),
         }
     }
@@ -127,6 +243,8 @@ impl PackageFacts {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// The definition of `id` as alpha-web published it.
@@ -149,6 +267,13 @@ mod tests {
         assert_eq!(facts.tools.len(), 5);
         let [only] = facts.components.as_slice() else { panic!("{:?}", facts.components) };
         assert_eq!((only.kind, only.name.as_str(), &only.title), (LedgerEntryKind::Mcp, "git", &None));
+        let command = "uvx mcp-server-git@2026.10.10 --repository ${CLAUDE_PROJECT_DIR}";
+        assert_eq!((&only.reach, facts.keys.len()), (&Some(Reach::Program(String::from(command))), 0));
+
+        let facts = PackageFacts::of(&published("package:github"));
+        assert_eq!(facts.keys, ["GitHub 令牌"]);
+        let address = Reach::Address(String::from("https://api.githubcopilot.com/mcp/"));
+        assert_eq!(facts.components[0].reach, Some(address));
     }
 
     #[test]
@@ -160,10 +285,59 @@ mod tests {
             assert!(!part.instruction.is_empty() && !part.instruction.starts_with("---"), "{}", part.name);
         }
         for skill in facts.components.iter().filter(|part| part.kind == LedgerEntryKind::Skill) {
-            assert!(!skill.description.is_empty() && skill.files.iter().any(|file| file == "SKILL.md"), "{skill:?}");
+            assert!(!skill.description.is_empty() && skill.files.is_empty(), "{skill:?}");
         }
+        // Its own text says what it is for: the publisher gave it no line for a page.
         let agent = PackageFacts::of(&published("agent:bug-triage")).components.remove(0);
-        assert_eq!(agent.denied_tools, ["edit", "write", "patch"]);
+        assert!(agent.description.starts_with("只读问题定位 Agent"), "{}", agent.description);
+        let denied: Vec<_> = agent.rules.iter().map(|rule| (rule.tool.as_str(), rule.rule)).collect();
+        assert_eq!(denied, ["edit", "write", "patch"].map(|tool| (tool, ToolRule::Denied)));
+        assert_eq!(agent.agent, AgentFacts::default());
+
+        let guide = PackageFacts::of(&published("skill:mcp-builder")).components.remove(0);
+        assert!(guide.files.iter().all(|(file, bytes)| file != "SKILL.md" && *bytes > 0), "{:?}", guide.files);
+        assert!(!guide.files.is_empty());
+    }
+
+    /// A definition of the shape `packages/codepuppy-kernel/src/plugin-package.ts` allows; the catalog has none
+    /// that says all of it.
+    #[test]
+    fn an_agent_says_how_it_runs_and_what_it_may_use() {
+        let facts = PackageFacts::of(&json!({
+            "entries": [{
+                "kind": "agent",
+                "id": "agent:review",
+                "sourceName": "review",
+                "instruction": ["Read ", { "binding": "pluginRoot" }, "/notes with ", { "secret": "TOKEN" }],
+                "invocation": {
+                    "allowedTools": [{ "tool": "read" }],
+                    "availableTools": [{ "tool": "read" }, { "tool": "mcp__git__log" }, { "tool": "shell", "pattern": "git *" }],
+                    "deniedTools": [{ "tool": "edit" }],
+                    "model": { "providerID": "platform", "modelID": "deepseek-v4-pro" },
+                    "effort": "high",
+                    "memory": "project",
+                    "maxTurns": 12,
+                    "preloadSkills": ["style"]
+                }
+            }]
+        }));
+        let [part] = facts.components.as_slice() else { panic!("{facts:?}") };
+        assert_eq!(part.instruction, "Read ${CLAUDE_PLUGIN_ROOT}/notes with {secret:TOKEN}");
+        let rules: Vec<_> =
+            part.rules.iter().map(|own| (own.tool.as_str(), own.pattern.as_deref(), own.rule)).collect();
+        let expected = [
+            ("read", None, ToolRule::Allowed),
+            ("mcp__git__log", None, ToolRule::Asked),
+            ("shell", Some("git *"), ToolRule::Asked),
+            ("edit", None, ToolRule::Denied),
+        ];
+        assert_eq!(rules, expected);
+        let AgentFacts { model, effort, memory, turns, skills } = &part.agent;
+        assert_eq!((model.as_deref(), effort.as_deref()), (Some("platform/deepseek-v4-pro"), Some("high")));
+        assert_eq!(
+            (memory.as_deref(), *turns, skills.as_slice()),
+            (Some("project"), Some(12), &[String::from("style")][..])
+        );
     }
 
     #[test]
@@ -171,6 +345,7 @@ mod tests {
         let facts = PackageFacts::of(&published("package:cloud-tasks"));
         assert_eq!(facts.components.len(), 3);
         assert!(facts.components.iter().all(|part| part.kind == LedgerEntryKind::Cloud && !part.sends.is_empty()));
+        assert_eq!(facts.components[0].minutes, Some(10));
     }
 
     #[test]

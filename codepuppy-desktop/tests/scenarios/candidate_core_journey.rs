@@ -59,6 +59,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
+use codepuppy_ui::components::{ConsentDialog, open_key};
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{Message, Node, action_list_key};
 use entrypoints::*;
@@ -66,6 +67,7 @@ use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
     elicitation_input,
 };
+use feature_customization::REQUEST_KEY;
 use feature_settings::SAVED_RULES;
 use production::{CountingKeys, account_of};
 use serde::{Deserialize, Serialize};
@@ -658,8 +660,8 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
 /// the package on the page of the extensions, and the ledger has it.
 fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/refresh");
-    run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
+    show_packages(&mut run.rt);
+    run.wait("the catalog", |rt| !offered(rt).is_empty());
     go(&mut run.rt, Surface::Conversation);
     assert_eq!(installed(run.machine), Vec::<String>::new());
 
@@ -669,9 +671,11 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     assert_eq!(installed(run.machine), Vec::<String>::new());
     press(&mut run.rt, &card("allow-once"));
     go(&mut run.rt, Surface::Customization);
-    run.wait("the request", |rt| element(rt, "customization/request-confirm").is_some());
-    assert_eq!(text_of(&run.rt, "customization/request-package").as_deref(), Some("package:dev-kit"));
-    press_only(&mut run.rt, "customization/request-confirm");
+    run.wait("the request", |rt| element(rt, "customization/request:allow").is_some());
+    let asked_for = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
+    let asked_for = asked_for.component::<ConsentDialog>(REQUEST_KEY).unwrap().items.clone();
+    assert_eq!(asked_for.first().map(|item| words_of(&item.label)).as_deref(), Some("package:dev-kit"));
+    press_only(&mut run.rt, "customization/request:allow");
     let machine = run.machine;
     run.wait("the package", |rt| {
         element(rt, "customization/request").is_none() && installed(machine) == ["package:dev-kit"]
@@ -699,12 +703,11 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
     let config = shared.folder.join("other-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
-    press(&mut run.rt, "customization/import-start");
-    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
-    press(&mut run.rt, "customization/consent-allow");
-    run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
+    show_list(&mut run.rt, "customization/tab-connectors");
+    import_from(&mut run.rt, config.to_str().unwrap());
+    run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
+    run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());
     let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
     trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
     a_connector_asks_the_user(run, call);
@@ -729,12 +732,13 @@ fn a_connector_asks_the_user(run: &mut Run, call: &str) {
     run.follow("a question of a connector", Some(&asked), call);
 }
 
-/// Opens the connector on its page and presses `control` there.
-fn on_the_page_of_the_connector(run: &mut Run, control: &str) {
+/// Opens the page of the connector and does there what its menu calls `message`.
+fn on_the_page_of_the_connector(run: &mut Run, message: Message) {
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    press(&mut run.rt, "customization/installed-item");
-    press(&mut run.rt, control);
+    show_list(&mut run.rt, "customization/tab-connectors");
+    let card = cards(&run.rt, INSTALLED).swap_remove(0).0;
+    press(&mut run.rt, &open_key(&card));
+    choose_in(&mut run.rt, DETAIL_MENU, message);
 }
 
 /// EP-04 and EP-09. A folder outside the project is the user's to open, for the engine that runs: it goes
@@ -996,11 +1000,10 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     let config = shared.folder.join("one-more-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
-    press(&mut run.rt, "customization/import-start");
-    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
-    press(&mut run.rt, "customization/consent-allow");
+    show_list(&mut run.rt, "customization/tab-connectors");
+    import_from(&mut run.rt, config.to_str().unwrap());
+    run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
     knows_the_tools_of(run, "diary");
     go(&mut run.rt, Surface::Conversation);
     run.choose_tier(PermissionTier::FullUnsandboxed);
@@ -1274,7 +1277,7 @@ fn a_connector_is_there_as_soon_as_the_page_says_so(machine: &Machine, shared: &
     a_connector_is_imported(&mut run, shared, "call_imported");
 
     for _ in ["off", "on"] {
-        on_the_page_of_the_connector(&mut run, "customization/detail-enabled");
+        on_the_page_of_the_connector(&mut run, Message::CustomizationTurnOn);
     }
     a_connector_asks_the_user(&mut run, "call_restarted");
 
@@ -1304,8 +1307,8 @@ fn a_connector_is_there_for_the_first_prompt_of_a_start(machine: &Machine) {
     run.wait("the model", |_| host.models_snapshot().send_block.is_none());
     a_connector_asks_the_user(&mut run, "call_first");
 
-    on_the_page_of_the_connector(&mut run, "customization/detail-uninstall");
-    run.wait("the end of the connector", |rt| element(rt, "customization/installed-item").is_none());
+    on_the_page_of_the_connector(&mut run, Message::CustomizationRemove);
+    run.wait("the end of the connector", |rt| cards(rt, INSTALLED).is_empty());
     go(&mut run.rt, Surface::Conversation);
     run.machine.gateway.says_next("answer without it");
     run.send("and now?");

@@ -12,17 +12,21 @@ use std::path::{Path, PathBuf};
 use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
-use codepuppy_extensions::conversion::ConvertedPlugin;
+use codepuppy_extensions::admission::InstallRefusal;
+use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
+use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
+use codepuppy_ui::components::{Toast, ToastLook};
 use feature_customization::{
-    CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, SkillRef, option_field,
+    CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, PageDialog, Reading, Shown, SkillRef,
+    option_field,
 };
 
 use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, ShownFile, Verdict,
+    InstallStep, PackageFetch, PackageView, ShownFile, Verdict,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
@@ -36,6 +40,12 @@ pub(super) struct ExtensionsScope {
     view: ExtensionsView,
     /// Which look at the host that is.
     seen: u64,
+    /// The ledger was opened: what is not in the view is not installed.
+    is_read: bool,
+    /// How the catalog was asked last what it has.
+    asked: Option<Asked>,
+    /// Whether a window showed the page as the host's loop last turned.
+    is_open: bool,
     /// Opens the ledger of a staged start, for the host or for an engine that asks first.
     restore: Arc<ExtensionsRestore>,
     /// Opens the ledger again after a data clear.
@@ -47,24 +57,82 @@ pub(super) struct ExtensionsScope {
     /// The packages whose files are on their way.
     fetching: usize,
     /// The presses that wait for an install another one began.
-    joined: Vec<(Press, AwaitedInstall)>,
+    joined: Vec<(Press, AwaitedInstall, Installing)>,
     /// How often a window pressed for something that is answered later.
     presses: u64,
+}
+
+/// When the catalog was asked last, and whether it answered with something that holds.
+#[derive(Clone, Copy)]
+struct Asked {
+    at: MonotonicInstant,
+    is_good: bool,
+}
+
+/// How long an answer of the catalog is good for a window that opens the page.
+const CATALOG_KEPT_NANOS: u64 = 10 * 60 * 1_000_000_000;
+
+/// What a press of a window waits for, as far as the page shows it at its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Awaited {
+    /// What the catalog has now.
+    Catalog,
+    /// This package.
+    Package(PackageId),
+    Other,
+}
+
+const fn later(now: MonotonicInstant, seconds: u32) -> MonotonicInstant {
+    MonotonicInstant::from_nanos(now.nanos().saturating_add(seconds as u64 * 1_000_000_000))
+}
+
+/// What a press ended in, as the page tells it for a while.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub look: ToastLook,
+    pub message: Message,
+    /// What the message names or counts.
+    pub about: Option<String>,
+}
+
+impl Said {
+    const fn new(look: ToastLook, message: Message) -> Said {
+        Said { look, message, about: None }
+    }
+
+    /// That `message` was done with the package called `name`.
+    const fn done(message: Message, name: String) -> Said {
+        Said { look: ToastLook::Success, message, about: Some(name) }
+    }
+}
+
+/// An install that is on its way, and what is told of it once it is done.
+#[derive(Clone)]
+struct Installing {
+    id: PackageId,
+    said: Said,
 }
 
 /// The window-local choices of the Customization Center.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomizationWindow {
     channel: CustomizationChannel,
-    selected: Option<ItemRef>,
-    /// What the window typed for the options of the selected entry and has not saved, by option.
+    shown: Shown,
+    /// The tab of the page that is shown.
+    tab: usize,
+    /// What the window searches for.
+    search: String,
+    dialog: Option<PageDialog>,
+    /// What the window typed for the options of the package that is shown and has not saved, by option.
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
     import_input: String,
     /// The presses of the window that are not answered yet, by their number.
-    waiting: BTreeSet<u64>,
-    /// What the last of the others ended in, as the page says it.
-    said: Option<Message>,
+    waiting: BTreeMap<u64, Awaited>,
+    /// What the last of the others ended in.
+    said: Option<Said>,
+    /// Until when the page tells it, once it was shown.
+    said_until: Option<MonotonicInstant>,
 }
 
 impl WindowPart for CustomizationWindow {
@@ -72,9 +140,11 @@ impl WindowPart for CustomizationWindow {
         put_back(&mut self.import_input, left.import_input);
         self.waiting.extend(left.waiting);
         self.said = self.said.take().or(left.said);
-        // What was typed is of the entry that is selected.
-        if self.selected.is_none() && self.channel == CustomizationChannel::default() {
-            (self.channel, self.selected, self.option_drafts) = (left.channel, left.selected, left.option_drafts);
+        // What was typed is of the package that is shown.
+        if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
+            put_back(&mut self.search, left.search);
+            (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
+            (self.dialog, self.option_drafts) = (left.dialog, left.option_drafts);
         }
     }
 }
@@ -84,8 +154,37 @@ impl CustomizationWindow {
         self.channel
     }
 
+    pub const fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    /// The installed package the window shows, or a part of it.
     pub const fn selected(&self) -> Option<&ItemRef> {
-        self.selected.as_ref()
+        match &self.shown {
+            Shown::Package(item) | Shown::Part { item, .. } => Some(item),
+            Shown::List | Shown::Offer { .. } => None,
+        }
+    }
+
+    pub const fn tab(&self) -> usize {
+        self.tab
+    }
+
+    pub const fn dialog(&self) -> Option<PageDialog> {
+        self.dialog
+    }
+
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// Shows `shown`. What was typed for the options of another package is gone.
+    fn show(&mut self, shown: Shown) {
+        let before = self.selected().cloned();
+        (self.shown, self.tab, self.dialog) = (shown, 0, None);
+        if self.selected() != before.as_ref() {
+            self.option_drafts.clear();
+        }
     }
 
     /// What the window typed for `option` of the selected entry and has not saved.
@@ -97,17 +196,47 @@ impl CustomizationWindow {
         &self.import_input
     }
 
-    /// What the page says of the presses of the window: that one is on its way, or what the last ended in.
-    pub fn notice(&self) -> Option<Message> {
-        if self.waiting.is_empty() { self.said } else { Some(Message::CommonLoading) }
+    /// What the page says of the presses of the window: that one is on its way which has no place of its own to
+    /// say so, or what the last ended in.
+    pub fn notice(&self) -> Option<Said> {
+        if self.waiting.values().any(|awaited| *awaited == Awaited::Other) {
+            return Some(Said::new(ToastLook::Busy, Message::CommonLoading));
+        }
+        self.said.clone()
     }
 
-    /// The press `number` came to this. A window that moved on to another channel is not told about the one
-    /// it left, and what it was asked since goes on.
-    fn answer(&mut self, number: u64, message: Option<Message>) {
-        if self.waiting.remove(&number) {
-            self.said = message.or(self.said);
+    fn is_checking(&self) -> bool {
+        self.waiting.values().any(|awaited| *awaited == Awaited::Catalog)
+    }
+
+    /// Whether an install of the package `id` is on its way for the window.
+    pub fn waits_for(&self, id: &PackageId) -> bool {
+        self.waiting.values().any(|awaited| matches!(awaited, Awaited::Package(package) if package == id))
+    }
+
+    /// The press `number` came to this. What the window was asked since goes on.
+    fn answer(&mut self, number: u64, said: Option<Said>) {
+        if self.waiting.remove(&number).is_some() {
+            self.tell(said);
         }
+    }
+
+    fn tell(&mut self, said: Option<Said>) {
+        if said.is_some() {
+            (self.said, self.said_until) = (said, None);
+        }
+    }
+
+    /// Takes back what was told long enough by `now`. Whether there was something.
+    fn forget_told(&mut self, now: MonotonicInstant) -> bool {
+        let Some(said) = &self.said else { return false };
+        let Some(seconds) = Toast::new("", said.look, said.message).seconds() else { return false };
+        let until = *self.said_until.get_or_insert(later(now, seconds));
+        if now < until {
+            return false;
+        }
+        (self.said, self.said_until) = (None, None);
+        true
     }
 }
 
@@ -118,6 +247,8 @@ struct Press {
     /// Who was signed in as it was made.
     account: AccountEpoch,
     number: u64,
+    /// Nobody pressed: the host asks by itself, and a failure is told where the page needs what is missing.
+    is_quiet: bool,
 }
 
 /// What the extensions do for their own receipts.
@@ -148,12 +279,25 @@ impl ExtensionsRestore {
         if !std::mem::replace(&mut *due, false) {
             return;
         }
-        let ledger = self.source.open();
-        let mut opened = ExtensionsHost::open(ledger, self.snapshot.clone(), self.generation, self.clock.as_ref());
-        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
-        opened.take_over(&mut held);
-        *held = opened;
+        put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
     }
+}
+
+/// Opens an extensions host over `ledger` in the place of `host`, whose ledger closes with it, and looks at
+/// what it holds. What is connected to it stays.
+fn put_ledger(
+    host: &Mutex<ExtensionsHost>,
+    ledger: crate::composition::PackagesLedger,
+    snapshot: ExtensionRuntimeSnapshotStore,
+    generation: EngineGeneration,
+    clock: &dyn ClockPort,
+) -> ExtensionsLook {
+    let mut opened = ExtensionsHost::open(ledger, snapshot, generation, clock);
+    let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+    opened.take_over(&mut held);
+    opened.take_up_kept_catalog();
+    *held = opened;
+    held.look()
 }
 
 /// How far one step of a press got it.
@@ -161,13 +305,13 @@ enum Step {
     /// Another step says how it ends.
     GoesOn,
     /// It is over, with what the page says about it.
-    Ends(Option<Message>),
+    Ends(Option<Said>),
 }
 
 /// The least time between two looks at the idle connectors.
 const SWEEP_NANOS: u64 = 1_000_000_000;
 
-pub(super) const fn language(locale: Locale) -> &'static str {
+pub(crate) const fn language(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => "zh",
         Locale::EnUs => "en",
@@ -201,6 +345,9 @@ impl ExtensionsScope {
         Self {
             view: host.view(),
             seen: 0,
+            is_read: !is_staged,
+            asked: None,
+            is_open: false,
             host: Arc::new(Mutex::new(host)),
             restore: Arc::new(restore),
             source,
@@ -295,10 +442,29 @@ impl ExtensionsScope {
         })
     }
 
+    /// How far the installed packages were read.
+    pub(super) const fn reading(&self) -> Reading {
+        match self {
+            Self { is_read: false, .. } => Reading::Loading,
+            Self { view: ExtensionsView { is_unreadable: true, .. }, .. } => Reading::Failed,
+            _ => Reading::Known,
+        }
+    }
+
+    /// How far the catalog was read.
+    const fn catalog_reading(&self) -> Reading {
+        match (&self.view.shelf, self.asked) {
+            (Some(_), _) => Reading::Known,
+            (None, None | Some(Asked { is_good: true, .. })) => Reading::Loading,
+            (None, Some(Asked { is_good: false, .. })) => Reading::Failed,
+        }
+    }
+
     /// Asks the window of `press` first, or fetches a package and installs it: `begin` says which.
     fn install_job(
         &self,
         press: Press,
+        installing: Installing,
         begin: impl FnOnce(&mut ExtensionsHost) -> Result<InstallStep, CustomizationError> + Send + 'static,
     ) -> Job<Self> {
         self.step(
@@ -306,11 +472,11 @@ impl ExtensionsScope {
             move |host, _| begin(host),
             move |own, step, effects| match step {
                 InstallStep::Fetch(fetch) => {
-                    effects.go_on(own.fetch_job(press, fetch));
+                    effects.go_on(own.fetch_job(press, installing, fetch));
                     Step::GoesOn
                 }
                 InstallStep::OnItsWay(install) => {
-                    own.joined.push((press, install));
+                    own.joined.push((press, install, installing));
                     // It may have ended since.
                     effects.settle(ExtensionsEffect::AnswerJoined);
                     Step::GoesOn
@@ -322,7 +488,7 @@ impl ExtensionsScope {
 
     /// Fetches the files of a package on the lane that may wait for them, then commits the install in the
     /// order of the ledger's changes.
-    fn fetch_job(&mut self, press: Press, fetch: Box<PackageFetch>) -> Job<Self> {
+    fn fetch_job(&mut self, press: Press, installing: Installing, fetch: Box<PackageFetch>) -> Job<Self> {
         self.fetching += 1;
         let fetch = press.job(LaneName::ExtensionIo, move || {
             let result = fetch.run();
@@ -332,7 +498,7 @@ impl ExtensionsScope {
                     let install = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
                         host.install_files(files, clock.now_utc())
                     };
-                    effects.go_on(own.step(press, install, |_, (), _| Step::Ends(None)));
+                    effects.go_on(own.step(press, install, move |own, (), _| own.installed(press, installing)));
                     Step::GoesOn
                 })
             })
@@ -376,14 +542,30 @@ impl Own<'_, ExtensionsScope> {
     fn press(&mut self, window: WindowId, account: AccountEpoch) -> Result<Press, HostError> {
         let (scope, _) = self.both(window).ok_or(HostError::UnknownWindow)?;
         scope.presses += 1;
-        Ok(Press { window, account, number: scope.presses })
+        Ok(Press { window, account, number: scope.presses, is_quiet: false })
     }
 
     /// Says how `press` went.
-    fn answer(&mut self, press: Press, message: Option<Message>) {
+    fn answer(&mut self, press: Press, said: Option<Said>) {
         if let Some(page) = self.window(press.window) {
-            page.answer(press.number, message);
+            page.answer(press.number, said);
         }
+    }
+
+    /// The install of `press` is done. A window that shows what the catalog has of the package shows what is
+    /// installed of it now.
+    fn installed(&mut self, press: Press, Installing { id, said }: Installing) -> Step {
+        if let Some(page) = self.window(press.window)
+            && matches!(&page.shown, Shown::Offer { package, .. } if *package == id)
+        {
+            page.show(Shown::Package(ItemRef { id, scope: InstallScope::Global }));
+        }
+        Step::Ends(Some(said))
+    }
+
+    /// The catalog was asked what it has now, and answered with something that holds or not.
+    fn catalog_asked(&mut self, is_good: bool) {
+        self.asked = Some(Asked { at: self.clock.monotonic(), is_good });
     }
 
     /// Settles one step of `press`: `then` goes on with what it came to, or the window hears how the press
@@ -399,15 +581,21 @@ impl Own<'_, ExtensionsScope> {
         if !self.joined.is_empty() {
             effects.settle(ExtensionsEffect::AnswerJoined);
         }
-        let (message, failure) = match result {
+        let (said, failure) = match result {
             _ if !standing.is_current() => (None, None),
             Ok(value) => match then(self, value, effects) {
                 Step::GoesOn => return None,
-                Step::Ends(message) => (message, None),
+                Step::Ends(said) => (said, None),
             },
-            Err(error) => (None, Some(error.into())),
+            Err(error) => {
+                let awaited = self.window(press.window).and_then(|page| page.waiting.get(&press.number));
+                if awaited == Some(&Awaited::Catalog) {
+                    self.catalog_asked(false);
+                }
+                (None, Some(error.into()).filter(|_| !press.is_quiet))
+            }
         };
-        self.answer(press, message);
+        self.answer(press, said);
         failure
     }
 }
@@ -425,12 +613,19 @@ impl HostCore {
     /// Tells the presses that wait for an install another one began how it ended, once it did.
     fn answer_joined(&mut self) {
         let account = self.account.epoch();
-        for (press, install) in std::mem::take(&mut self.extensions.joined) {
+        for (press, install, installing) in std::mem::take(&mut self.extensions.joined) {
             let Some(end) = install.end() else {
-                self.extensions.joined.push((press, install));
+                self.extensions.joined.push((press, install, installing));
                 continue;
             };
-            self.own::<ExtensionsScope>().answer(press, None);
+            let mut own = self.own::<ExtensionsScope>();
+            let said = match (&end, press.account == account) {
+                (InstallEnd::Installed, true) => own.installed(press, installing),
+                _ => Step::Ends(None),
+            };
+            if let Step::Ends(said) = said {
+                own.answer(press, said);
+            }
             if let (InstallEnd::Failed(error), true) = (end, press.account == account) {
                 self.windows.tell(press.window, error.into());
             }
@@ -460,17 +655,22 @@ impl HostCore {
             restore.run(&host);
             let look = host.lock().unwrap_or_else(PoisonError::into_inner).look();
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.is_read = true;
                 own.show(look);
                 None
             });
             settle
         });
-        self.queue(open.if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))
+        self.queue(open.if_lost(|own, _, effects| {
+            own.is_read = true;
+            effects.look_again(ExtensionsEffect::LookAgain);
+        }))
     }
 
     /// [`Self::open_stored_extensions`] on this thread. Off the frame only.
     pub(super) fn open_extensions_here(&mut self) {
         self.extensions.restore.run(&self.extensions.host);
+        self.extensions.is_read = true;
         self.read_extensions_here();
     }
 
@@ -497,6 +697,14 @@ impl HostCore {
         }
     }
 
+    /// `window` typed `text` as what it searches for, which is found in the list.
+    pub(super) fn type_package_search(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
+            page.search = text;
+            page.show(Shown::List);
+        }
+    }
+
     /// Shows the entry `selected` in `window`, on `channel` when one is named.
     pub(super) fn show_package(
         &mut self,
@@ -506,7 +714,8 @@ impl HostCore {
     ) {
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
             page.channel = channel.unwrap_or(page.channel);
-            page.selected = selected;
+            page.search.clear();
+            page.show(selected.map_or(Shown::List, Shown::Package));
         }
     }
 
@@ -516,14 +725,75 @@ impl HostCore {
     pub(super) fn reopen_extensions(&mut self, ledger: crate::composition::PackagesLedger) {
         let generation = self.server.generation();
         let snapshot = self.extensions.runtime_snapshot.clone();
-        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.kernel.clock.as_ref());
-        let look = {
-            let mut held = self.extensions_host();
-            host.take_over(&mut held);
-            *held = host;
-            held.look()
-        };
+        let look = put_ledger(&self.extensions.host, ledger, snapshot, generation, self.kernel.clock.as_ref());
         self.extensions.show(look);
+        self.extensions.asked = None;
+    }
+
+    /// Opens the ledger once more that could not be read, behind every change that is queued.
+    pub(super) fn retry_extensions(&mut self) -> Result<(), HostError> {
+        let scope = &self.extensions;
+        let (host, source) = (Arc::clone(&scope.host), scope.source.clone());
+        let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
+        let generation = self.server.generation();
+        let open = Job::on(LaneName::Host, move || {
+            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.is_read = true;
+                own.show(look);
+                None
+            });
+            settle
+        });
+        self.queue(open.if_lost(|own, _, effects| {
+            own.is_read = true;
+            effects.look_again(ExtensionsEffect::LookAgain);
+        }))?;
+        self.own::<ExtensionsScope>().is_read = false;
+        self.kernel.redraw();
+        Ok(())
+    }
+
+    /// Asks what is published now as a window opens the page, unless that was asked a moment ago. The page
+    /// shows what was published last until the answer is there.
+    fn keep_catalog(&mut self) {
+        let window = self.windows.on_page(Surface::Customization).into_iter().next();
+        let was_open = std::mem::replace(&mut self.extensions.is_open, window.is_some());
+        let Some(window) = window.filter(|_| self.extensions.is_read) else { return };
+        let now = self.kernel.clock.monotonic();
+        let is_due = match self.extensions.asked {
+            None => true,
+            Some(Asked { at, is_good }) => {
+                !was_open && (!is_good || now.saturating_elapsed_since(at) > CATALOG_KEPT_NANOS)
+            }
+        };
+        if !is_due || self.is_checking() {
+            return;
+        }
+        // A lane that is full is asked again with the next turn.
+        if let Ok(press) = self.press_in(window) {
+            let press = Press { is_quiet: true, ..press };
+            let refresh = self.refresh_catalog(press);
+            self.begin_press(press, Awaited::Catalog, refresh).ok();
+        }
+    }
+
+    /// Whether the catalog is being asked what it has now.
+    fn is_checking(&self) -> bool {
+        self.windows.values().any(|state| state.parts.extensions().is_checking())
+    }
+
+    /// Takes back what the pages told long enough. Whether there was something.
+    fn forget_told(&mut self) -> bool {
+        let now = self.kernel.clock.monotonic();
+        let mut has_changed = false;
+        for window in self.windows.ids() {
+            if self.own::<ExtensionsScope>().window(window).is_some_and(|page| page.forget_told(now)) {
+                self.windows.redraw(window);
+                has_changed = true;
+            }
+        }
+        has_changed
     }
 
     fn reclaim_idle_connectors(&mut self) -> bool {
@@ -544,6 +814,8 @@ impl HostCore {
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
         self.run_connectors_in_opened_folders();
+        self.keep_catalog();
+        let settled = self.forget_told() | settled;
         let now = self.kernel.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
             return settled;
@@ -689,22 +961,24 @@ impl HostCore {
     }
 
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
-    /// it refuses the press by name. `removing` is the entry the change takes off the page.
+    /// it refuses the press by name. `removing` is the entry the change takes off the page, with what is told
+    /// then.
     fn extensions_job(
         &mut self,
         window: WindowId,
-        removing: Option<ItemRef>,
+        removing: Option<(ItemRef, Said)>,
         act: impl FnOnce(&mut ExtensionsHost, UtcTimestamp) -> Result<(), CustomizationError> + Send + 'static,
     ) -> Result<(), HostError> {
         let now = self.kernel.clock.now_utc();
         let act = move |host: &mut ExtensionsHost| act(host, now);
         let change = self.extensions.view_job(act, move |own, result| {
-            let removed = removing.filter(|_| result.is_ok());
-            if let Some(page) = own.window(window)
-                && removed.is_some()
-                && page.selected == removed
+            if let Some((removed, said)) = removing.filter(|_| result.is_ok())
+                && let Some(page) = own.window(window)
             {
-                page.selected = None;
+                if page.selected() == Some(&removed) {
+                    page.show(Shown::List);
+                }
+                page.tell(Some(said));
             }
             result.err().map(HostError::from)
         });
@@ -717,19 +991,66 @@ impl HostCore {
         self.own::<ExtensionsScope>().press(window, account)
     }
 
-    /// Runs `first`, the first step of `press`. Its window says that it is on its way until it is answered.
-    fn begin_press(&mut self, press: Press, first: Job<ExtensionsScope>) -> Result<(), HostError> {
+    /// Runs `first`, the first step of `press`. Its window says that it waits for `awaited` until it is
+    /// answered.
+    fn begin_press(&mut self, press: Press, awaited: Awaited, first: Job<ExtensionsScope>) -> Result<(), HostError> {
         let window = press.window;
         self.submit(first)?;
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
-            page.waiting.insert(press.number);
-            page.said = None;
+            page.waiting.insert(press.number, awaited);
+            if !press.is_quiet {
+                (page.said, page.said_until) = (None, None);
+            }
         }
+        self.windows.redraw(window);
         Ok(())
     }
 
-    /// Fetches the published catalog and offers what it lists once it verified.
+    /// Begins the install or the update of the package `item` for `press`.
+    fn install(&mut self, press: Press, item: ItemRef) -> Result<(), HostError> {
+        let open = self.windows.ids().into_iter().collect();
+        let scope = self.ledger_scope(press.window, item.scope.clone())?;
+        let installing = self.installing(&item);
+        let by = (press.window, press.account);
+        let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
+        self.begin_install(press, installing, begin)
+    }
+
+    fn begin_install(
+        &mut self,
+        press: Press,
+        installing: Installing,
+        begin: impl FnOnce(&mut ExtensionsHost) -> Result<InstallStep, CustomizationError> + Send + 'static,
+    ) -> Result<(), HostError> {
+        let awaited = Awaited::Package(installing.id.clone());
+        let install = self.extensions.install_job(press, installing, begin);
+        self.begin_press(press, awaited, install)
+    }
+
+    /// What the package `id` is called: as it is installed, asked for or offered.
+    fn package_name(&self, id: &PackageId) -> String {
+        let (view, language) = (&self.extensions.view, language(self.kernel.locale));
+        if let Some(row) = view.packages.iter().find(|row| row.package.key.id == *id) {
+            return customization_binding::name_of(&row.package, language);
+        }
+        let asked = view.consents.values().map(|asked| &asked.definition);
+        let mut asked = asked.chain(view.requested.iter().map(|asked| &asked.definition));
+        let offered = || view.catalog.iter().map(|offer| &offer.definition).find(|offer| offer.id == *id);
+        let definition = asked.find(|asked| asked.id == *id).map(AsRef::as_ref).or_else(offered);
+        definition.map_or_else(|| id.as_str().to_owned(), |definition| definition.text(language).name.clone())
+    }
+
+    /// An install of `item` with what is told of it: one that is there already is updated.
+    fn installing(&self, item: &ItemRef) -> Installing {
+        let is_there = self.extensions.view.state_of(&item.id, &item.scope).is_some();
+        let message = if is_there { Message::CustomizationUpdated } else { Message::CustomizationAdded };
+        Installing { id: item.id.clone(), said: Said::done(message, self.package_name(&item.id)) }
+    }
+
+    /// Fetches the published catalog and offers what it lists once it verified. Says what is new for what is
+    /// installed in the window of `press`.
     fn refresh_catalog(&mut self, press: Press) -> Job<ExtensionsScope> {
+        let project = self.chat_project(press.window).map(|(project, ..)| project);
         let ask = |host: &mut ExtensionsHost, _: &dyn ClockPort| host.catalog_fetch();
         self.extensions.step(press, ask, move |own, fetch, effects| {
             let (lane, clock) = (own.outside_lane(LaneName::Cloud), Arc::clone(&own.clock));
@@ -739,7 +1060,10 @@ impl HostCore {
                 move |own, candidate, effects| {
                     let accept =
                         move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.accept_catalog(&candidate, clock);
-                    effects.go_on(own.step(press, accept, |_, (), _| Step::Ends(None)));
+                    effects.go_on(own.step(press, accept, move |own, (), _| {
+                        own.catalog_asked(true);
+                        Step::Ends((!press.is_quiet).then(|| found_new(&own.view, project.as_ref())))
+                    }));
                     Step::GoesOn
                 },
             ));
@@ -778,11 +1102,14 @@ impl HostCore {
                 move |own, outcome, effects| {
                     let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
                     effects.go_on(own.step(press, record, |_, verdict, _| {
-                        Step::Ends(Some(match verdict {
-                            Verdict::Healthy => Message::CustomizationConnectorHealthy,
-                            Verdict::NeedsAuth => Message::CustomizationNeedsAuth,
-                            Verdict::Failed | Verdict::Unknown => Message::CustomizationConnectorFailed,
-                        }))
+                        let (look, message) = match verdict {
+                            Verdict::Healthy => (ToastLook::Success, Message::CustomizationConnectorHealthy),
+                            Verdict::NeedsAuth => (ToastLook::Warning, Message::CustomizationNeedsAuth),
+                            Verdict::Failed | Verdict::Unknown => {
+                                (ToastLook::Error, Message::CustomizationConnectorFailed)
+                            }
+                        };
+                        Step::Ends(Some(Said::new(look, message)))
                     }));
                     Step::GoesOn
                 },
@@ -819,7 +1146,7 @@ impl HostCore {
     /// The options of the entry `window` has selected.
     fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
         let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
-        let selected = state.parts.extensions().selected.as_ref()?;
+        let selected = state.parts.extensions().selected()?;
         let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
         rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
     }
@@ -859,11 +1186,14 @@ impl HostCore {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
         };
         Ok(self.extensions.step(press, save, move |own, saved, _| {
-            if let Some(page) = own.window(window).filter(|page| page.selected.as_ref() == Some(&item)) {
+            if let Some(page) = own.window(window).filter(|page| page.selected() == Some(&item)) {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
+                if page.option_drafts.is_empty() {
+                    page.dialog = None;
+                }
             }
-            Step::Ends(None)
+            Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
         }))
     }
 
@@ -878,14 +1208,19 @@ impl HostCore {
         if !path.is_absolute() {
             return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
         }
-        let (lane, read) = (self.extensions.outside_lane(LaneName::Folder), move || read_import(&path));
-        Ok(press.outside(lane, read, move |own, plugin, effects| {
+        let read = move || {
+            let plugin = read_import(&path)?;
+            Ok((imported(&plugin)?, plugin))
+        };
+        let lane = self.extensions.outside_lane(LaneName::Folder);
+        Ok(press.outside(lane, read, move |own, (installing, plugin), effects| {
             let open = own.windows().into_iter().collect();
-            effects.go_on(own.install_job(press, move |host| {
+            effects.go_on(own.install_job(press, installing, move |host| {
                 host.request_import((window, press.account), &open, plugin, LedgerScope::Global)
             }));
             if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
                 page.import_input.clear();
+                page.dialog = page.dialog.filter(|open| *open != PageDialog::Import);
             }
             Step::GoesOn
         }))
@@ -903,16 +1238,44 @@ impl HostCore {
         window: WindowId,
         state: &WindowState,
     ) -> feature_customization::ViewProps {
-        let project = self.chat_project(window).map(|(project, ..)| project);
-        let asked = self.extensions.view.consents.get(&window);
-        customization_binding::props(
-            &self.extensions.view,
-            state.parts.extensions(),
-            project.as_ref(),
-            asked,
-            language(self.kernel.locale),
-        )
+        let facts = customization_binding::Known {
+            view: &self.extensions.view,
+            ledger: self.extensions.reading(),
+            catalog: self.extensions.catalog_reading(),
+            project: self.chat_project(window).map(|(project, _, directory)| (project, directory)),
+            asked: self.extensions.view.consents.get(&window),
+            is_signed_in: self.account.signed_in().is_some(),
+            is_checking: self.is_checking(),
+            locale: self.kernel.locale,
+        };
+        customization_binding::props(&facts, state.parts.extensions())
     }
+}
+
+/// What the catalog has that is new for the packages installed for every project and for `project`.
+fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
+    let is_here = |row: &&PackageView| match &row.package.key.scope {
+        InstallScope::Global => true,
+        InstallScope::Project { project_id } => Some(project_id) == project,
+    };
+    let count =
+        |is_one: fn(&PackageView) -> bool| view.packages.iter().filter(is_here).filter(|row| is_one(row)).count();
+    let (newer, gone) = (count(|row| row.update.is_some()), count(|row| row.is_withdrawn));
+    let (look, message, about) = match (newer, gone) {
+        (0, 0) => (ToastLook::Success, Message::CustomizationUpToDate, None),
+        (0, gone) => (ToastLook::Info, Message::CustomizationNotListed, Some(gone)),
+        (newer, _) => (ToastLook::Info, Message::CustomizationUpdatesFound, Some(newer)),
+    };
+    Said { look, message, about: about.map(|count| count.to_string()) }
+}
+
+/// The install of a converted plugin, which is called what its author calls it.
+fn imported(plugin: &ConvertedPlugin) -> Result<Installing, CustomizationError> {
+    let id = plugin.definition.get("id").and_then(|id| id.as_str()).unwrap_or_default();
+    let unreadable = CustomizationError::Import(ConversionRefusal::Definition(InstallRefusal::Unreadable("id")));
+    let name = PackageTexts::of(&plugin.definition).map(|texts| texts.text("").name.clone());
+    let said = Said::done(Message::CustomizationAdded, name.unwrap_or_else(|| id.to_owned()));
+    Ok(Installing { id: PackageId::new(id).map_err(|_| unreadable)?, said })
 }
 
 impl DesktopHost {
@@ -925,7 +1288,12 @@ impl DesktopHost {
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.customization());
             if let Some(drawn) = drawn {
                 // What was typed counts as it is now.
-                props = feature_customization::ViewProps { import_path: props.import_path, ..drawn.clone() };
+                let typed = props;
+                props = feature_customization::ViewProps {
+                    import_path: typed.import_path,
+                    search: typed.search,
+                    ..drawn.clone()
+                };
             }
             feature_customization::intent_action(&props, intent)
         };
@@ -943,39 +1311,60 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.kernel.redraw();
+        if action == CustomizationAction::SignIn {
+            drop(guard);
+            return self.run_command(window, Command::AccountSignIn);
+        }
         let mut own = core.own::<ExtensionsScope>();
         let page = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
+            CustomizationAction::SignIn => {}
             CustomizationAction::SelectChannel(channel) => {
-                let import_input = std::mem::take(&mut page.import_input);
-                *page = CustomizationWindow { channel, import_input, ..CustomizationWindow::default() };
+                page.channel = channel;
+                page.search.clear();
+                page.show(Shown::List);
             }
-            CustomizationAction::Select(item) => {
-                if page.selected.as_ref() != Some(&item) {
-                    page.option_drafts.clear();
+            CustomizationAction::Show(shown) => page.show(shown),
+            CustomizationAction::ShowTab(tab) => page.tab = tab,
+            CustomizationAction::ClearSearch => page.search.clear(),
+            CustomizationAction::Open(dialog) => page.dialog = Some(dialog),
+            CustomizationAction::OpenOptions(item) => {
+                if page.selected() != Some(&item) {
+                    page.show(Shown::Package(item));
                 }
-                page.selected = Some(item);
+                page.dialog = Some(PageDialog::Options);
             }
+            CustomizationAction::CloseDialog => {
+                page.dialog = None;
+                page.option_drafts.clear();
+            }
+            CustomizationAction::ReadAgain => core.retry_extensions()?,
             CustomizationAction::SwitchOption { key, on } => {
                 page.option_drafts.insert(key, Redacted::new(on.to_string()));
             }
             CustomizationAction::SaveOptions(item) => {
                 let press = core.press_in(window)?;
                 let save = core.save_options(press, item)?;
-                core.begin_press(press, save)?;
+                core.begin_press(press, Awaited::Other, save)?;
             }
             CustomizationAction::Import => {
                 let press = core.press_in(window)?;
                 let read = core.import_file(press)?;
-                core.begin_press(press, read)?;
+                core.begin_press(press, Awaited::Other, read)?;
             }
             CustomizationAction::ToggleEnabled { item, enabled } => {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, now| host.set_enabled(&key, enabled, now))?;
             }
+            CustomizationAction::TogglePart { item, part, enabled } => {
+                let key = key(item);
+                let switch = move |host: &mut ExtensionsHost, now| host.set_component_enabled(&key, part, enabled, now);
+                core.extensions_job(window, None, switch)?;
+            }
             CustomizationAction::Uninstall(item) => {
                 let key = key(item.clone());
-                core.extensions_job(window, Some(item), move |host, now| host.uninstall(&key, now))?;
+                let said = Said::done(Message::CustomizationRemoved, core.package_name(&item.id));
+                core.extensions_job(window, Some((item, said)), move |host, now| host.uninstall(&key, now))?;
             }
             CustomizationAction::GrantProjectTrust(project) => {
                 let directory =
@@ -988,26 +1377,35 @@ impl DesktopHost {
             CustomizationAction::RefreshCatalog => {
                 let press = core.press_in(window)?;
                 let refresh = core.refresh_catalog(press);
-                core.begin_press(press, refresh)?;
+                core.begin_press(press, Awaited::Catalog, refresh)?;
             }
             CustomizationAction::Install(item) => {
-                let open = core.windows.ids().into_iter().collect();
-                let scope = core.ledger_scope(window, item.scope)?;
                 let press = core.press_in(window)?;
-                let by = (window, press.account);
-                let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
-                let install = core.extensions.install_job(press, begin);
-                core.begin_press(press, install)?;
+                core.install(press, item)?;
+            }
+            CustomizationAction::UpdateAll => {
+                let project = core.chat_project(window).map(|(project, ..)| project);
+                let newer = core.extensions.view.packages.iter().filter(|row| row.update.is_some());
+                let items =
+                    newer.map(|row| ItemRef { id: row.package.key.id.clone(), scope: row.package.key.scope.clone() });
+                let is_here = |item: &ItemRef| match &item.scope {
+                    InstallScope::Global => true,
+                    InstallScope::Project { project_id } => Some(project_id) == project.as_ref(),
+                };
+                for item in items.filter(is_here).collect::<Vec<_>>() {
+                    let press = core.press_in(window)?;
+                    core.install(press, item)?;
+                }
             }
             CustomizationAction::AllowConsent(item) => {
                 // What the window shows is what is agreed to, and nothing that took its place since.
+                let installing = core.installing(&item);
                 let shown = core.extensions.view.consents.get(&window).filter(|asked| asked.key == key(item));
                 let digest = shown.map(|asked| asked.definition.digest);
                 let digest = digest.ok_or(CustomizationError::ConsentChanged)?;
                 let press = core.press_in(window)?;
                 let by = (window, press.account);
-                let install = core.extensions.install_job(press, move |host| host.allow_consent(by, &digest));
-                core.begin_press(press, install)?;
+                core.begin_install(press, installing, move |host| host.allow_consent(by, &digest))?;
             }
             CustomizationAction::DismissConsent => {
                 core.extensions_job(window, None, move |host, _| {
@@ -1017,10 +1415,12 @@ impl DesktopHost {
             }
             CustomizationAction::ConfirmInstall(request) => {
                 let scope = core.requested_scope(&request)?;
+                let asked = core.extensions.view.requested.iter().find(|asked| asked.request == request);
+                let id = asked.ok_or(CustomizationError::RequestGone)?.definition.id.clone();
+                let installing = core.installing(&ItemRef { id, scope: scope.install_scope() });
                 let press = core.press_in(window)?;
                 let begin = move |host: &mut ExtensionsHost| host.confirm_request(&request, scope, press.account);
-                let install = core.extensions.install_job(press, begin);
-                core.begin_press(press, install)?;
+                core.begin_install(press, installing, begin)?;
             }
             CustomizationAction::DeclineInstall(request) => {
                 core.extensions_job(window, None, move |host, _| {
@@ -1042,12 +1442,12 @@ impl DesktopHost {
             CustomizationAction::AuthorizeConnector(item) => {
                 let press = core.press_in(window)?;
                 let sign_in = core.authorize_connector(press, key(item));
-                core.begin_press(press, sign_in)?;
+                core.begin_press(press, Awaited::Other, sign_in)?;
             }
             CustomizationAction::TestConnection(item) => {
                 let press = core.press_in(window)?;
                 let test = core.test_connection(press, key(item));
-                core.begin_press(press, test)?;
+                core.begin_press(press, Awaited::Other, test)?;
             }
         }
         Ok(())
@@ -1067,7 +1467,14 @@ impl DesktopHost {
             core.extensions_host().connect(services, runtime);
             return Ok(());
         }
-        let connect = core.extensions.view_job(|host| host.connect(services, runtime), |_, ()| None);
+        let connect = |host: &mut ExtensionsHost| {
+            host.connect(services, runtime);
+            host.take_up_kept_catalog();
+        };
+        let connect = core.extensions.view_job(connect, |own, ()| {
+            own.asked = None;
+            None
+        });
         core.submit(connect)?;
         Ok(())
     }
@@ -1086,11 +1493,10 @@ impl DesktopHost {
         }
         let open = core.windows.ids().into_iter().collect();
         let scope = core.ledger_scope(window, scope)?;
+        let installing = imported(&plugin)?;
         let press = core.press_in(window)?;
-        let install = core
-            .extensions
-            .install_job(press, move |host| host.request_import((window, press.account), &open, plugin, scope));
-        core.begin_press(press, install)
+        let begin = move |host: &mut ExtensionsHost| host.request_import((window, press.account), &open, plugin, scope);
+        core.begin_install(press, installing, begin)
     }
 
     /// Reclaims connector instances nobody used for their idle limit; their authorization stays.
@@ -1210,9 +1616,15 @@ mod tests {
     };
     use codepuppy_storage::packages_db::ConnectionRecord;
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
+    use codepuppy_ui::ChoiceLabel;
+    use codepuppy_ui::components::{
+        ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextField, Toasts, menu_item_key,
+        open_key,
+    };
     use codepuppy_ui::host::{Env, Runtime};
-    use codepuppy_ui::{ChoiceLabel, action_list_key};
-    use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch};
+    use feature_customization::{
+        ADD_KEY, CONSENT_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -1771,32 +2183,97 @@ mod tests {
         host(rt).page(rt.state.window()).unwrap()
     }
 
-    fn status(rt: &Runtime<WindowShell>) -> Option<String> {
-        match page(rt).find("customization/detail-status")? {
-            Node::Badge { label: ChoiceLabel::Message(message), .. } => Some((*message).to_owned()),
-            other => panic!("{other:?}"),
+    /// `words` as they are kept: the key of a message, or the text itself.
+    fn told(words: &ChoiceLabel) -> String {
+        match words {
+            ChoiceLabel::Message(message) => (*message).to_owned(),
+            ChoiceLabel::Text(text) => text.clone(),
         }
     }
 
-    /// The line the page answers a press with.
+    /// The word beside the name of the package that is shown.
+    fn status(rt: &Runtime<WindowShell>) -> Option<String> {
+        page(rt).component::<StatusMark>("customization/detail-status")?.label.as_ref().map(told)
+    }
+
+    /// What `window` answers a press with, and how it looks.
+    fn toast(host: &DesktopHost, window: WindowId) -> Option<(ToastLook, String)> {
+        let page = host.page(window).unwrap();
+        let toast = page.component::<Toasts>("customization/notices")?.toasts.first()?;
+        Some((toast.look, told(&toast.title)))
+    }
+
     fn notice(rt: &Runtime<WindowShell>) -> Option<String> {
-        match page(rt).find("customization/notice")? {
-            Node::Notice { message, .. } | Node::Alert { message, .. } => Some((*message).to_owned()),
-            other => panic!("{other:?}"),
-        }
+        toast(&host(rt), rt.state.window()).map(|(_, words)| words)
     }
 
     fn says(message: Message) -> Option<String> {
         Some(message.key().to_owned())
     }
 
-    /// The names the catalog section offers.
-    fn offered(rt: &Runtime<WindowShell>) -> Vec<String> {
-        match page(rt).find("customization/catalog") {
-            Some(Node::ActionList { entries, .. }) => entries.clone(),
-            None => Vec::new(),
-            Some(other) => panic!("{other:?}"),
+    /// That the package of [`Offer::connector`] was added.
+    fn added() -> Option<String> {
+        Some(String::from("已添加『音视频理解』"))
+    }
+
+    /// The cards of the list whose key begins with `kind`, each with its name.
+    fn cards(rt: &Runtime<WindowShell>, kind: &str) -> Vec<(String, String)> {
+        fn all(node: &Node) -> Vec<&Node> {
+            std::iter::once(node).chain(node.children().iter().flat_map(all)).collect()
         }
+        let page = page(rt);
+        let rows = all(&page).into_iter().filter_map(|node| <&DirectoryRow>::try_from(node).ok());
+        rows.filter(|row| row.key.starts_with(kind)).map(|row| (row.key.to_string(), told(&row.name))).collect()
+    }
+
+    /// The names the page offers for an install.
+    fn offered(rt: &Runtime<WindowShell>) -> Vec<String> {
+        cards(rt, "customization/offer/").into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// The button that installs the first of [`offered`].
+    fn first_offer(rt: &Runtime<WindowShell>) -> String {
+        format!("{}:install", cards(rt, "customization/offer/").first().expect("the catalog offers something").0)
+    }
+
+    fn install_first(rt: &mut Runtime<WindowShell>) {
+        let install = first_offer(rt);
+        press(rt, &install);
+    }
+
+    /// The button on the card of the only installed package that brings its newer version.
+    fn update_key(rt: &Runtime<WindowShell>) -> String {
+        format!("{}:update", cards(rt, "customization/installed/")[0].0)
+    }
+
+    /// Asks what is published now, and lets the answer come.
+    fn refresh(rt: &mut Runtime<WindowShell>) {
+        host(rt).customization_action(rt.state.window(), CustomizationAction::RefreshCatalog).unwrap();
+        settle(rt);
+    }
+
+    /// Shows the page of the first installed package of the list.
+    fn open_installed(rt: &mut Runtime<WindowShell>) {
+        host(rt).customization_action(rt.state.window(), CustomizationAction::Show(Shown::List)).unwrap();
+        settle(rt);
+        let card = cards(rt, "customization/installed/").first().expect("something is installed").0.clone();
+        press(rt, &open_key(&card));
+    }
+
+    /// Opens the menu of `key` and presses the entry that says `message`.
+    fn choose_in(rt: &mut Runtime<WindowShell>, key: &str, message: Message) {
+        let is_it =
+            |entry: &MenuEntry| matches!(entry, MenuEntry::Item(item) if item.label == ChoiceLabel::from(message));
+        let page = page(rt);
+        let menu = page.component::<Menu>(key).unwrap_or_else(|| panic!("{key} has no menu"));
+        let at = menu.entries.iter().position(is_it).unwrap_or_else(|| panic!("{key} has no {message:?}"));
+        press(rt, key);
+        press(rt, &menu_item_key(key, at));
+    }
+
+    /// Does what the menu of the package that is shown calls `message`.
+    fn choose(rt: &mut Runtime<WindowShell>, message: Message) {
+        choose_in(rt, "customization/detail:menu", message);
     }
 
     fn error(rt: &Runtime<WindowShell>) -> Option<HostError> {
@@ -1822,13 +2299,13 @@ mod tests {
         row.connector.map(|facts| facts.health)
     }
 
-    /// Refreshes the catalog on the connectors page and installs its first entry.
+    /// Refreshes the catalog on the page of the packages, installs its first entry and shows its page.
     fn install_connector(rt: &mut Runtime<WindowShell>) {
-        press(rt, "customization/tab-connectors");
-        press(rt, "customization/refresh");
-        press(rt, &action_list_key("customization/catalog", 0, "install"));
-        assert_eq!((error(rt), notice(rt)), (None, None));
-        press(rt, "customization/installed-item");
+        press(rt, "customization/tab-packages");
+        refresh(rt);
+        install_first(rt);
+        assert_eq!((error(rt), notice(rt)), (None, added()));
+        open_installed(rt);
     }
 
     // ── AC-14 ───────────────────────────────────────────────────────────────────────────────────
@@ -1841,54 +2318,53 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
-        assert_eq!(offered(&rt), Vec::<String>::new());
+        assert_eq!((error(&rt), notice(&rt)), (None, None), "nobody pressed anything");
+        assert_eq!(offered(&rt), ["音视频理解"], "the page shows what is published as it opens");
 
         // The press returns at once; what it asked for is on its way.
-        press_only(&mut rt, "customization/refresh");
-        assert_eq!((notice(&rt), offered(&rt)), (says(Message::CommonLoading), Vec::new()));
+        let install = first_offer(&rt);
+        press_only(&mut rt, &install);
+        assert!(page(&rt).component::<StatusMark>(&install).is_some(), "it says so in the place of the button");
         settle(&mut rt);
-        assert_eq!((error(&rt), notice(&rt)), (None, None));
-        assert_eq!(offered(&rt), ["音视频理解"]);
-
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
-        assert_eq!((error(&rt), notice(&rt), offered(&rt)), (None, None, Vec::new()));
+        assert_eq!((error(&rt), notice(&rt), offered(&rt)), (None, added(), Vec::new()));
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::NeedsAuth));
         let readme = read(&tree.join("README.md"));
         assert_eq!(readme.len(), 570, "the file the published tree lists");
         assert_eq!(desk.published_package(&key).unwrap()["entries"][0]["entry"]["id"], "mcp:supabase");
-        press(&mut rt, "customization/installed-item");
-        assert_eq!(status(&rt), says(Message::CustomizationNeedsAuth));
+        open_installed(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationWordSignIn));
 
         // A connector that waits for its authorization is not asked, and is not called broken.
-        press(&mut rt, "customization/detail-test");
+        choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((notice(&rt), desk.web.handshakes.load(Ordering::SeqCst)), (None, 0));
 
         // A sign-in the user closes authorizes nothing.
         desk.user.closes.store(true, Ordering::SeqCst);
-        press(&mut rt, "customization/detail-authorize");
+        press(&mut rt, "customization/detail:authorize");
         assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
-        assert_eq!((desk.connections(), status(&rt)), (Vec::new(), says(Message::CustomizationNeedsAuth)));
+        assert_eq!((desk.connections(), status(&rt)), (Vec::new(), says(Message::CustomizationWordSignIn)));
 
         desk.user.closes.store(false, Ordering::SeqCst);
-        press(&mut rt, "customization/detail-authorize");
+        press(&mut rt, "customization/detail:authorize");
         assert_eq!((error(&rt), notice(&rt)), (None, None));
-        assert_eq!(status(&rt), says(Message::CustomizationStatusPendingReload));
-        assert!(rt.find("customization/detail-authorize").is_none(), "nothing is left to authorize");
+        assert_eq!(status(&rt), says(Message::CustomizationWordApplies));
+        assert!(rt.find("customization/detail:authorize").is_none(), "nothing is left to authorize");
         let [connection] = &desk.connections()[..] else { panic!("one authorization") };
         assert_eq!(connection.package.as_ref(), Some(&key));
         assert!(connection.record_json.contains("someone@example.com") && !connection.record_json.contains(TOKEN));
 
-        press(&mut rt, "customization/detail-test");
+        choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationConnectorHealthy)));
         assert_eq!(health(&rt, &key), Some(ConnectorHealth::Connected));
 
-        press(&mut rt, "customization/detail-enabled");
-        assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationStatusDisabled)));
+        choose(&mut rt, Message::CustomizationTurnOn);
+        assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationWordOff)));
         assert_eq!(desk.published_package(&key).unwrap()["entries"][0]["enabled"], json!(false));
 
-        press(&mut rt, "customization/detail-uninstall");
+        choose(&mut rt, Message::CustomizationRemove);
         assert_eq!((error(&rt), state(&rt, &key)), (None, None));
+        assert_eq!(notice(&rt).as_deref(), Some("已移除『音视频理解』"));
         assert!(!tree.exists(), "the files go with the package");
         assert_eq!(offered(&rt), ["音视频理解"], "it can be installed again");
         drop(rt);
@@ -1925,42 +2401,48 @@ mod tests {
         let untrusted = Some(Message::CustomizationCatalogUntrusted.key());
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
+        // Nobody pressed for it, so nobody is told of a failure but where the catalog would be.
+        let retry = "customization/catalog-unread:retry";
+        assert_eq!((error(&rt), notice(&rt), offered(&rt)), (None, None, Vec::new()));
+        press(&mut rt, retry);
         assert_eq!((failure(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
 
         desk.web.publish(2, std::slice::from_ref(&offer));
-        press(&mut rt, "customization/refresh");
+        press(&mut rt, retry);
         assert_eq!((error(&rt), offered(&rt).len()), (None, 1), "a later press clears the refusal");
+        assert_eq!((notice(&rt), rt.find(retry)), (says(Message::CustomizationUpToDate), None));
 
         // Published without a signature over these bytes.
         desk.web.publish(3, &[]);
         let stable = format!("{ORIGIN}/catalog/v2/channels/stable.json");
         desk.web.put(&format!("{stable}.sig"), signature_of(b"another document").into_bytes());
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         assert_eq!((failure(&rt), notice(&rt), offered(&rt).len()), (untrusted, None, 1));
 
         // An older publication, signed as it was, is refused by this run and by the next.
         desk.web.publish(1, &[]);
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
 
         // A download that is not the published file installs nothing.
         desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        install_first(&mut rt);
         let unverified = Some(Message::CustomizationNotVerified.key());
         assert_eq!((failure(&rt), notice(&rt), state(&rt, &offer.key())), (unverified, None, None));
         assert!(!desk.tree(&offer.definition).exists());
         drop(rt);
         let mut rt = desk.start();
-        press(&mut rt, "customization/refresh");
-        assert_eq!((failure(&rt), offered(&rt)), (untrusted, Vec::new()));
+        assert_eq!(offered(&rt).len(), 1, "the last good one is there after a start too");
+        refresh(&mut rt);
+        assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
     }
 
     #[test]
     fn without_services_a_press_is_refused_by_name_and_never_left_loading() {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
-        press(&mut rt, "customization/refresh");
+        settle(&mut rt);
+        press(&mut rt, "customization/catalog-unread:retry");
         assert_eq!(failure(&rt), Some(Message::AppServiceMissing.key()));
         assert_eq!(notice(&rt), None);
     }
@@ -1974,7 +2456,7 @@ mod tests {
         // The ledger exists: something else was installed before.
         let mut rt = desk.start();
         install_connector(&mut rt);
-        press(&mut rt, "customization/detail-uninstall");
+        choose(&mut rt, Message::CustomizationRemove);
         assert!(!tree.exists());
         drop(rt);
         {
@@ -2026,7 +2508,7 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         install_connector(&mut rt);
-        press(&mut rt, "customization/detail-authorize");
+        press(&mut rt, "customization/detail:authorize");
         let host = host(&rt);
         let turn = || {
             host.poll_background();
@@ -2043,18 +2525,18 @@ mod tests {
         waits(&host, "apr_2", "ses_2", "codepuppy-video:cut");
         waits(&host, "apr_3", "ses_2", "github:create_issue");
         waits(&host, "apr_4", "ses_3", "supabase-other:list_tables");
-        press(&mut rt, "customization/detail-enabled");
+        choose(&mut rt, Message::CustomizationTurnOn);
         assert_eq!(turn(), own(false));
         assert_eq!(left(), ["apr_3", "apr_4"], "another connector's calls go on waiting");
         assert_eq!(denied(), ["apr_1", "apr_2"]);
         assert_eq!((turn(), denied().len()), (Vec::new(), 2), "each is settled once");
 
-        press(&mut rt, "customization/detail-enabled");
+        choose(&mut rt, Message::CustomizationTurnOn);
         assert_eq!(turn(), own(true));
         // A denial releases the whole chat in the engine: the second one is the engine's to settle.
         waits(&host, "apr_5", "ses_1", "supabase:list_tables");
         waits(&host, "apr_6", "ses_1", "supabase:run_sql");
-        press(&mut rt, "customization/detail-uninstall");
+        choose(&mut rt, Message::CustomizationRemove);
         assert_eq!(turn(), own(false));
         assert_eq!(denied(), ["apr_1", "apr_2", "apr_5"]);
         assert_eq!(error(&rt), None);
@@ -2073,15 +2555,15 @@ mod tests {
         let host = host(&rt);
         host.import_plugin(rt.state.window(), plugin, InstallScope::Global).unwrap();
         settle(&mut rt);
-        press(&mut rt, "customization/consent-allow");
+        press(&mut rt, "customization/consent:allow");
         assert_eq!(error(&rt), None);
         let turn = || {
             look(&host);
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
         };
         assert_eq!(turn(), [], "it waits for a sign-in");
-        press(&mut rt, "customization/installed-item");
-        press(&mut rt, "customization/detail-authorize");
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail:authorize");
         assert_eq!(turn(), [(String::from("supabase"), true)]);
 
         waits(&host, "apr_1", "ses_1", "supabase:list_tables");
@@ -2154,9 +2636,9 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
-        press(&mut rt, "customization/request-confirm");
+        press(&mut rt, "customization/request:allow");
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
         let host = host(&rt);
         let (project_id, _, directory) = host.core.borrow().chat_project(rt.state.window()).unwrap();
@@ -2171,14 +2653,14 @@ mod tests {
             (turned, std::mem::take(&mut *desk.launcher.on.lock().unwrap()))
         };
         assert_eq!(opens(), (Vec::new(), Vec::new()));
-        press(&mut rt, "customization/installed-item");
-        press(&mut rt, "customization/detail-test");
+        open_installed(&mut rt);
+        choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 0, "nor to see whether it answers");
 
         press(&mut rt, "customization/project-trust-allow");
         let name = || String::from("codepuppy-video");
         assert_eq!(opens(), (vec![(name(), true)], vec![(name(), Vec::new())]));
-        press(&mut rt, "customization/detail-test");
+        choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 1);
     }
 
@@ -2305,7 +2787,7 @@ mod tests {
         let mut rt = desk.start();
         install_connector(&mut rt);
         desk.user.stays.store(true, Ordering::SeqCst);
-        press_only(&mut rt, "customization/detail-authorize");
+        press_only(&mut rt, "customization/detail:authorize");
         let asked = std::time::Instant::now();
         while desk.user.asked.load(Ordering::SeqCst) == 0 {
             assert!(asked.elapsed() < PATIENCE, "nobody was asked");
@@ -2331,10 +2813,10 @@ mod tests {
         let stopped = || desk.launcher.stopped.load(Ordering::SeqCst);
         let mut rt = desk.start();
         install_connector(&mut rt);
-        press(&mut rt, "customization/detail-authorize");
+        press(&mut rt, "customization/detail:authorize");
         assert_eq!(started(), 0, "neither an install nor a sign-in starts a connector");
         for _ in 0..2 {
-            press(&mut rt, "customization/detail-test");
+            choose(&mut rt, Message::CustomizationTestConnection);
             assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationConnectorHealthy)));
         }
         assert_eq!((started(), stopped()), (1, 0), "a second test uses the instance that runs");
@@ -2355,7 +2837,7 @@ mod tests {
         }
         settle(&mut rt);
         assert_eq!((status(&rt), desk.connections()), (shown, authorized), "it still is what it was");
-        assert!(rt.find("customization/detail-authorize").is_none(), "nobody has to sign in again");
+        assert!(rt.find("customization/detail:authorize").is_none(), "nobody has to sign in again");
 
         // Two ask at once: they share the one start.
         let window = rt.state.window();
@@ -2434,7 +2916,7 @@ mod tests {
 
         import(&mut rt);
         assert!(page(&rt).find("customization/consent").is_some());
-        press(&mut rt, "customization/consent-dismiss");
+        press(&mut rt, "customization/consent:deny");
         assert!(page(&rt).find("customization/consent").is_none());
         assert_eq!((state(&rt, &key), self::error(&rt)), (None, None), "a refusal installs nothing");
 
@@ -2443,7 +2925,7 @@ mod tests {
         let other = Sha256Digest::hash_bytes(b"another definition");
         let refused = host(&rt).core.borrow().extensions_host().allow_consent((window, ACCOUNT), &other).err();
         assert_eq!((refused, state(&rt, &key)), (Some(CustomizationError::ConsentChanged), None));
-        press(&mut rt, "customization/consent-allow");
+        press(&mut rt, "customization/consent:allow");
         assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::PendingReload)));
         assert_eq!(plugin_entry(&desk, &key)["enabled"], json!(true));
 
@@ -2462,7 +2944,7 @@ mod tests {
         );
         // Each time the plugin loads in a new engine, and then takes that one down with it.
         for crash in 1..=2 {
-            assert_ne!(status(&rt), says(Message::CustomizationQuarantined), "before crash {crash}");
+            assert!(!matches!(state(&rt, &key), Some(PackageRuntimeState::Quarantined(_))), "before crash {crash}");
             let engine = AskingEngine { generation: EngineGeneration::new(10 + crash), ..engine() };
             let answers = host(&rt).sidecar_answers();
             let admitted = answers.answer(&engine, &SidecarInbound::HostCodeBegin(load.clone()));
@@ -2483,19 +2965,19 @@ mod tests {
         assert!(matches!(state(&rt, &key), Some(PackageRuntimeState::Quarantined(_))));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(true));
         assert_eq!(begin(&rt, &load), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
-        press(&mut rt, "customization/installed-item");
-        assert_eq!(status(&rt), says(Message::CustomizationQuarantined));
+        open_installed(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationWordCrashed));
 
         // The same code asked for once more is the code that broke.
         import(&mut rt);
-        press(&mut rt, "customization/consent-allow");
-        assert_eq!((self::error(&rt), notice(&rt)), (None, None));
+        press(&mut rt, "customization/consent:allow");
+        assert_eq!(self::error(&rt), None);
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(true), "installing it lets nothing back in");
-        press(&mut rt, "customization/installed-item");
-        assert_eq!(status(&rt), says(Message::CustomizationQuarantined));
+        open_installed(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationWordCrashed));
 
-        press(&mut rt, &action_list_key("customization/quarantine", 0, "reset"));
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationStatusPendingReload)));
+        press(&mut rt, "customization/detail:reset");
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordApplies)));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
         assert!(matches!(begin(&rt, &load), HostCodeBeginReply::Admitted(_)), "it loads again");
     }
@@ -2510,9 +2992,9 @@ mod tests {
         let scope = InstallScope::Project { project_id: project };
         host(&rt).import_plugin(window, superpowers(), scope.clone()).unwrap();
         settle(&mut rt);
-        press(&mut rt, "customization/consent-allow");
-        press(&mut rt, "customization/installed-item");
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationProjectTrust)));
+        press(&mut rt, "customization/consent:allow");
+        open_installed(&mut rt);
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordConfirm)));
         let trusted = |rt: &Runtime<WindowShell>, directory: &CanonicalDirectory| {
             let request = ProjectConfigViewRequest { directory: directory.clone() };
             match ask(rt, SidecarInbound::ProjectConfigView(request)) {
@@ -2523,7 +3005,7 @@ mod tests {
         assert!(!trusted(&rt, &directory));
 
         press(&mut rt, "customization/project-trust-allow");
-        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationStatusPendingReload)));
+        assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordApplies)));
         assert!(trusted(&rt, &directory));
         assert!(!trusted(&rt, &CanonicalDirectory::new("/tmp/cp-hub-elsewhere").unwrap()), "only this project");
     }
@@ -2554,13 +3036,13 @@ mod tests {
         let name = String::from("音视频理解");
         assert_eq!((rows(&rt), items(&rt)), ((Vec::new(), 1), Vec::new()), "the catalog was not refreshed yet");
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         assert_eq!(rows(&rt), (vec![(name.clone(), false, false)], 0));
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        install_first(&mut rt);
         assert_eq!(rows(&rt), (vec![(name, true, true)], 0));
         assert_eq!(items(&rt), [(String::from("needs_auth"), vec![String::from("authorize")])]);
-        press(&mut rt, "customization/installed-item");
-        press(&mut rt, "customization/detail-authorize");
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail:authorize");
         let authorized = items(&rt);
         assert_ne!(authorized[0].0, "needs_auth");
     }
@@ -2655,16 +3137,14 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        assert_eq!(ask_now(&rt, everywhere()), refused(HubInstallRefusal::Unavailable), "no catalog was read");
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
         let unknown = install_request("package:unknown", "all-projects", "/tmp/cp-hub-project");
         assert_eq!(ask_now(&rt, unknown), refused(HubInstallRefusal::Invalid));
 
         // Declined: nothing was written, and the engine is told.
         let asking = ask_to_install(&mut rt, everywhere());
         assert!(!on_record(&desk, &key) && !desk.tree(&offer.definition).exists());
-        press(&mut rt, "customization/request-decline");
+        press(&mut rt, "customization/request:deny");
         assert_eq!(installed_from_chat(asking), refused(HubInstallRefusal::Unavailable));
         assert_eq!((error(&rt), state(&rt, &key)), (None, None));
         assert!(page(&rt).find("customization/request").is_none() && !on_record(&desk, &key));
@@ -2672,7 +3152,7 @@ mod tests {
         // Confirmed: files, rows and snapshot are there before the engine hears of it.
         let asking = ask_to_install(&mut rt, everywhere());
         assert!(!on_record(&desk, &key));
-        press(&mut rt, "customization/request-confirm");
+        press(&mut rt, "customization/request:allow");
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
         assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::NeedsAuth)));
         assert!(on_record(&desk, &key) && desk.published_package(&key).is_some());
@@ -2687,25 +3167,25 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
 
         let elsewhere = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-elsewhere"));
-        press(&mut rt, "customization/request-confirm");
+        press(&mut rt, "customization/request:allow");
         assert_eq!(error(&rt), Some(HostError::NoWorkspace));
         assert!(page(&rt).find("customization/request").is_some(), "it still can be answered");
-        press(&mut rt, "customization/request-decline");
+        press(&mut rt, "customization/request:deny");
         assert_eq!(installed_from_chat(elsewhere), HubInstallReply::refused(HubInstallRefusal::Unavailable));
 
         let here = install_request(&id, "this-project", "/tmp/cp-hub-project");
         desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
         let broken = ask_to_install(&mut rt, here.clone());
-        press(&mut rt, "customization/request-confirm");
+        press(&mut rt, "customization/request:allow");
         assert_eq!(installed_from_chat(broken), HubInstallReply::refused(HubInstallRefusal::Unavailable));
         assert_eq!(failure(&rt), Some(Message::CustomizationNotVerified.key()));
 
         desk.web.put(&offer.address(), offer.zip.clone());
         let asking = ask_to_install(&mut rt, here);
-        press(&mut rt, "customization/request-confirm");
+        press(&mut rt, "customization/request:allow");
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
         let (project_id, ..) = host(&rt).core.borrow().chat_project(rt.state.window()).unwrap();
         let key = PackageKey { scope: InstallScope::Project { project_id }, ..offer.key() };
@@ -2730,12 +3210,12 @@ mod tests {
         }
     }
 
-    /// A start whose connectors page shows what `offers` were published.
+    /// A start whose page of the packages shows what `offers` were published.
     fn start_offering(desk: &Desk, offers: &[Offer]) -> Runtime<WindowShell> {
         desk.web.publish(1, offers);
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
+        press(&mut rt, "customization/tab-packages");
+        refresh(&mut rt);
         assert_eq!((error(&rt), offered(&rt).len()), (None, offers.len()));
         rt
     }
@@ -2748,12 +3228,17 @@ mod tests {
         let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
         let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
         let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        let install = action_list_key("customization/catalog", 0, "install");
+        // Another window than the one that asks about it, as far as the question lies over the page.
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let install = |rt: &Runtime<WindowShell>| {
+            host(rt).customization_action(rt.state.window(), CustomizationAction::Install(item.clone())).unwrap();
+        };
 
         // The page installs what a chat waits for: the chat hears so, and nobody is asked about it again.
         let asking = ask_to_install(&mut rt, everywhere());
-        press(&mut rt, &install);
-        assert_eq!((error(&rt), notice(&rt), generation(&desk, &key)), (None, None, Some(1)));
+        install(&rt);
+        settle(&mut rt);
+        assert_eq!((error(&rt), notice(&rt), generation(&desk, &key)), (None, added(), Some(1)));
         assert!(page(&rt).find("customization/request").is_none(), "it is there already");
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
 
@@ -2765,29 +3250,30 @@ mod tests {
         assert_eq!(generation(&desk, &key), Some(1));
 
         // Both are on their way when the first of them gets there.
-        press(&mut rt, "customization/installed-item");
-        press(&mut rt, "customization/detail-uninstall");
+        open_installed(&mut rt);
+        choose(&mut rt, Message::CustomizationRemove);
         let fetched = desk.web.times(&offer.address());
         let asking = ask_to_install(&mut rt, everywhere());
         desk.web.stall(Some(offer.address()));
-        press_only(&mut rt, "customization/request-confirm");
+        press_only(&mut rt, "customization/request:allow");
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) > fetched);
-        press_only(&mut rt, &install);
+        install(&rt);
         desk.web.stall(None);
         settle(&mut rt);
-        assert_eq!((error(&rt), notice(&rt), generation(&desk, &key)), (None, None, Some(1)));
+        assert_eq!((error(&rt), notice(&rt), generation(&desk, &key)), (None, added(), Some(1)));
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
         assert_eq!(desk.web.times(&offer.address()), fetched + 1, "its files are fetched once");
 
         // For one project it is an install of its own, which the page's for all of them says nothing about.
-        press(&mut rt, "customization/installed-item");
-        press(&mut rt, "customization/detail-uninstall");
+        open_installed(&mut rt);
+        choose(&mut rt, Message::CustomizationRemove);
         let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
-        press(&mut rt, &install);
+        install(&rt);
+        settle(&mut rt);
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
         assert!(page(&rt).find("customization/request").is_some());
-        press(&mut rt, "customization/installed-item");
-        press(&mut rt, "customization/detail-uninstall");
+        host(&rt).customization_action(rt.state.window(), CustomizationAction::Uninstall(item.clone())).unwrap();
+        settle(&mut rt);
         let (project_id, ..) = host(&rt).core.borrow().chat_project(rt.state.window()).unwrap();
         let key = PackageKey { id: key.id, scope: InstallScope::Project { project_id } };
         let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
@@ -2836,7 +3322,7 @@ mod tests {
                     Page(window) => press_install(&rt, window),
                     Chat => {
                         chats.push(ask_to_install(&mut rt, everywhere()));
-                        press_only(&mut rt, "customization/request-confirm");
+                        press_only(&mut rt, "customization/request:allow");
                     }
                 }
                 until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
@@ -2870,8 +3356,10 @@ mod tests {
                     let error = host(&rt).job_error(window);
                     let failed = matches!(error, Some(HostError::Customization(CustomizationError::WrongContent)));
                     assert_eq!(failed, pressed && is_broken, "{case}: {window:?} says {error:?}");
-                    let said = host(&rt).page(window).unwrap().find("customization/notice").cloned();
-                    assert_eq!(said, None, "{case}: {window:?} waits for nothing");
+                    let waits = toast(&host(&rt), window).is_some_and(|(look, _)| look == ToastLook::Busy);
+                    let is_busy =
+                        host(&rt).core.borrow().windows.get(&window).unwrap().parts.extensions().waits_for(&key.id);
+                    assert!(!waits && !is_busy, "{case}: {window:?} waits for nothing");
                     host(&rt).core.borrow_mut().windows.take_back(window, error);
                 }
             }
@@ -2912,7 +3400,7 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-packages");
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
         let other = host(&rt).open_window(Surface::Customization).window();
         let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
@@ -2934,10 +3422,10 @@ mod tests {
         host(&rt).customization_action(other, CustomizationAction::Install(item.clone())).unwrap();
         settle(&mut rt);
         assert_eq!(questions(&rt), [false, true, false]);
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        install_first(&mut rt);
         assert_eq!(questions(&rt), [true, false, false]);
         assert!(!asking.is_finished() && !on_record(&desk, &key));
-        press(&mut rt, "customization/consent-dismiss");
+        press(&mut rt, "customization/consent:deny");
         assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
         assert_eq!((questions(&rt), error(&rt), on_record(&desk, &key)), ([false; 3], None, false));
 
@@ -2959,11 +3447,11 @@ mod tests {
         until(&mut rt, "the chat waits for a window that is gone", |_| asking.is_finished());
         assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
 
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        install_first(&mut rt);
         let asking = ask(&rt);
         let asked = std::time::Instant::now();
         until(&mut rt, "nobody is asked again", |_| asked.elapsed() > Duration::from_millis(150));
-        press(&mut rt, "customization/consent-allow");
+        press(&mut rt, "customization/consent:allow");
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
         assert_eq!((questions(&rt), error(&rt)), ([false; 3], None));
         assert_eq!((generation(&desk, &key), desk.web.times(&offer.address())), (Some(1), 1));
@@ -2980,7 +3468,8 @@ mod tests {
         waits_in(&host(&rt), "apr_1", "ses_a", "notes:find", Some(&folder));
 
         desk.web.stall(Some(offer.address()));
-        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        let install = first_offer(&rt);
+        press_only(&mut rt, &install);
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
         // A package is switched off and what waits in it decided, and the catalog is read again.
         let window = rt.state.window();
@@ -3017,7 +3506,8 @@ mod tests {
         let offer = Offer::connector(false);
         let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
         desk.web.stall(Some(offer.address()));
-        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        let install = first_offer(&rt);
+        press_only(&mut rt, &install);
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
 
         let (extensions, file) = (Arc::clone(&host(&rt).core.borrow().extensions.host), desk.tree(&offer.definition));
@@ -3041,7 +3531,8 @@ mod tests {
         let offer = Offer::connector(false);
         let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
         desk.web.stall(Some(offer.address()));
-        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        let install = first_offer(&rt);
+        press_only(&mut rt, &install);
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
 
         host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
@@ -3065,10 +3556,11 @@ mod tests {
         let (offer, next) = (Offer::connector(false), Offer::next());
         let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
         let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        install_first(&mut rt);
         desk.web.publish(2, std::slice::from_ref(&next));
-        press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+        refresh(&mut rt);
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 0), "it is updated where it is listed");
+        assert_eq!(notice(&rt).as_deref(), Some("发现 1 个可更新"));
 
         for by_chat in [false, true] {
             let fetched = desk.web.times(&next.address());
@@ -3076,9 +3568,10 @@ mod tests {
             let asking = by_chat.then(|| ask_to_install(&mut rt, request));
             desk.web.stall(Some(next.address()));
             if by_chat {
-                press_only(&mut rt, "customization/request-confirm");
+                press_only(&mut rt, "customization/request:allow");
             } else {
-                press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+                let update = update_key(&rt);
+                press_only(&mut rt, &update);
             }
             until(&mut rt, "it is not asked for", |_| desk.web.times(&next.address()) > fetched);
             let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
@@ -3086,7 +3579,7 @@ mod tests {
             until(&mut rt, "it is not removed", |rt| state(rt, &key).is_none());
             desk.web.stall(None);
             settle(&mut rt);
-            assert_eq!((error(&rt), notice(&rt)), (None, None), "the user removed it: nothing failed");
+            assert_eq!(error(&rt), None, "the user removed it: nothing failed");
             assert_eq!((state(&rt, &key), generation(&desk, &key)), (None, None), "by chat: {by_chat}");
             assert!(!desk.tree(&next.definition).exists(), "nor are its files left");
             if let Some(asking) = asking {
@@ -3094,16 +3587,16 @@ mod tests {
             }
 
             // Asked for after that, it is installed.
-            press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+            install_first(&mut rt);
             assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
-            press(&mut rt, "customization/installed-item");
-            press(&mut rt, "customization/detail-uninstall");
+            open_installed(&mut rt);
+            choose(&mut rt, Message::CustomizationRemove);
             // The version before is there again, to be replaced once more.
             desk.web.publish(if by_chat { 5 } else { 3 }, std::slice::from_ref(&offer));
-            press(&mut rt, "customization/refresh");
-            press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+            refresh(&mut rt);
+            install_first(&mut rt);
             desk.web.publish(if by_chat { 6 } else { 4 }, std::slice::from_ref(&next));
-            press(&mut rt, "customization/refresh");
+            refresh(&mut rt);
             assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
         }
     }
@@ -3126,7 +3619,7 @@ mod tests {
 
         *desk.web.revoked.lock().unwrap() = vec![1, 2];
         desk.web.publish(2, std::slice::from_ref(&offer));
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         assert_eq!(failure(&rt), Some(Message::CustomizationCatalogUntrusted.key()));
         assert_eq!(offered(&rt), Vec::<String>::new(), "nobody vouches for it any more");
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
@@ -3138,8 +3631,8 @@ mod tests {
 
         // The next catalog is vouched for again.
         desk.web.publish(3, std::slice::from_ref(&offer));
-        press(&mut rt, "customization/refresh");
-        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        refresh(&mut rt);
+        install_first(&mut rt);
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
     }
 
@@ -3177,7 +3670,7 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/refresh");
+        refresh(&mut rt);
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
         let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
         assert_eq!(first.wait(Duration::ZERO, || true), None, "not decided is not declined");
@@ -3223,24 +3716,24 @@ mod tests {
             }
             other => panic!("{other:?}"),
         };
-        let prompt = |rt: &Runtime<WindowShell>| match page(rt).find("customization/skill-consents") {
-            Some(Node::ActionList { entries, .. }) => entries.clone(),
-            None => Vec::new(),
-            Some(other) => panic!("{other:?}"),
+        let prompt = |rt: &Runtime<WindowShell>| -> Vec<String> {
+            let page = page(rt);
+            let rows = (0..4).filter_map(|at| page.component::<SettingRow>(&format!("customization/skill{at}")));
+            rows.map(|row| format!("{} · {}", told(&row.title), told(row.description.as_ref().unwrap()))).collect()
         };
 
         assert_eq!(consent(&rt, observe(b"one")), "unapproved");
         settle(&mut rt);
         assert_eq!(prompt(&rt), ["写作 · Docs · 怎样写"]);
         // Put off: it stays unapproved, and the user is not asked again about the same content.
-        press(&mut rt, &action_list_key("customization/skill-consents", 0, "later"));
+        press(&mut rt, "customization/skill0:later");
         assert_eq!(consent(&rt, observe(b"one")), "unapproved");
         settle(&mut rt);
         assert_eq!(prompt(&rt), Vec::<String>::new());
 
         assert_eq!(consent(&rt, observe(b"two")), "unapproved");
         settle(&mut rt);
-        press(&mut rt, &action_list_key("customization/skill-consents", 0, "allow"));
+        press(&mut rt, "customization/skill0:allow");
         assert_eq!((error(&rt), prompt(&rt)), (None, Vec::new()));
         assert_eq!(consent(&rt, read()), "approved");
         drop(rt);
@@ -3264,15 +3757,15 @@ mod tests {
 
     /// The text the field keyed `key` shows.
     fn field(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
-        match page(rt).find(key)? {
-            Node::TextInput { value, .. } => Some(value.clone()),
-            other => panic!("{other:?}"),
-        }
+        Some(page(rt).component::<TextField>(key)?.value.clone())
     }
 
     /// Writes a file of another tool and has its path typed and imported on the page that is shown.
     fn import_file(rt: &mut Runtime<WindowShell>, path: &Path, content: &[u8]) {
         write_durable(path, content, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+        host(rt).customization_action(rt.state.window(), CustomizationAction::Show(Shown::List)).unwrap();
+        settle(rt);
+        choose_in(rt, ADD_KEY, Message::CustomizationImport);
         type_text(rt, IMPORT_INPUT_KEY, path.to_str().unwrap());
         press(rt, IMPORT_KEY);
     }
@@ -3303,14 +3796,13 @@ mod tests {
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
         import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), CONFIG.as_bytes());
-        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (None, Some("")));
-        let Some(Node::Text { text: notes, .. }) = page(&rt).find("customization/consent-notes").cloned() else {
-            panic!("the user reads what comes along")
-        };
-        assert!(!notes.contains("FAKE-"), "{notes}");
+        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY)), (None, None), "it is read, and asked about");
+        let page_now = page(&rt);
+        let asked = page_now.component::<ConsentDialog>(CONSENT_KEY).expect("the user reads what comes along");
+        assert!(!asked.items.is_empty() && !format!("{asked:?}").contains("FAKE-"), "{asked:?}");
         assert_eq!(imported(&desk), [], "nothing is installed before the user agreed");
 
-        press(&mut rt, "customization/consent-allow");
+        press(&mut rt, "customization/consent:allow");
         let [key] = &imported(&desk)[..] else { panic!("one package") };
         assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::NeedsAuth)));
         let package = desk.published_package(key).unwrap();
@@ -3319,12 +3811,14 @@ mod tests {
         assert!(copy.contains("{secret:") && !copy.contains("FAKE-"), "{copy}");
 
         // Its key is typed as dots, and saved sealed.
-        press(&mut rt, "customization/installed-item");
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""));
         type_text(&mut rt, option_input(0), "FAKE-typed");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••••••"));
         press(&mut rt, OPTIONS_SAVE);
         assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::PendingReload)));
+        press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "it only says that there is one");
         let on = || desk.launcher.on.lock().unwrap().clone();
         assert_eq!(
@@ -3345,9 +3839,11 @@ mod tests {
         let sealed = PathBuf::from(sealed.unwrap());
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
-        press(&mut rt, "customization/installed-item");
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));
-        press(&mut rt, "customization/detail-uninstall");
+        press(&mut rt, "customization/options-cancel");
+        choose(&mut rt, Message::CustomizationRemove);
         assert_eq!((error(&rt), imported(&desk), on()), (None, Vec::new(), Vec::new()));
         assert_eq!(read_raw(&sealed).unwrap(), RawReadOutcome::Missing);
     }
@@ -3372,7 +3868,7 @@ mod tests {
             let before = imported(&desk);
             import_file(&mut rt, &path, &bytes(content));
             assert!(page(&rt).find("customization/consent").is_some(), "{}: {:?}", path.display(), error(&rt));
-            press(&mut rt, "customization/consent-allow");
+            press(&mut rt, "customization/consent:allow");
             assert_eq!(error(&rt), None);
             let new: Vec<PackageKey> = imported(&desk).into_iter().filter(|key| !before.contains(key)).collect();
             let [key] = &new[..] else { panic!("{new:?}") };
@@ -3397,6 +3893,7 @@ mod tests {
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
         let missing = desk.root.join("other-tool/no-such.json");
+        choose_in(&mut rt, ADD_KEY, Message::CustomizationImport);
         type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());
         press(&mut rt, IMPORT_KEY);
         let gone = Some(Message::WorkspaceFileGone.key());
@@ -3435,6 +3932,7 @@ mod tests {
         let mut rt = desk.start();
         install_connector(&mut rt);
         let options = |desk: &Desk| desk.published_package(&key).unwrap()["options"].clone();
+        press(&mut rt, "customization/detail-options");
         assert_eq!(
             (field(&rt, option_input(0)), field(&rt, option_input(1))),
             (Some(String::new()), Some("20".into()))
@@ -3449,15 +3947,15 @@ mod tests {
 
         // Another entry of the page has fields of its own.
         import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), br#"{ "notes": { "command": "./notes" } }"#);
-        press(&mut rt, "customization/consent-allow");
+        press(&mut rt, "customization/consent:allow");
         let own = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
         let [other] = &imported(&desk)[..] else { panic!("one package") };
         let other = ItemRef { id: other.id.clone(), scope: other.scope.clone() };
         let window = rt.state.window();
-        host(&rt).customization_action(window, CustomizationAction::Select(other)).unwrap();
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other)).unwrap();
         settle(&mut rt);
         assert_eq!(field(&rt, option_input(0)), None, "it has nothing to set");
-        host(&rt).customization_action(window, CustomizationAction::Select(own)).unwrap();
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(own)).unwrap();
         settle(&mut rt);
         assert_eq!(
             (field(&rt, option_input(0)), field(&rt, option_input(1))),
@@ -3472,6 +3970,7 @@ mod tests {
             (error(&rt), options(&desk)),
             (None, json!({ "a_folder": "/tmp/b", "b_rows": 200, "c_quiet": true }))
         );
+        press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(1)).as_deref(), Some("200"));
         // Left as it is, a field is not saved again; changed, only it is.
         type_text(&mut rt, option_input(1), "1");

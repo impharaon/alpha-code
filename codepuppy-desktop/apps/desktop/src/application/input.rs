@@ -337,6 +337,7 @@ impl DesktopHost {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
             }
             PageTextField::Import => core.type_import(window, text),
+            PageTextField::PackageSearch => core.type_package_search(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
         }

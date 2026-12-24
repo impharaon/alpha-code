@@ -68,7 +68,7 @@ use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
 use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
 use codepuppy_extensions::catalog_trust::{
     BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState,
-    CatalogTrustV1, CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot,
+    CatalogTrustV1, CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot, version_less,
 };
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
@@ -85,6 +85,7 @@ use codepuppy_extensions::governance::{
     ProjectTrustState, decide_install, project_runtime,
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
+use codepuppy_extensions::kept_catalog;
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::probe::{INITIALIZE_HEADERS, ProbeAnswer, initialize_request, read_initialize_answer};
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
@@ -249,8 +250,14 @@ pub struct PackageView {
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
     pub awaits_project_trust: bool,
+    /// Whether what it waits for is a key and not a sign-in.
+    pub needs_key: bool,
     /// The options its definition declares, with what they are set to.
     pub options: Vec<OptionRow>,
+    /// The version the catalog has of it that is newer than this one.
+    pub update: Option<String>,
+    /// The catalog it came from does not offer it any more. It goes on as it is.
+    pub is_withdrawn: bool,
 }
 
 /// An install a window was asked to agree to. Agreeing covers exactly `definition`.
@@ -287,6 +294,8 @@ pub struct ExtensionsView {
     pub packages: Vec<PackageView>,
     /// What the last verified catalog offers beyond the installed packages, in catalog order.
     pub catalog: Vec<Arc<CatalogPackage>>,
+    /// The packages of the last verified catalog in its order, installed ones among them; `None` without one.
+    pub shelf: Option<Vec<PackageId>>,
     /// The windows that were asked to agree to an install.
     pub consents: BTreeMap<WindowId, ConsentView>,
     /// What engines asked to install, the oldest first.
@@ -295,6 +304,8 @@ pub struct ExtensionsView {
     pub skills: Vec<AskedSkill>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
+    /// The ledger cannot be read: the packages are those read last, or none.
+    pub is_unreadable: bool,
 }
 
 impl ExtensionsView {
@@ -315,19 +326,27 @@ pub struct CatalogSource {
     base: String,
     roots: Vec<TrustRoot>,
     verifier: Arc<dyn SignatureVerifierPort>,
+    /// The publication the app came with.
+    shipped: Option<&'static [u8]>,
 }
 
 impl CatalogSource {
     /// The catalog below `base`, trusted through `roots`. `None` for an address that is never asked.
     pub fn new(base: &str, roots: Vec<TrustRoot>, verifier: Arc<dyn SignatureVerifierPort>) -> Option<Self> {
         HttpUrl::parse(base).ok()?;
-        Some(Self { base: base.trim_end_matches('/').to_owned(), roots, verifier })
+        Some(Self { base: base.trim_end_matches('/').to_owned(), roots, verifier, shipped: None })
     }
 
     /// The catalog the web origin `origin` publishes, under the key this app ships.
     pub fn published(origin: &str, verifier: Arc<dyn SignatureVerifierPort>) -> Option<Self> {
         let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY)?;
         Self::new(&format!("{}/catalog/v2", origin.trim_end_matches('/')), vec![root], verifier)
+    }
+
+    /// With the publication `file`, which is offered until a newer one is here.
+    pub const fn shipping(mut self, file: &'static [u8]) -> Self {
+        self.shipped = Some(file);
+        self
     }
 }
 
@@ -1166,6 +1185,8 @@ struct PackageRoots {
     /// What the packages keep of the user's keys.
     credentials: PathBuf,
     video_cuts: PathBuf,
+    /// The publication of the last refresh.
+    catalog: PathBuf,
     data_root: PathBuf,
 }
 
@@ -1403,6 +1424,7 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
         runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
         credentials: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
         video_cuts: layout.path(LayoutKey::ConnectorRuntime).join(VIDEO_CUTS),
+        catalog: layout.path(LayoutKey::CatalogChannels).to_path_buf(),
         data_root: root.to_path_buf(),
     })
 }
@@ -1859,7 +1881,10 @@ impl ExtensionsHost {
                 .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint))),
             quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
             awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+            needs_key: self.needs_key(&package.key),
             options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
+            update: self.update_of(package),
+            is_withdrawn: self.is_withdrawn(package),
             package: package.clone(),
         });
         let consents = self.consents.iter().map(|(window, waiting)| {
@@ -1875,10 +1900,16 @@ impl ExtensionsHost {
         ExtensionsView {
             packages: packages.collect(),
             catalog: self.offered(),
+            shelf: self
+                .shelf
+                .set
+                .as_ref()
+                .map(|_| self.shelf.packages.iter().map(|offer| offer.definition.id.clone()).collect()),
             consents: consents.collect(),
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
             turned: self.turned.clone(),
+            is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
         }
     }
 
@@ -1959,10 +1990,33 @@ impl ExtensionsHost {
     /// ledger's own rows and commits it through the ledger; what that commit still owes the engine
     /// is handed out by the ledger's recovery and published here at once.
     pub fn set_enabled(&mut self, key: &PackageKey, enabled: bool, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        let command = ExtensionsCommand::SetEnabled { id: key.id.clone(), scope: key.scope.clone(), enabled };
+        self.switch(key, command, enabled, at)
+    }
+
+    /// Switches one component of a package on or off, by its id in the definition. One that goes on takes its
+    /// package with it.
+    pub fn set_component_enabled(
+        &mut self,
+        key: &PackageKey,
+        entry: String,
+        enabled: bool,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
+        let (id, scope) = (key.id.clone(), key.scope.clone());
+        self.switch(key, ExtensionsCommand::SetComponentEnabled { id, scope, entry, enabled }, enabled, at)
+    }
+
+    fn switch(
+        &mut self,
+        key: &PackageKey,
+        command: ExtensionsCommand,
+        enabled: bool,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
         self.observe(at);
         self.save_quarantines(at).ok();
         let db = self.db(at)?;
-        let command = ExtensionsCommand::SetEnabled { id: key.id.clone(), scope: key.scope.clone(), enabled };
         apply_command(&mut db.extension_snapshot()?, command, db)?;
         for owed in db.recover_incomplete_transactions(at)?.pending {
             self.settle(owed, at)?;
@@ -2139,6 +2193,50 @@ impl ExtensionsHost {
         self.runtime = runtime;
     }
 
+    /// Offers what was published before, until a refresh has what is published now: what the app came with, and
+    /// in its place what was kept of the last refresh unless that is older. Asks nothing of the network.
+    pub(super) fn take_up_kept_catalog(&mut self) {
+        let Some(source) = self.services.catalog.clone().filter(|_| self.shelf.set.is_none()) else { return };
+        let read = |path: &PathBuf| match read_raw(path) {
+            Ok(RawReadOutcome::Bytes(file)) => kept_catalog::read(&file),
+            Ok(RawReadOutcome::Missing) | Err(_) => None,
+        };
+        let kept = self.roots.as_ref().and_then(|roots| read(&roots.catalog));
+        for candidate in source.shipped.and_then(kept_catalog::read).into_iter().chain(kept) {
+            let Some(mut trust) = self.shelf.trust.clone() else { return };
+            // One that does not hold leaves the shelf as it is: the refresh brings another.
+            if let Ok(set) = trust.restore(&candidate, self.last_seen, source.verifier.as_ref())
+                && !self.is_behind(&trust, &set)
+                && self.fill_shelf(set).is_ok()
+            {
+                self.shelf.trust = Some(trust);
+            }
+        }
+    }
+
+    /// Whether the ledger saw a later one of the documents of `set` than are in it.
+    fn is_behind(&self, trust: &CatalogTrustState, set: &CoherentCatalogSet) -> bool {
+        let Ledger::Open(db) = &self.ledger else { return false };
+        let documents = [
+            ("trust", trust.committed_trust().map(|held| held.document.sequence)),
+            ("advisories", trust.committed_advisories().map(|held| held.document.sequence)),
+            ("snapshot", Some(set.snapshot.sequence)),
+            ("channel:stable", Some(set.metadata.sequence)),
+        ];
+        documents.into_iter().any(|(document, sequence)| match db.channel_state(document) {
+            Ok(seen) => seen.is_some_and(|seen| Some(seen.sequence) > sequence),
+            Err(_) => true,
+        })
+    }
+
+    fn fill_shelf(&mut self, set: CoherentCatalogSet) -> Result<(), CustomizationError> {
+        let catalog = PluginCatalog::read(&set.payload.body, &set.metadata.target.catalog_version)
+            .map_err(CustomizationError::CatalogUnreadable)?;
+        self.shelf.packages = catalog.packages.into_iter().map(Arc::new).collect();
+        self.shelf.set = Some(Arc::new(set));
+        Ok(())
+    }
+
     /// Takes over what `previous` was connected to. Its connector instances worked for the ledger
     /// that closes with it, so they end.
     pub(super) fn take_over(&mut self, previous: &mut Self) {
@@ -2188,10 +2286,11 @@ impl ExtensionsHost {
             self.shelf.packages.clear();
         }
         let set = set.map_err(|error| refused.map_or(CustomizationError::CatalogUntrusted(error), Into::into))?;
-        let catalog = PluginCatalog::read(&set.payload.body, &set.metadata.target.catalog_version)
-            .map_err(CustomizationError::CatalogUnreadable)?;
-        self.shelf.packages = catalog.packages.into_iter().map(Arc::new).collect();
-        self.shelf.set = Some(Arc::new(set));
+        self.fill_shelf(set)?;
+        // Without the copy the next start offers what the app came with until it refreshed.
+        if let (Some(roots), Some(file)) = (&self.roots, kept_catalog::write(candidate)) {
+            write_durable(&roots.catalog, &file, Confidentiality::Ordinary, &PlatformWriteHardening).ok();
+        }
         Ok(())
     }
 
@@ -2208,6 +2307,22 @@ impl ExtensionsHost {
         advisories.is_some_and(|advisories| {
             advisories.denying_package(&definition.id, &definition.content, &definition.file_digests()).is_some()
         })
+    }
+
+    /// The version the catalog has of the installed `package` when it is a newer one.
+    fn update_of(&self, package: &LedgerPackage) -> Option<String> {
+        let offer = self.shelf.offer(package.key.id.as_str())?.package;
+        let version = &offer.definition.version;
+        let is_newer = version_less(&package.facts.version, version) && !self.is_denied(&offer.definition);
+        is_newer.then(|| version.clone())
+    }
+
+    /// Whether the catalog `package` came from does not offer it any more, in any version.
+    fn is_withdrawn(&self, package: &LedgerPackage) -> bool {
+        let offer = self.shelf.offer(package.key.id.as_str());
+        self.shelf.set.is_some()
+            && package.is_from_catalog
+            && offer.is_none_or(|offer| self.is_denied(&offer.package.definition))
     }
 
     /// The catalog without what is withdrawn and what is installed as it stands. A package whose code
@@ -2562,6 +2677,12 @@ impl ExtensionsHost {
             (!needs.is_empty()).then_some((connector, needs))
         });
         connectors.collect()
+    }
+
+    /// Whether the package waits for a key and for no sign-in.
+    fn needs_key(&self, key: &PackageKey) -> bool {
+        let unmet = self.unmet(key);
+        !unmet.is_empty() && unmet.iter().all(|(_, needs)| needs.login.is_none())
     }
 
     /// The last health known of a connector. One that answered through an instance which was
@@ -2951,11 +3072,10 @@ impl ExtensionsHost {
         HostCodeSettleReply { ok }
     }
 
-    /// The texts of an installed package: the catalog's when it lists this very definition.
+    /// The texts of an installed package, as its definition has them.
     fn texts(&self, package: &LedgerPackage, language: &str) -> (String, String) {
-        let listed = self.shelf.packages.iter().find(|offer| offer.definition.digest == package.manifest_digest);
-        if let Some(offer) = listed {
-            let text = offer.definition.text(language);
+        if let Some(texts) = &package.texts {
+            let text = texts.text(language);
             return (text.name.clone(), text.description.clone());
         }
         let name = self.runtime_package(&package.key).map_or(package.key.id.as_str(), |package| &package.name);

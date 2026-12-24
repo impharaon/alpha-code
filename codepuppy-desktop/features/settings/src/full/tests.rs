@@ -981,11 +981,16 @@ fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_
     };
     assert_eq!(entries, &["cargo test", "/Users/a/图", "git", "edit", "webfetch · https://a.test/*"]);
     assert_eq!(buttons.len(), 1);
+    let hint = |props: &ViewProps| view(props).find(FOLDER_RULE_HINT).cloned();
+    let from_when = Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() };
+    assert_eq!(hint(&props), Some(from_when), "a folder is not closed to the turn that runs");
     let revoke = |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: SAVED_RULES, index });
     for (index, saved) in props.saved_rules.iter().enumerate() {
         assert_eq!(revoke(&props, index), Some(FeatureAction::RevokeRule(saved.clone())));
     }
     assert_eq!(revoke(&props, props.saved_rules.len()), None);
+    props.saved_rules.retain(|rule| rule.action != "external_directory");
+    assert_eq!(hint(&props), None, "anything else counts from the next call on");
     props.saved_rules.clear();
     assert!(view(&props).find(SAVED_RULES).is_none());
 }

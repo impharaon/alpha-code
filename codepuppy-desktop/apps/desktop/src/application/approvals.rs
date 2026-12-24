@@ -1,12 +1,15 @@
 //! Approval use cases: the desk takes engine requests and decides presses on the background lane. The
 //! connections the egress proxy holds get their cards here, and what the user allowed for good is listed
-//! and taken back here (EP-11).
+//! and taken back here (EP-11). What the engine calls the project of a page is looked up on the lane of the
+//! folders, so no decision waits for a disk that does not answer.
 
 use codepuppy_contracts::entities::ApprovalScope;
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
-use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRulesDocument, PolicyPartition};
+use codepuppy_permissions::rules::{
+    CapabilityGrant, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition,
+};
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 use feature_settings::SavedRuleView;
 
@@ -69,12 +72,14 @@ impl WindowPart for ApprovalsWindow {}
 struct SavedRules {
     account_epoch: AccountEpoch,
     workspace: Option<WorkspaceId>,
+    /// Where they are saved.
+    partitions: Vec<PolicyPartition>,
     rules: Vec<SavedRuleView>,
 }
 
 /// What the approvals do for their own receipts.
 pub(super) enum ApprovalsEffect {
-    /// A rule was taken back: every window that lists the rules reads them again.
+    /// A rule was saved or taken back, or may have been: every window that lists the rules reads them again.
     RulesChanged,
     /// The desk is shown as it is: a decision did not say how it ended.
     ReadDesk,
@@ -129,11 +134,12 @@ impl ApprovalHost {
     }
 
     /// `work` on the desk for the decision lane, asked for in `window`. It decides `card`, which waits for
-    /// the user again when nobody hears how that ended.
+    /// the user again when nobody hears how that ended, and `remembers` it when it saves a rule.
     fn desk_job(
         &self,
         window: Option<WindowId>,
         card: Option<PendingApproval>,
+        remembers: bool,
         work: impl FnOnce(&mut ApprovalDesk) -> Result<Option<ApprovalReceipt>, ApprovalError> + Send + 'static,
     ) -> Job<Self> {
         let desk = Arc::clone(&self.desk);
@@ -141,7 +147,10 @@ impl ApprovalHost {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             let result = work(&mut desk);
             let view = Box::new(ApprovalsView::of(&desk));
-            Box::new(move |own, standing, _| {
+            Box::new(move |own, standing, effects| {
+                if remembers {
+                    effects.look_again(ApprovalsEffect::RulesChanged);
+                }
                 // Until the desk itself is under the current fence, nothing it says is the current
                 // identity's.
                 if !standing.is_current() || own.fence_due {
@@ -156,6 +165,9 @@ impl ApprovalHost {
             })
         };
         Job::on(LaneName::Decision, work).asked_in(window).if_lost(move |own, standing, effects| {
+            if remembers {
+                effects.look_again(ApprovalsEffect::RulesChanged);
+            }
             if standing.is_current() && !own.fence_due {
                 own.view.pending.extend(card);
                 effects.look_again(ApprovalsEffect::ReadDesk);
@@ -178,19 +190,12 @@ impl ApprovalHost {
 const RULES: &[Scope] = &[Scope::Account, Scope::Window, Scope::Workspace];
 
 impl Own<'_, ApprovalHost> {
-    /// The rules `window` asked for are here, `of` this account and project. Those of an account or a
-    /// project it has left are dropped.
-    fn rules_read(
-        &mut self,
-        window: WindowId,
-        standing: Standing,
-        (account_epoch, workspace): (AccountEpoch, Option<WorkspaceId>),
-        rules: Vec<SavedRuleView>,
-    ) {
+    /// The rules `window` asked for are here. Those of an account or a project it has left are dropped.
+    fn rules_read(&mut self, window: WindowId, standing: Standing, rules: SavedRules) {
         if standing.is_current()
             && let Some(part) = self.window(window)
         {
-            part.saved_rules = Some(SavedRules { account_epoch, workspace, rules });
+            part.saved_rules = Some(rules);
         }
     }
 }
@@ -227,7 +232,7 @@ impl HostCore {
 
     /// Has the desk do `work`, after every decision queued before it.
     pub(super) fn submit_desk_work(&mut self, work: DeskWork) -> Result<(), TaskSubmitError> {
-        let work = self.approvals.desk_job(None, None, move |desk| work(desk).map(|()| None));
+        let work = self.approvals.desk_job(None, None, false, move |desk| work(desk).map(|()| None));
         self.submit(work)
     }
 
@@ -330,35 +335,43 @@ impl HostCore {
         (self.fence().account_epoch, state.chat.as_ref().map(|chat| chat.workspace.clone()))
     }
 
-    /// The saved rules the settings page of `state` lists. What was read for another account or another
-    /// project is not shown.
-    pub(super) fn saved_rules_of(&self, state: &WindowState) -> Vec<SavedRuleView> {
+    /// What the window of `state` last read of the rules, unless it was for another account or another
+    /// project.
+    fn read_rules<'a>(&self, state: &'a WindowState) -> Option<&'a SavedRules> {
         let (account_epoch, workspace) = self.rules_wanted(state);
-        let current = state.parts.approvals().saved_rules.as_ref();
-        let current = current.filter(|saved| (saved.account_epoch, &saved.workspace) == (account_epoch, &workspace));
-        current.map(|saved| saved.rules.clone()).unwrap_or_default()
+        let read = state.parts.approvals().saved_rules.as_ref();
+        read.filter(|saved| (saved.account_epoch, &saved.workspace) == (account_epoch, &workspace))
     }
 
-    /// Reads the rules `window` lists, after every decision queued before. A lane that is full leaves what
-    /// is shown; the next poll asks again.
+    /// The saved rules the settings page of `state` lists.
+    pub(super) fn saved_rules_of(&self, state: &WindowState) -> Vec<SavedRuleView> {
+        self.read_rules(state).map(|saved| saved.rules.clone()).unwrap_or_default()
+    }
+
+    /// Reads the rules `window` lists. A lane that is full leaves what is shown; the next poll asks again.
     pub(super) fn observe_saved_rules(&mut self, window: WindowId) {
         let Some(state) = self.windows.get(&window) else { return };
         let (account_epoch, workspace) = self.rules_wanted(state);
-        let shown = SavedRules { account_epoch, workspace, rules: self.saved_rules_of(state) };
-        let of = (shown.account_epoch, shown.workspace.clone());
-        let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
+        let shown = self.read_rules(state);
+        let shown = shown.map(|saved| (saved.partitions.clone(), saved.rules.clone())).unwrap_or_default();
+        let of = (account_epoch, workspace.clone());
+        let (look_up, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
         let read = move || -> Settle<ApprovalHost> {
-            let rules = policy.rules().map(|document| listed_rules(&document, &partitions()));
+            let partitions = look_up();
+            let rules = policy.rules().map(|document| listed_rules(&document, &partitions)).unwrap_or_default();
+            let (account_epoch, workspace) = of;
+            let read = SavedRules { account_epoch, workspace, partitions, rules };
             Box::new(move |own, standing, _| {
-                own.rules_read(window, standing, of, rules.unwrap_or_default());
+                own.rules_read(window, standing, read);
                 None
             })
         };
-        let read = Job::on(LaneName::Decision, read).asked_in(window).within(RULES).lost_untold();
+        let read = Job::on(LaneName::Folder, read).asked_in(window).within(RULES).lost_untold();
         if self.submit(read).is_ok()
             && let Some(part) = self.own::<ApprovalHost>().window(window)
         {
-            part.saved_rules = Some(shown);
+            let (partitions, rules) = shown;
+            part.saved_rules = Some(SavedRules { account_epoch, workspace, partitions, rules });
         }
     }
 
@@ -379,25 +392,39 @@ impl HostCore {
         windows.into_iter().for_each(|window| self.observe_saved_rules(window));
     }
 
-    /// Takes back what the user allowed for good, wherever the page of `window` lists it from. It counts
-    /// from the next call on, in the engine that runs too.
+    /// Takes back what the user allowed for good, wherever the page of `window` lists it from and under every
+    /// name it was saved for. It counts from the next call on, in the engine that runs too. The fence of that
+    /// one still has a folder until the next turn, which is given another engine.
     pub(super) fn revoke_rule(&mut self, window: WindowId, rule: SavedRuleView) -> Result<(), HostError> {
-        let asked = self.rules_wanted(self.windows.get(&window).ok_or(HostError::UnknownWindow)?);
-        let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        // What the page read for the account and the project it is still about.
+        let partitions = self.read_rules(state).ok_or(ApprovalError::RuleGone)?.partitions.clone();
+        let (policy, engine) = (self.approvals.policy.clone(), self.server.engine().cloned());
         let work = move || -> Settle<ApprovalHost> {
-            let partitions = partitions();
             let left = policy.take_back_rule(&partitions, &rule.action, &rule.resource);
+            // Also when it is not known to be gone: an engine started anew goes by what the disk says.
+            if rule.action == EXTERNAL_DIRECTORY_ACTION
+                && let Some(engine) = engine
+            {
+                engine.folder_taken_back();
+            }
             let left = left.map(|document| listed_rules(&document, &partitions));
-            Box::new(move |own, standing, effects| match left {
-                Ok(rules) => {
-                    own.rules_read(window, standing, asked, rules);
-                    effects.look_again(ApprovalsEffect::RulesChanged);
-                    None
-                }
-                // It is not known to be gone.
-                Err(_) => {
-                    let refused = codepuppy_ui::Message::settings_error(SettingsWriteError::WriteFailed);
-                    Some(HostError::OperationRefused(refused))
+            Box::new(move |own, standing, effects| {
+                effects.look_again(ApprovalsEffect::RulesChanged);
+                match left {
+                    Ok(rules) => {
+                        if standing.is_current()
+                            && let Some(saved) = own.window(window).and_then(|part| part.saved_rules.as_mut())
+                        {
+                            saved.rules = rules;
+                        }
+                        None
+                    }
+                    // It is not known to be gone.
+                    Err(_) => {
+                        let refused = codepuppy_ui::Message::settings_error(SettingsWriteError::WriteFailed);
+                        Some(HostError::OperationRefused(refused))
+                    }
                 }
             })
         };
@@ -509,7 +536,7 @@ impl HostCore {
         let agreed = self.dispatched_project(&target).filter(|_| agrees);
         let engine = self.server.engine().cloned();
         let card = self.approvals.view.pending.iter().find(|pending| pending.request == request).cloned();
-        let decision = self.approvals.desk_job(window, card, move |desk| {
+        let decision = self.approvals.desk_job(window, card, remembers, move |desk| {
             let protected = protected_for_user(protected());
             let directory = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },
@@ -532,9 +559,6 @@ impl HostCore {
             result
         });
         self.submit(decision)?;
-        if remembers {
-            self.follow_saved_rules(true);
-        }
         // Accepted: the card goes at once and the lane's view replaces this one when the decision
         // settled. A refused press keeps the card, so the user can answer it again.
         self.approvals.view.pending.retain(|pending| pending.request != request);
@@ -930,6 +954,141 @@ mod tests {
         revoke(&host, window, 0);
         assert_eq!((listed(&host, window), host.job_error(window)), (Vec::new(), None));
         assert!(mine.iter().all(|partition| resources(partition).is_empty()));
+    }
+
+    /// The answers the engine was given, in order.
+    #[derive(Default)]
+    struct Replies(Mutex<Vec<String>>);
+
+    type ReplyResult = Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_permissions::DomainError>>;
+
+    impl ApprovalReplyPort for Replies {
+        fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+            self.0.lock().unwrap().push(request.as_str().to_owned());
+            Ok(())
+        }
+
+        fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> ReplyResult {
+            panic!("{} was refused", request.as_str());
+        }
+    }
+
+    /// Git waits in the repository `folder` for as long as this lasts: its settings are a pipe nobody writes.
+    struct SlowRepository {
+        settings: std::path::PathBuf,
+        kept: std::path::PathBuf,
+    }
+
+    impl SlowRepository {
+        fn new(name: &str) -> (CanonicalDirectory, Self) {
+            let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+            let folder = std::env::temp_dir().join(format!("cp-slow-repository-{started}-{name}"));
+            let make = r#"git init -q "$1" && cd "$1" && mv .git/config .git/kept && mkfifo .git/config && pwd -P"#;
+            let made = run_tool("/bin/sh", &["-c", make, "sh", folder.to_str().unwrap()], &std::env::temp_dir());
+            let folder = CanonicalDirectory::new(made.trim_end()).unwrap();
+            let store = Path::new(folder.as_str()).join(".git");
+            (folder, Self { settings: store.join("config"), kept: store.join("kept") })
+        }
+
+        fn answers(self) {
+            let pipe = std::fs::OpenOptions::new().read(true).write(true).open(&self.settings).unwrap();
+            std::fs::rename(&self.kept, &self.settings).unwrap();
+            drop(pipe);
+        }
+    }
+
+    /// The name of a project is looked up on a disk that may not answer. Nobody else's answer waits for it.
+    #[test]
+    fn an_approval_elsewhere_is_answered_while_the_page_still_looks_its_project_up() {
+        let (folder, slow) = SlowRepository::new("page");
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let replies = Arc::<Replies>::default();
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.approvals = Some(Arc::<Replies>::clone(&replies));
+        let config = crate::bootstrap::launch_config(Some(Path::new(folder.as_str()))).unwrap();
+        let host = composition.desktop_host(config, environment);
+        let page = host.open_window(Surface::Settings).window();
+        let (project_id, workspace, _) = host.core.borrow().chat_project(page).unwrap();
+        let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
+        let policy = host.core.borrow().approvals.policy.clone();
+        policy.save_rules(&[partition_of(&scope, None).unwrap()], &[grant("shell", "cargo test")]).unwrap();
+        let session = SessionId::new("ses_1").unwrap();
+        let chat = chat_window(&host, &session).state.window();
+        ask(&host, &session, "apr_1");
+
+        host.settings_action(page, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.poll_background();
+        host.submit_approval(chat, ApprovalAnswer::AllowOnce).unwrap();
+        let asked = std::time::Instant::now();
+        while replies.0.lock().unwrap().is_empty() {
+            assert!(asked.elapsed().as_secs() < 20, "nobody is answered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            host.poll_background();
+        }
+        assert_eq!(listed(&host, page), Vec::<String>::new(), "the page waited for its project first");
+        slow.answers();
+        host.flush_background();
+        assert_eq!(*replies.0.lock().unwrap(), ["apr_1"]);
+        assert_eq!(listed(&host, page), ["cargo test"]);
+        assert_eq!((host.job_error(page), host.job_error(chat)), (None, None));
+    }
+
+    /// The names a rule was granted under stay with it. What the disk says of the project as the rule is
+    /// taken back, or as the page lists it, changes nothing.
+    #[test]
+    fn a_rule_is_taken_back_under_the_names_it_was_granted_for_whatever_the_project_is_called_by_then() {
+        let folder = repository("renamed");
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let start = || {
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let host = crate::desktop_host(&composition, Some(Path::new(folder.as_str()))).unwrap();
+            let window = host.open_window(Surface::Settings).window();
+            (host, window)
+        };
+        let show = |host: &DesktopHost, window| {
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+            host.flush_background();
+        };
+        let mark = Path::new(folder.as_str()).join(".hg");
+        let away = mark.with_file_name("away");
+        let (host, window) = start();
+        let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
+        let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
+        let names = partitions_of(&scope, None, EngineProjects::default().name(&directory));
+        assert_eq!(names.len(), 2);
+        let policy = host.core.borrow().approvals.policy.clone();
+        let allowed = [grant("shell", "cargo test"), grant("shell", "ls")];
+        policy.save_rules(&names, &allowed).unwrap();
+        let left = |partition: &PolicyPartition| -> Vec<String> {
+            policy.rules().unwrap().grants_for(partition).iter().map(|grant| grant.resource.clone()).collect()
+        };
+
+        // The page lists the rule, then the project cannot be told for a moment.
+        show(&host, window);
+        assert_eq!(listed(&host, window), ["cargo test", "ls"]);
+        std::fs::rename(&mark, &away).unwrap();
+        revoke(&host, window, 0);
+        std::fs::rename(&away, &mark).unwrap();
+        assert_eq!(host.job_error(window), None);
+        assert_eq!((left(&names[0]), left(&names[1])), (vec!["ls".to_owned()], vec!["ls".to_owned()]));
+
+        // It cannot be told as the page is opened either, by a later start.
+        drop(host);
+        std::fs::rename(&mark, &away).unwrap();
+        let (host, window) = start();
+        show(&host, window);
+        assert_eq!(listed(&host, window), ["ls"]);
+        revoke(&host, window, 0);
+        std::fs::rename(&away, &mark).unwrap();
+        assert_eq!((listed(&host, window), host.job_error(window)), (Vec::new(), None));
+        assert_eq!((left(&names[0]), left(&names[1])), (Vec::new(), Vec::new()));
     }
 
     #[test]

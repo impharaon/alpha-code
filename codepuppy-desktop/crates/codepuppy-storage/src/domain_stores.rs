@@ -169,8 +169,6 @@ pub enum CustomProvidersDocumentError {
 pub enum PolicyDocument {
     /// Saved capability rules of the permission domain.
     CapabilityRules,
-    /// Folders the process fence lets the engine write.
-    WriteLocations,
     /// Sites the egress fence admits.
     EgressSites,
     /// Granted egress passes, one JSON object per line.
@@ -180,18 +178,12 @@ pub enum PolicyDocument {
 }
 
 impl PolicyDocument {
-    pub const ALL: [PolicyDocument; 5] = [
-        Self::CapabilityRules,
-        Self::WriteLocations,
-        Self::EgressSites,
-        Self::EgressPasses,
-        Self::GovernanceMaterialized,
-    ];
+    pub const ALL: [PolicyDocument; 4] =
+        [Self::CapabilityRules, Self::EgressSites, Self::EgressPasses, Self::GovernanceMaterialized];
 
     const fn layout_key(self) -> LayoutKey {
         match self {
             Self::CapabilityRules => LayoutKey::PolicyCapabilityRules,
-            Self::WriteLocations => LayoutKey::WriteLocations,
             Self::EgressSites => LayoutKey::EgressSites,
             Self::EgressPasses => LayoutKey::EgressPasses,
             Self::GovernanceMaterialized => LayoutKey::GovernanceMaterialized,

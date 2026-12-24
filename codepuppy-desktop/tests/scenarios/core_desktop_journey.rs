@@ -26,8 +26,9 @@ use std::sync::Arc;
 
 use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
-    A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalToolId, CloudJobId, MessageId, PartId,
-    PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId, WebSurfaceProfile,
+    A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalDirectory, CanonicalToolId, CloudJobId,
+    MessageId, PartId, PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
+    WebSurfaceProfile,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -38,6 +39,7 @@ use codepuppy_desktop::application::WorkspaceFacts;
 use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_permissions::partitions::account_partition;
 use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{
     EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
@@ -463,8 +465,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert_eq!(sent_replies.len(), 2, "{sent_replies:?}");
     assert_eq!((&sent_replies[1].request, sent_replies[1].reply), (&write_request, Reply::Once));
     assert!(sent_replies[1].rules_on_disk, "the folder rule was saved before the reply left");
-    let locations = std::fs::read_to_string(composition.policy.path(PolicyDocument::WriteLocations)).unwrap();
-    assert!(locations.contains(&format!("\"{target}\"")), "the fence may write there: {locations}");
+    let folders_of = |account| composition.policy.folders_of(&account_partition(account));
+    assert!(folders_of(None).is_empty(), "it is the account's");
+    let folders = folders_of(host_of(&rt).account_snapshot().unwrap().account.as_ref());
+    assert_eq!(folders.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [target.as_str()], "the fences");
     let rules = std::fs::read_to_string(composition.policy.path(PolicyDocument::CapabilityRules)).unwrap();
     assert!(rules.contains("\"external_directory\""), "{rules}");
     assert!(rules.contains(&format!("\"{target}/*\"")), "the folder and everything below it: {rules}");

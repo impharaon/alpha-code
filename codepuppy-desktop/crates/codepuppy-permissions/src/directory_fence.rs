@@ -19,7 +19,9 @@ use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
-use crate::rules::{CapabilityGrant, CapabilityRule, EXTERNAL_DIRECTORY_ACTION, SavedAt};
+use crate::rules::{
+    AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt,
+};
 use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown.
@@ -170,15 +172,34 @@ pub trait DirectoryApprovalPorts: Send + Sync {
     }
 }
 
+/// What a folder rule names after the folder itself: everything below it.
+const BELOW: &str = "/*";
+
 /// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
-/// action for the directory and everything below it (`<directory>/*`).
+/// action for the directory and everything below it (`<directory>/*`). It is the one record of the grant:
+/// the fences to come are made from it too ([`CapabilityRulesDocument::folders_of`]).
 pub fn folder_rule(directory: &CanonicalDirectory, saved_at: SavedAt) -> CapabilityRule {
     CapabilityRule::from(CapabilityGrant {
         action: EXTERNAL_DIRECTORY_ACTION.to_owned(),
-        resource: format!("{}/*", directory.as_str().trim_end_matches('/')),
+        resource: format!("{}{BELOW}", directory.as_str().trim_end_matches('/')),
         exact: false,
         saved_at,
     })
+}
+
+impl CapabilityRulesDocument {
+    /// The folders `account` opened for good, in whichever of its projects: one engine works for all of
+    /// them, and so does its fence.
+    pub fn folders_of(&self, account: &AccountPartition) -> Vec<CanonicalDirectory> {
+        let mut folders = Vec::new();
+        let rules = self.grants_of(account).filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
+        for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
 }
 
 /// One user decision on a directory-write card.

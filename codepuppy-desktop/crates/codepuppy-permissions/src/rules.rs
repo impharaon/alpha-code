@@ -871,6 +871,12 @@ impl CapabilityRulesDocument {
             .map_or(&[], |grants| grants.grants.as_slice())
     }
 
+    /// Every grant of `account`, whichever workspace it is of.
+    pub(crate) fn grants_of<'a>(&'a self, account: &AccountPartition) -> impl Iterator<Item = &'a CapabilityGrant> {
+        let own = self.accounts.iter().find(|entry| entry.account == *account);
+        own.into_iter().flat_map(|entry| &entry.workspaces).flat_map(|workspace| &workspace.grants)
+    }
+
     /// The rules of one partition, as the evaluator reads them.
     pub fn rules_for(&self, partition: &PolicyPartition) -> Vec<CapabilityRule> {
         self.grants_for(partition).iter().cloned().map(CapabilityRule::from).collect()

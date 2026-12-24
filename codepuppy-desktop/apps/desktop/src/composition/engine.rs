@@ -257,6 +257,10 @@ pub trait EngineActivatorPort: Send + Sync {
     fn refresh_models(&self, _instance: EngineInstanceId) -> bool {
         true
     }
+    /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
+    /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
+    /// does not fence its engines has nothing to give up.
+    fn folder_taken_back(&self) {}
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
@@ -908,9 +912,15 @@ impl LazyEngine {
         }
     }
 
-    /// Stops the engine of `key` if it would call models the way the account did before, so that the
-    /// request at hand gets one that does not. An engine that still has work keeps running, whoever
-    /// asks: `true` then.
+    /// The user took a folder back that was open for good. The engine that runs keeps its fence and what it
+    /// works on; the next request that finds it idle replaces it.
+    pub fn folder_taken_back(&self) {
+        self.activator.folder_taken_back();
+    }
+
+    /// Stops the engine of `key` if it would call models the way the account did before, or write where the
+    /// user no longer lets it, so that the request at hand gets one that does not. An engine that still has
+    /// work keeps running, whoever asks: `true` then.
     fn outdated_at_work(&self, key: &ResourceKey) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
         // Whether anything holds it is decided as it is stopped, so no work gets in between.

@@ -54,8 +54,9 @@ use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
-use codepuppy_permissions::partitions::policy_account;
+use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
@@ -261,10 +262,9 @@ impl CredentialSources {
         self.connectors.get().map_or(Ok(Vec::new()), |connectors| connectors.entries(epoch))
     }
 
-    /// Whose rules an engine of `epoch` goes by; `None` when nobody is signed in.
-    fn policy_account(&self, epoch: AccountEpoch) -> Option<String> {
-        let account = self.account.get()?.account_id(epoch)?;
-        Some(policy_account(&account)?.key().to_owned())
+    /// Whose rules an engine of `epoch` goes by.
+    fn policy_account(&self, epoch: AccountEpoch) -> AccountPartition {
+        account_partition(self.account.get().and_then(|account| account.account_id(epoch)).as_ref())
     }
 
     /// Where the engine names the credential `name`.
@@ -311,7 +311,9 @@ struct KnownEngine {
     generation: EngineGeneration,
     account_epoch: AccountEpoch,
     /// Whose rules it goes by. It is told once, as it starts.
-    policy_account: Option<String>,
+    policy_account: AccountPartition,
+    /// How many folders the user had taken back by then.
+    taken_back: u64,
     /// The files its installation pins.
     pinned: PinnedFiles,
     /// Where its extension reads the user's tool settings.
@@ -747,6 +749,8 @@ pub struct ManagedEngineActivator {
     /// The one its supervisor tells the time by.
     clock: Arc<dyn ClockPort>,
     next: AtomicU64,
+    /// How many folders the user took back that were open for good.
+    taken_back: AtomicU64,
     running: Mutex<HashMap<EngineInstanceId, Running>>,
 }
 
@@ -767,7 +771,8 @@ struct Plan {
 /// What the fence of one engine is compiled from, now and whenever the user opens another folder.
 struct FenceInputs {
     layout: ResolvedDataLayout,
-    policy: PolicyJsonStores,
+    /// The folders its account had opened for good as it started.
+    folders: Vec<CanonicalDirectory>,
     prepared: Prepared,
     /// The one way to the network.
     proxy_port: Option<u16>,
@@ -779,10 +784,11 @@ impl FenceInputs {
     /// read-only and the credential files are out of reach (ADR-051#sandbox). With it comes what the engine
     /// is told of where it may write.
     fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
-        let Self { layout, policy, prepared, proxy_port } = self;
+        let Self { layout, folders, prepared, proxy_port } = self;
+        let folders = [folders, opened].concat();
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
         let (home, data) = (Some(prepared.home.as_path()), Some(&prepared.data));
-        let mut spec = data_root_fence_of(layout, policy, data_root, scratch, home, data, opened)?;
+        let mut spec = data_root_fence_of(layout, &folders, data_root, scratch, home, data)?;
         spec.writable_roots.push(prepared.workspace.clone());
         spec.engine_storage.clone_from(&prepared.storage);
         spec.loopback_egress_proxy_port = *proxy_port;
@@ -1115,6 +1121,7 @@ impl ManagedEngineActivator {
             egress: OnceLock::new(),
             clock,
             next: AtomicU64::new(0),
+            taken_back: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
         })
     }
@@ -1219,6 +1226,7 @@ impl ManagedEngineActivator {
         prepared: &Prepared,
         proxy_port: Option<u16>,
         models: &ModelAccess,
+        account: &AccountPartition,
     ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
         let ext = install.ext_plugin.as_ref().map(|ext| -> Result<ExtPluginPaths, StartFailure> {
@@ -1253,7 +1261,7 @@ impl ManagedEngineActivator {
             },
             web_search_kill_switch: false,
             factory_skill_dirs: install.factory_skills().iter().map(|skills| text(skills)).collect::<Result<_, _>>()?,
-            policy_account: self.desk.credentials.policy_account(start.account_epoch),
+            policy_account: (*account != AccountPartition::Anonymous).then(|| account.key().to_owned()),
             permission_ask_timeout_ms: None,
             egress_proxy_port: proxy_port,
             switches: BootstrapSwitches::default(),
@@ -1284,9 +1292,14 @@ impl ManagedEngineActivator {
             None => None,
         };
         let proxy_port = way_out.as_ref().map(|way_out| way_out.port);
+        let sources = &self.desk.credentials;
+        // Before the folders: one that is taken back from here on ends this engine too.
+        let taken_back = self.taken_back.load(Ordering::SeqCst);
+        // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
+        let account = sources.policy_account(start.account_epoch);
         let fence = (host_target() == HostTarget::MacOs).then(|| FenceInputs {
             layout: self.layout.clone(),
-            policy: self.policy.clone(),
+            folders: self.policy.folders_of(&account),
             prepared: prepared.clone(),
             proxy_port,
         });
@@ -1297,10 +1310,9 @@ impl ManagedEngineActivator {
         };
         let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
-        let sources = &self.desk.credentials;
         let models = self.models_of(start.account_epoch)?;
         let provider_keys = told_apart(&models);
-        let bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models)?;
+        let bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
         // follow as soon as they can be told.
         let connectors = sources.connectors(start.account_epoch);
@@ -1311,7 +1323,8 @@ impl ManagedEngineActivator {
         let known = KnownEngine {
             generation: start.generation,
             account_epoch: start.account_epoch,
-            policy_account: bootstrap.policy_account.clone(),
+            policy_account: account,
+            taken_back,
             pinned: install.pinned_files(&self.layout),
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
@@ -1600,14 +1613,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
     /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
     /// reach the folders it opens from then on, and the others only in an engine started anew. Its
     /// endpoint it reads as it starts, and whom it works for: a sign-in restored under the epoch the
-    /// engine was started in makes it another's.
+    /// engine was started in makes it another's. Its fence never gets narrower.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
             return true;
         };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
-        if sources.policy_account(engine.account_epoch) != engine.policy_account {
+        let has_its_folders = self.taken_back.load(Ordering::SeqCst) == engine.taken_back;
+        if !has_its_folders || sources.policy_account(engine.account_epoch) != engine.policy_account {
             return false;
         }
         let same_keys = told_apart(&models) == engine.provider_keys;
@@ -1627,6 +1641,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         }
         same_keys
     }
+
+    fn folder_taken_back(&self) {
+        self.taken_back.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -1645,7 +1663,7 @@ mod tests {
     fn fence_below(root: &Path) -> LiveFence {
         let data_root = folder(root, "data");
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(data_root.as_str()).unwrap() };
-        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let prepared = Prepared {
             home: root.join("home"),
             data: folder(root, "data/engine"),
@@ -1655,7 +1673,7 @@ mod tests {
             data_root,
         };
         let layout = resolve_data_layout(&layout).unwrap();
-        let inputs = FenceInputs { layout, policy: composition.policy, prepared, proxy_port: None };
+        let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
         LiveFence { inputs, opened: Mutex::default() }
     }
 

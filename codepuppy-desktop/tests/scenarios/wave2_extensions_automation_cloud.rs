@@ -1166,10 +1166,10 @@ mod on_a_managed_engine {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
-        use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory};
-        use codepuppy_contracts::primitives::EpochFence;
+        use codepuppy_contracts::entities::{AccountEpoch, ApprovalScope, CanonicalDirectory};
         use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
-        use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+        use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, folder_rule};
+        use codepuppy_permissions::rules::SavedAt;
 
         const CONNECTOR: &str = r#"
             import { readFileSync, writeFileSync } from "node:fs"
@@ -1250,12 +1250,8 @@ mod on_a_managed_engine {
         let stores = bench.root.compose().policy;
         let approvals = LocalDirectoryApprovals { stores: &stores, account: None };
         let opened = CanonicalDirectory::new(project.to_str().unwrap()).unwrap();
-        let fence = EpochFence {
-            account_epoch: AccountEpoch::new(1),
-            engine_generation: EngineGeneration::new(1),
-            workspace_id: None,
-        };
-        approvals.grant_fence_directory(&opened, &fence).unwrap();
+        let rule = folder_rule(&opened, SavedAt::parse("2026-12-24").unwrap());
+        approvals.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
         assert_eq!(first.call("write", &note), "EPERM", "the one that runs stays in the fence it has");
         let mut again = start(2);
         assert_eq!(

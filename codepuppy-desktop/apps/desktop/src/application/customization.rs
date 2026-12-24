@@ -14,7 +14,6 @@ use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use feature_customization::{
@@ -22,8 +21,8 @@ use feature_customization::{
 };
 
 use super::extensions_host::{
-    AskedSkill, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallStep, PackageFetch,
-    ShownFile, Verdict,
+    AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
+    InstallStep, PackageFetch, ShownFile, Verdict,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
@@ -50,6 +49,8 @@ pub(super) struct ExtensionsScope {
     swept: Option<MonotonicInstant>,
     /// The packages whose files are on their way.
     fetching: usize,
+    /// The presses that wait for an install another one began.
+    joined: Vec<(Press, AwaitedInstall)>,
     /// What the installed packages offer, for sends.
     capabilities: CapabilityCache,
     /// How often a window pressed for something that is answered later.
@@ -109,6 +110,8 @@ impl CustomizationWindow {
 #[derive(Clone, Copy)]
 struct Press {
     window: WindowId,
+    /// Who was signed in as it was made.
+    account: AccountEpoch,
     number: u64,
 }
 
@@ -118,6 +121,8 @@ pub(super) enum ExtensionsEffect {
     LookAgain,
     /// Engines may not have heard that these plugins were switched off.
     TellAgain(Vec<ConnectorTurn>),
+    /// Something ended that other presses may wait for.
+    AnswerJoined,
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -152,39 +157,6 @@ enum Step {
     GoesOn,
     /// It is over, with what the page says about it.
     Ends(Option<Message>),
-}
-
-/// How a window names why its press did nothing. What the ledger could not take is said by the
-/// status line as it always is; what never got that far is refused in the page's own words.
-fn refused(error: CustomizationError) -> HostError {
-    use CustomizationError as E;
-    HostError::OperationRefused(match error {
-        E::AddressRefused | E::Unreachable(_) | E::Answered(_) | E::WrongSize => Message::CustomizationConnectorFailed,
-        E::SecretsMissing | E::AwaitsAuthorization | E::Authorization(_) => Message::CustomizationNeedsAuth,
-        E::Setting(_) => Message::SettingsErrorInvalidInput,
-        E::Import(_) | E::ImportUnread(_) | E::ImportUnfit(_) => Message::CustomizationImportFailed,
-        E::NotConnected(_)
-        | E::WrongContent
-        | E::CatalogUntrusted(_)
-        | E::CatalogUnreadable(_)
-        | E::Ledger(PackagesDbError::ChannelRollback)
-        | E::NotOffered
-        | E::Withdrawn
-        | E::ConsentChanged
-        | E::RequestGone
-        | E::Refused(_)
-        | E::Archive(_)
-        | E::HostCode(_)
-        | E::NothingToAuthorize
-        | E::ConnectionRecord(_)
-        | E::Untestable => Message::AutomationRunFailed,
-        kept @ (E::LedgerUnavailable(_)
-        | E::Ledger(_)
-        | E::SnapshotUnpublished
-        | E::Supervisor(_)
-        | E::Domain(_)
-        | E::FilesUnwritten(_)) => return HostError::Customization(kept),
-    })
 }
 
 /// The least time between two looks at the idle connectors.
@@ -231,6 +203,7 @@ impl ExtensionsScope {
             clock,
             swept: None,
             fetching: 0,
+            joined: Vec::new(),
             capabilities: CapabilityCache::default(),
             presses: 0,
         }
@@ -324,6 +297,12 @@ impl ExtensionsScope {
                     effects.go_on(own.fetch_job(press, fetch));
                     Step::GoesOn
                 }
+                InstallStep::OnItsWay(install) => {
+                    own.joined.push((press, install));
+                    // It may have ended since.
+                    effects.settle(ExtensionsEffect::AnswerJoined);
+                    Step::GoesOn
+                }
                 InstallStep::AwaitsConsent | InstallStep::IsThere => Step::Ends(None),
             },
         )
@@ -382,10 +361,10 @@ impl Press {
 
 impl Own<'_, ExtensionsScope> {
     /// `window` presses for something that is answered later.
-    fn press(&mut self, window: WindowId) -> Result<Press, HostError> {
+    fn press(&mut self, window: WindowId, account: AccountEpoch) -> Result<Press, HostError> {
         let (scope, _) = self.both(window).ok_or(HostError::UnknownWindow)?;
         scope.presses += 1;
-        Ok(Press { window, number: scope.presses })
+        Ok(Press { window, account, number: scope.presses })
     }
 
     /// Says how `press` went.
@@ -405,13 +384,16 @@ impl Own<'_, ExtensionsScope> {
         effects: &mut Effects,
         then: impl FnOnce(&mut Self, T, &mut Effects) -> Step,
     ) -> Option<HostError> {
+        if !self.joined.is_empty() {
+            effects.settle(ExtensionsEffect::AnswerJoined);
+        }
         let (message, failure) = match result {
             _ if !standing.is_current() => (None, None),
             Ok(value) => match then(self, value, effects) {
                 Step::GoesOn => return None,
                 Step::Ends(message) => (message, None),
             },
-            Err(error) => (None, Some(refused(error))),
+            Err(error) => (None, Some(error.into())),
         };
         self.answer(press, message);
         failure
@@ -423,8 +405,36 @@ impl HostCore {
         match effect {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
+            ExtensionsEffect::AnswerJoined => self.answer_joined(),
         }
         Ok(())
+    }
+
+    /// Tells the presses that wait for an install another one began how it ended, once it did.
+    fn answer_joined(&mut self) {
+        let account = self.account.epoch();
+        for (press, install) in std::mem::take(&mut self.extensions.joined) {
+            let Some(end) = install.end() else {
+                self.extensions.joined.push((press, install));
+                continue;
+            };
+            self.own::<ExtensionsScope>().answer(press, None);
+            if let (InstallEnd::Failed(error), true) = (end, press.account == account) {
+                self.windows.tell(press.window, error.into());
+            }
+            self.kernel.redraw();
+        }
+    }
+
+    /// Drops what windows were asked that are closed by now: nobody answers there.
+    fn drop_unseen_consents(&mut self) {
+        let asked = self.extensions.view.consents.keys();
+        let closed: Vec<_> = asked.copied().filter(|window| !self.windows.contains_key(window)).collect();
+        if !closed.is_empty() {
+            let drop_them = move |host: &mut ExtensionsHost| closed.into_iter().for_each(|it| host.dismiss_consent(it));
+            // A lane that is full is asked again at the next look.
+            self.submit(self.extensions.view_job(drop_them, |_, ()| None)).ok();
+        }
     }
 
     pub(super) fn extensions_host(&self) -> MutexGuard<'_, ExtensionsHost> {
@@ -527,6 +537,9 @@ impl HostCore {
             return settled;
         }
         self.extensions.swept = Some(now);
+        // An install that was lost on its way ends without a step that says so.
+        self.answer_joined();
+        self.drop_unseen_consents();
         self.tell_left_connectors();
         self.tell_opened_files();
         self.reclaim_idle_connectors() | settled
@@ -687,7 +700,8 @@ impl HostCore {
     }
 
     fn press_in(&mut self, window: WindowId) -> Result<Press, HostError> {
-        self.own::<ExtensionsScope>().press(window)
+        let account = self.account.epoch();
+        self.own::<ExtensionsScope>().press(window, account)
     }
 
     /// Runs `first`, the first step of `press`. Its window says that it is on its way until it is answered.
@@ -781,7 +795,7 @@ impl HostCore {
     /// some window, as only then the user has let this app into it.
     fn requested_scope(&self, request: &str) -> Result<LedgerScope, HostError> {
         let asked = self.extensions.view.requested.iter().find(|asked| asked.request == request);
-        let Some(directory) = &asked.ok_or_else(|| refused(CustomizationError::RequestGone))?.directory else {
+        let Some(directory) = &asked.ok_or(CustomizationError::RequestGone)?.directory else {
             return Ok(LedgerScope::Global);
         };
         let open = self.workspace.snapshot().open.into_iter().find(|open| open.directory == *directory);
@@ -849,13 +863,13 @@ impl HostCore {
         let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
         let path = Path::new(folder).join(typed.trim());
         if !path.is_absolute() {
-            return Err(refused(CustomizationError::ImportUnread(PreviewReadError::NotFound)));
+            return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
         }
         let (lane, read) = (self.extensions.outside_lane(LaneName::Folder), move || read_import(&path));
         Ok(press.outside(lane, read, move |own, plugin, effects| {
             let open = own.windows().into_iter().collect();
             effects.go_on(own.install_job(press, move |host| {
-                host.request_import(window, &open, plugin, LedgerScope::Global).map(|()| InstallStep::AwaitsConsent)
+                host.request_import((window, press.account), &open, plugin, LedgerScope::Global)
             }));
             if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
                 page.import_input.clear();
@@ -868,7 +882,7 @@ impl HostCore {
     fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
         let mut asked = self.extensions.view.skills.iter();
         let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
-        asked.cloned().ok_or_else(|| refused(CustomizationError::ConsentChanged))
+        asked.cloned().ok_or(CustomizationError::ConsentChanged.into())
     }
 
     pub(super) fn customization_props(
@@ -961,7 +975,8 @@ impl DesktopHost {
                 let open = core.windows.ids().into_iter().collect();
                 let scope = core.ledger_scope(window, item.scope)?;
                 let press = core.press_in(window)?;
-                let begin = move |host: &mut ExtensionsHost| host.request_install(window, &open, &item.id, scope);
+                let by = (window, press.account);
+                let begin = move |host: &mut ExtensionsHost| host.request_install(by, &open, &item.id, scope);
                 let install = core.extensions.install_job(press, begin);
                 core.begin_press(press, install)?;
             }
@@ -969,9 +984,10 @@ impl DesktopHost {
                 // What the window shows is what is agreed to, and nothing that took its place since.
                 let shown = core.extensions.view.consents.get(&window).filter(|asked| asked.key == key(item));
                 let digest = shown.map(|asked| asked.definition.digest);
-                let digest = digest.ok_or_else(|| refused(CustomizationError::ConsentChanged))?;
+                let digest = digest.ok_or(CustomizationError::ConsentChanged)?;
                 let press = core.press_in(window)?;
-                let install = core.extensions.install_job(press, move |host| host.allow_consent(window, &digest));
+                let by = (window, press.account);
+                let install = core.extensions.install_job(press, move |host| host.allow_consent(by, &digest));
                 core.begin_press(press, install)?;
             }
             CustomizationAction::DismissConsent => {
@@ -983,7 +999,8 @@ impl DesktopHost {
             CustomizationAction::ConfirmInstall(request) => {
                 let scope = core.requested_scope(&request)?;
                 let press = core.press_in(window)?;
-                let install = core.extensions.install_job(press, move |host| host.confirm_request(&request, scope));
+                let begin = move |host: &mut ExtensionsHost| host.confirm_request(&request, scope, press.account);
+                let install = core.extensions.install_job(press, begin);
                 core.begin_press(press, install)?;
             }
             CustomizationAction::DeclineInstall(request) => {
@@ -1057,9 +1074,9 @@ impl DesktopHost {
         let open = core.windows.ids().into_iter().collect();
         let scope = core.ledger_scope(window, scope)?;
         let press = core.press_in(window)?;
-        let install = core.extensions.install_job(press, move |host| {
-            host.request_import(window, &open, plugin, scope).map(|()| InstallStep::AwaitsConsent)
-        });
+        let install = core
+            .extensions
+            .install_job(press, move |host| host.request_import((window, press.account), &open, plugin, scope));
         core.begin_press(press, install)
     }
 
@@ -1189,6 +1206,7 @@ mod tests {
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
+    use crate::bindings::status::WINDOW_ERROR_KEY;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -1199,6 +1217,7 @@ mod tests {
     const SERVER: &str = "https://mcp.supabase.com/mcp";
     const TOKEN: &str = "held-by-the-authorizer";
     const GENERATION: EngineGeneration = EngineGeneration::new(1);
+    const ACCOUNT: AccountEpoch = AccountEpoch::new(1);
     /// `idle_reaper.rs`: how long a connection may stay unused.
     const IDLE_MS: u32 = 300_000;
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -1281,6 +1300,29 @@ mod tests {
             Offer { definition, zip: read(&zip) }
         }
 
+        /// A published package that runs code of its own, which the user has to agree to: the files of
+        /// [`superpowers`], as they are in the ZIP.
+        fn with_code() -> Offer {
+            let ConvertedPlugin { definition, files } = superpowers();
+            let long = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
+            let (mut zip, mut listed) = (Vec::new(), Vec::new());
+            for (path, content) in &files {
+                let sizes = [long(content.len()), long(content.len())].concat();
+                let named = [&u16::try_from(path.len()).unwrap().to_le_bytes()[..], &[0; 2]].concat();
+                let local = long(zip.len());
+                zip.extend(
+                    [b"PK\x03\x04\x14\0\0\0\0\0", &[0; 8][..], &sizes, &named, path.as_bytes(), content].concat(),
+                );
+                let mode = (0o100_644_u32 << 16).to_le_bytes();
+                let head = [b"PK\x01\x02\x14\x03\x14\0\0\0\0\0", &[0; 8][..], &sizes, &named, &[0; 6]].concat();
+                listed.extend([&head, &mode[..], &local, path.as_bytes()].concat());
+            }
+            let count = u16::try_from(files.len()).unwrap().to_le_bytes();
+            let end = [b"PK\x05\x06\0\0\0\0", &count[..], &count, &long(listed.len()), &long(zip.len()), &[0; 2]];
+            let zip = [&zip, &listed, &end.concat()].map(Vec::as_slice).concat();
+            Offer { definition, zip }
+        }
+
         fn key(&self) -> PackageKey {
             let id = PackageId::new(self.definition["id"].as_str().unwrap()).unwrap();
             PackageKey { id, scope: InstallScope::Global }
@@ -1313,6 +1355,8 @@ mod tests {
         asked: Mutex<Vec<String>>,
         /// The address that does not answer for as long as it is this one.
         stalled: Mutex<Option<String>>,
+        /// What the next answer of an address is, and only that one.
+        once: Mutex<HashMap<String, Vec<u8>>>,
         /// The catalogs, by sequence, that the trust document takes back.
         revoked: Mutex<Vec<u32>>,
     }
@@ -1320,6 +1364,11 @@ mod tests {
     impl Web {
         fn put(&self, url: &str, body: Vec<u8>) {
             self.files.lock().unwrap().insert(url.to_owned(), body);
+        }
+
+        /// Answers `url` with `body` once, and with what is published there from then on.
+        fn put_once(&self, url: &str, body: Vec<u8>) {
+            self.once.lock().unwrap().insert(url.to_owned(), body);
         }
 
         fn sign(&self, url: &str, body: Vec<u8>) {
@@ -1435,7 +1484,8 @@ mod tests {
             while self.stalled.lock().unwrap().as_deref() == Some(url) && asked.elapsed() < PATIENCE {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            match self.files.lock().unwrap().get(url) {
+            let once = self.once.lock().unwrap().remove(url);
+            match once.as_ref().or(self.files.lock().unwrap().get(url)) {
                 Some(body) => answer(200, body.clone()),
                 None => Err(TransportFailure::Unreachable),
             }
@@ -1740,6 +1790,14 @@ mod tests {
         host(rt).job_error(rt.state.window())
     }
 
+    /// Why the last press failed, as the window says it.
+    fn failure(rt: &Runtime<WindowShell>) -> Option<&'static str> {
+        match host(rt).presented(rt.state.window()).unwrap().status.find(WINDOW_ERROR_KEY)? {
+            Node::Alert { message, .. } => Some(message),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn state(rt: &Runtime<WindowShell>, key: &PackageKey) -> Option<PackageRuntimeState> {
         host(rt).package_state(&key.id, &key.scope)
     }
@@ -1790,13 +1848,13 @@ mod tests {
 
         // A connector that waits for its authorization is not asked, and is not called broken.
         press(&mut rt, "customization/detail-test");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::CustomizationNeedsAuth)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((notice(&rt), desk.web.handshakes.load(Ordering::SeqCst)), (None, 0));
 
         // A sign-in the user closes authorizes nothing.
         desk.user.closes.store(true, Ordering::SeqCst);
         press(&mut rt, "customization/detail-authorize");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::CustomizationNeedsAuth)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((desk.connections(), status(&rt)), (Vec::new(), says(Message::CustomizationNeedsAuth)));
 
         desk.user.closes.store(false, Ordering::SeqCst);
@@ -1850,12 +1908,12 @@ mod tests {
     fn a_catalog_that_cannot_be_fetched_or_verified_is_named_and_the_last_good_one_stays() {
         let desk = Desk::new("refusals");
         let offer = Offer::connector(false);
-        let unreachable = Some(HostError::OperationRefused(Message::CustomizationConnectorFailed));
-        let untrusted = Some(HostError::OperationRefused(Message::AutomationRunFailed));
+        let unreachable = Some(Message::CustomizationConnectorFailed.key());
+        let untrusted = Some(Message::CustomizationCatalogUntrusted.key());
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
+        assert_eq!((failure(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
 
         desk.web.publish(2, std::slice::from_ref(&offer));
         press(&mut rt, "customization/refresh");
@@ -1866,22 +1924,23 @@ mod tests {
         let stable = format!("{ORIGIN}/catalog/v2/channels/stable.json");
         desk.web.put(&format!("{stable}.sig"), signature_of(b"another document").into_bytes());
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), notice(&rt), offered(&rt).len()), (untrusted.clone(), None, 1));
+        assert_eq!((failure(&rt), notice(&rt), offered(&rt).len()), (untrusted, None, 1));
 
         // An older publication, signed as it was, is refused by this run and by the next.
         desk.web.publish(1, &[]);
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt).len()), (untrusted.clone(), 1));
+        assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
 
         // A download that is not the published file installs nothing.
         desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
         press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
-        assert_eq!((error(&rt), notice(&rt), state(&rt, &offer.key())), (untrusted.clone(), None, None));
+        let unverified = Some(Message::CustomizationNotVerified.key());
+        assert_eq!((failure(&rt), notice(&rt), state(&rt, &offer.key())), (unverified, None, None));
         assert!(!desk.tree(&offer.definition).exists());
         drop(rt);
         let mut rt = desk.start();
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt)), (untrusted, Vec::new()));
+        assert_eq!((failure(&rt), offered(&rt)), (untrusted, Vec::new()));
     }
 
     #[test]
@@ -1889,7 +1948,7 @@ mod tests {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
         press(&mut rt, "customization/refresh");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::AppOperationFailed.key()));
         assert_eq!(notice(&rt), None);
     }
 
@@ -2049,9 +2108,11 @@ mod tests {
                 scope: scope.install_scope(),
             };
             let need = format!("secret:{}", plugin.definition["secrets"][0]["id"].as_str().unwrap());
-            host.request_import(window, &BTreeSet::from([window]), plugin, scope).unwrap();
+            host.request_import((window, ACCOUNT), &BTreeSet::from([window]), plugin, scope).unwrap();
             let digest = host.view().consents[&window].definition.digest;
-            let InstallStep::Fetch(fetch) = host.allow_consent(window, &digest).unwrap() else { panic!("it is new") };
+            let InstallStep::Fetch(fetch) = host.allow_consent((window, ACCOUNT), &digest).unwrap() else {
+                panic!("it is new")
+            };
             host.install_files(fetch.run().unwrap(), now).unwrap();
             let typed = BTreeMap::from([(need, Redacted::new(format!("FAKE-{name}")))]);
             host.save_options(&key, &typed, now).unwrap();
@@ -2302,7 +2363,7 @@ mod tests {
 
     /// The engine that asks the host in these tests.
     fn engine() -> AskingEngine {
-        AskingEngine { generation: GENERATION, account_epoch: AccountEpoch::new(1), fence: None }
+        AskingEngine { generation: GENERATION, account_epoch: ACCOUNT, fence: None }
     }
 
     /// What the host answers that engine.
@@ -2367,7 +2428,7 @@ mod tests {
         import(&mut rt);
         // Agreeing covers the definition that was shown, not one that took its place.
         let other = Sha256Digest::hash_bytes(b"another definition");
-        let refused = host(&rt).core.borrow().extensions_host().allow_consent(window, &other).err();
+        let refused = host(&rt).core.borrow().extensions_host().allow_consent((window, ACCOUNT), &other).err();
         assert_eq!((refused, state(&rt, &key)), (Some(CustomizationError::ConsentChanged), None));
         press(&mut rt, "customization/consent-allow");
         assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::PendingReload)));
@@ -2627,7 +2688,7 @@ mod tests {
         let broken = ask_to_install(&mut rt, here.clone());
         press(&mut rt, "customization/request-confirm");
         assert_eq!(installed_from_chat(broken), HubInstallReply::refused(HubInstallRefusal::Unavailable));
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNotVerified.key()));
 
         desk.web.put(&offer.address(), offer.zip.clone());
         let asking = ask_to_install(&mut rt, here);
@@ -2684,7 +2745,7 @@ mod tests {
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
 
         // Asked for once more it is there as it was asked for.
-        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&everywhere()).unwrap();
+        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&everywhere(), ACCOUNT).unwrap();
         assert_eq!(again.wait(Duration::ZERO, || true), Some(true));
         settle(&mut rt);
         assert!(page(&rt).find("customization/request").is_none());
@@ -2722,6 +2783,175 @@ mod tests {
         assert_eq!((error(&rt), generation(&desk, &key)), (None, Some(1)));
         assert!(page(&rt).find("customization/request").is_none());
         assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+    }
+
+    /// Who asks for a package.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Asks {
+        /// The page of one of two windows.
+        Page(usize),
+        Chat,
+    }
+
+    /// `extensions_host.rs` of design §6.10: from the first press to its end there is one install of a package
+    /// in one place. Whoever asks for the same meanwhile waits for that one: it is fetched once, nobody is
+    /// asked about it again, and all of them hear of one end. One that failed can be asked for again.
+    #[test]
+    fn whoever_asks_for_a_package_that_is_on_its_way_waits_for_that_one_and_hears_of_its_end() {
+        use Asks::{Chat, Page};
+        let desk = Desk::new("one-install");
+        let offer = Offer::connector(false);
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let other = host(&rt).open_window(Surface::Customization).window();
+        let windows = [rt.state.window(), other];
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let press_install = |rt: &Runtime<WindowShell>, window: usize| {
+            host(rt).customization_action(windows[window], CustomizationAction::Install(item.clone())).unwrap();
+        };
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let mut fetched = 0;
+        for [first, then] in [[Page(0), Chat], [Chat, Page(0)], [Chat, Chat], [Page(0), Page(1)], [Page(0), Page(0)]] {
+            for is_broken in [true, false] {
+                let case = format!("{first:?}, then {then:?}, broken: {is_broken}");
+                if is_broken {
+                    desk.web.put_once(&offer.address(), vec![0; offer.zip.len()]);
+                }
+                desk.web.stall(Some(offer.address()));
+                let mut chats = Vec::new();
+                match first {
+                    Page(window) => press_install(&rt, window),
+                    Chat => {
+                        chats.push(ask_to_install(&mut rt, everywhere()));
+                        press_only(&mut rt, "customization/request-confirm");
+                    }
+                }
+                until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
+                match then {
+                    Page(window) => press_install(&rt, window),
+                    Chat => {
+                        let answers = host(&rt).sidecar_answers();
+                        let request = SidecarInbound::HubInstall(everywhere());
+                        chats.push(std::thread::spawn(move || answers.answer(&engine(), &request)));
+                    }
+                }
+                let asked = std::time::Instant::now();
+                until(&mut rt, &case, |rt| {
+                    assert!(page(rt).find("customization/request").is_none(), "{case}: nobody is asked again");
+                    asked.elapsed() > Duration::from_millis(150)
+                });
+                desk.web.stall(None);
+                settle(&mut rt);
+
+                fetched += 1;
+                assert_eq!(desk.web.times(&offer.address()), fetched, "{case}: it is fetched once");
+                let refused = HubInstallReply::refused(HubInstallRefusal::Unavailable);
+                let answer = if is_broken { refused } else { HubInstallReply::ACCEPTED };
+                assert!(chats.into_iter().all(|chat| installed_from_chat(chat) == answer), "{case}");
+                assert_eq!(generation(&desk, &key), (!is_broken).then_some(1), "{case}");
+                for (at, window) in windows.into_iter().enumerate() {
+                    let confirmed_here = at == 0 && first == Chat;
+                    let pressed = confirmed_here || [first, then].contains(&Page(at));
+                    let error = host(&rt).job_error(window);
+                    let failed = matches!(error, Some(HostError::Customization(CustomizationError::WrongContent)));
+                    assert_eq!(failed, pressed && is_broken, "{case}: {window:?} says {error:?}");
+                    let said = host(&rt).page(window).unwrap().find("customization/notice").cloned();
+                    assert_eq!(said, None, "{case}: {window:?} waits for nothing");
+                    host(&rt).core.borrow_mut().windows.take_back(window, error);
+                }
+            }
+            let uninstall = CustomizationAction::Uninstall(item.clone());
+            host(&rt).customization_action(windows[0], uninstall).unwrap();
+            settle(&mut rt);
+        }
+    }
+
+    /// An install ends with the account it was for, or when it is lost on its way: nobody waits for that one.
+    #[test]
+    fn an_install_that_cannot_end_any_more_is_begun_anew() {
+        let desk = Desk::new("begun-anew");
+        let offer = Offer::connector(false);
+        let rt = start_offering(&desk, std::slice::from_ref(&offer));
+        let (host, open) = (host(&rt), BTreeSet::from([rt.state.window()]));
+        let core = host.core.borrow();
+        let mut packages = core.extensions_host();
+        let mut begin = |account| {
+            let by = (rt.state.window(), account);
+            packages.request_install(by, &open, &offer.key().id, LedgerScope::Global).unwrap()
+        };
+        let first = begin(ACCOUNT);
+        assert!(matches!(first, InstallStep::Fetch(_)));
+        assert!(matches!(begin(ACCOUNT), InstallStep::OnItsWay(_)));
+        assert!(matches!(begin(AccountEpoch::new(2)), InstallStep::Fetch(_)), "somebody else signed in");
+        drop(first);
+        assert!(matches!(begin(ACCOUNT), InstallStep::Fetch(_)), "it was lost");
+    }
+
+    /// A package that runs code of its own is asked about once, wherever it was asked for: the page that was
+    /// pressed last has the question, and the chat waits for that answer.
+    #[test]
+    fn a_package_that_needs_consent_is_asked_about_once_for_the_page_and_the_chat() {
+        let desk = Desk::new("one-question");
+        let offer = Offer::with_code();
+        let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-packages");
+        press(&mut rt, "customization/refresh");
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+        let other = host(&rt).open_window(Surface::Customization).window();
+        let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
+        let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        // The questions about it: of the page of each window, and of the chat.
+        let questions = |rt: &Runtime<WindowShell>| {
+            let is_asked = |window, key| host(rt).page(window).is_some_and(|page| page.find(key).is_some());
+            let own = rt.state.window();
+            [
+                is_asked(own, "customization/consent"),
+                is_asked(other, "customization/consent"),
+                is_asked(own, "customization/request"),
+            ]
+        };
+
+        // The chat first, and then both pages.
+        let asking = ask_to_install(&mut rt, everywhere());
+        assert_eq!(questions(&rt), [false, false, true]);
+        host(&rt).customization_action(other, CustomizationAction::Install(item.clone())).unwrap();
+        settle(&mut rt);
+        assert_eq!(questions(&rt), [false, true, false]);
+        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        assert_eq!(questions(&rt), [true, false, false]);
+        assert!(!asking.is_finished() && !on_record(&desk, &key));
+        press(&mut rt, "customization/consent-dismiss");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert_eq!((questions(&rt), error(&rt), on_record(&desk, &key)), ([false; 3], None, false));
+
+        // A page first, and then the chat. A window that closes takes its question along.
+        host(&rt).customization_action(other, CustomizationAction::Install(item)).unwrap();
+        settle(&mut rt);
+        let ask = |rt: &Runtime<WindowShell>| {
+            let (answers, request) = (host(rt).sidecar_answers(), SidecarInbound::HubInstall(everywhere()));
+            std::thread::spawn(move || answers.answer(&engine(), &request))
+        };
+        let asking = ask(&rt);
+        let asked = std::time::Instant::now();
+        until(&mut rt, "nobody is asked again", |rt| {
+            assert_eq!(questions(rt), [false, true, false]);
+            asked.elapsed() > Duration::from_millis(150)
+        });
+        host(&rt).close_window(other);
+        desk.clock.advance_millis(1_001);
+        until(&mut rt, "the chat waits for a window that is gone", |_| asking.is_finished());
+        assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
+
+        press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        let asking = ask(&rt);
+        let asked = std::time::Instant::now();
+        until(&mut rt, "nobody is asked again", |_| asked.elapsed() > Duration::from_millis(150));
+        press(&mut rt, "customization/consent-allow");
+        assert_eq!(installed_from_chat(asking), HubInstallReply::ACCEPTED);
+        assert_eq!((questions(&rt), error(&rt)), ([false; 3], None));
+        assert_eq!((generation(&desk, &key), desk.web.times(&offer.address())), (Some(1), 1));
     }
 
     #[test]
@@ -2873,9 +3103,8 @@ mod tests {
         let begun = {
             let host = host(&rt);
             let core = host.core.borrow();
-            let begun =
-                core.extensions_host().request_install(window, &BTreeSet::from([window]), &key.id, LedgerScope::Global);
-            begun.unwrap()
+            let (by, open) = ((window, ACCOUNT), BTreeSet::from([window]));
+            core.extensions_host().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
         };
         let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
         let files = fetch.run().unwrap();
@@ -2883,10 +3112,10 @@ mod tests {
         *desk.web.revoked.lock().unwrap() = vec![1, 2];
         desk.web.publish(2, std::slice::from_ref(&offer));
         press(&mut rt, "customization/refresh");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationCatalogUntrusted.key()));
         assert_eq!(offered(&rt), Vec::<String>::new(), "nobody vouches for it any more");
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        let asked = host(&rt).core.borrow().extensions_host().request_from_chat(&request).err();
+        let asked = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).err();
         assert_eq!(asked, Some(HubInstallRefusal::Unavailable), "nor in a chat");
         let late =
             host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.install_files(files, clock.now_utc()));
@@ -2909,9 +3138,8 @@ mod tests {
         let begun = {
             let host = host(&rt);
             let core = host.core.borrow();
-            let begun =
-                core.extensions_host().request_install(window, &BTreeSet::from([window]), &key.id, LedgerScope::Global);
-            begun.unwrap()
+            let (by, open) = ((window, ACCOUNT), BTreeSet::from([window]));
+            core.extensions_host().request_install(by, &open, &key.id, LedgerScope::Global).unwrap()
         };
         let InstallStep::Fetch(fetch) = begun else { panic!("it runs no code of its own") };
         let files = fetch.run().unwrap();
@@ -2936,10 +3164,10 @@ mod tests {
         press(&mut rt, "customization/tab-connectors");
         press(&mut rt, "customization/refresh");
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
         assert_eq!(first.wait(Duration::ZERO, || true), None, "not decided is not declined");
         // Asked again meanwhile: it is the same question.
-        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request).unwrap();
+        let again = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
         host(&rt).core.borrow().extensions_host().decline_request("install_0001");
         assert_eq!((first.wait(PATIENCE, || true), again.wait(PATIENCE, || true)), (Some(false), Some(false)));
 
@@ -3156,15 +3384,16 @@ mod tests {
         let missing = desk.root.join("other-tool/no-such.json");
         type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());
         press(&mut rt, IMPORT_KEY);
-        let failed = Some(HostError::OperationRefused(Message::CustomizationImportFailed));
-        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (failed.clone(), missing.to_str()));
+        let gone = Some(Message::WorkspaceFileGone.key());
+        assert_eq!((failure(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (gone, missing.to_str()));
         assert!(page(&rt).find("customization/consent").is_none());
 
         // The same field, a file that is there, and no server in it.
         write_durable(&missing, b"{ \"theme\": \"dark\" }", Confidentiality::Ordinary, &PlatformWriteHardening)
             .unwrap();
         press(&mut rt, IMPORT_KEY);
-        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
+        let failed = Some(Message::CustomizationImportFailed.key());
+        assert_eq!((failure(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
         write_durable(
             &missing,
             br#"{ "notes": { "command": "./notes" } }"#,
@@ -3199,8 +3428,8 @@ mod tests {
         type_text(&mut rt, option_input(0), "/tmp/a");
         type_text(&mut rt, option_input(1), "x");
         press(&mut rt, OPTIONS_SAVE);
-        let refused = Some(HostError::OperationRefused(Message::SettingsErrorInvalidInput));
-        assert_eq!((error(&rt), options(&desk)), (refused, json!({})));
+        let refused = Some(Message::SettingsErrorInvalidInput.key());
+        assert_eq!((failure(&rt), options(&desk)), (refused, json!({})));
         assert_eq!(field(&rt, option_input(1)).as_deref(), Some("20x"), "it can be corrected");
 
         // Another entry of the page has fields of its own.

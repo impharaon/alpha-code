@@ -34,6 +34,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { spawn, type ChildProcess } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import * as http from "node:http"
+import * as tls from "node:tls"
 import { createRequire } from "node:module"
 import * as net from "node:net"
 import { tmpdir } from "node:os"
@@ -45,7 +46,8 @@ import { realpathSync } from "node:fs"
 import { __resetEgressGrantsForTests } from "./network-egress-grants"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
 import { sidecarEgressProxyEnv } from "./sidecar-env"
-import { credentialLayout, readCredentialTable, secretFilePath } from "./codepuppy-secret-files"
+import { credentialLayout, customProviderSecretName, readCredentialTable, secretFilePath } from "./codepuppy-secret-files"
+import { customProviderTruthPath } from "./custom-provider-truth"
 import { buildCodePuppyBootstrap } from "./codepuppy-bootstrap-build"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { ISOLATED_KEYS, isInside, isolatedEnv, testRoot } from "../../../../scripts/test-isolation/env"
@@ -72,6 +74,10 @@ const TARGETS = {
   timeout: "ac1654-timeout.test",
 } as const
 
+// T06(2.6.7):供应商设置里的客户端证书(`settings.tls`)走引擎自带的 undici,不走 Node 的全局 dispatcher。三个模型地址:
+// 带与不带证书各一个、代理都拒绝(403);再一个放行到本机要求客户端证书的服务,证书确实经隧道交到了对方手里。
+const MODELS = { plain: "t06-model-plain.test", certificate: "t06-model-certificate.test", mutual: "t06-model-mutual.test" } as const
+
 type ToolRecord = { tool: string; state: { status: string; input: { url?: string }; error?: string; metadata?: Record<string, unknown> } }
 
 /**
@@ -96,6 +102,8 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
   let silentPort = 0
   const silentSockets = new Set<net.Socket>() // 只收不回的连接没人会关;收尾时主动断开,否则 server.close 要等近一分钟
   let records: ToolRecord[] = []
+  const presented: string[] = []
+  const replies: Record<string, string> = {}
 
   beforeAll(async () => {
     const electronPkg = dirname(require.resolve("electron/package.json"))
@@ -135,10 +143,32 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     silentPort = (silent.address() as net.AddressInfo).port
     servers.push(silent)
 
+    // 一张自签证书,两头都用它:服务端出示它,客户端也以它为证书;引擎经 NODE_EXTRA_CA_CERTS 信它(放行表里有的那个键)。
+    const [certificate, privateKey] = [join(scratch, "t06.crt"), join(scratch, "t06.key")]
+    const made = Bun.spawnSync({ cmd: ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", `/CN=${MODELS.mutual}`, "-extensions", "v3", "-config", "/dev/stdin", "-keyout", privateKey, "-out", certificate], stdin: Buffer.from(`[req]\ndistinguished_name=dn\n[dn]\n[v3]\nbasicConstraints=critical,CA:TRUE\nsubjectAltName=DNS:${MODELS.mutual}\n`) })
+    if (made.exitCode !== 0) throw new Error(`test certificate failed(本次测量作废): ${made.stderr.toString()}`)
+    const pair = { cert: readFileSync(certificate, "utf8"), key: readFileSync(privateKey, "utf8") }
+    const mutual = tls.createServer({ ...pair, ca: pair.cert, requestCert: true, rejectUnauthorized: true }, (socket) => {
+      let head = ""
+      socket.on("error", () => {}).on("data", (bytes) => {
+        const answered = head.includes("\r\n\r\n")
+        head += bytes.toString("latin1")
+        if (answered || !head.includes("\r\n\r\n")) return
+        presented.push(`${socket.getPeerCertificate().subject.CN} ${/^host: (\S+)/im.exec(head)?.[1]}`)
+        const chunks = ([[{ role: "assistant", content: "over mutual TLS" }, null], [{}, "stop"]] as const).map(([delta, finish]) =>
+          JSON.stringify({ id: "t06", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] }))
+        socket.end(`HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n${[...chunks, "[DONE]"].map((data) => `data: ${data}\n\n`).join("")}`)
+      })
+    })
+    await new Promise<void>((r) => mutual.listen(0, "127.0.0.1", r))
+    const mutualPort = (mutual.address() as net.AddressInfo).port
+    servers.push(mutual)
+
     proxy = await startEgressPolicyProxy({ resolveEgressRoutes: async () => [{ kind: "direct" }],
       log: (record) => void proxyLog.push(record),
-      authorize: (host) => host !== TARGETS.policy && Object.values(TARGETS).includes(host as never),
+      authorize: (host) => host === MODELS.mutual || (host !== TARGETS.policy && Object.values(TARGETS).includes(host as never)),
       dial: testEgressDial((host, port) => {
+        if (host === MODELS.mutual) return net.connect(mutualPort, "127.0.0.1")
         if (host === TARGETS.refused) return net.connect(closedPort, "127.0.0.1")
         if (host === TARGETS.blackhole) return new net.Socket()
         if (host === TARGETS.silent || host === TARGETS.timeout) return net.connect(silentPort, "127.0.0.1")
@@ -192,6 +222,12 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     const key = secretFilePath(userData, "CODEPUPPY_API_KEY")
     mkdirSync(dirname(key), { recursive: true })
     writeFileSync(key, "sk-cp-ac1572-synthetic", { mode: 0o600 })
+    // 三个自定义供应商照用户添加的样子放好(记录 + Key),证书由用户自己的配置文件给。
+    const custom = Object.entries(MODELS).map(([name, host]) => ({ id: `t06-${name}`, name, compat: "openai", baseURL: `https://${host}/v1`, models: ["m"] }))
+    mkdirSync(dirname(customProviderTruthPath(userData)), { recursive: true })
+    writeFileSync(customProviderTruthPath(userData), JSON.stringify({ v: 1, providers: custom }))
+    for (const { id } of custom) writeFileSync(secretFilePath(userData, customProviderSecretName(id)), "sk-t06-synthetic", { mode: 0o600 })
+    writeFileSync(join(globalDir, "codepuppy.jsonc"), JSON.stringify({ providers: Object.fromEntries(["t06-certificate", "t06-mutual"].map((id) => [id, { settings: { tls: pair } }])) }))
     const env = isolatedEnv({
       HOME: home,
       XDG_DATA_HOME: join(home, ".local", "share"),
@@ -200,6 +236,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
       XDG_STATE_HOME: join(home, ".local", "state"),
       ELECTRON_RUN_AS_NODE: "1",
       ...sidecarEgressProxyEnv(proxy.port),
+      NODE_EXTRA_CA_CERTS: certificate,
       NO_COLOR: "1",
     })
     const outside = ISOLATED_KEYS.filter((name) => env[name] !== undefined && !isInside(testRoot(), env[name]!))
@@ -269,6 +306,15 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
       if (!res.ok) throw new Error(`${method} ${path} → ${res.status} ${text.slice(0, 500)}\n${engineLog.join("").slice(-2000)}`)
       return (text ? JSON.parse(text) : undefined) as { data?: unknown } | undefined
     }
+    // 拒绝之后引擎会自己重试,不等它收尾:第一次到了代理(或二十秒里没到)就中断这段对话。
+    for (const [name, host] of Object.entries(MODELS)) {
+      const asked = (await api("POST", "/api/session", { location: { directory: workspace }, model: { id: "m", providerID: `t06-${name}` } }))!.data as { id: string }
+      await api("POST", `/api/session/${asked.id}/prompt`, { text: "first turn" })
+      if (name === "mutual") await Promise.race([api("POST", `/api/experimental/session/${asked.id}/wait`), Bun.sleep(20_000)])
+      for (const until = Date.now() + 20_000; Date.now() < until && !proxyLog.some((r) => r.host === host); ) await Bun.sleep(50)
+      await api("POST", `/api/session/${asked.id}/interrupt`)
+      replies[name] = JSON.stringify((await api("GET", `/api/session/${asked.id}/message?order=asc&limit=20`))!.data)
+    }
     const session = (await api("POST", "/api/session", { location: { directory: workspace }, model: { id: "m", providerID: "codepuppy" } }))!.data as { id: string }
     await api("POST", `/api/session/${session.id}/prompt`, { text: "fetch them" })
     await api("POST", `/api/experimental/session/${session.id}/wait`)
@@ -303,6 +349,13 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     expect(connects.sort()).toEqual(
       [`${TARGETS.blackhole}:504`, `${TARGETS.dns}:503`, `${TARGETS.policy}:403`, `${TARGETS.refused}:502`, `${TARGETS.silent}:200`, `${TARGETS.timeout}:200`].sort(),
     )
+  })
+
+  test("模型请求带不带客户端证书都经出网代理:策略拒绝的到代理为止,放行的把证书交到对方手里", () => {
+    const connects = (host: string) => [...new Set(proxyLog.flatMap((r) => (r.event === "egress.connect" && r.host === host ? [r.status] : [])))]
+    expect({ plain: connects(MODELS.plain), certificate: connects(MODELS.certificate), mutual: connects(MODELS.mutual) }).toEqual({ plain: [403], certificate: [403], mutual: [200] })
+    expect([...new Set(presented)]).toEqual([`${MODELS.mutual} ${MODELS.mutual}`])
+    expect(replies.mutual).toContain("over mutual TLS")
   })
 
   test("持久化记录的 metadata.codepuppyNetFailure:policy / dns / tcp / tcp / tls-silent", () => {

@@ -2181,7 +2181,8 @@ mod launch_inputs {
         use {
             codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
             codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
-            codepuppy_desktop::WindowShell,
+            codepuppy_contracts::runtime::RuntimeState,
+            codepuppy_desktop::{WindowShell, runtime::ResourceKind},
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
             codepuppy_session::timeline::ExecutionStatus,
             codepuppy_ui::host::Runtime,
@@ -2801,6 +2802,26 @@ mod launch_inputs {
                 }
             }
 
+            /// Sends a prompt while a turn runs on the engine that is the `count`th one, and which is not to
+            /// have it: it waits, and no engine starts for it.
+            fn sends_after_the_turn(&self, count: usize) {
+                let handed_over = || self.host.session_snapshot().submissions.len();
+                let before = handed_over();
+                self.sends();
+                // Nothing but the prompt is left to do, so what holds it up holds it up until the turn has ended.
+                let waits = |host: &DesktopHost| (host.pending_background_jobs(), handed_over()) == (1, before);
+                poll_until(&self.host, "the prompt that waits", waits);
+                self.host.poll_background();
+                assert!(waits(&self.host), "{:?}", self.host.job_error(self.window));
+                self.is_the_only_engine(count);
+            }
+
+            /// The `count`th engine is the one that runs, and no other one is asked for.
+            fn is_the_only_engine(&self, count: usize) {
+                assert_eq!(self.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+                assert_eq!(self.extension.heard("start").len(), count);
+            }
+
             fn sends_to_engine(&self, count: usize) {
                 self.sends();
                 self.reaches_engine(count);
@@ -2989,10 +3010,8 @@ mod launch_inputs {
             chat.turn_starts();
             chat.takes_back(&bench, &opened);
             // The next turn waits for the one that runs, and then gets an engine of its own.
-            chat.sends();
-            let waited = Instant::now();
-            poll_until(&chat.host, "some time", |_| waited.elapsed() > Duration::from_millis(300));
-            assert!(chat.writes_in(&opened) && chat.extension.heard("start").len() == 4);
+            chat.sends_after_the_turn(4);
+            assert!(chat.writes_in(&opened), "the turn goes on");
             chat.says_of_the_turn("session.execution.succeeded");
             chat.reaches_engine(5);
             assert!(!chat.writes_in(&opened), "the user is asked again");
@@ -3016,23 +3035,19 @@ mod launch_inputs {
             chat.turn_starts();
             chat.takes_back(&bench, &opened);
 
-            let is_with_an_engine = |host: &DesktopHost| {
-                let runs = host.automation_snapshot().unwrap().runs;
-                runs.iter().any(|run| matches!(run.phase, RunPhase::Running { .. } | RunPhase::Succeeded { .. }))
+            let reaches = |is: fn(&RunPhase) -> bool| {
+                let deadline = Instant::now() + SOON;
+                while !chat.host.automation_snapshot().unwrap().runs.iter().any(|run| is(&run.phase)) {
+                    assert!(Instant::now() < deadline, "{:?}", chat.host.automation_snapshot());
+                    chat.goes_on(&outside);
+                }
             };
             outside.clock.advance_millis(3_600_000);
-            let waited = Instant::now();
-            while waited.elapsed() < Duration::from_millis(500) {
-                chat.goes_on(&outside);
-                let works = is_with_an_engine(&chat.host);
-                assert!(!works || !chat.writes_in(&opened), "the run works in the folder that was taken back");
-            }
+            reaches(|phase| *phase == RunPhase::WaitsForEngine);
+            chat.is_the_only_engine(1);
+            assert!(chat.writes_in(&opened), "the turn goes on");
             chat.says_of_the_turn("session.execution.succeeded");
-            let deadline = Instant::now() + SOON;
-            while !is_with_an_engine(&chat.host) {
-                assert!(Instant::now() < deadline, "{:?}", chat.host.automation_snapshot());
-                chat.goes_on(&outside);
-            }
+            reaches(|phase| matches!(phase, RunPhase::Running { .. } | RunPhase::Succeeded { .. }));
             assert!(!chat.writes_in(&opened) && chat.extension.heard("start").len() == 2);
         }
     }

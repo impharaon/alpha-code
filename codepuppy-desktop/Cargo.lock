@@ -181,7 +181,9 @@ dependencies = [
  "codepuppy-preview",
  "codepuppy-workspace",
  "raw-window-handle",
+ "rune-notify",
  "rune-objc",
+ "rune-update",
  "serde",
  "serde_json",
  "thiserror",
@@ -492,6 +494,7 @@ dependencies = [
  "rune-a11y",
  "rune-core",
  "rune-cpu-boot",
+ "rune-dbus",
  "rune-devtools",
  "rune-edit",
  "rune-el",
@@ -689,6 +692,7 @@ dependencies = [
  "rune-a11y",
  "rune-core",
  "rune-cpu-boot",
+ "rune-dbus",
  "rune-el",
  "rune-gpu",
  "rune-image",
@@ -779,6 +783,19 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
 dependencies = [
  "rune-alloc",
+]
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -907,6 +924,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
@@ -923,6 +945,7 @@ dependencies = [
  "libc",
  "raw-window-handle",
  "rune-core",
+ "rune-dbus",
  "rune-el",
  "rune-gpu",
  "rune-host",
@@ -1059,6 +1082,19 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884134ba3d01334#cf16c6a1109477a8efe848cc8884134ba3d01334"
+dependencies = [
+ "libc",
+ "rune-core",
+ "rune-json",
+ "rune-objc",
+ "rune-sha",
+ "rune-win32",
 ]
 
 [[package]]

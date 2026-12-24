@@ -71,9 +71,10 @@ impl HostCore {
         self.approvals.view = view;
     }
 
-    /// Advances the desk's fence on the background lane, after every decision queued before it.
-    /// Nothing shown under the earlier identity can be decided any more, so the published requests
-    /// go at once. A lane that cannot take the advance now gets it again on the next poll.
+    /// Advances the desk's fence on the decision lane, after every decision queued before it, and has the
+    /// other ledgers looked at again on theirs. Nothing shown under the earlier identity can be decided any
+    /// more, so the published requests go at once. A lane that cannot take the advance now gets it again on
+    /// the next poll.
     pub(super) fn advance_approval_fence(&mut self, fence: EpochFence) {
         // Computer use ends now, not after the decisions queued before. While one of them holds the
         // desk, the advance that follows it ends what is left.
@@ -83,25 +84,21 @@ impl HostCore {
         self.approvals.view.pending.clear();
         self.approvals.fence_due = Some(fence);
         self.submit_due_fence();
+        self.outdate_ledgers();
     }
 
-    /// The pending fence advance as work: the desk moves on to the current fence and everything the
-    /// lane changes is read again.
-    pub(super) fn fence_advance(&self) -> Box<dyn FnOnce() -> HostViews + Send> {
+    /// The pending fence advance as work: the desk moves on to the current fence and is read again.
+    pub(super) fn fence_advance(&self) -> Box<dyn FnOnce() -> ApprovalsView + Send> {
         let fence = self.approvals.fence_due.clone().unwrap_or_else(|| self.fence());
-        let (desk, automations) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.automation.host));
-        let extensions = Arc::clone(&self.extensions.host);
-        let clock = Arc::clone(&self.clock);
+        let (desk, clock) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.clock));
         Box::new(move || {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             desk.fence_advanced(fence, clock.as_ref());
-            let automation = automations.lock().unwrap_or_else(PoisonError::into_inner).view();
-            let extensions = extensions.lock().unwrap_or_else(PoisonError::into_inner).view();
-            HostViews { approvals: ApprovalsView::of(&desk), automation, extensions }
+            ApprovalsView::of(&desk)
         })
     }
 
-    /// Hands the pending fence advance to the background lane, if there is one and the lane takes it.
+    /// Hands the pending fence advance to the decision lane, if there is one and the lane takes it.
     /// Without one the desk is current, so its cards are brought up to date.
     pub(super) fn submit_due_fence(&mut self) {
         // Every poll begins here, before it hears what became of the prompts on their way.
@@ -123,7 +120,7 @@ impl HostCore {
     /// of those that no longer wait, and answers what the user allowed for longer already. While a decision
     /// is on its way the desk is its own: the next poll looks again.
     fn follow_desk(&mut self) {
-        if self.tasks.pending() > 0 {
+        if self.decisions.pending() > 0 {
             return;
         }
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
@@ -187,7 +184,7 @@ impl HostCore {
                 None
             })
         };
-        if self.submit_lane_work(None, LaneName::Host, read).is_ok()
+        if self.submit_lane_work(None, LaneName::Decision, read).is_ok()
             && let Some(state) = self.windows.get_mut(&window)
         {
             state.saved_rules = Some(SavedRules { account_epoch, workspace, rules: shown });
@@ -237,7 +234,7 @@ impl HostCore {
                 }
             })
         };
-        Ok(self.submit_lane_work(Some(window), LaneName::Host, work)?)
+        Ok(self.submit_lane_work(Some(window), LaneName::Decision, work)?)
     }
 
     /// The card `window` drew, or the oldest request of its chat when it never drew one, and the chat.
@@ -309,7 +306,7 @@ impl HostCore {
         if let Ok(desk) = self.approvals.desk.try_lock() {
             desk.computer_use().stop();
         }
-        if self.tasks.pending() > 0 {
+        if self.decisions.pending() > 0 {
             self.server.news.computer_stopped();
             self.tell_desk();
         }
@@ -450,7 +447,7 @@ impl DesktopHost {
     ) -> Result<Option<ApprovalReceipt>, HostError> {
         self.submit_approval(window, answer)?;
         let mut core = self.core.borrow_mut();
-        core.finish_jobs();
+        core.finish_decisions();
         let state = core.windows.get_mut(&window).ok_or(ApprovalError::Unknown)?;
         // The caller is told how the decision ended; the window has nothing left to show.
         let failure = state.job_error.take();
@@ -552,7 +549,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.admit_request(source, &facts)?;
         // Every queued decision lands before the desk takes a new request.
-        core.finish_jobs();
+        core.finish_decisions();
         let fence = core.fence();
         let clock = Arc::clone(&core.clock);
         let origin = core.approval_origin(&session, facts.workspace_directory.as_ref());

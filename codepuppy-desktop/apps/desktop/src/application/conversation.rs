@@ -175,13 +175,14 @@ impl HostCore {
     }
 
     /// Whether the engine can be asked about a running turn now. The session domain asks once per
-    /// turn, so it is only told when the question can leave.
-    fn control_ready(&self) -> Result<(), HostError> {
+    /// turn, so it is only told when the question can leave. One that `stops` a turn finds a place even
+    /// while the lane is full of others.
+    fn control_ready(&self, stops: bool) -> Result<(), HostError> {
         if !self.engine_reachable() {
             return Err(ControlFailure::EngineOffline.into());
         }
         if self.server.engine.is_some() {
-            self.controls.has_room()?;
+            if stops { self.controls.has_kept_room() } else { self.controls.has_room() }?;
         }
         Ok(())
     }
@@ -590,7 +591,7 @@ impl DesktopHost {
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
                 // Whether or not an engine still answers.
                 core.stop_computer_use();
-                core.control_ready()?;
+                core.control_ready(true)?;
                 core.mark(StartupMilestone::InputReady);
                 core.generation += 1;
                 core.session.apply(codepuppy_session::Command::RequestStop { session })?;
@@ -599,7 +600,7 @@ impl DesktopHost {
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                core.control_ready()?;
+                core.control_ready(false)?;
                 core.generation += 1;
                 core.session.apply(codepuppy_session::Command::RequestSteer { session, item })?;
                 return core.drain_session_effects(Some(window));

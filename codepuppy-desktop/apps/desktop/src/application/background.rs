@@ -1,13 +1,13 @@
-//! Background lanes of the host: settings writes, memory jobs, the host lane for approvals, custom
-//! endpoint saves, automation and extensions ledger changes and preview reads, and the prompt lane
-//! for sends and their read-only checks. Results are applied only when a window polls (or an
-//! off-frame caller waits), each under the window and fence it was asked for.
+//! Background lanes of the host: settings writes, memory jobs and the lanes of [`LaneName`]. What waits
+//! for a disk, an engine or the network holds up only the work of its own lane. Results are applied only
+//! when a window polls (or an off-frame caller waits), each under the window and fence it was asked for.
 //!
-//! One rule holds for every host lane receipt: what it says about an identity (approval requests,
-//! an answer, a window's failure) and the views it read are taken only while the fence it was asked
-//! under is still the current one. The fence advance itself runs on the same lane, after every
-//! older job, and publishes what those were not allowed to. A prompt is settled by its message id
-//! under the account it was sent for: an engine that restarted since does not lose its answer.
+//! One rule holds for every receipt: what it says about an identity (approval requests, an answer, a
+//! window's failure) and the views it read are taken only while the fence it was asked under is still the
+//! current one. After a change of the fence each ledger is looked at once more, on its own lane behind
+//! every older job, and that publishes what those were not allowed to: the desk by the fence advance
+//! itself, the automations and the extensions by [`HostCore::reread_ledgers`]. A prompt is settled by its
+//! message id under the account it was sent for: an engine that restarted since does not lose its answer.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
@@ -195,16 +195,23 @@ impl HostCore {
     ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
         self.submitted += 1;
-        self.lane(job.lane()).submit((tag, job), work)
+        let stops = job.stops_a_turn();
+        let lane = self.lane(job.lane());
+        let queued = if stops { lane.submit_kept((tag, job), work) } else { lane.submit((tag, job), work) };
+        queued.map_err(|refused| refused.reason)
     }
 
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut SerialLane<HostOutcome, JobTicket> {
         match name {
             LaneName::Host => &mut self.tasks,
+            LaneName::Decision => &mut self.decisions,
+            LaneName::Automation => &mut self.automation_jobs,
             LaneName::Prompt => &mut self.prompts,
             LaneName::Control => &mut self.controls,
             LaneName::Account => &mut self.accounts,
             LaneName::Cloud => &mut self.clouds,
+            LaneName::ExtensionIo => &mut self.extension_io,
+            LaneName::Files => &mut self.files,
             LaneName::Folder => &mut self.folders,
             LaneName::Engine => &mut self.engine_reads,
             LaneName::ConnectorSignIn => &mut self.connector_sign_ins,
@@ -247,9 +254,9 @@ impl HostCore {
                 }
                 failure
             }
-            HostOutcome::FenceAdvanced(views) => {
+            HostOutcome::FenceAdvanced(view) => {
                 if desk_current {
-                    self.publish_views(*views);
+                    self.approvals.view = *view;
                 }
                 None
             }
@@ -424,13 +431,6 @@ impl HostCore {
         self.preview(codepuppy_preview::Command::FetchFinished { window, request }).ok();
     }
 
-    pub(super) fn publish_views(&mut self, views: HostViews) {
-        let HostViews { approvals, automation, extensions } = views;
-        self.approvals.view = approvals;
-        self.automation.view = automation;
-        self.show_extensions(extensions);
-    }
-
     /// Waits for every prompt on its way, then for every other queued job and for what the start
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
@@ -448,7 +448,7 @@ impl HostCore {
         self.finish_start();
         let ended = self.accounts.finish();
         self.absorb_jobs(ended);
-        // What an account change handed to the host lane.
+        // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
         // The cloud lane, and what a job that ended handed to another lane.
@@ -474,19 +474,37 @@ impl HostCore {
         }
     }
 
-    /// Waits for every queued job of the host lane and applies the results. Never from a press
-    /// handler: programmatic calls, engine events, a data clear, tests and shutdown use it, so
-    /// nothing they do can overtake a queued job.
+    /// Waits for every queued change of what this computer keeps (the host, decision and automation
+    /// lanes) and applies the results. Never from a press handler: programmatic calls, a data clear,
+    /// tests and shutdown use it, so nothing they do can overtake a queued job.
     pub(super) fn finish_jobs(&mut self) {
         self.finish_ledgers();
+        self.finish_decisions();
+        // A lane that was full takes the look it owes once it was emptied.
+        for _ in 0..2 {
+            let owed = self.reread_ledgers();
+            for lane in [LaneName::Automation, LaneName::Host] {
+                let ended = self.lane(lane).finish();
+                self.absorb_jobs(ended);
+            }
+            if !owed {
+                return;
+            }
+        }
+        // Its worker is gone: this path is off the frame, so the look is taken here.
+        self.read_ledgers_here();
+    }
+
+    /// Waits for every queued decision and a fence advance that is due, and for nothing else.
+    pub(super) fn finish_decisions(&mut self) {
         self.submit_due_fence();
-        let ended = self.tasks.finish();
+        let ended = self.decisions.finish();
         self.absorb_jobs(ended);
         // A fence advance the lane could not take is applied here: this path is off the frame.
         if self.approvals.fence_due.is_some() {
-            let views = self.fence_advance()();
+            let view = self.fence_advance()();
             self.approvals.fence_due = None;
-            self.publish_views(views);
+            self.approvals.view = view;
         }
     }
 
@@ -601,9 +619,10 @@ impl DesktopHost {
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let host = [&core.tasks, &core.folders, &core.engine_reads, &core.connector_sign_ins];
-        let lanes = [&core.prompts, &core.controls, &core.accounts, &core.clouds].into_iter().chain(host);
-        let queued: usize = lanes.map(SerialLane::pending).sum();
+        let kept = [&core.tasks, &core.decisions, &core.automation_jobs, &core.accounts];
+        let engine = [&core.prompts, &core.controls, &core.engine_reads];
+        let outside = [&core.clouds, &core.extension_io, &core.files, &core.folders, &core.connector_sign_ins];
+        let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
         queued + core.server.starting.len() + core.server.news.waiting()
     }
 

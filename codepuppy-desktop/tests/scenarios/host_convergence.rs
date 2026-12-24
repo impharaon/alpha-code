@@ -26,21 +26,35 @@ use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptAdmission;
 use codepuppy_contracts::telemetry::StartupMilestone;
-use codepuppy_desktop::runtime::TaskSubmitError;
+use codepuppy_desktop::application::extensions_host::{CatalogSource, CustomizationServices};
+use codepuppy_desktop::runtime::{LaneLoad, TaskSubmitError};
 use codepuppy_desktop::{DesktopHost, HostConfig, HostError, LinkOutcome, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
-use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_platform::Ed25519Verifier;
+use codepuppy_platform::network::http::{HttpExchangePort, HttpRequest, HttpResponse, TransportFailure};
+use codepuppy_platform::signature::CatalogSignatureVerifier;
+use codepuppy_preview::{PreviewBody, PreviewReadError, PreviewReadPort, PreviewStatus, ReadGrant};
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::{Locale, ThemeChoice, approval_part_key};
 use feature_account::FeatureAction as AccountAction;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::PickerAction;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use feature_workspace::FeatureAction as WorkspaceAction;
 use fixtures::{browser_sign_in, grant, sealed_composition, signed_out_config};
 use support::*;
-use wave2::{ModelInbox, RecordingReplies, World, start_host};
+use wave2::{ModelInbox, RecordingReplies, TablePreviews, World, start_host};
+
+/// Waits until `done`; what ends a wait has to happen by itself.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what} did not happen");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 
 /// A shell call of the workspace at `directory`, as the engine asks about it.
 fn shell_facts(directory: &CanonicalDirectory, command: &str) -> ApprovalFacts {
@@ -306,7 +320,11 @@ fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_ca
     assert_eq!(replies.sent().last().unwrap().request, request("apr_d"));
 }
 
-/// A press the background queue cannot take changes nothing and says so in its own window.
+/// The places of one lane.
+const PLACES: usize = codepuppy_desktop::runtime::DEFAULT_CAPACITY;
+
+/// A press its lane cannot take changes nothing and says so in its own window. A lane that is full says
+/// nothing about another one.
 #[test]
 fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_what_the_user_had() {
     let root = TempRoot::new("c1-full", BuildChannel::Dev);
@@ -315,7 +333,8 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     let mut world = World::new(clock());
     let replies = RecordingReplies::new(&composition);
     world.replies = Some(Arc::clone(&replies));
-    world.inbox = Some(Arc::new(ModelInbox::default()));
+    let inbox = Arc::new(ModelInbox::default());
+    world.inbox = Some(Arc::clone(&inbox));
     let host = start_host(&composition, config(Locale::ZhCn), &world);
     host.upsert_automation(hourly("auto-full")).unwrap();
 
@@ -325,41 +344,51 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     let session = SessionId::new("ses_full").unwrap();
     host.open_chat_session(w1, Some(session.clone())).unwrap();
     let directory = host.chat(w1).unwrap().directory;
-    ask(&host, "apr_first", &session, &directory);
-    ask(&host, "apr_second", &session, &directory);
+    let asked: Vec<String> = (0..=PLACES).map(|n| format!("apr_{n:02}")).collect();
+    asked.iter().for_each(|name| ask(&host, name, &session, &directory));
     host.conversation_action(w1, ConversationAction::EditDraft(String::from("typed meanwhile"))).unwrap();
     let mut rt1 = runtime(chat, false);
     let mut rt2 = runtime(page, false);
     let alert = |window| host.presented(window).unwrap().status.find("app/window-error").is_some();
     assert!(!alert(w1) && !alert(w2));
 
-    // The first answer is on its way to the engine and the queue behind it is full.
+    // The first answer is on its way to the engine and every place behind it is taken.
     let gate = replies.hold();
     let allow = approval_part_key("conversation/approval", "allow-once");
     press_only(&mut rt1, &allow);
     gate.wait_entered(1);
-    let toggle = |enabled| AutomationAction::SetEnabled { id: AutomationId::new("auto-full").unwrap(), enabled };
-    let mut queued = 0;
-    while host.automation_action(w2, toggle(true)).is_ok() {
-        queued += 1;
-        assert!(queued <= 1000, "the queue is bounded");
+    for _ in 1..PLACES {
+        press_only(&mut rt1, &allow);
+        assert_eq!(host.job_error(w1), None);
     }
+    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let full = LaneLoad { waiting: PLACES - 1, running: 1, unread: 0, capacity: PLACES };
+    assert_eq!(load("decision"), full, "the diagnostics say which lane is full");
+    // The automations have a lane of their own: a run is started while the decisions still wait.
+    let staging = inbox.hold();
+    let id = AutomationId::new("auto-full").unwrap();
+    host.automation_action(w2, AutomationAction::RunNow(id.clone())).unwrap();
+    staging.wait_entered(1);
+    assert_eq!((load("automation").running, load("decision")), (1, full));
+    let toggle = AutomationAction::SetEnabled { id, enabled: true };
+    (1..PLACES).for_each(|_| host.automation_action(w2, toggle.clone()).unwrap());
 
     // The next answer is refused at once: the card and the draft stay and the window says why.
-    let full = Some(HostError::Busy(TaskSubmitError::QueueFull));
+    let refused = Some(HostError::Busy(TaskSubmitError::QueueFull));
     press_only(&mut rt1, &allow);
-    assert_eq!(host.job_error(w1), full);
+    assert_eq!(host.job_error(w1), refused);
     assert!(alert(w1), "the refusal is drawn");
-    assert_eq!(pending(&host), [request("apr_second")], "the unanswered card stays");
+    assert_eq!(pending(&host), [request(&asked[PLACES])], "the unanswered card stays");
     assert_eq!(host.draft(w1), "typed meanwhile");
     // So is a press on the automations page, in the window that made it.
     press_only(&mut rt2, "automation/enabled");
-    assert_eq!(host.job_error(w2), full);
+    assert_eq!(host.job_error(w2), refused);
     assert!(alert(w2));
     assert!(host.automation_snapshot().unwrap().tasks.iter().all(|task| task.enabled), "nothing changed");
 
     // With room again the same press is taken and the refusal goes.
     gate.open();
+    staging.open();
     host.flush_background();
     press(&mut rt1, &allow);
     assert_eq!(host.job_error(w1), None);
@@ -367,7 +396,165 @@ fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_wh
     assert!(alert(w2), "another window's refusal is its own");
     assert!(pending(&host).is_empty());
     let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
-    assert_eq!(answered, [request("apr_first"), request("apr_second")]);
+    assert_eq!(answered, asked.iter().map(|name| request(name)).collect::<Vec<_>>());
+}
+
+/// Files that are read when the gate lets them.
+struct GatedFiles {
+    gate: StepGate,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl PreviewReadPort for GatedFiles {
+    fn read_chunks(&self, _: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError> {
+        self.gate.pass();
+        Ok(self.chunks.clone())
+    }
+}
+
+/// A network whose answers come when the gate lets them.
+#[derive(Default)]
+struct GatedNetwork(StepGate);
+
+impl HttpExchangePort for GatedNetwork {
+    fn exchange(&self, _: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        self.0.pass();
+        Err(TransportFailure::Unreachable)
+    }
+}
+
+/// ④: a file that is read slowly for the preview and a download of the Customization Center hold up only
+/// themselves. A decision, a plan and the end of the account beside them are done before either is let go,
+/// each in its own order, and what was asked under the earlier account changes nothing afterwards.
+#[test]
+fn a_slow_file_and_a_slow_download_hold_up_no_decision_no_plan_and_no_change_of_the_account() {
+    let root = TempRoot::new("c1-lanes", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    let (previews, network) = (Arc::new(TablePreviews::default()), Arc::new(GatedNetwork::default()));
+    let files = Arc::new(GatedFiles { gate: StepGate::default(), chunks: vec![b"the note".to_vec()] });
+    world.replies = Some(Arc::clone(&replies));
+    world.inbox = Some(Arc::new(ModelInbox::default()));
+    world.previews = Some(Arc::clone(&previews));
+    world.reader = Some(files.clone());
+    let verifier = CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier));
+    world.customization = Some(CustomizationServices {
+        http: network.clone(),
+        catalog: CatalogSource::new("https://plugins.example.test", Vec::new(), Arc::new(verifier)),
+        ..CustomizationServices::default()
+    });
+    let host = start_host(&composition, signed_out_config(), &world);
+    host.upsert_automation(hourly("auto-beside")).unwrap();
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    world.gateway.will_grant(grant("a", Edition::Cn, None));
+    browser_sign_in(&mut rt, &world.gateway, "account/sign-in", "code-a");
+    let epoch = host.account_snapshot().unwrap().epoch;
+    let window = host.open_window(Surface::Conversation).window();
+    let session = SessionId::new("ses_beside").unwrap();
+    host.open_chat_session(window, Some(session.clone())).unwrap();
+    let chat = host.chat(window).unwrap();
+    previews.serve_file(&chat.workspace, &chat.directory, "note.md", b"the note");
+    ["apr_a", "apr_b", "apr_c"].iter().for_each(|name| ask(&host, name, &session, &chat.directory));
+
+    host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("note.md") }).unwrap();
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    files.gate.wait_entered(1);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        wait_until(what, || {
+            host.poll_background();
+            done()
+        });
+    };
+    until("the download", &|| network.0.entered() == 1);
+
+    // Both are under way for as long as this takes.
+    let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+    allow().unwrap();
+    allow().unwrap();
+    until("the decisions", &|| replies.sent().len() == 2 && pending(&host) == [request("apr_c")]);
+    let set = |enabled| AutomationAction::SetEnabled { id: AutomationId::new("auto-beside").unwrap(), enabled };
+    let enabled = || host.automation_snapshot().unwrap().tasks.iter().all(|task| task.enabled);
+    host.automation_action(window, set(false)).unwrap();
+    until("the plan", &|| !enabled());
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    until("the end of the account", &|| host.account_snapshot().unwrap().epoch != epoch);
+    assert!(pending(&host).is_empty(), "nothing of the earlier account can be answered");
+    until("the desk of the next one", &|| host.runtime_diagnostics().lane_loads()["decision"].held() == 0);
+    ask(&host, "apr_d", &session, &chat.directory);
+    allow().unwrap();
+    host.automation_action(window, set(true)).unwrap();
+    until("a decision and a plan of the next one", &|| replies.sent().len() == 3 && enabled());
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, ["apr_a", "apr_b", "apr_d"].map(request), "in the order they were given");
+    let loads = host.runtime_diagnostics().lane_loads();
+    assert_eq!((loads["files"].running, loads["extension-io"].running), (1, 1), "neither was let go meanwhile");
+    assert_eq!(files.gate.entered(), 1, "the read of the earlier account is still the only one: {loads:?}");
+
+    // The first read was for the earlier account; the pane shows what the one asked since brings.
+    files.gate.release(1);
+    files.gate.wait_entered(2);
+    host.poll_background();
+    assert!(!matches!(host.preview_pane(window).unwrap().status, PreviewStatus::Ready(_)));
+    files.gate.open();
+    network.0.open();
+    host.flush_background();
+    assert!(matches!(host.preview_pane(window).unwrap().status, PreviewStatus::Ready(_)));
+    assert_eq!(host.job_error(window), None, "the download of the earlier account reports nothing to this one");
+    assert_eq!((files.gate.overstayed(), network.0.overstayed()), (0, 0));
+}
+
+/// ④: nobody looks at what the background did while presses go on. What is held stays within the places of
+/// the lane, however it ends: every accepted answer reaches the engine once under its own id though its
+/// window closed, and a host that ends while it is full returns by its deadline and says what it left.
+#[test]
+fn a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits() {
+    let root = TempRoot::new("c1-saturated", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    world.inbox = Some(Arc::new(ModelInbox::default()));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    host.upsert_automation(hourly("auto-many")).unwrap();
+    let window = host.open_window(Surface::Conversation).window();
+    let session = SessionId::new("ses_many").unwrap();
+    host.open_chat_session(window, Some(session.clone())).unwrap();
+    let directory = host.chat(window).unwrap().directory;
+    let asked: Vec<String> = (0..PLACES + 8).map(|n| format!("apr_{n:02}")).collect();
+    asked.iter().for_each(|name| ask(&host, name, &session, &directory));
+
+    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let mut taken = 0;
+    for turn in 0..1_024 {
+        let set = AutomationAction::SetEnabled { id: AutomationId::new("auto-many").unwrap(), enabled: turn % 2 == 0 };
+        taken += usize::from(host.automation_action(window, set).is_ok());
+        assert!(load("automation").held() <= PLACES, "{:?}", load("automation"));
+    }
+    assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");
+    wait_until("the changes are made", || load("automation").unread == PLACES);
+
+    let gate = replies.hold();
+    let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+    assert_eq!((0..asked.len()).filter(|_| allow().is_ok()).count(), PLACES);
+    assert_eq!(pending(&host).len(), 8, "a refused answer keeps its card");
+    gate.wait_entered(1);
+    host.close_window(window);
+    gate.release(3);
+    gate.wait_entered(4);
+
+    // The fourth answer never comes back while the host ends.
+    let begun = std::time::Instant::now();
+    let report = host.shutdown(std::time::Duration::from_millis(300));
+    assert!(begun.elapsed() < StepGate::PATIENCE, "the end waited for {:?}", begun.elapsed());
+    assert_eq!(report.unconfirmed_work, PLACES - 3, "the one on its way and those behind it");
+    assert_eq!(load("automation").held(), 0, "the lane beside it ended what it had");
+    gate.open();
+    wait_until("the lane left behind", || replies.sent().len() == PLACES);
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, asked[..PLACES].iter().map(|name| request(name)).collect::<Vec<_>>(), "once each, in order");
 }
 
 /// The background worker ends inside a decision: the decision is reported as unknown, its card is

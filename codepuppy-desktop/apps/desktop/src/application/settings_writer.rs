@@ -29,7 +29,7 @@ use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
 use crate::composition::local::MemoryContext;
-use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
+use crate::runtime::{DrainOutcome, LaneGauge, LaneOutcome, SerialLane};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -213,8 +213,8 @@ impl SettingsWriter {
         let edit = (job.window, self.number_edit());
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
-        if self.lane.submit(edit, run).is_err() {
-            self.local.push(WriteDone::refused(edit));
+        if let Err(refused) = self.lane.submit(edit, run) {
+            self.local.push(WriteDone::refused(refused.meta));
         }
     }
 
@@ -257,6 +257,11 @@ impl SettingsWriter {
     /// Waits until `deadline` for the worker to end and leaves it behind if it does not.
     pub fn stop_until(&mut self, deadline: Instant) -> bool {
         self.lane.stop_until(deadline)
+    }
+
+    /// Where the writer's edits are, for the diagnostics.
+    pub fn gauge(&self) -> Arc<LaneGauge> {
+        self.lane.gauge()
     }
 
     /// Jobs queued and not yet drained.

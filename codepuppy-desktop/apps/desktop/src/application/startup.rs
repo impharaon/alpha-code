@@ -197,14 +197,15 @@ impl HostCore {
     /// take the work either.
     pub(super) fn restore_before(&mut self, lane: LaneName) -> Result<(), TaskSubmitError> {
         match lane {
-            LaneName::Host => {
-                self.restore_schedule()?;
-                self.restore_extensions()
-            }
+            LaneName::Host => self.restore_extensions(),
+            LaneName::Automation => self.restore_schedule(),
             LaneName::Account => self.restore_account(),
-            LaneName::Prompt
+            LaneName::Decision
+            | LaneName::Prompt
             | LaneName::Control
             | LaneName::Cloud
+            | LaneName::ExtensionIo
+            | LaneName::Files
             | LaneName::Folder
             | LaneName::Engine
             | LaneName::ConnectorSignIn => Ok(()),
@@ -236,7 +237,7 @@ impl HostCore {
         Ok(())
     }
 
-    /// Reads the automations and reconciles unfinished runs read-only, on the host lane.
+    /// Reads the automations and reconciles unfinished runs read-only, on the automation lane.
     fn restore_schedule(&mut self) -> Result<(), TaskSubmitError> {
         if !self.start.schedule_due {
             return Ok(());
@@ -315,7 +316,7 @@ impl HostCore {
         self.restore_cloud();
     }
 
-    /// The parts of the host lane, restored here when the lane cannot take them. Off the frame only.
+    /// Both ledgers, restored here when their lanes cannot take them. Off the frame only.
     pub(super) fn finish_ledgers(&mut self) {
         self.restore_schedule().ok();
         self.restore_extensions().ok();
@@ -406,7 +407,7 @@ impl DesktopHost {
         }
         let drawn = std::mem::replace(&mut core.start.trigger, (ActivationPolicy::OnEvent, ActivationReason::Recovery));
         core.restore_schedule().ok();
-        let ended = core.tasks.finish();
+        let ended = core.automation_jobs.finish();
         core.absorb_jobs(ended);
         let scheduled = core.automations().has_enabled_schedule();
         if scheduled {

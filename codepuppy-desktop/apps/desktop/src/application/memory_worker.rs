@@ -18,7 +18,7 @@ use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemorySc
 
 use super::background::TICK_EVERY;
 use crate::composition::local::{DesktopMemory, MemoryContext};
-use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
+use crate::runtime::{DrainOutcome, LaneGauge, LaneOutcome, SerialLane};
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -171,8 +171,8 @@ impl MemoryWorker {
         let (memory, context, seq) = (Arc::clone(&self.memory), self.context.clone(), self.seq);
         let refused = MemoryDone::refused(seq, job.clone());
         let run = move || Some(run_and_carry(&memory, context.as_deref(), seq, job));
-        if self.lane.submit(Some(refused.clone()), run).is_err() {
-            self.local.push(refused);
+        if let Err(refused) = self.lane.submit(Some(refused), run) {
+            self.local.extend(refused.meta);
         }
     }
 
@@ -216,6 +216,11 @@ impl MemoryWorker {
     /// Waits until `deadline` for the worker to end and leaves it behind if it does not.
     pub fn stop_until(&mut self, deadline: Instant) -> bool {
         self.lane.stop_until(deadline)
+    }
+
+    /// Where the worker's jobs are, for the diagnostics.
+    pub fn gauge(&self) -> Arc<LaneGauge> {
+        self.lane.gauge()
     }
 
     /// Jobs queued and not yet drained.

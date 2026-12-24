@@ -699,7 +699,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
 }
 
 #[test]
-fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once() {
+fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_is_said_at_once() {
     let root = TempRoot::new("c4-controls", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, window, _rt) = signed_in_host(&root, &outside);
@@ -730,24 +730,27 @@ fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once(
     host.flush_background();
 
     // An engine that does not answer controls fills the lane: the press that finds no room is told
-    // so at once, and a stop that could not leave can be pressed again.
+    // so at once. The stop of the turn finds one all the same, behind what was asked before.
     host.session_live_event(session.clone(), started(2));
     let stuck = engine.controls.hold();
     let withdraw = |name: String| ConversationAction::CancelQueued(InboxItemId::new(name).unwrap());
     let busy = Err(HostError::Busy(TaskSubmitError::QueueFull));
     let taken = (0..200).take_while(|n| host.conversation_action(window, withdraw(format!("msg_{n}"))).is_ok()).count();
-    assert!((64..=65).contains(&taken), "the lane is bounded: {taken}");
     stuck.wait_entered(1);
-    host.conversation_action(window, withdraw("msg_more".to_owned())).ok();
+    let load = host.runtime_diagnostics().lane_loads()["control"];
+    assert_eq!((load.waiting, load.running), (taken - 1, 1), "{load:?}");
+    assert!(taken < load.capacity, "the lane is bounded, and the last places are for stopping");
     assert_eq!(host.conversation_action(window, withdraw("msg_late".to_owned())), busy);
-    assert_eq!(host.conversation_action(window, ConversationAction::Stop), busy);
-    assert_eq!(shown(&host, &session).1, Some(running.clone()), "nothing is being stopped");
+    host.conversation_action(window, ConversationAction::Stop).unwrap();
+    assert_eq!(shown(&host, &session).1, Some(ExecutionStatus::Stopping));
 
     // The engine answers again and refuses the stop: the window says why, and the turn is shown as
     // the engine has it.
     stuck.open();
     host.flush_background();
     assert_eq!(host.job_error(window), None);
+    assert_eq!(engine.controls.sent().last(), Some(&stop), "it left after what was asked before");
+    host.session_live_event(session.clone(), started(3));
     engine.controls.failures.lock().unwrap().push_back(ControlFailure::Refused);
     let history = HistorySnapshot {
         generation,
@@ -765,7 +768,7 @@ fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once(
     assert_eq!(shown(&host, &session).1, Some(running));
     host.conversation_action(window, ConversationAction::Stop).unwrap();
     host.flush_background();
-    assert_eq!(engine.controls.sent().iter().filter(|control| **control == stop).count(), 3);
+    assert_eq!(engine.controls.sent().iter().filter(|control| **control == stop).count(), 4);
 }
 
 #[test]

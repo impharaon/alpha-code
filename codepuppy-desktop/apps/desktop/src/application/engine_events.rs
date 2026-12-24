@@ -3,7 +3,7 @@
 //! Each poll takes what the event stream of the current engine delivered and applies it on the UI
 //! thread, which waits for nothing: session events go to the timelines, and every read that follows
 //! from a report (a history after a gap, the models an engine offers now) runs on the engine lane.
-//! An approval goes to the desk on the host lane, after the decisions queued before it.
+//! An approval goes to the desk on the decision lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, ToolOrigin};
 use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution};
@@ -494,7 +494,7 @@ impl HostCore {
         }
     }
 
-    /// Hands what the engine said about approvals to the desk, in order, on the host lane. The desk
+    /// Hands what the engine said about approvals to the desk, in order, on the decision lane. The desk
     /// takes nothing while it still has to move on to the current fence.
     pub(super) fn tell_desk(&mut self) {
         while self.approvals.fence_due.is_none() {

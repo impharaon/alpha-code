@@ -3,7 +3,7 @@
 //!
 //! What needs an engine takes two steps. The engine, which the conversations share, is waited for on the
 //! engine lane, in short turns between the reads of that lane, so a slow start holds up no window, no
-//! approval and no conversation. The run is recorded, staged and steered on the host lane, in order
+//! approval and no conversation. The run is recorded, staged and steered on the automation lane, in order
 //! with every other ledger change. The application holds the engine, never a window: closing the
 //! window a run was started from changes nothing.
 
@@ -158,7 +158,7 @@ impl HostCore {
         result
     }
 
-    /// Queues an automation change on the host lane; a lane that cannot take it refuses it by name.
+    /// Queues an automation change on its lane; a lane that cannot take it refuses it by name.
     /// `held` is given back once the change is made.
     fn automation_job(&mut self, job: AutomationJob, held: Option<EngineHold>) -> Result<(), HostError> {
         let AutomationJob { window, change, settled } = job;
@@ -168,7 +168,7 @@ impl HostCore {
             let view = core.automations().view();
             core.automation.view = view;
         };
-        self.submit_lane_work_or(window, LaneName::Host, read_back, move || -> HostApply {
+        self.submit_lane_work_or(window, LaneName::Automation, read_back, move || -> HostApply {
             let (result, view) = {
                 let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
                 let result = change(&mut host, ids.as_ref(), clock.as_ref());

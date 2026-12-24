@@ -1456,7 +1456,7 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "part.preedit.clone(), show_reasoning)", "part.preedit.clone(), false)")(tree)
+  const fixed = edit("apps/desktop/src/application/conversation.rs", "approval, preedit, show_reasoning)", "approval, preedit, false)")(tree)
   expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)

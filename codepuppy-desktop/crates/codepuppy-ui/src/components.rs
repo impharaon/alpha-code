@@ -141,7 +141,7 @@ pub use toggle::{Checkbox, Checked, RadioGroup, RadioLook, Switch};
 pub use tree::{Tree, TreeRow, tree_row_key};
 
 pub(crate) use changes::diff_rows;
-pub(crate) use draw::{Draw, Host};
+pub(crate) use draw::{Draw, Host, measured};
 pub(crate) use field::field_frame;
 pub(crate) use memory::Memory;
 pub(crate) use select::listbox_option;

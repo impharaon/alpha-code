@@ -7,12 +7,13 @@ use std::rc::Rc;
 
 use rune::rune_a11y::Action;
 use rune::{
-    Color, Cursor, El, Key, KeyEvent, LiveRegion, Mods, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+    Color, Cursor, El, InlineAlign, InlineBox, Key, KeyEvent, LiveRegion, Mods, TextEdit, TextStyle, Tx, col, el, row,
+    text, text_input,
 };
 
 use crate::components::{Badge, Button, FilterChip, InlineNotice, Switch, TextSize, field_frame};
 use crate::i18n::{I18nCatalog, Locale};
-use crate::render::{RenderContext, UiIntent, render_node};
+use crate::render::{RenderContext, TEXT_BOX_EMS, UiIntent, render_node};
 use crate::theme::{DesktopTheme, Palette, Swatch, Tone};
 use crate::tokens::leading;
 use crate::{Node, Role};
@@ -222,12 +223,42 @@ fn drawn_text(shown: &TextBox<'_>, is_composing: bool, palette: &Palette) -> El 
         .a11y_hidden()
 }
 
+/// `words`, the text of the box, with what the input method composes and `caret` behind its last letter: they
+/// stand in its last line and move with it. The composition is no wider than `room` there; a wider one goes
+/// under the text, and wraps inside the box.
+fn with_caret(shown: &TextBox<'_>, words: El, composing: Option<&str>, caret: El, room: f32, ink: Swatch) -> El {
+    let height = caret_height(shown.font);
+    let place = |width| InlineBox::new(width, height).align(InlineAlign::TextCenter);
+    // The caret takes no room of its own, so that no letter moves and no line breaks for it.
+    let caret_at = |x| el().absolute(x, 0.0).size(CARET, height).child(caret);
+    // While nothing is typed the text is the placeholder, and what is typed takes its place.
+    let end = shown.content.len();
+    let Some(composition) = composing else {
+        return row().child(words.inline(end, place(0.0), el().child(caret_at(0.0))));
+    };
+    let composed =
+        text(composition.to_owned()).key(preedit_text_key(shown.key)).font(shown.font).color(paint(ink)).a11y_hidden();
+    let width = rune::text::measure(composition, &[], shown.font, None).0.ceil();
+    if width <= room {
+        let behind = row().items_center().child(composed.nowrap()).child(caret_at(width));
+        return row().child(words.inline(end, place(width), behind));
+    }
+    let composed = composed.shrink().wrap().inline(composition.len(), place(0.0), el().child(caret_at(0.0)));
+    row().items_end().flex_wrap().child(words).child(composed)
+}
+
 /// An editable text box (`role="textbox"`) the application edits itself: it shows the committed
 /// content (or the muted placeholder), then the input method's open composition, then, while it has the
 /// focus, a caret that holds the window's input method, so typed text, dead keys and CJK composition
 /// reach `App::on_ime`. Its accessible value is the committed content only. While selected, all of the
 /// content is highlighted and reads as selected. One that is not editable can be read and reached.
-pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S>>, theme: &DesktopTheme) -> El {
+/// `width` is how wide the box was laid out last, 0 before it was.
+pub(crate) fn text_box<S: 'static>(
+    shown: &TextBox<'_>,
+    send: Option<&Dispatch<S>>,
+    width: f32,
+    theme: &DesktopTheme,
+) -> El {
     let palette = theme.palette;
     let key = shown.key;
     let [top, right, bottom, left] = shown.padding;
@@ -241,28 +272,18 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
     let composing = shown.preedit.filter(|text| !text.is_empty());
     let drawn = drawn_text(shown, composing.is_some(), palette);
     let is_selected = shown.is_selected && !shown.content.is_empty();
-    // Text wider than the field wraps in it, with the caret on its last line.
-    let mut line = row().items_end().child(if is_selected { drawn.fill(paint(palette.accent_subtle)) } else { drawn });
-    if let Some(composition) = composing {
-        // A composition too long to follow the text goes under it, and wraps inside the field.
-        line = line.flex_wrap().child(
-            text(composition.to_owned())
-                .key(preedit_text_key(key))
-                .font(shown.font)
-                .color(paint(palette.accent))
-                .shrink()
-                .wrap()
-                .a11y_hidden(),
-        );
-    }
+    let drawn = if is_selected { drawn.fill(paint(palette.accent_subtle)) } else { drawn };
     // The caret is the ring of an empty box: it shows as long as the field has the focus.
     let caret = el()
         .key(caret_key(key))
-        .size(CARET, shown.font.size * 1.25)
+        .size(CARET, caret_height(shown.font))
         .focus_ring_for(key, CARET, -CARET, paint(palette.text_primary))
         .focus_ring_always()
         .ime_cursor()
         .a11y_hidden();
+    // Before the first layout, what every text box has room for.
+    let room = if width > 0.0 { width - left - right } else { theme.typography.body * TEXT_BOX_EMS };
+    let line = with_caret(shown, drawn, composing, caret, room, palette.accent);
     // Rune keeps the input method from the application while a text input of its own has the focus, so
     // the keyboard is in the box around the drawn text. What a reader finds under the key is the text
     // input: focus asked for there goes on to the box, and the box names it as the place the reader is
@@ -293,7 +314,7 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
         .pr(right)
         .pb(bottom)
         .pl(left)
-        .child(line.child(caret));
+        .child(line);
     let on_return: Vec<UiIntent> = [shown.commit, shown.submit].into_iter().flatten().collect();
     if let Some(send) = send.filter(|_| !on_return.is_empty() && composing.is_none() && !shown.is_multiline) {
         let send = Rc::clone(send);
@@ -318,6 +339,11 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
 
 /// How wide a caret is.
 const CARET: f32 = 1.5;
+
+/// How high the caret is among letters of `font`.
+fn caret_height(font: TextStyle) -> f32 {
+    font.size * 1.25
+}
 
 /// The facts of the text box keyed `key` of a page that says no more than its text.
 fn plain_box<'a>(key: &'a str, label: &'a str, content: &'a str, theme: &DesktopTheme) -> TextBox<'a> {
@@ -356,14 +382,14 @@ pub fn composer_box<S: 'static>(
     theme: &DesktopTheme,
 ) -> El {
     let shown = TextBox { preedit, placeholder, is_selected: selected, ..plain_box(key, label, content, theme) };
-    field_frame(theme.palette, key, text_box::<S>(&shown, None, theme))
+    field_frame(theme.palette, key, text_box::<S>(&shown, None, 0.0, theme))
 }
 
 /// A read-only text box (`role="textbox"`, `aria-readonly`) showing `content` as typed, CJK
 /// included, or the muted `placeholder` when empty. Its accessible value is the content.
 pub fn text_preview_box(key: &str, label: &str, content: &str, placeholder: &str, theme: &DesktopTheme) -> El {
     let shown = TextBox { placeholder, is_editable: false, ..plain_box(key, label, content, theme) };
-    field_frame(theme.palette, key, text_box::<()>(&shown, None, theme))
+    field_frame(theme.palette, key, text_box::<()>(&shown, None, 0.0, theme))
 }
 
 #[cfg(test)]

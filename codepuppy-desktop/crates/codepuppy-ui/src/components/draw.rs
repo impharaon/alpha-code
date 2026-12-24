@@ -29,6 +29,15 @@ pub fn overlay_layer() -> El {
     layer.overlay_target(OVERLAYS)
 }
 
+/// `laid`, with how wide it was laid out remembered for `key`. The page is made again when that is news.
+pub(crate) fn measured(memory: Memory, key: String, laid: El) -> El {
+    laid.on_layout_any(move |[_, _, width, _], tx| {
+        if !memory.measure(&key, width) {
+            tx.live_only();
+        }
+    })
+}
+
 /// An element that takes no room in the page and draws `layers` over the window.
 pub(crate) fn over_window(key: &str, layers: impl IntoIterator<Item = El>) -> El {
     let place = el().key(format!("{key}:place")).absolute(0.0, 0.0).size(0.0, 0.0);
@@ -227,12 +236,7 @@ impl Draw<'_> {
 
     /// `laid`, with how wide it was laid out remembered for `key`. The page is made again when that is news.
     pub fn measured(&self, key: &str, laid: El) -> El {
-        let (memory, key) = (self.memory.clone(), key.to_owned());
-        laid.on_layout_any(move |[_, _, width, _], tx| {
-            if !memory.measure(&key, width) {
-                tx.live_only();
-            }
-        })
+        measured(self.memory.clone(), key.to_owned(), laid)
     }
 
     // ── text ────────────────────────────────────────────────────────────────────────────

@@ -12,7 +12,7 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 use crate::commands::Command;
 use crate::components::{
     ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    diff_rows, listbox_option,
+    diff_rows, listbox_option, measured,
 };
 use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
@@ -229,7 +229,10 @@ where
     fn text_box(&self, shown: &TextBox<'_>) -> El {
         let dispatch = Rc::clone(self.dispatch);
         let send: Dispatch<S> = Rc::new(move |state, intent| dispatch(state, intent));
-        text_box(shown, Some(&send), self.context.theme)
+        let (memory, key) = (memory_of(self.parts), format!("{}:box", shown.key));
+        let drawn = text_box(shown, Some(&send), memory.width_of(&key), self.context.theme);
+        // Its width is asked for while the input method composes in it.
+        if shown.preedit.is_some() { measured(memory, key, drawn) } else { drawn }
     }
 }
 

@@ -18,7 +18,7 @@
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { ENGINE_SPANS, POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
 import { executable } from "./candidate"
 import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, sourceProblems, unpack } from "./detached"
@@ -148,10 +148,12 @@ async function main() {
     timingGate: contract.timingGate,
     /** What each duration of the contract was measured by, and what is in it besides. */
     spans: SPANS,
+    /** What the engine measured by itself. */
+    engineSpans: ENGINE_SPANS,
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */
-    notMeasured: { builds: contract.builds, platforms: ["Windows-x64"], reason: "only this candidate, with engine 2.2.5, was built and run" },
+    notMeasured: { builds: contract.builds, platforms: ["Windows-x64"], reason: `only this candidate, with engine ${candidate.engine}, was built and run` },
     cold: { restarted: false, droppedFromMemory: evicted },
     /** From the start of a program to its end. The candidate draws two frames, the test program lists its tests. */
     programFileMs: Object.fromEntries(

@@ -31,6 +31,7 @@ pub mod bindings {
     pub mod conversation;
     pub mod customization;
     pub mod models;
+    pub mod review;
     pub mod settings;
     pub mod status;
     pub mod workspace;

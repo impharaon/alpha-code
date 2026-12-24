@@ -48,6 +48,7 @@ use codepuppy_session::{
     ControlFailure, ElicitationReply, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
     PromptTransportPort, ReconcileOutcome, send_prepared,
 };
+use codepuppy_workspace::TurnPatch;
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
@@ -114,6 +115,10 @@ pub trait EngineLivePort: Send + Sync {
     /// on the UI thread.
     fn chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.list_chats(directory)
+    }
+    /// What the last turn of `session` changed. Waits for the engine, so never on the UI thread.
+    fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -1307,6 +1312,16 @@ impl LazyEngine {
         generation: EngineGeneration,
     ) -> Option<Result<Vec<ListedChat>, EngineReadError>> {
         self.on_live_of(generation, "conversation.chats", |live| live.chats(directory))
+    }
+
+    /// What the last turn of `session` changed, as the engine of `generation` says; `None` once that engine
+    /// is gone. Never on the UI thread.
+    pub fn turn_changes(
+        &self,
+        session: &SessionId,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<TurnPatch>, EngineReadError>> {
+        self.on_live_of(generation, "conversation.changes", |live| live.turn_changes(session))
     }
 
     /// The questions that wait for an answer in `directory` on the engine of `generation`; `None` once that

@@ -13,7 +13,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
 
-use crate::{DomainError, DraftKey, FileDraft};
+use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatch};
 
 /// Entries of one folder that are listed until more are asked for, and how many each further batch
 /// holds; the rest is counted.
@@ -170,6 +170,8 @@ pub trait FolderGitPort: Send + Sync {
     fn stage(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError>;
     /// Puts back what is staged at `path`.
     fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError>;
+    /// Where `root` lies in its repository, with a `/` at the end; nothing at its top.
+    fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError>;
 }
 
 /// What the user can do about a file that was not opened or saved.
@@ -358,6 +360,20 @@ impl FolderDisk {
         let shown = chosen.map(|path| self.git.hunks(root, path).map(|hunks| (path.clone(), hunks)));
         let shown = shown.collect::<Result<_, _>>()?;
         Ok(ChangesFound { changes, shown })
+    }
+
+    /// `changed` as the user reviews it in `root`; `None` when that is under no version control, where
+    /// nothing is ever compared.
+    pub fn review(
+        &self,
+        root: &CanonicalDirectory,
+        changed: Vec<TurnPatch>,
+    ) -> Result<Option<Vec<ReviewFile>>, DomainError> {
+        match self.git.prefix(root) {
+            Ok(prefix) => Ok(Some(changed.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect())),
+            Err(GitError::Missing | GitError::NoRepository) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// What `file` holds now, for an edit.

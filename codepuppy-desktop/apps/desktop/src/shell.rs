@@ -45,6 +45,8 @@ pub(crate) enum SystemAsk {
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
+    /// What is keyed so is scrolled into view.
+    Reveal(String),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
@@ -621,6 +623,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     shell.host.record_intent_result(shell.window, taken);
                 }),
                 Surface::Workspace => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    if let UiIntent::Placed { region: feature_workspace::TURN_KEY, width, .. } = intent {
+                        return shell.host.place_changes(shell.window, width);
+                    }
                     if let UiIntent::Placed { x, y, width, height, .. } = intent {
                         return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
                     }
@@ -682,6 +687,7 @@ impl WindowShell {
             // An address the system may not be given is none.
             SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
             SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
+            SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
                 let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();

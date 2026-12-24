@@ -442,6 +442,43 @@ messages! {
     WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
     WorkspaceDiffStage = "workspace.diff.stage" { zh: "暂存", en: "Stage" }
     WorkspaceDiffRevert = "workspace.diff.revert" { zh: "撤销改动", en: "Revert" }
+    WorkspaceTurnLabel = "workspace.turn.label" { zh: "本回合变更", en: "Changes this turn" }
+    WorkspaceTurnFiles = "workspace.turn.files" { zh: "{count} 个文件", en: "Files: {count}" }
+    WorkspaceTurnLayout = "workspace.turn.layout" { zh: "对照视图", en: "Diff view" }
+    WorkspaceTurnUnified = "workspace.turn.unified" { zh: "统一", en: "Unified" }
+    WorkspaceTurnSplit = "workspace.turn.split" { zh: "拆分", en: "Split" }
+    WorkspaceTurnExpandAll = "workspace.turn.expand-all" { zh: "全部展开", en: "Expand all" }
+    WorkspaceTurnCollapseAll = "workspace.turn.collapse-all" { zh: "全部收起", en: "Collapse all" }
+    WorkspaceTurnAdded = "workspace.turn.added" { zh: "新增", en: "Added" }
+    WorkspaceTurnModified = "workspace.turn.modified" { zh: "修改", en: "Modified" }
+    WorkspaceTurnDeleted = "workspace.turn.deleted" { zh: "删除", en: "Deleted" }
+    WorkspaceTurnWholeFile = "workspace.turn.whole-file" { zh: "查看整份文件", en: "View the whole file" }
+    WorkspaceTurnBlock = "workspace.turn.block" { zh: "改动块", en: "Change" }
+    WorkspaceTurnPreviousBlock = "workspace.turn.previous-block" { zh: "上一处改动块", en: "Previous change" }
+    WorkspaceTurnNextBlock = "workspace.turn.next-block" { zh: "下一处改动块", en: "Next change" }
+    WorkspaceTurnUnfold = "workspace.turn.unfold" {
+        zh: "展开未更改的 {count} 行",
+        en: "Show {count} unchanged lines"
+    }
+    WorkspaceTurnNoText = "workspace.turn.no-text" {
+        zh: "此文件没有可显示的文本对照",
+        en: "This file has no text changes to show"
+    }
+    WorkspaceTurnTooLarge = "workspace.turn.too-large" { zh: "变更过大，已折叠", en: "Too large to show" }
+    WorkspaceTurnNoRepository = "workspace.turn.no-repository" {
+        zh: "这个项目还没有版本管理",
+        en: "This project isn’t under version control yet"
+    }
+    WorkspaceTurnNoRepositoryNext = "workspace.turn.no-repository.next" {
+        zh: "把项目放进版本管理后，这里会显示每一轮对话产生的改动。",
+        en: "Once it is, the changes of every turn show up here."
+    }
+    WorkspaceTurnClean = "workspace.turn.clean" { zh: "本回合没有文件变更", en: "No files changed this turn" }
+    WorkspaceTurnCleanNext = "workspace.turn.clean.next" {
+        zh: "助手在回合中修改文件后，改动会显示在这里。",
+        en: "When the assistant edits files in a turn, the changes show up here."
+    }
+    WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
     WorkspaceTerminalNone = "workspace.terminal.none" {
         zh: "还没有终端。新建一个，或在输入框里让助手替你跑命令。",
@@ -1166,6 +1203,10 @@ impl I18nCatalog {
             | Node::Textbox { message, .. } => check(message),
             Node::Section { title_message, .. } => check(title_message),
             Node::VirtualList { label_message, .. } => check(label_message),
+            Node::Diff { label_message, rows, .. } => {
+                check(label_message);
+                rows.iter().filter_map(crate::DiffRow::message_key).for_each(check);
+            }
             Node::ActionList { label_message, buttons, .. } => {
                 check(label_message);
                 buttons.iter().for_each(|button| check(button.message));

@@ -6,6 +6,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_session::ExecutionStatus;
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, SessionTimeline};
 use codepuppy_session::tool_display::TrustedToolBindings;
+use codepuppy_workspace::GitChangeKind;
 use serde_json::{Value, json};
 
 use super::*;
@@ -324,6 +325,39 @@ fn the_conversations_of_a_folder_are_listed_page_by_page_without_what_is_none() 
     let shown: Vec<_> = chats.iter().take(3).map(|chat| (chat.session.as_str(), chat.title.as_deref())).collect();
     assert_eq!(shown, [("ses_000", Some("chat")), ("ses_001", None), ("ses_005", Some("chat"))]);
     assert_eq!((chats.len(), chats[0].updated_ms, server.lines().len()), (227, 10_000, 2));
+}
+
+/// The files are as the engine names them (`FileDiff.Info`, `packages/schema/src/file-diff.ts`).
+#[test]
+fn the_changes_of_the_last_turn_are_read_whole_and_a_file_without_a_name_is_none() {
+    let data = json!([
+        { "file": "site/a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n", "additions": 1, "deletions": 1, "status": "modified" },
+        { "file": "site/new.png", "patch": "", "additions": 0, "deletions": 0, "status": "added" },
+        { "file": "gone", "patch": "@@ -1 +0,0 @@\n-a\n", "additions": 0, "deletions": 1, "status": "deleted" },
+        { "file": "", "patch": "", "additions": 0, "deletions": 0 },
+        { "patch": "@@ -1 +0,0 @@\n-a\n" },
+        { "file": "odd", "additions": -1, "deletions": 1.5 },
+    ]);
+    let server = LoopbackServer::start(move |request| match request.target.as_str() {
+        "/api/session/ses_1/diff" => Reply::Json(200, json!({ "data": data })),
+        _ => Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "message": "" })),
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let changed = |id: &str| handle.turn_changes(&session(id));
+    let shown: Vec<_> = changed("ses_1")
+        .unwrap()
+        .into_iter()
+        .map(|file| (file.path, file.kind, file.additions, file.deletions, file.patch.len()))
+        .collect();
+    let expected = [
+        ("site/a.rs", GitChangeKind::Modified, 1, 1, 18),
+        ("site/new.png", GitChangeKind::Added, 0, 0, 0),
+        ("gone", GitChangeKind::Deleted, 0, 1, 17),
+        ("odd", GitChangeKind::Modified, 0, 0, 0),
+    ];
+    assert_eq!(shown, expected.map(|(path, kind, came, went, patch)| (path.to_owned(), kind, came, went, patch)));
+    assert_eq!(changed("ses_2"), Err(EngineReadError::SessionNotFound));
 }
 
 #[test]

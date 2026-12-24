@@ -466,6 +466,8 @@ pub struct Chat {
     pub inbox: Vec<Value>,
     pub messages: Vec<Value>,
     pub running: bool,
+    /// The files its last turn changed so far, each as `GET /api/session/{id}/diff` says it.
+    pub changed: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -496,6 +498,8 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
+    /// It cannot say what a turn changed.
+    pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
     pub lose_next_answer: bool,
     /// Its connectors by name, with the state each is in.
@@ -542,6 +546,7 @@ impl EngineState {
             "metadata": payload["metadata"], "files": payload["files"],
         }));
         chat.running = true;
+        chat.changed.clear();
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
     }
@@ -712,6 +717,8 @@ impl Engine {
                 chat.inbox.retain(|queued| queued["id"] != *item);
                 done()
             }
+            ("GET", ["diff"]) if state.compares_nothing => refused(503, "ServiceUnavailableError"),
+            ("GET", ["diff"]) => data(chat.changed.clone().into()),
             ("GET", ["message"]) if state.mute => refused(500, "UnknownError"),
             ("GET", ["message"]) => data(chat.messages.iter().rev().cloned().collect()),
             ("GET", ["message", message]) => {

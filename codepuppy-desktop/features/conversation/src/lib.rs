@@ -979,7 +979,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             .map(|link| FeatureAction::OpenLink(link.target))
         }
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 
@@ -994,7 +994,8 @@ pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScro
         | UiIntent::Command(_)
         | UiIntent::Link { .. }
         | UiIntent::Placed { .. }
-        | UiIntent::Terminal { .. } => None,
+        | UiIntent::Terminal { .. }
+        | UiIntent::Diff { .. } => None,
     }
 }
 

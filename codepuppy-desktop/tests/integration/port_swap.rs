@@ -305,6 +305,10 @@ impl FolderGitPort for MemoryFolder {
         self.put(path, &staged.ok_or(GitError::Refused)?);
         Ok(())
     }
+
+    fn prefix(&self, _: &CanonicalDirectory) -> Result<String, GitError> {
+        Ok(String::new())
+    }
 }
 
 /// A folder of this computer.

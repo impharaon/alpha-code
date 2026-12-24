@@ -9,6 +9,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
 use codepuppy_session::{HistorySnapshot, LastAgent, LastModel, ListedChat};
+use codepuppy_workspace::{GitChangeKind, TurnPatch};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -228,6 +229,34 @@ pub(super) fn fetch_elicitations(
     let forms = read_list(connection, &request)?;
     let mut projector = lock(connection.projector());
     Ok(forms.iter().filter_map(|form| projector.adopt_elicitation(form, Some(&directory))).collect())
+}
+
+/// The files the last turn of `session` changed, each with the diff of the whole file. The engine compared
+/// the folder before and after it. A file without a path is none, and one it does not say what became of
+/// was modified.
+pub(super) fn turn_changes(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<TurnPatch>, EngineReadError> {
+    let changed = read_list(connection, &EngineRequest::get(&["api", "session", session.as_str(), "diff"]))?;
+    let count = |file: &Value, name| {
+        file.get(name).and_then(Value::as_u64).and_then(|count| u32::try_from(count).ok()).unwrap_or_default()
+    };
+    let patch = |file: &Value| {
+        let path = text(file, "file").filter(|path| !path.is_empty())?;
+        Some(TurnPatch {
+            path: path.to_owned(),
+            kind: match text(file, "status") {
+                Some("added") => GitChangeKind::Added,
+                Some("deleted") => GitChangeKind::Deleted,
+                _ => GitChangeKind::Modified,
+            },
+            additions: count(file, "additions"),
+            deletions: count(file, "deletions"),
+            patch: text(file, "patch").unwrap_or_default().to_owned(),
+        })
+    };
+    Ok(changed.iter().filter_map(patch).collect())
 }
 
 pub(super) fn fetch_approvals(

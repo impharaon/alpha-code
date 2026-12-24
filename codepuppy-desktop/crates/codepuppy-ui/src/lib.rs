@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod commands;
+mod diff;
 pub mod i18n;
 pub mod links;
 pub mod native_slot;
@@ -52,6 +53,7 @@ pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use links::{TextLink, link_key, linked_text};
 pub use native_slot::{NativeSlot, NativeSlots};
@@ -295,6 +297,14 @@ pub enum Node {
         face: CodeFace,
         text: String,
     },
+    /// Changed files with their lines (`role="list"`), of any length: only the rows in view are drawn, as
+    /// the page around them scrolls. A press on a row arrives as [`UiIntent::Diff`] with this node's key,
+    /// and the room the rows have as [`UiIntent::Placed`].
+    Diff {
+        key: &'static str,
+        label_message: &'static str,
+        rows: std::sync::Arc<[DiffRow]>,
+    },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
     /// while the picture stays the same: its bytes then go to the graphics card once, not every frame.
@@ -370,6 +380,7 @@ impl Node {
             | Self::VirtualList { key, .. }
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
+            | Self::Diff { key, .. }
             | Self::RasterImage { key, .. }
             | Self::Terminal { key, .. }
             | Self::NativeRegion { key } => key,
@@ -393,7 +404,7 @@ impl Node {
             }
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
-            Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
+            Self::VirtualList { .. } | Self::ActionList { .. } | Self::Diff { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
             Self::Terminal { .. } => Role::Terminal,
         }
@@ -492,6 +503,10 @@ impl Node {
             Self::ActionList { label_message, buttons, .. } => {
                 check_message(label_message)?;
                 buttons.iter().try_for_each(|button| check_message(button.message))
+            }
+            Self::Diff { label_message, rows, .. } => {
+                check_message(label_message)?;
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
             }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());

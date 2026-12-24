@@ -162,6 +162,10 @@ name = "native_files"
 path = "../../tests/integration/native_files.rs"
 
 [[test]]
+name = "native_review"
+path = "../../tests/integration/native_review.rs"
+
+[[test]]
 name = "native_terminal"
 path = "../../tests/integration/native_terminal.rs"
 

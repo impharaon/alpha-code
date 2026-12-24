@@ -538,6 +538,15 @@ impl WorkspaceGit {
         Err(GitError::Outside)
     }
 
+    /// Where the workspace lies in its repository, with a `/` at the end; nothing at its top.
+    pub fn prefix(&self) -> Result<String, GitError> {
+        self.inside_a_repository()?;
+        let printed = self.read(&["rev-parse", "--show-prefix"])?;
+        // A line break may be part of a name; only the one that ends the answer is not.
+        let prefix = printed.strip_suffix(b"\n").unwrap_or(&printed);
+        String::from_utf8(prefix.to_vec()).map_err(|_| GitError::Refused)
+    }
+
     fn inside_a_repository(&self) -> Result<(), GitError> {
         let (status, printed) = self.run(&["rev-parse", "--is-inside-work-tree"], GIT_READ_TIMEOUT)?;
         if status.success() && printed.starts_with(b"true") { Ok(()) } else { Err(GitError::NoRepository) }
@@ -620,6 +629,10 @@ impl FolderGitPort for PlatformFolderGit {
 
     fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
         WorkspaceGit::new(root.clone())?.revert(path)
+    }
+
+    fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError> {
+        WorkspaceGit::new(root.clone())?.prefix()
     }
 }
 

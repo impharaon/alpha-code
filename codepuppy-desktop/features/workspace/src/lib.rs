@@ -1,5 +1,5 @@
 //! Workspace page: the open project directory, its file tree, the changed files with their unified
-//! diff, the terminal strip and the integrated preview pane.
+//! diff, what the last turn of the chat changed, the terminal strip and the integrated preview pane.
 //!
 //! The page is pure. It never sees file bytes it has not been handed: the preview domain decides
 //! what may be shown, and this page only draws the state it reports. A preview that is refused or
@@ -10,11 +10,17 @@
 //! [`Message`].
 #![forbid(unsafe_code)]
 
+mod turn;
+
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
 use codepuppy_contracts::terminal::TerminalView;
+pub use turn::{
+    TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
+};
+
 use codepuppy_ui::{
     ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, TerminalAct, Tone, UiIntent,
 };
@@ -89,16 +95,20 @@ pub struct FolderChoiceView {
 pub enum WorkspaceTab {
     #[default]
     Files,
+    /// What git says of the folder.
     Changes,
+    /// What the last turn of the chat changed.
+    Turn,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [WorkspaceTab; 2] = [WorkspaceTab::Files, WorkspaceTab::Changes];
+    pub const ALL: [WorkspaceTab; 3] = [WorkspaceTab::Files, WorkspaceTab::Changes, WorkspaceTab::Turn];
 
     pub const fn message(self) -> Message {
         match self {
             Self::Files => Message::WorkspaceFileTreeLabel,
             Self::Changes => Message::WorkspaceDiffLabel,
+            Self::Turn => Message::WorkspaceTurnLabel,
         }
     }
 
@@ -106,6 +116,7 @@ impl WorkspaceTab {
         match self {
             Self::Files => "workspace/tab-files",
             Self::Changes => "workspace/tab-changes",
+            Self::Turn => "workspace/tab-turn",
         }
     }
 }
@@ -136,6 +147,8 @@ pub struct FileTreeItemView {
     pub dirty: bool,
     /// Protected from edits by the workspace policy.
     pub protected: bool,
+    /// What the last turn of the chat did to it, in words.
+    pub change: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -517,6 +530,7 @@ pub struct ViewProps {
     pub selected_change: Option<String>,
     /// Hunks of `selected_change`.
     pub hunks: Vec<UnifiedDiffHunkView>,
+    pub turn: TurnState,
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
     pub selected_terminal: Option<LeaseId>,
@@ -548,6 +562,7 @@ impl ViewProps {
             changes: Vec::new(),
             selected_change: None,
             hunks: Vec::new(),
+            turn: TurnState::default(),
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),
             selected_terminal: None,
@@ -625,6 +640,8 @@ pub enum FeatureAction {
         path: String,
         action: ChangeAction,
     },
+    /// Read what the last turn changed.
+    Review(TurnAction),
     /// Edit the file the preview shows, or go on with it.
     EditFile,
     /// Type in this line of the edited file from now on.
@@ -786,6 +803,7 @@ fn main_pane(props: &ViewProps) -> Node {
     match props.tab {
         WorkspaceTab::Files => children.extend(file_tree(props)),
         WorkspaceTab::Changes => children.extend(changes(props)),
+        WorkspaceTab::Turn => children.extend(turn::view(&props.turn)),
     }
     Node::Column { key: "workspace/main", children }
 }
@@ -798,7 +816,8 @@ fn file_label(item: &FileTreeItemView) -> String {
         FileNodeKind::File | FileNodeKind::Omitted { .. } => "",
     };
     let dirty = if item.dirty { " ●" } else { "" };
-    format!("{indent}{marker}{}{dirty}", item.name)
+    let change = item.change.as_ref().map(|change| format!(" · {change}")).unwrap_or_default();
+    format!("{indent}{marker}{}{dirty}{change}", item.name)
 }
 
 fn file_tree(props: &ViewProps) -> Vec<Node> {
@@ -1277,6 +1296,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
         }
+        UiIntent::Command(TURN_ALL_COMMAND | TURN_READ_COMMAND)
+        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY, .. }
+        | UiIntent::Diff { .. }
+            if open && props.tab == WorkspaceTab::Turn =>
+        {
+            turn::intent_action(&props.turn, intent)
+        }
         UiIntent::Command(id) => {
             (Command::from_id_str(id) == Some(Command::WorkspaceChoose)).then_some(FeatureAction::ChooseDirectory)
         }
@@ -1291,6 +1317,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             props.files.get(index).and_then(|item| match item.kind {
                 FileNodeKind::Folder { expanded } => {
                     Some(FeatureAction::ToggleFolder { path: item.path.clone(), expand: !expanded })
+                }
+                // Of a file the turn changed its changes are looked at first; the whole file is one press on.
+                FileNodeKind::File if item.change.is_some() => {
+                    Some(FeatureAction::Review(TurnAction::ShowFile { path: item.path.as_str().into() }))
                 }
                 FileNodeKind::File => Some(FeatureAction::OpenFile { path: item.path.clone() }),
                 // The row's path is its folder's with nothing after the separator.
@@ -1319,7 +1349,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Terminal { terminal: TERMINAL_SCREEN_KEY, act } if open => props
             .selected_terminal()
             .map(|terminal| FeatureAction::ActOnTerminal { lease: terminal.lease.clone(), act }),
-        UiIntent::Choose { .. } | UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
+        UiIntent::Choose { .. }
+        | UiIntent::Link { .. }
+        | UiIntent::Placed { .. }
+        | UiIntent::Terminal { .. }
+        | UiIntent::Diff { .. } => None,
     }
 }
 

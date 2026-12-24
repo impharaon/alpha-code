@@ -179,7 +179,7 @@ pub fn tree_items(rows: Vec<TreeRow>, protected: &BTreeSet<String>) -> Vec<FileT
             TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
         };
         let protected = protected.contains(&row.path);
-        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected }
+        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected, change: None }
     };
     rows.into_iter().map(item).collect()
 }

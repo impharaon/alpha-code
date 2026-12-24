@@ -1025,11 +1025,16 @@
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/filesystem.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/review.rs",
         "codepuppy-desktop/features/workspace/src/lib.rs",
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs"
+        "codepuppy-desktop/features/workspace/src/turn.rs",
+        "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
+        "codepuppy-desktop/apps/desktop/src/application/workspace/review.rs"
       ],
-      "requiredSymbols": ["WorkspaceGit", "UnifiedDiffHunkView", "ChangeAction"],
+      "requiredSymbols": ["WorkspaceGit", "UnifiedDiffHunkView", "ChangeAction", "turn_changes", "ReviewView", "TurnAction"],
       "verificationTests": [
+        "codepuppy-desktop/tests/integration/native_review.rs::the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_sides",
+        "codepuppy-desktop/tests/integration/native_review.rs::what_keeps_the_changes_from_the_page_is_said_and_read_again_works",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::a_file_is_edited_saved_seen_as_a_diff_and_put_back_from_the_page",
         "codepuppy-desktop/crates/codepuppy-platform/src/filesystem/tests.rs::changes_are_listed_shown_staged_and_reverted_one_file_at_a_time"
@@ -1037,7 +1042,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "按文件显示、暂存和还原 Git 改动。不能只看某一回合的改动。"
+      "gap": "按文件显示、暂存和还原 Git 改动，也能单看最后一个回合的改动。还不能在改动的行上写评论，带进下一条消息。"
     },
     {
       "id": "ipc.terminal",

@@ -19,6 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{HistorySnapshot, ListedChat};
+use codepuppy_workspace::TurnPatch;
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -261,6 +262,11 @@ impl EngineConnectionHandle {
     /// The conversations the engine keeps in `directory`, the latest first.
     pub fn list_chats(&self, directory: &CanonicalDirectory) -> Result<Vec<ListedChat>, EngineReadError> {
         history::list(self, directory)
+    }
+
+    /// What the last turn of `session` changed in the files of its folder.
+    pub fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+        history::turn_changes(self, session)
     }
 
     /// The approvals a session waits for, as after events were missed.

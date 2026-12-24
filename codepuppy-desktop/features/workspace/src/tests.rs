@@ -8,7 +8,8 @@ use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Reso
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{
-    DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, action_list_key, option_key, render_node,
+    DesktopTheme, DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, I18nCatalog, Locale, RenderContext,
+    ThemeChoice, UiIntent, action_list_key, diff_part_key, option_key, render_node,
 };
 
 use super::*;
@@ -73,7 +74,7 @@ fn lease(id: u64) -> ResourceLease {
 
 fn item(path: &str, depth: u16, kind: FileNodeKind) -> FileTreeItemView {
     let name = path.rsplit('/').next().unwrap().to_owned();
-    FileTreeItemView { path: path.to_owned(), name, depth, kind, dirty: false, protected: false }
+    FileTreeItemView { path: path.to_owned(), name, depth, kind, dirty: false, protected: false, change: None }
 }
 
 fn page() -> ViewProps {
@@ -559,7 +560,7 @@ fn intents_only_apply_to_the_state_shown() {
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: DRAFT_KEY, index: 0 }), None);
     assert_eq!(intent_action(&closed, UiIntent::Command(NEW_TERMINAL_COMMAND)), None);
     assert_eq!(intent_action(&closed, UiIntent::Choose { listbox: TABS_KEY, index: 1 }), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TABS_KEY, index: 2 }), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TABS_KEY, index: 3 }), None);
     let changes = ViewProps { tab: WorkspaceTab::Changes, ..props.clone() };
     assert_eq!(intent_action(&changes, UiIntent::Choose { listbox: FILES_KEY, index: 0 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: CHANGES_KEY, index: 0 }), None);
@@ -881,4 +882,120 @@ fn the_row_that_counts_unlisted_entries_lists_the_next_batch_while_there_is_one(
     assert!(a11y(&rt, &option_key(&choices, 5)).is_disabled());
     assert_eq!(press(&mut rt, &option_key(&choices, 5)), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 5 }), None);
+}
+
+fn turn(state: TurnState) -> ViewProps {
+    ViewProps { tab: WorkspaceTab::Turn, turn: state, ..page() }
+}
+
+fn changed(split: bool, can_split: bool) -> TurnState {
+    let head = |name: &str, whole: bool| {
+        DiffRow::File(DiffFile {
+            folder: Arc::from("src/"),
+            name: Arc::from(name),
+            kind: (!whole).then(|| Message::WorkspaceTurnDeleted.key()),
+            additions: 1,
+            deletions: 1,
+            open: whole,
+            whole,
+        })
+    };
+    let line = |kind| DiffLine { kind, number: Some(7), text: Arc::from("let a = 1;") };
+    let rows = [
+        (head("main.rs", true), None),
+        (DiffRow::Blocks { at: 0, count: 2 }, None),
+        (DiffRow::Fold { count: 6, opens: true }, Some(0)),
+        (DiffRow::Line(line(DiffLineTint::Added)), Some(1)),
+        (DiffRow::Pair(Some(line(DiffLineTint::Removed)), None), Some(1)),
+        (DiffRow::Fold { count: 6, opens: false }, Some(2)),
+        (head("old.rs", false), None),
+        (DiffRow::Note { message: Message::WorkspaceTurnNoText.key() }, None),
+    ];
+    let path: Arc<str> = Arc::from("src/main.rs");
+    let (rows, places): (Vec<_>, Vec<_>) =
+        rows.into_iter().map(|(row, segment)| (row, TurnPlace { path: Arc::clone(&path), segment })).unzip();
+    let summary = String::from("2");
+    TurnState::Changed(TurnChangesView {
+        summary,
+        split,
+        can_split,
+        all_open: false,
+        rows: rows.into(),
+        places: places.into(),
+    })
+}
+
+#[test]
+fn the_changes_of_a_turn_say_what_they_are_and_every_part_of_them_does_one_thing() {
+    let says = |state: TurnState, key: &str| {
+        let page = view(&turn(state));
+        page.validate().unwrap();
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&page), Vec::<&str>::new());
+        }
+        match page.find(key) {
+            Some(Node::Notice { message, .. } | Node::Alert { message, .. } | Node::Button { message, .. }) => {
+                Some(*message)
+            }
+            _ => None,
+        }
+    };
+    let state = "workspace/turn-state";
+    assert_eq!(says(TurnState::Reading, state), Some(Message::CommonLoading.key()));
+    assert_eq!(says(TurnState::NoRepository, state), Some(Message::WorkspaceTurnNoRepository.key()));
+    assert_eq!(says(TurnState::Clean, "workspace/turn-next"), Some(Message::WorkspaceTurnCleanNext.key()));
+    assert_eq!(says(TurnState::Failed, state), Some(Message::WorkspaceTurnFailed.key()));
+    assert_eq!(says(changed(false, true), "workspace/turn-all"), Some(Message::WorkspaceTurnExpandAll.key()));
+
+    let asked = |state: TurnState, key: &str| {
+        let props = turn(state);
+        let mut rt = runtime(view(&props), Locale::ZhCn);
+        let action = press(&mut rt, key).and_then(|intent| intent_action(&props, intent));
+        match action {
+            Some(FeatureAction::Review(action)) => Some(action),
+            Some(FeatureAction::OpenFile { path }) => Some(TurnAction::ShowFile { path: Arc::from(path) }),
+            None => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    let path: Arc<str> = Arc::from("src/main.rs");
+    let row = |row, press| diff_part_key(TURN_KEY, row, press);
+    let shown = || changed(false, true);
+    assert_eq!(asked(TurnState::Failed, "workspace/turn-read"), Some(TurnAction::Read));
+    assert_eq!(asked(shown(), "workspace/turn-all"), Some(TurnAction::ToggleAll));
+    assert_eq!(asked(shown(), "workspace/turn-split"), Some(TurnAction::Split(true)));
+    assert_eq!(asked(changed(true, true), "workspace/turn-unified"), Some(TurnAction::Split(false)));
+    assert_eq!(asked(changed(false, false), "workspace/turn-split"), None, "there is no room");
+    let toggle = TurnAction::ToggleFile { path: Arc::clone(&path) };
+    assert_eq!(asked(shown(), &row(0, DiffPress::Open)), Some(toggle));
+    let whole = TurnAction::ShowFile { path: Arc::clone(&path) };
+    assert_eq!(asked(shown(), &row(0, DiffPress::Whole)), Some(whole));
+    let on = TurnAction::GoOn { path: Arc::clone(&path), onwards: true };
+    assert_eq!(asked(shown(), &row(1, DiffPress::NextBlock)), Some(on));
+    assert_eq!(asked(shown(), &row(1, DiffPress::PreviousBlock)), None, "it is at the first one");
+    let unfold = TurnAction::Unfold { path, segment: 0 };
+    assert_eq!(asked(shown(), &row(2, DiffPress::Open)), Some(unfold));
+    assert_eq!(asked(shown(), &row(5, DiffPress::Open)), None, "nobody knows these lines");
+    // A press on a page that shows something else by now asks for nothing.
+    let next = UiIntent::Diff { diff: TURN_KEY, row: 1, press: DiffPress::NextBlock };
+    assert_eq!(intent_action(&page(), next), None);
+}
+
+#[test]
+fn a_file_the_turn_changed_says_so_in_the_list_and_leads_to_its_lines() {
+    let mut props = page();
+    props.files[1].change = Some(String::from("修改"));
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    let row = option_key(
+        match view(&props).find(FILES_KEY) {
+            Some(Node::Listbox { choices, .. }) => choices.clone(),
+            other => panic!("{other:?}"),
+        }
+        .as_slice(),
+        1,
+    );
+    assert_eq!(a11y(&rt, &row).label(), Some("  main.rs ● · 修改"));
+    let action = press(&mut rt, &row).and_then(|intent| intent_action(&props, intent));
+    let path = Arc::from("src/main.rs");
+    assert_eq!(action, Some(FeatureAction::Review(TurnAction::ShowFile { path })));
 }

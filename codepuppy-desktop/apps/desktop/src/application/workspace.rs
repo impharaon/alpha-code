@@ -28,6 +28,7 @@ use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
 
+mod review;
 mod terminals;
 mod user_files;
 pub use user_files::UserFiles;
@@ -64,6 +65,7 @@ pub(super) struct WorkspaceScope {
     app_state: AppStateFileStore,
     folders: user_files::UserFolders,
     previews: PreviewScope,
+    reviews: review::TurnReviews,
 }
 
 /// The preview domain and the effects its adapters still have to carry out.
@@ -121,12 +123,16 @@ pub(crate) struct WorkspacePart {
     room: Option<PtySize>,
     /// Its terminal has the keyboard.
     has_terminal_focus: bool,
+    /// How far it has opened what the last turn changed.
+    review: review::ReviewPart,
 }
 
 impl WindowPart for WorkspacePart {
     /// The layout stays as it is.
     fn forget(&mut self) {
-        *self = Self { region: self.region, room: self.room, ..Self::default() };
+        self.review.forget();
+        let review = std::mem::take(&mut self.review);
+        *self = Self { region: self.region, room: self.room, review, ..Self::default() };
     }
 }
 
@@ -287,6 +293,7 @@ impl WorkspaceScope {
                 views,
                 had_views: false,
             },
+            reviews: review::TurnReviews::default(),
         }
     }
 
@@ -593,6 +600,7 @@ impl HostCore {
     pub(super) fn workspaces_cleared(&mut self) {
         self.workspace.facts.clear();
         self.workspace.folders.forget();
+        self.workspace.reviews.clear();
         // Reads and views asked for before the clear are dropped; the closes below are kept so the
         // native views go.
         self.workspace.previews.effects.clear();
@@ -972,6 +980,11 @@ impl HostCore {
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);
+        match props.tab {
+            WorkspaceTab::Files => self.mark_changed(state, &mut props.files),
+            WorkspaceTab::Changes => {}
+            WorkspaceTab::Turn => props.turn = self.turn_state(state),
+        }
         props.folders = self.workspace.folders.choices(state.summary.locale);
         props.has_finder = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let Some(directory) = directory {
@@ -1205,7 +1218,8 @@ impl HostCore {
         let chat = self.chat_of(window)?;
         let look = match self.windows.get(&window).ok_or(HostError::UnknownWindow)?.parts.workspace().view.tab {
             WorkspaceTab::Changes => self.look_at_changes(&chat.workspace),
-            WorkspaceTab::Files => self.look_at_tree(&chat.workspace),
+            // The engine says what a turn changed; there is nothing to look for in the folder.
+            WorkspaceTab::Files | WorkspaceTab::Turn => self.look_at_tree(&chat.workspace),
         };
         Ok((chat, look))
     }
@@ -1451,6 +1465,7 @@ impl HostCore {
             }
         }
         self.poll_terminals();
+        self.poll_reviews();
     }
 }
 
@@ -1733,6 +1748,7 @@ impl DesktopHost {
                 core.open_file(window, workspace, path)?;
             }
             WorkspaceAction::Change { path, action } => core.change_file(window, path, action)?,
+            WorkspaceAction::Review(action) => core.act_on_review(window, action)?,
             WorkspaceAction::OpenWith { path } => core.open_with(window, path)?,
             WorkspaceAction::RevealFile { path } => core.reveal_file(window, path)?,
             WorkspaceAction::SaveCopy { path } => core.save_copy(window, path)?,

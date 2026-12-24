@@ -10,6 +10,7 @@ use codepuppy_contracts::entities::RiskClassification;
 use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
 
 use crate::commands::Command;
+use crate::diff::{DiffPress, diff_rows};
 use crate::i18n::{I18nCatalog, Message};
 use crate::links::pressable;
 use crate::native_slot::NativeSlots;
@@ -56,7 +57,10 @@ pub enum UiIntent {
     Link { text: &'static str, index: usize },
     /// What became of the terminal keyed `terminal`.
     Terminal { terminal: &'static str, act: TerminalAct },
-    /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
+    /// What was pressed on row `row` of the diff keyed `diff`.
+    Diff { diff: &'static str, row: usize, press: DiffPress },
+    /// No press: the layout has the native region or the diff keyed `region` here, in logical pixels of
+    /// the window.
     Placed { region: &'static str, x: i32, y: i32, width: u32, height: u32 },
 }
 
@@ -65,7 +69,11 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } | Self::Link { .. } | Self::Placed { .. } | Self::Terminal { .. } => None,
+            Self::Choose { .. }
+            | Self::Link { .. }
+            | Self::Placed { .. }
+            | Self::Terminal { .. }
+            | Self::Diff { .. } => None,
         }
     }
 }
@@ -209,6 +217,9 @@ where
             })
             .color(palette.text_primary.color())
             .wrap(),
+        Node::Diff { key, label_message, rows } => {
+            diff_rows(key, say(label_message), rows, theme, context.catalog, dispatch)
+        }
         Node::RasterImage { key, alt, width, height, rgba } => el()
             .key(*key)
             .role(Role::Img.aria())

@@ -196,7 +196,11 @@ pub(crate) fn intent_action(asked: &ElicitationView, intent: UiIntent) -> Option
     match intent {
         UiIntent::Command(SUBMIT_COMMAND) => asked.can_submit().then_some(FeatureAction::SubmitElicitation),
         UiIntent::Command(CANCEL_COMMAND) => asked.is_open().then_some(FeatureAction::CancelElicitation),
-        UiIntent::Command(_) | UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
+        UiIntent::Command(_)
+        | UiIntent::Link { .. }
+        | UiIntent::Placed { .. }
+        | UiIntent::Terminal { .. }
+        | UiIntent::Diff { .. } => None,
         UiIntent::Choose { listbox, index } => {
             let pressed =
                 |field: &&ElicitationFieldView| KEYS.get(field.index).is_some_and(|keys| keys.options == listbox);

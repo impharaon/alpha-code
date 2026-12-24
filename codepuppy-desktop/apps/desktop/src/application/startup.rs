@@ -175,6 +175,12 @@ impl HostCore {
         Ok(())
     }
 
+    /// Queues the restore of the stored models, which a start without a window leaves alone until a run is due.
+    /// Returns whether it did.
+    pub(super) fn look_which_models_there_are(&mut self) -> bool {
+        self.start.models_due && self.restore_models().is_ok()
+    }
+
     /// Waits until the custom endpoint document was read. Off the frame only.
     pub(super) fn finish_endpoints(&mut self) -> Result<(), TaskSubmitError> {
         self.restore_models()?;
@@ -338,8 +344,9 @@ impl DesktopHost {
     }
 
     /// Resumes an existing background schedule without a window: the automations and the extensions
-    /// ledger are restored and nothing else, no credentials, no cloud and no page. Each revision of
-    /// a plan is resumed once. Never called from a frame.
+    /// ledger are restored and nothing else, no credentials, no models, no cloud and no page. A run that is due
+    /// has the sign-in and the models restored before its engine starts. Each revision of a plan is resumed
+    /// once. Never called from a frame.
     pub fn resume_background_schedule(&self, plan: &BackgroundPlan) -> BackgroundResume {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;

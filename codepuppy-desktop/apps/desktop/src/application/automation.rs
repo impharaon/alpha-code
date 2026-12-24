@@ -578,6 +578,10 @@ impl HostCore {
             // is due stays due.
             return self.look_who_is_signed_in();
         }
+        if need == ScheduleNeed::Start && !self.models.is_known() {
+            // It finds the models of the user, as one that starts for a chat does.
+            return self.look_which_models_there_are();
+        }
         let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
         let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
@@ -2233,6 +2237,53 @@ mod tests {
         // And one without anything to do at all.
         let idle = World::new("woken-for-nothing");
         assert_eq!(woken(&idle, &idle.start()), Woken::Done);
+    }
+
+    /// What `host` restored before it asked for its first engine.
+    fn restored_first(host: &DesktopHost) -> BTreeSet<String> {
+        let entries = host.runtime_diagnostics().activations();
+        entries.into_iter().take_while(|entry| entry.kind.is_none()).map(|entry| entry.record.subject).collect()
+    }
+
+    /// A5: an engine finds the extensions, their connectors and the models of the user as after a normal start.
+    #[test]
+    fn a_wake_restores_what_a_normal_start_does_before_its_first_run() {
+        let normal = World::new("restored-normally").with_hourly();
+        let host = normal.start();
+        let (_, _rt) = open(&host);
+        normal.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        let expected = restored_first(&host);
+        assert!(["model-catalog", "sqlite", "scheduler"].iter().all(|part| expected.contains(*part)), "{expected:?}");
+
+        let world = World::new("restored-woken").with_hourly();
+        world.clock.advance_millis(HOUR);
+        let host = world.start();
+        let ends = ends_every_turn(&world);
+        assert_eq!(woken(&world, &host), Woken::Done);
+        drop(ends);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+        assert_eq!(restored_first(&host), expected);
+        assert!(host.core.borrow().models.is_known());
+    }
+
+    /// What is being restored is waited for, however long the disk takes. The slot stays due.
+    #[test]
+    fn a_run_waits_for_the_models_of_the_user_and_starts_once_then() {
+        let world = World::new("restored-slowly").with_hourly();
+        world.clock.advance_millis(HOUR);
+        let host = world.start_for_schedule();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let slow = Job::<AutomationScope>::on(LaneName::Host, move || {
+            held.recv().ok();
+            Box::new(|_, _, _| None)
+        });
+        host.core.borrow_mut().submit(slow.within(&[])).unwrap();
+        (0..200).for_each(|_| turn(&host));
+        assert_eq!((world.engines.starts(), runs(&host)), (Vec::new(), Vec::new()), "nobody read the models yet");
+        let_go.send(()).unwrap();
+        drive(&host, "the run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
     #[test]

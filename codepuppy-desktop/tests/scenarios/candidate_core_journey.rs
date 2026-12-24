@@ -28,6 +28,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/sockets.rs"]
 mod sockets;
 #[path = "../support/desktop.rs"]
@@ -57,13 +59,14 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
     elicitation_input,
 };
+use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use production::{CountingKeys, account_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -441,8 +444,8 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     go(&mut run.rt, Surface::Workspace);
     fill(&mut run.rt, "workspace/folder-input", run.machine.world.directory().as_str());
     press(&mut run.rt, "workspace/open-folder");
-    run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
-    choose(&mut run.rt, "workspace/file", "chart.png");
+    run.wait("the folder", |rt| rail::lists(rt, "chart.png"));
+    rail::enter(&mut run.rt, "chart.png");
     run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());
     let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture") else {
         panic!("no picture")
@@ -450,7 +453,7 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     assert_eq!(rgba.len(), usize::try_from(width * height * 4).unwrap());
     assert!(rgba.chunks(4).any(|pixel| pixel[..3] != [0; 3] && pixel[3] != 0), "it is not black");
 
-    choose(&mut run.rt, "workspace/file", "contract.docx");
+    rail::enter(&mut run.rt, "contract.docx");
     run.wait("the document", |rt| node(rt, "workspace/preview-pages").is_some());
     let pages = a11y_node(&run.rt, "workspace/preview-pages").unwrap();
     let text = pages.value().unwrap();
@@ -763,16 +766,25 @@ fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &S
 /// A window of its own with a terminal in the project.
 fn terminal(run: &Run) -> Runtime<WindowShell> {
     let mut rt = window(&run.host, Surface::Workspace);
-    entrypoints::terminal(&mut rt);
+    rail::turn_to(&mut rt, WorkspaceTab::Terminal);
+    press(&mut rt, "workspace/terminal-new");
+    let is_there = |rt: &Runtime<WindowShell>| focused(rt).as_deref() == Some(TERMINAL_SCREEN_KEY);
+    until(&mut rt, "the terminal", |rt| is_there(rt) && !screen(rt).is_empty());
+    assert_eq!(ends_with(&mut rt, "ready", "true"), "0");
     rt
 }
 
 /// Has the terminal of the window do `line` and returns how that ended.
 fn ends_with(rt: &mut Runtime<WindowShell>, what: &str, line: &str) -> String {
-    let ended = format!("{what}=");
-    let line = format!("({line}) >/dev/null 2>&1; echo {ended}$?.");
-    let said = told(rt, &line, |said| said.starts_with(&ended) && !said.contains('$'));
-    said.trim_start_matches(&ended).trim_end_matches('.').to_owned()
+    type_text(rt, &format!("({line}) >/dev/null 2>&1; echo {what}=$?."));
+    key(rt, Key::Enter, Mods::NONE);
+    let answer = |rt: &Runtime<WindowShell>| {
+        let output = screen(rt);
+        let mut said = output.lines().filter_map(|line| line.trim().strip_prefix(what)?.strip_prefix('='));
+        said.find(|said| !said.contains('$')).map(|said| said.trim_end_matches('.').to_owned())
+    };
+    until_within(rt, ENGINE_PATIENCE, what, |rt| answer(rt).is_some());
+    answer(rt).unwrap()
 }
 
 /// EP-12. `early` is a terminal from before a folder was opened for good, and so is the first connector. They
@@ -1003,7 +1015,7 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
         assert!(known.is_some(), "{name}: {:?}", models.choices);
     }
     go(&mut run.rt, Surface::Workspace);
-    run.wait("the last folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
+    run.wait("the last folder", |rt| rail::lists(rt, "chart.png"));
     let folder: CanonicalDirectory = run.host.chat(id_of(&run.rt)).unwrap().directory;
     assert_eq!(folder, machine.world.directory());
     let asked = engine_asked_for(&run.host);
@@ -1092,7 +1104,7 @@ fn a_connector_is_there_as_soon_as_the_page_says_so(machine: &Machine, shared: &
     let second = shared.folder.join("second");
     std::fs::create_dir_all(&second).unwrap();
     go(&mut run.rt, Surface::Workspace);
-    press(&mut run.rt, "workspace/switch");
+    rail::of_folder(&mut run.rt, Message::WorkspaceSwitchFolder);
     fill(&mut run.rt, "workspace/folder-input", second.to_str().unwrap());
     press(&mut run.rt, "workspace/open-folder");
     let second = CanonicalDirectory::new(second.canonicalize().unwrap().to_str().unwrap()).unwrap();

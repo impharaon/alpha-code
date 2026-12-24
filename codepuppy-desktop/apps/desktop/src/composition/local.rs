@@ -144,8 +144,9 @@ impl codepuppy_preview::Ports for LocalPreviewAuthority {
     }
 }
 
-/// The largest workspace file a preview of this host reads.
-pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest workspace file a preview of this host reads, as in the released client
+/// (`FILE_VIEWER_DOC_MAX_BYTES`, `packages/ui-mac/src/shared/file-viewer.ts`).
+pub const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The reader of the workspace files [`LocalPreviewAuthority`] authorises.
 pub fn workspace_file_reader() -> PlatformPreviewReader {

@@ -66,6 +66,14 @@ pub enum LaneOutcome<T, M> {
     NotBegun { meta: M },
 }
 
+impl<T, M> LaneOutcome<T, M> {
+    pub const fn meta(&self) -> &M {
+        match self {
+            Self::Completed { meta, .. } | Self::Aborted { meta } | Self::NotBegun { meta } => meta,
+        }
+    }
+}
+
 /// What the lanes had left when the application quit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeftWork {

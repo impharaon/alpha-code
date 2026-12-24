@@ -31,6 +31,8 @@ pub enum TreeRowKind {
         count: usize,
         more: bool,
     },
+    /// The opened folder could not be read. Its path is the folder's with nothing after the separator.
+    Unreadable,
 }
 
 /// One row of a workspace's file tree, in display order.

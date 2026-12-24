@@ -176,6 +176,7 @@ pub struct WindowFrame<'a> {
     pub rail_toggle: Option<RailToggle<'a>>,
     pub sidebar: Option<ColumnSlot<'a>>,
     pub page: PageSlot<'a>,
+    /// It fills the height it has, and scrolls by itself.
     pub rail: Option<ColumnSlot<'a>>,
     pub notice: Option<NoticeSlot<'a>>,
     /// What stands over all of it and takes no room: dialogs and toasts.
@@ -234,15 +235,7 @@ where
             .w(rail.width)
             .h_full()
             .border_sides([0.0, 0.0, 0.0, 1.0], colours.divider.color())
-            .child(
-                col()
-                    .key(viewport_key(RAIL_KEY, ""))
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(col().w_full().padding(theme.space(3)).child(rail.body)),
-            )
+            .child(col().w_full().grow(1.0).min_h(0.0).child(rail.body))
             .child(edge);
         surface = surface.child(handing_on(column, rail.focus_return));
     }
@@ -293,7 +286,7 @@ fn shadow() -> Shadow {
 }
 
 /// Key of what scrolls in the place keyed `place` while it shows `content`.
-fn viewport_key(place: &str, content: &str) -> String {
+pub(crate) fn viewport_key(place: &str, content: &str) -> String {
     if content.is_empty() { format!("{place}/viewport") } else { format!("{place}/{content}") }
 }
 

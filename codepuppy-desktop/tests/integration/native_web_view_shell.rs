@@ -45,9 +45,9 @@ use codepuppy_desktop::{HostError, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::web_surface::web_view_stores;
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
-use codepuppy_preview::Command as PreviewCommand;
+use codepuppy_preview::{Command as PreviewCommand, PageZoom};
 use codepuppy_ui::host::{App, AppHandle, Env};
-use codepuppy_ui::{ChoiceLabel, Message, Node, UiIntent};
+use codepuppy_ui::{Message, UiIntent};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
@@ -515,12 +515,8 @@ fn a_document(window: &Window) -> bool {
     let zoom = |command| {
         window.ask(move |shell| shell.host().workspace_intent(shell.window(), UiIntent::Command(command))).unwrap();
     };
-    let size = || {
-        window.ask(|shell| match shell.host().page(shell.window()).unwrap().find("workspace/preview-size") {
-            Some(Node::Badge { label, .. }) => Some(label.clone()),
-            _ => None,
-        })
-    };
+    // How large it stands there, in percent; `None` while it is as wide as its place.
+    let size = || window.ask(|shell| Some(shell.host().preview_pane(shell.window())?.zoom));
     open("filled.docx");
     let mut seen = shows("the document is laid out", || {
         window.draws_in(REGION) && size().is_some() && !window.page_has(LAYING_OUT)
@@ -528,7 +524,7 @@ fn a_document(window: &Window) -> bool {
     if seen {
         zoom(feature_workspace::ZOOM_ACTUAL_COMMAND);
         zoom(feature_workspace::ZOOM_IN_COMMAND);
-        until("it is larger", || size() == Some(ChoiceLabel::Text(String::from("110%"))));
+        until("it is larger", || size() == Some(PageZoom::Percent(110)));
         assert!(window.draws_in(REGION) && !window.page_has(LAYING_OUT), "nothing is laid out again for that");
         open("none.docx");
         seen = shows("what is no document is said", || window.page_has("workspace/preview-problem"));

@@ -1640,7 +1640,10 @@ pub fn screen(rt: &Runtime<WindowShell>) -> String {
 
 /// Opens a terminal in the window, which has the keyboard then, and returns the process of its shell.
 pub fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
-    press(rt, "workspace/terminal-new");
+    press(rt, "workspace/tab-terminal");
+    // The page without one has a button of its own.
+    let new = ["workspace/terminal-new", "workspace/terminal-add"].into_iter().find(|key| element(rt, key).is_some());
+    press(rt, new.unwrap());
     until(rt, "the terminal", |rt| focused(rt).as_deref() == Some(TERMINAL_SCREEN_KEY) && screen(rt).ends_with('$'));
     let said = told(rt, "echo pid=$$.", |line| line.starts_with("pid=") && !line.contains('$'));
     said.trim_start_matches("pid=").trim_end_matches('.').parse().unwrap()

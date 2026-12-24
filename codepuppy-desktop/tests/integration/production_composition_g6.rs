@@ -83,7 +83,7 @@ use codepuppy_platform::{
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
@@ -744,6 +744,13 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     step(&mut rt);
     assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no other page");
     host.set_surface(window, Surface::Workspace);
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), placed);
+    // The system draws it above everything of the window, so the search would lie under it.
+    host.run_command(window, codepuppy_ui::Command::ChatSearch).unwrap();
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no search");
+    support::key(&mut rt, Key::Escape, Mods::NONE);
     step(&mut rt);
     assert_eq!(carrier.placement(page), placed);
     host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();

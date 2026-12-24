@@ -99,20 +99,6 @@ impl HostCore {
         }
     }
 
-    /// Names in `files`, which `window` lists, what the last turn of its chat did to them.
-    pub(super) fn mark_changed(&self, state: &WindowState, files: &mut [feature_workspace::FileTreeItemView]) {
-        let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let found = session.and_then(|session| self.workspace.reviews.of(session));
-        let Some(ChatFound::Is(Some(changed))) = found else { return };
-        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
-        let kinds: BTreeMap<&str, _> =
-            changed.iter().filter(|file| !file.outside).map(|file| (file.path.as_str(), file.kind)).collect();
-        for file in files {
-            let kind = kinds.get(file.path.as_str()).map(|kind| catalog.text(review_binding::kind_message(*kind)));
-            file.change = kind.map(str::to_owned);
-        }
-    }
-
     pub(super) fn review_turn(
         &mut self,
         window: WindowId,
@@ -165,16 +151,6 @@ impl HostCore {
             TurnAction::Unfold { path, segment } => {
                 if let Some(at) = place(&path) {
                     view.unfold(&files[at], segment);
-                }
-            }
-            TurnAction::ShowFile { path } => {
-                let Some(at) = place(&path) else { return Ok(()) };
-                view.open(&files[at]);
-                let rows = review.view.rows(&files, review.has_room());
-                let row = rows.iter().position(|row| row.file == at);
-                own.view(window)?.tab = WorkspaceTab::Turn;
-                if let Some(row) = row {
-                    self.windows.ask_system(window, SystemAsk::Reveal(list_item_key(TURN_KEY, row)));
                 }
             }
             TurnAction::GoOn { path, onwards } => {

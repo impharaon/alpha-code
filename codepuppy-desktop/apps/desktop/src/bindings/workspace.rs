@@ -1,7 +1,7 @@
 //! Workspace binding: the workspace page and its preview pane. The workspace and preview domains
 //! own the files, leases and panes; this binding only projects them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
 use codepuppy_contracts::primitives::LeaseId;
@@ -13,11 +13,10 @@ use codepuppy_workspace::{
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
-    FileNodeKind, FileTreeItemView, UnifiedDiffHunkView,
+    FileNodeKind, FileTreeItemView, FilesState, UnifiedDiffHunkView,
 };
 
-use crate::application::WorkspaceFacts;
-use crate::application::WorkspaceWindow;
+use crate::application::{FolderLook, WorkspaceFacts, WorkspaceWindow};
 
 /// Why something of an open folder did not work, in words that name what to do next.
 pub const fn error_message(error: &DomainError) -> Message {
@@ -192,39 +191,51 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
     }
 }
 
-/// The rows a listing found, as the page holds them, with the paths of those that are `protected`.
-/// Which folders are open is each window's own choice, made by [`visible_files`].
-pub fn tree_items(rows: Vec<TreeRow>, protected: &BTreeSet<String>) -> Vec<FileTreeItemView> {
+/// The rows a look into the folders `asked` found, as the page holds them, with the paths of those that are
+/// `protected`, and what became of each folder.
+pub fn tree_items(
+    rows: Vec<TreeRow>,
+    protected: &BTreeSet<String>,
+    asked: BTreeSet<String>,
+) -> (Vec<FileTreeItemView>, BTreeMap<String, FolderLook>) {
+    // A folder that is not among the rows is gone: nothing was found of it.
+    let is_there = |folder: &str| {
+        let has_row = |row: &TreeRow| row.kind == TreeRowKind::Folder && row.path == folder;
+        let is_closed = |row: &TreeRow| row.kind == TreeRowKind::Unreadable && folder_of(&row.path) == folder;
+        (folder.is_empty() || rows.iter().any(has_row)) && !rows.iter().any(is_closed)
+    };
+    let looks = asked.into_iter().map(|folder| {
+        let look = if is_there(&folder) { FolderLook::Read } else { FolderLook::Unreadable };
+        (folder, look)
+    });
+    let looks = looks.collect();
     let item = |row: TreeRow| {
         let (name, kind) = match row.kind {
-            TreeRowKind::Folder => (row.name, FileNodeKind::Folder { expanded: false }),
+            TreeRowKind::Folder => (row.name, FileNodeKind::Folder),
             TreeRowKind::File => (row.name, FileNodeKind::File),
             TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
+            TreeRowKind::Unreadable => return None,
         };
         let protected = protected.contains(&row.path);
-        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected, change: None }
+        Some(FileTreeItemView { path: row.path, name, kind, dirty: false, protected })
     };
-    rows.into_iter().map(item).collect()
+    (rows.into_iter().filter_map(item).collect(), looks)
 }
 
-/// The rows a window that opened `expanded` sees: a listing also holds what other windows opened.
-fn visible_files(files: &[FileTreeItemView], expanded: &BTreeSet<String>) -> Vec<FileTreeItemView> {
-    let mut visible = Vec::new();
-    // Depth of the closed folder whose content is being passed over.
-    let mut closed: Option<u16> = None;
-    for item in files {
-        if closed.is_some_and(|depth| item.depth > depth) {
-            continue;
+/// The folder a row of this path lies in; the row of what is not listed lies in the one it names.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// What a window sees that lists the files of `folder`: a look also holds what other windows opened.
+fn files_in(facts: &WorkspaceFacts, folder: &str) -> FilesState {
+    match facts.folders.get(folder) {
+        None | Some(FolderLook::Asked) => FilesState::Reading,
+        Some(FolderLook::Unreadable) => FilesState::Failed,
+        Some(FolderLook::Read) => {
+            FilesState::Listed(facts.files.iter().filter(|file| folder_of(&file.path) == folder).cloned().collect())
         }
-        closed = None;
-        let mut item = item.clone();
-        if let FileNodeKind::Folder { expanded: open } = &mut item.kind {
-            *open = expanded.contains(&item.path);
-            closed = (!*open).then_some(item.depth);
-        }
-        visible.push(item);
     }
-    visible
 }
 
 pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
@@ -287,10 +298,11 @@ pub fn page_props(
     let mut props = feature_workspace::ViewProps::for_directory(directory.cloned());
     props.tab = window.tab;
     props.files_shown = window.files_shown;
-    props.selected_file.clone_from(&window.selected_file);
+    props.folder.clone_from(&window.folder);
+    props.review_shown = window.review_shown;
     props.selected_change.clone_from(&window.selected_change);
     if let Some(facts) = facts {
-        props.files = visible_files(&facts.files, &window.expanded_folders);
+        props.files = files_in(facts, &window.folder);
         props.changes.clone_from(&facts.changes);
         if let Some(change) = &window.selected_change {
             props.hunks = facts.hunks.get(change).cloned().unwrap_or_default();
@@ -337,8 +349,10 @@ pub fn show_work(
     };
     let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
     let changed: BTreeSet<&str> = of_folder.map(|(key, _)| key.path.as_str()).collect();
-    for file in &mut props.files {
-        file.dirty = changed.contains(file.path.as_str());
+    if let FilesState::Listed(files) = &mut props.files {
+        for file in files {
+            file.dirty = changed.contains(file.path.as_str());
+        }
     }
     props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {
         let (gone, new) = draft.changed_lines(DRAFT_DIFF_LINES);
@@ -366,7 +380,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_window_sees_the_folders_it_opened_itself() {
+    fn each_window_sees_the_files_of_the_folder_it_is_in() {
         let row = |path: &str, depth, kind| TreeRow {
             path: path.to_owned(),
             name: path.rsplit('/').next().unwrap().to_owned(),
@@ -375,23 +389,27 @@ mod tests {
         };
         let rows = vec![
             row("docs", 0, TreeRowKind::Folder),
-            row("docs/a.md", 1, TreeRowKind::File),
+            row("docs/", 1, TreeRowKind::Unreadable),
             row("src", 0, TreeRowKind::Folder),
             row("src/src", 1, TreeRowKind::Folder),
             row("src/src/main.rs", 2, TreeRowKind::File),
             row("src/", 1, TreeRowKind::Omitted { count: 3, more: true }),
             row("README.md", 0, TreeRowKind::File),
         ];
-        let files = tree_items(rows, &BTreeSet::from([String::from("src/src/main.rs")]));
+        let asked = ["", "docs", "src", "src/src", "gone"].map(str::to_owned).into();
+        let (files, folders) = tree_items(rows, &BTreeSet::from([String::from("src/src/main.rs")]), asked);
         let closed: Vec<&str> = files.iter().filter(|file| file.protected).map(|file| file.path.as_str()).collect();
         assert_eq!(closed, ["src/src/main.rs"]);
-        let seen = |expanded: &[&str]| -> Vec<String> {
-            let expanded = expanded.iter().map(|path| (*path).to_owned()).collect();
-            visible_files(&files, &expanded).into_iter().map(|item| item.path).collect()
+        let facts = WorkspaceFacts { files, folders, ..WorkspaceFacts::default() };
+        let seen = |folder: &str| match files_in(&facts, folder) {
+            FilesState::Listed(files) => files.into_iter().map(|item| item.name).collect(),
+            state => vec![format!("{state:?}")],
         };
-        assert_eq!(seen(&[]), ["docs", "src", "README.md"]);
-        assert_eq!(seen(&["src", "src/src"]), ["docs", "src", "src/src", "src/src/main.rs", "src/", "README.md"]);
-        assert_eq!(seen(&["src/src", "docs"]), ["docs", "docs/a.md", "src", "README.md"]);
-        assert_eq!(files[5].name, "… +3");
+        assert_eq!(seen(""), ["docs", "src", "README.md"]);
+        assert_eq!(seen("src"), ["src", "… +3"]);
+        assert_eq!(seen("src/src"), ["main.rs"]);
+        // One that cannot be read says so, one that is gone too, and one nobody looked into is awaited.
+        assert_eq!((seen("docs"), seen("gone")), (vec![String::from("Failed")], vec![String::from("Failed")]));
+        assert_eq!(seen("src/tests"), ["Reading"]);
     }
 }

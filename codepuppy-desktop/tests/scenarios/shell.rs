@@ -16,6 +16,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -39,7 +41,7 @@ use codepuppy_ui::frame::{
     TITLE_BAR_KEY, TITLE_KEY,
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
-use codepuppy_ui::{Command, Locale};
+use codepuppy_ui::{Command, Locale, Message};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
@@ -137,7 +139,7 @@ fn the_workspace_stands_beside_the_chat() {
     assert!(page[2] - page[0] >= 480.0, "the chat keeps its room");
     assert_eq!(value(&rt, COMPOSER), "beside");
     fill(&mut rt, COMPOSER, " the files");
-    press(&mut rt, "workspace/switch");
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, "/typed");
     assert_eq!(value(&rt, COMPOSER), "beside the files");
     assert!(value(&rt, feature_workspace::FOLDER_INPUT_KEY).ends_with("/typed"));
@@ -337,7 +339,7 @@ fn the_next_letter_lands_in_the_message_when_what_had_the_focus_is_gone() {
             a_press_fails(&world, &mut rt);
         } else {
             press(&mut rt, Surface::Workspace.tab_key());
-            press(&mut rt, "workspace/switch");
+            rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
         }
         // What was typed in the last window and not sent is there again.
         let written = value(&rt, COMPOSER) + "ab";
@@ -361,7 +363,7 @@ fn a_closed_notice_gives_the_focus_back_to_the_field_that_was_written_in() {
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     press(&mut rt, Surface::Workspace.tab_key());
-    press(&mut rt, "workspace/switch");
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     a_press_fails(&world, &mut rt);
     fill(&mut rt, FOLDER_INPUT_KEY, "/a");
     tab_to(&mut rt, NOTICE_CLOSE_KEY);

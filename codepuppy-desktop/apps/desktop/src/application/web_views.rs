@@ -56,6 +56,7 @@ impl DesktopHost {
     /// Has the previews `window` shows drawn in its `slots`. Called by its poll, on the thread that draws.
     pub(crate) fn draw_web_views(&self, window: WindowId, slots: &NativeSlots) {
         application_draws();
+        self.core.borrow_mut().cover_page(window, slots.has_popup());
         let views = {
             let core = self.core.borrow();
             core.workspace.preview_views().filter(|_| core.windows.contains_key(&window)).cloned()

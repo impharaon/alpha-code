@@ -6,7 +6,7 @@ use rune::rune_a11y::Role as A11yRole;
 use rune::{Cx, Env, PhysicalInput, Runtime};
 
 use super::*;
-use crate::{ChoiceLabel, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, render_node};
+use crate::{I18nCatalog, Locale, Node, RenderContext, ThemeChoice, render_node};
 
 const TERMINAL: &str = "page/terminal";
 
@@ -14,6 +14,7 @@ struct Page {
     view: Arc<TerminalView>,
     preedit: Option<String>,
     has_focus: bool,
+    is_fenced: bool,
     acts: Vec<TerminalAct>,
 }
 
@@ -31,7 +32,7 @@ fn page_view(page: &Page, cx: &mut Cx<Page>) -> El {
         view: Arc::clone(&page.view),
         preedit: page.preedit.clone(),
         has_focus: page.has_focus,
-        foot: vec![ChoiceLabel::Text(String::from("zsh")), ChoiceLabel::Text(String::from("80×3"))],
+        foot: TerminalFoot { is_running: true, shell: Some(String::from("zsh")), is_fenced: page.is_fenced },
     };
     render_node(&node, context, |page: &mut Page, intent| match intent {
         UiIntent::Terminal { terminal: TERMINAL, act } => page.acts.push(act),
@@ -44,7 +45,7 @@ fn page() -> Runtime<Page> {
     let lines = ["first row", "second row", "$ "].map(|text| line(text, TerminalLook::default())).to_vec();
     let cursor = Some(TerminalCursor { column: 2, row: 2, shape: CursorShape::Bar, blinks: false });
     let view = TerminalView { columns: 80, rows: 3, lines, first: 100, cursor, above: 100, ..TerminalView::default() };
-    let page = Page { view: Arc::new(view), preedit: None, has_focus: true, acts: Vec::new() };
+    let page = Page { view: Arc::new(view), preedit: None, has_focus: true, is_fenced: false, acts: Vec::new() };
     let mut rt = Runtime::new(page, page_view, (900.0, 600.0), Env::new(false, 2.0));
     rt.frame(0.0);
     rt.frame(0.0);
@@ -79,10 +80,36 @@ fn a_terminal_is_read_row_by_row_and_says_how_much_room_there_is() {
     assert_eq!(rt.state.acts.len(), 1, "told once");
     assert!(f32::from(columns) * width / 80.0 <= stage && f32::from(columns + 4) * width / 80.0 > stage, "{columns}");
     assert!(f32::from(rows) * height / 3.0 >= height, "{rows}");
-    assert_eq!(
-        rt.elements().iter().find(|info| info.text.as_deref() == Some("zsh · 80×3")).and_then(|info| info.key.clone()),
-        Some(terminal_foot_key(TERMINAL))
-    );
+    let foot = nodes.values().find(|node| node.author_id() == Some(&terminal_foot_key(TERMINAL))).unwrap();
+    assert_eq!(foot.label().or(foot.value()), Some("运行中 · zsh · 80×3"), "the line under it is read as one");
+}
+
+/// The words of the line under the screen that are drawn.
+fn foot_words(rt: &Runtime<Page>) -> Vec<String> {
+    let [left, top, width, height] = rect(rt, &terminal_foot_key(TERMINAL));
+    let inside = |[x, y, ..]: [f32; 4]| x >= left && x < left + width && y >= top && y < top + height;
+    let whole = terminal_foot_key(TERMINAL);
+    let parts = rt.elements().into_iter().filter(|info| info.key.as_deref() != Some(&whole) && inside(info.rect));
+    parts.filter_map(|info| info.text).collect()
+}
+
+#[test]
+fn the_line_under_a_terminal_stands_at_the_bottom_and_gets_short_where_it_is_narrow() {
+    let mut rt = page();
+    rt.state.is_fenced = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    let whole = ["运行中", "·", "zsh", "·", "沙箱开启 · 你的部分终端配置可能不生效", "80×3"];
+    assert_eq!(foot_words(&rt), whole);
+    let ([_, stage, _, high], [_, top, _, height]) =
+        (rect(&rt, &stage_key(TERMINAL)), rect(&rt, &terminal_foot_key(TERMINAL)));
+    assert!((top + height - stage - high).abs() <= 1.5, "the stage fills the page: {stage} {high} {top} {height}");
+    assert!(high > 500.0, "{high}");
+
+    Arc::make_mut(&mut rt.state.view).columns = 38;
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(foot_words(&rt), ["运行中", "·", "zsh", "·", "沙箱开启", "38×3"]);
 }
 
 #[test]

@@ -258,6 +258,7 @@ impl Own<'_, WorkspaceScope> {
         if let Some(terminal) = self.terminals.get_mut(&lease) {
             terminal.is_drawn = false;
         }
+        effects.look_again(WorkspaceEffect::TerminalDrawn(lease));
         for (window, ask) in asks {
             effects.raise(HostEffect::AskSystem { window, ask });
         }
@@ -270,6 +271,29 @@ impl HostCore {
         let state = self.windows.get(&window)?;
         let leases = self.workspace.terminals_of(window, &state.chat.as_ref()?.workspace);
         workspace_binding::selected_terminal(&state.parts.workspace().view, leases.iter().map(|lease| lease.lease_id))
+    }
+
+    /// A program may write for as long as it runs, so only the windows that show this screen are drawn for it.
+    pub(super) fn terminal_drawn(&mut self, lease: LeaseId) {
+        for window in self.windows.ids() {
+            if self.rail_page(window) == Some(WorkspaceTab::Terminal) && self.shown_terminal(window) == Some(lease) {
+                self.windows.redraw(window);
+            }
+        }
+    }
+
+    /// The program of `lease` ended. The windows that have the terminal say so, whichever page they show.
+    fn program_ended(&mut self, lease: LeaseId) {
+        if let Some(terminal) = self.workspace.terminals.get_mut(&lease) {
+            terminal.program = Program::Ended;
+        }
+        for window in self.windows.ids() {
+            let folder = self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| &chat.workspace);
+            let own = folder.map(|folder| self.workspace.terminals_of(window, folder)).unwrap_or_default();
+            if own.iter().any(|own| own.lease_id == lease) {
+                self.windows.redraw(window);
+            }
+        }
     }
 
     /// Leases a terminal to `window` and starts a shell under it in the workspace's folder. Without a
@@ -290,6 +314,7 @@ impl HostCore {
         let mut own = self.own::<WorkspaceScope>();
         let (scope, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
         part.view.selected_terminal = Some(lease.lease_id);
+        part.view.tab = WorkspaceTab::Terminal;
         let size = part.room.unwrap_or(TERMINAL_SIZE);
         let spec = interactive_shell(&folder, size);
         let taken = |number: &usize| {
@@ -469,7 +494,8 @@ impl HostCore {
     }
 
     /// Tells the terminal every window shows how much room it has there, and has the lane draw what the
-    /// programs wrote since. One that still draws what came before is asked again when that is done.
+    /// programs wrote since. One that still draws what came before is asked again when that is done. The lane
+    /// may have no room for them all, so each time it goes on after the one that had its turn last.
     pub(super) fn poll_terminals(&mut self) {
         for window in self.windows.ids() {
             let room = self.windows.get(&window).and_then(|state| state.parts.workspace().room);
@@ -481,7 +507,15 @@ impl HostCore {
                 terminal.waiting.push(ScreenAct::Size(room));
             }
         }
-        for lease in self.workspace.terminals.keys().copied().collect::<Vec<_>>() {
+        let mut leases: Vec<LeaseId> = self.workspace.terminals.keys().copied().collect();
+        let last = self.workspace.last_turn;
+        let before = leases.partition_point(|lease| Some(*lease) <= last);
+        leases.rotate_left(before);
+        for lease in leases {
+            if self.kernel.lanes.terminal.has_room().is_err() {
+                return;
+            }
+            self.workspace.last_turn = Some(lease);
             self.draw_terminal(lease);
         }
     }
@@ -492,20 +526,17 @@ impl HostCore {
         let Some(pty) = self.workspace.pty.clone().filter(|_| self.kernel.lanes.terminal.has_room().is_ok()) else {
             return;
         };
-        let Some(terminal) = self.workspace.terminals.get_mut(&lease).filter(|terminal| !terminal.is_drawn) else {
+        let Some(terminal) = self.workspace.terminals.get(&lease).filter(|terminal| !terminal.is_drawn) else {
             return;
         };
-        let mut output = Vec::new();
-        if terminal.program == Program::Running {
-            match pty.take_output(terminal.session) {
-                Ok(chunks) => output = chunks,
-                // What it wrote stays until the terminal is closed.
-                Err(_) => {
-                    terminal.program = Program::Ended;
-                    self.kernel.redraw();
-                }
-            }
-        }
+        let wrote =
+            if terminal.program == Program::Running { pty.take_output(terminal.session) } else { Ok(Vec::new()) };
+        let output = wrote.unwrap_or_else(|_| {
+            // What it wrote stays until the terminal is closed.
+            self.program_ended(lease);
+            Vec::new()
+        });
+        let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return };
         if output.is_empty() && terminal.waiting.is_empty() {
             return;
         }
@@ -524,7 +555,8 @@ impl HostCore {
             own.round_done(lease, Vec::new(), effects);
         };
         // A terminal is nobody's but its window's, whoever is signed in and whatever engine answers.
-        let submitted = self.submit(Job::on(LaneName::Terminal, draw).within(&[]).if_lost(lost));
+        let round = Job::on(LaneName::Terminal, draw).within(&[]).if_lost(lost).draws_what_it_says();
+        let submitted = self.submit(round);
         if submitted.is_err()
             && let Some(terminal) = self.workspace.terminals.get_mut(&lease)
         {
@@ -534,8 +566,7 @@ impl HostCore {
 
     /// The terminal that hears what is typed in `window` while `focused` has the keyboard.
     fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
-        let state = self.windows.get(&window)?;
-        let is_there = focused == Some(TERMINAL_SCREEN_KEY) && state.shows(Surface::Workspace);
+        let is_there = focused == Some(TERMINAL_SCREEN_KEY) && self.rail_page(window) == Some(WorkspaceTab::Terminal);
         let lease = self.shown_terminal(window).filter(|_| is_there)?;
         (self.workspace.terminals.get(&lease)?.program != Program::Ended).then_some(lease)
     }
@@ -624,3 +655,6 @@ impl DesktopHost {
         self.workspace_intent(window, intent).ok();
     }
 }
+
+#[cfg(test)]
+mod tests;

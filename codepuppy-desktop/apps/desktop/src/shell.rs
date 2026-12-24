@@ -867,8 +867,9 @@ impl WindowShell {
             SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
                 shell.host.version_copied(shell.window, copied.is_ok());
             }),
-            // An address the system may not be given is none.
-            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
+            SystemAsk::OpenLink(link) => {
+                open_page(tx, &link);
+            }
             // A terminal says by its cursor that it has the keyboard.
             SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),

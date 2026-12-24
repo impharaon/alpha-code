@@ -732,7 +732,7 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let notes = outside.folder.path.join("one/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
-    let opens = WorkspaceAction::ToggleFolder { path: String::from("notes"), expand: true };
+    let opens = WorkspaceAction::ShowFolder { path: String::from("notes") };
     host.workspace_action(other, opens).unwrap();
 
     let wipe = hold_the_wipe(&host, window, &terminals);

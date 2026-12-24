@@ -15,8 +15,8 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::content::{Carrier, ContentKind, OfficeFormat, classify};
-use crate::image::{ImageSummary, PictureJob, PictureState};
-use crate::integrity::{IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent};
+use crate::image::{PictureJob, PictureState};
+use crate::integrity::{ChunkProgress, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
     CancellationToken, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache,
     RenderedPage,
@@ -25,22 +25,15 @@ use crate::path::{WorkspaceRelativePath, lies_within};
 use crate::placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, PageZoom,
 };
+use crate::read::{CheckedRead, Kept, ReadCheck};
 use crate::{
     AuthorisedResource, Command, DomainError, Effect, Outcome, PaneSnapshot, Ports, PreviewBody, PreviewDescriptor,
     PreviewFailure, PreviewReadError, PreviewRequestId, PreviewStatus, ReadGrant, ReadPlan, ReadyPreview, Snapshot,
 };
 
-/// Most bytes of a text entry shown; the rest is still read and verified.
-pub const MAX_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
-
 #[derive(Clone, Debug)]
 enum Stage {
-    Fetching {
-        verifier: IntegrityVerifier,
-        /// What is shown of a text, or every byte of another kind.
-        kept: Vec<u8>,
-        truncated: bool,
-    },
+    Fetching,
     Converting {
         job: OfficeConversionJob,
         content: VerifiedContent,
@@ -298,16 +291,18 @@ impl PreviewService {
                     pane.status = PreviewStatus::Failed(PreviewFailure::Cancelled);
                 }
             }
-            Command::ChunkArrived { window, request, index, bytes } => self.chunk(window, request, index, &bytes, out),
-            Command::FetchFinished { window, request } => self.fetch_finished(window, request, out),
+            Command::ReadGoesOn { window, request, progress } => {
+                if let Some(PreviewStatus::Loading { request: read, progress: shown, .. }) =
+                    self.panes.get_mut(&window).map(|pane| &mut pane.status)
+                    && *read == request
+                {
+                    *shown = progress;
+                }
+            }
+            Command::ReadEnded { window, request, read } => self.read_ended(window, request, read, out),
             Command::FetchFailed { window, request } => {
                 if self.take_load(window, request).is_some() {
                     self.set_status(window, PreviewStatus::Failed(PreviewFailure::FetchFailed));
-                }
-            }
-            Command::ReadFailed { window, request, error } => {
-                if self.take_load(window, request).is_some() {
-                    self.set_status(window, unread_status(error));
                 }
             }
             Command::OfficePagesArrived { window, request, source_digest, pages, advisories, finished } => {
@@ -502,81 +497,52 @@ impl PreviewService {
             ContentKind::OfficeDocument { .. } => self.office_limits.max_bytes,
             _ => MAX_PREVIEW_BYTES,
         };
-        let verifier = match IntegrityVerifier::new(integrity, ceiling) {
-            Ok(verifier) => verifier,
+        let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
+        let check = match ReadCheck::new(kind, integrity, ceiling) {
+            Ok(check) => check,
             Err(_) => {
                 self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
                 return;
             }
         };
         let request = self.mint_request();
-        let progress = verifier.progress();
         if let Some(pane) = self.panes.get_mut(&window) {
             pane.status = PreviewStatus::Loading { request, kind, progress };
-            let stage = Stage::Fetching { verifier, kept: Vec::new(), truncated: false };
-            pane.load = Some(Load { request, resource, kind, stage });
-            out.effects.push(Effect::Fetch { window, request, grant: read });
+            pane.load = Some(Load { request, resource, kind, stage: Stage::Fetching });
+            out.effects.push(Effect::Fetch { window, request, grant: read, check });
         }
     }
 
-    fn chunk(&mut self, window: WindowId, request: PreviewRequestId, index: u32, bytes: &[u8], out: &mut Outcome) {
-        let Some(pane) = self.panes.get_mut(&window) else { return };
-        let Some(load) = pane.load.as_mut().filter(|load| load.request == request) else { return };
-        let kind = load.kind;
-        let accepted = match &mut load.stage {
-            Stage::Fetching { verifier, kept, truncated } => verifier.accept(index, bytes).map(|()| {
-                // The verifier takes no more than its ceiling, which bounds every other kind.
-                let limit = if kind.is_text() { MAX_TEXT_PREVIEW_BYTES } else { usize::MAX };
-                let (shown, rest) = bytes.split_at(bytes.len().min(limit.saturating_sub(kept.len())));
-                kept.extend_from_slice(shown);
-                *truncated |= !rest.is_empty();
-                verifier.progress()
-            }),
-            Stage::Converting { .. } => Err(DomainError::IntegrityMismatch),
+    /// The read `request` ended with what its check left of it: nothing here goes through the bytes again.
+    fn read_ended(
+        &mut self,
+        window: WindowId,
+        request: PreviewRequestId,
+        read: Result<CheckedRead, DomainError>,
+        out: &mut Outcome,
+    ) {
+        let Some(Load { resource, kind, .. }) = self.take_load(window, request) else { return };
+        let CheckedRead { content, kept } = match read {
+            Ok(read) => read,
+            Err(DomainError::Unread(error)) => return self.set_status(window, unread_status(error)),
+            Err(error) => return self.set_status(window, failure_status(&error)),
         };
-        match accepted {
-            Ok(progress) => pane.status = PreviewStatus::Loading { request, kind, progress },
-            Err(error) => {
-                pane.load = None;
-                pane.status = failure_status(&error);
-                out.effects.push(Effect::CancelFetch { window, request });
-            }
-        }
-    }
-
-    fn fetch_finished(&mut self, window: WindowId, request: PreviewRequestId, out: &mut Outcome) {
-        let Some(load) = self.take_load(window, request) else { return };
-        let Load { resource, kind, stage, .. } = load;
-        let Stage::Fetching { verifier, kept, truncated } = stage else {
-            self.set_status(window, PreviewStatus::IntegrityMismatch);
-            return;
-        };
-        let content = match verifier.finish() {
-            Ok(content) => content,
-            Err(error) => {
-                self.set_status(window, failure_status(&error));
-                return;
-            }
-        };
-        let (mut text, mut image) = (Vec::new(), ImageSummary::default());
-        if kind.is_text() {
-            text = kept;
-        } else {
-            if kind == ContentKind::ImageMedia {
-                image = ImageSummary::of(&kept);
-            }
-            self.documents.held().insert(window, (content.digest, Arc::from(kept)));
-        }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
         let shown = |profile, format| {
             let target = NativeTarget::Document { resource: resource.clone(), digest: content.digest, format };
             ready(PreviewBody::Web { profile, target })
         };
+        let image = match kept {
+            Kept::Text { text, truncated } => {
+                let text = text.map(|text| ready(PreviewBody::Text { text, truncated }));
+                return self.set_status(window, text.unwrap_or(PreviewStatus::Unsupported));
+            }
+            Kept::Document { bytes, image } => {
+                self.documents.held().insert(window, (content.digest, bytes));
+                image
+            }
+        };
         let status = match kind.carrier() {
-            Carrier::Native if kind.is_text() => match decode_text(text, truncated) {
-                Some(text) => ready(PreviewBody::Text { text, truncated }),
-                None => PreviewStatus::Unsupported,
-            },
             Carrier::Native => {
                 let picture = if image.is_decoded() {
                     self.decode(window, content.digest, out)
@@ -797,7 +763,7 @@ impl PreviewService {
     fn abort_load(&mut self, window: WindowId, out: &mut Outcome) -> bool {
         let Some(load) = self.panes.get_mut(&window).and_then(|pane| pane.load.take()) else { return false };
         match load.stage {
-            Stage::Fetching { .. } => out.effects.push(Effect::CancelFetch { window, request: load.request }),
+            Stage::Fetching => out.effects.push(Effect::CancelFetch { window, request: load.request }),
             Stage::Converting { job, .. } => {
                 job.cancel.cancel();
                 out.effects.push(Effect::CancelConversion { window, request: load.request });
@@ -864,20 +830,4 @@ fn failure_status(error: &DomainError) -> PreviewStatus {
         DomainError::TooLarge => PreviewStatus::Failed(PreviewFailure::TooLarge),
         _ => PreviewStatus::IntegrityMismatch,
     }
-}
-
-/// Text of verified bytes. A text cut at the display limit may end inside a character, which is
-/// dropped; any other invalid UTF-8 or a NUL byte means the content is not text.
-fn decode_text(bytes: Vec<u8>, truncated: bool) -> Option<String> {
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) if truncated && error.utf8_error().error_len().is_none() => {
-            let valid = error.utf8_error().valid_up_to();
-            let mut bytes = error.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).ok()?
-        }
-        Err(_) => return None,
-    };
-    (!text.contains('\0')).then_some(text)
 }

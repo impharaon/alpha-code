@@ -531,8 +531,15 @@ messages! {
     }
     WorkspaceFilesShown = "workspace.files.shown" { zh: "显示哪些文件", en: "Files to show" }
     WorkspaceFilesAll = "workspace.files.all" { zh: "全部", en: "All" }
+    WorkspaceFilesFailed = "workspace.files.failed" { zh: "没能读取这个目录。", en: "Couldn't read this folder." }
+    WorkspaceFilesEmpty = "workspace.files.empty" { zh: "这个目录是空的", en: "This folder is empty" }
+    WorkspaceFolderMenu = "workspace.folder.menu" { zh: "文件夹操作", en: "Folder actions" }
+    WorkspaceReviewLabel = "workspace.review.label" { zh: "审查", en: "Review" }
+    WorkspaceReviewShown = "workspace.review.shown" { zh: "显示哪些改动", en: "Changes to show" }
+    WorkspaceReviewAll = "workspace.review.all" { zh: "全部改动", en: "All changes" }
+    WorkspaceReviewNone = "workspace.review.none" { zh: "没有改动", en: "No changes" }
     WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
-    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成的文件", en: "Files written on this Mac" }
+    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成", en: "Written on this Mac" }
     WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
     WorkspaceProducedFailed = "workspace.produced.failed" {
         zh: "读不到本次对话写成的文件",
@@ -590,15 +597,22 @@ messages! {
     }
     WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
-    WorkspaceTerminalNone = "workspace.terminal.none" {
-        zh: "还没有终端。新建一个，或在输入框里让助手替你跑命令。",
-        en: "No terminals yet. Open one, or ask the assistant in the message box to run a command."
+    WorkspaceTerminalNone = "workspace.terminal.none" { zh: "还没有终端", en: "No terminals yet" }
+    WorkspaceTerminalNoneNext = "workspace.terminal.none.next" {
+        zh: "新建一个，或在输入框里让助手替你跑命令。",
+        en: "Create one, or ask the assistant to run commands for you from the composer."
     }
+    WorkspaceTerminalNumbered = "workspace.terminal.numbered" { zh: "终端 {number}", en: "Terminal {number}" }
     WorkspaceTerminalRunning = "workspace.terminal.running" { zh: "运行中", en: "Running" }
     WorkspaceTerminalIdle = "workspace.terminal.idle" { zh: "空闲", en: "Idle" }
     WorkspaceTerminalFenced = "workspace.terminal.fenced" {
         zh: "沙箱开启 · 你的部分终端配置可能不生效",
-        en: "Sandbox on · Some of your terminal settings may not take effect"
+        en: "Sandbox on · some of your shell config may not apply"
+    }
+    WorkspaceTerminalFencedShort = "workspace.terminal.fenced.short" { zh: "沙箱开启", en: "Sandbox on" }
+    WorkspaceTerminalFencedDetail = "workspace.terminal.fenced.detail" {
+        zh: "终端只能写入当前项目和 Code Puppy 自己的目录。你的 shell 配置里凡是要往主目录写缓存的步骤（例如补全缓存）会被拦下，而且不会报错 —— 表现通常是补全变慢或不灵。不写文件的设置（别名、提示符、PATH）照常生效。联网也一样：助手和终端只能经 Code Puppy 的出网闸门访问已登记的地址，其它地址会被拒绝并留下记录；Code Puppy 应用自身的联网（模型目录、登录、检查更新）不在这道沙箱之内，照常直连。",
+        en: "The terminal can only write inside the current project and Code Puppy's own folders. Steps in your shell config that write caches to your home folder (completion caches, for example) are blocked silently — completion may feel slow or stop working. Settings that don't write files (aliases, prompt, PATH) work as usual. Network access works the same way: the assistant and the terminal can only reach registered addresses through Code Puppy's egress gate; anything else is refused and logged. Code Puppy's own traffic (model catalog, sign-in, update checks) is outside this sandbox and connects as before."
     }
     WorkspaceTerminalClose = "workspace.terminal.close" { zh: "关闭终端", en: "Close terminal" }
     WorkspaceFileDirty = "workspace.file.dirty" { zh: "未保存", en: "Unsaved" }
@@ -655,6 +669,10 @@ messages! {
     WorkspaceFileCopyRefused = "workspace.file.copy-refused" {
         zh: "不能保存到这里，请换一个位置",
         en: "It can’t be saved here. Choose another place."
+    }
+    WorkspaceFileCopyTaken = "workspace.file.copy-taken" {
+        zh: "那里刚多了一个同名文件，没有覆盖它，请另选名字",
+        en: "Another file has just taken that name and was left alone. Choose another name."
     }
     WorkspaceLinkOutside = "workspace.link.outside" {
         zh: "这个链接指向的文件不在当前项目里",
@@ -1764,14 +1782,8 @@ impl I18nCatalog {
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }
             | Node::NativePage { .. }
+            | Node::Terminal { .. }
             | Node::ApprovalBanner { .. } => {}
-            Node::Terminal { foot, .. } => {
-                for part in foot {
-                    if let crate::ChoiceLabel::Message(message) = part {
-                        check(message);
-                    }
-                }
-            }
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
             | Node::Alert { message, .. }

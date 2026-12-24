@@ -23,7 +23,7 @@ pub struct Item {
     pub is_running: bool,
     /// What the button that closes a tab sends.
     pub close: Option<UiIntent>,
-    /// The key a [`Node::Tabs`](crate::Node::Tabs) gives its tab, in place of `list#index`.
+    /// The key of a tab, in place of `list#index`.
     pub(crate) key: Option<String>,
     pub(crate) gate: Gate,
 }
@@ -54,6 +54,8 @@ impl Item {
         fn running(is_running: bool) => is_running = is_running;
         /// A tab gets a button that closes it and sends this.
         fn closes(intent: impl Into<UiIntent>) => close = Some(intent.into());
+        /// The key of a tab, in place of `list#index`: it stays the same while others come and go.
+        fn keyed(key: impl Into<String>) => key = Some(key.into());
     }
     gated!();
 

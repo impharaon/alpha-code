@@ -47,7 +47,10 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         let row = |row| action_button(&format!("{place}/row-{row}"), "row", true, false, &theme, |_: &mut Window| {});
         col().w_full().children((0..ROWS).map(row).collect::<Vec<_>>())
     };
-    let sidebar = |rows: El| col().key("sidebar/list").w_full().h_full().scroll(ScrollSpec::default()).child(rows);
+    // The sidebar and the rail fill their place and scroll by themselves, under what stays at their top.
+    let filling = |place: &str| {
+        col().key(format!("{place}/list")).w_full().h_full().scroll(ScrollSpec::default()).child(rows(place))
+    };
     let modes = MODES.map(|(key, label, icon)| ModeButton {
         key,
         icon,
@@ -66,10 +69,9 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         title: "A chat",
         tools: None,
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
-        // A sidebar scrolls by itself, between its head and its foot.
-        sidebar: window.sidebar.map(|width| (sidebar(rows("sidebar")), width)),
+        sidebar: window.sidebar.map(|width| (filling("sidebar"), width)),
         page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false },
-        rail: window.rail.map(|width| (rows("rail"), width)),
+        rail: window.rail.map(|width| (filling("rail"), width)),
         notice: window.has_notice.then(|| (text("It failed").key("notice/text"), "Close")),
         dialog: window.has_dialog.then_some(answer),
     };

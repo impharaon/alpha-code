@@ -6,7 +6,7 @@ use codepuppy_ui::components::{
     Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark, Menu,
     MenuItem, Meter, NumberStepper, Place, Popover, Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented,
     Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs,
-    Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
+    TerminalTabs, Text, TextArea, TextField, TextSize, Toast, ToastLook, Toasts, Tooltip, UploadRing,
 };
 use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
@@ -196,6 +196,13 @@ impl Gallery {
                 closable,
                 self.chosen % 3
             )),
+            TerminalTabs::new(
+                "gallery/terminals",
+                "终端".to_owned(),
+                [1, 2].map(|number| Item::new(format!("终端 {number}")).running(number == 1).closes("gallery.press")),
+                self.chosen % 2,
+                IconButton::new("gallery/terminal-add", IconName::Plus, "新建".to_owned()).press("gallery.press"),
+            ),
             Stack::row("gallery/segments").gap(12).children(nodes![
                 Segmented::new("gallery/seg", "范围".to_owned(), segments.clone(), self.chosen % 2),
                 Segmented::new("gallery/seg-sm", "范围".to_owned(), segments, self.chosen % 2).sm(),

@@ -41,6 +41,11 @@ impl Memory {
         self.0.borrow().open.contains_key(key)
     }
 
+    /// Whether any popup is open.
+    pub fn has_popup(&self) -> bool {
+        !self.0.borrow().open.is_empty()
+    }
+
     /// Where the pointer was when the popup of `key` opened, if it opened at the pointer.
     pub fn opened_at(&self, key: &str) -> Option<[f32; 2]> {
         self.0.borrow().open.get(key).copied().flatten()

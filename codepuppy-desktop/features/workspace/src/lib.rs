@@ -22,7 +22,7 @@ pub use turn::{
 };
 
 use codepuppy_ui::{
-    ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, TerminalAct, Tone, UiIntent,
+    ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, TerminalAct, TerminalFoot, Tone, UiIntent,
 };
 
 /// Key of the tab list choosing the main pane.
@@ -1115,22 +1115,10 @@ fn terminal_strip(props: &ViewProps) -> Node {
             view: Arc::clone(&shown.view),
             preedit: None,
             has_focus: shown.has_focus,
-            foot: terminal_foot(terminal, shown),
+            foot: TerminalFoot { is_running: terminal.running, shell: shown.shell.clone(), is_fenced: shown.fenced },
         });
     }
     Node::Section { key: "workspace/terminal-strip", title_message: Message::WorkspaceTerminalTab.key(), children }
-}
-
-/// What the line under a terminal says: whether it runs, what, under which terms and how large it is.
-fn terminal_foot(terminal: &TerminalTabView, shown: &TerminalPane) -> Vec<ChoiceLabel> {
-    let state = if terminal.running { Message::WorkspaceTerminalRunning } else { Message::WorkspaceTerminalIdle };
-    let mut foot = vec![ChoiceLabel::Message(state.key())];
-    foot.extend(shown.shell.clone().map(ChoiceLabel::Text));
-    if shown.fenced {
-        foot.push(ChoiceLabel::Message(Message::WorkspaceTerminalFenced.key()));
-    }
-    foot.push(ChoiceLabel::Text(format!("{}×{}", shown.view.columns, shown.view.rows)));
-    foot
 }
 
 fn preview_bar(props: &ViewProps) -> Node {

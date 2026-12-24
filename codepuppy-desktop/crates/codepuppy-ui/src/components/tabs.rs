@@ -25,6 +25,7 @@ pub struct Tabs {
     pub label: ChoiceLabel,
     pub items: Vec<Item>,
     pub chosen: Option<usize>,
+    pub gap: u16,
     pub actions: Vec<Node>,
 }
 
@@ -38,10 +39,12 @@ impl Tabs {
         chosen: impl Into<Chosen>,
     ) -> Tabs {
         let items = super::item::items(items);
-        Tabs { key: key.into(), label: label.into(), items, chosen: chosen.into().0, actions: Vec::new() }
+        Tabs { key: key.into(), label: label.into(), items, chosen: chosen.into().0, gap: 16, actions: Vec::new() }
     }
 
     with! {
+        /// Points between two tabs: 16 unless given.
+        fn gap(points: u16) => gap = points;
         /// Buttons at the end of the line.
         fn actions(actions: Vec<Node>) => actions = actions;
     }
@@ -152,8 +155,9 @@ impl Part for Tabs {
             .focus_group()
             .focus_group_axis(FocusGroupAxis::Horizontal)
             .focus_group_wrap(true)
-            .gap(16.0)
+            .gap(f32::from(self.gap))
             .grow(1.0)
+            .min_w(0.0)
             .shrink();
         let list = if is_one_line { list } else { list.flex_wrap() };
         let list = match entry_key(self.key.as_str(), &self.items, self.chosen) {

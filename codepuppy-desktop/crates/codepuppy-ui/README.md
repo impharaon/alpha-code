@@ -92,7 +92,9 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Checkbox::new(key, label, is_ticked)` | One of several that can be ticked; `Checked::Mixed` for some of them. `.bare()` in a table. |
 | `RadioGroup::new(key, label, items).chosen(index)` | One of a few, all in sight: `.cards()` with a line of detail, `.horizontal()`. |
 | `Segmented::new(key, label, items, chosen)` (`SegmentedControl`) | How the same things are shown: two to four words in one frame. `.sm() .wide()`. |
-| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`. |
+| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`, `.gap(8)`. `Item::keyed(..)` gives a tab a key that stays while others come and go. |
+| `TabbedPage::new(key, label, tabs)` | `Tabs` with the panel of the chosen one, which fills the rest of the page and scrolls with `.scrolls()`. `panel_key(key)`. |
+| `TerminalTabs::new(key, label, items, chosen, add)` | One tab for each terminal and the button for another. `Item::closes(..)` gives a tab its ×; `.leaves_to(key)` names what has the keyboard once the last one is closed. |
 | `Slider::new(key, label, value, 0..=100)`, `NumberStepper::new(..)` | A number found by trying; a number between minus and plus that can be typed. `.by(5) .unit(..)`. |
 
 `items` are words, or `Item::new(words)` with `.detail(..) .icon(..) .mark(..) .count(..) .running(..) .closes(..) .enabled(..) .blocked(..)`.

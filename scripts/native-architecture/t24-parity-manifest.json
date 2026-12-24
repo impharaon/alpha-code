@@ -2421,7 +2421,7 @@
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "靠时钟跳变发现睡眠，不接收系统的睡眠通知，也没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
+      "gap": "靠时钟跳变发现睡眠。`codepuppy-ui` 的 `system.rs` 能认出系统的睡眠、唤醒和锁屏事件，也能让电脑在工作时不睡，都没有接上，也没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
       "absentInNative": ["SMAppService", "schtasks"]
     },
     {

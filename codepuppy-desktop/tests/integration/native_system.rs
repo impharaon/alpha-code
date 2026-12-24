@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_ui::system::{LoginItemPort, LoginItemState, SystemLoginItem};
+use codepuppy_ui::system::{KeptAwake, LoginItemPort, LoginItemState, SystemLoginItem};
 
 const ROLE: &str = "CODEPUPPY_SYSTEM_CHECK_ROLE";
 const ON_THIS_SCREEN: &str = "CODEPUPPY_LOGIN_ITEM_CHECK";
@@ -115,4 +115,23 @@ fn an_application_is_turned_on_and_off_again() {
     println!("{said}");
     assert!(said.contains("\non Ok(On)") || said.contains("\non Ok(WaitsForApproval)"), "{said}");
     assert!(said.contains("off Ok(Off)") && said.contains("state off Ok(Off)"), "{said}");
+}
+
+#[test]
+fn the_computer_stays_awake_as_long_as_work_runs() {
+    let why = format!("CodePuppy check {}", std::process::id());
+    let is_held = || {
+        let held = Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
+        let held = String::from_utf8_lossy(&held.stdout).into_owned();
+        let mut lines = held.lines().filter(|line| line.contains(&why));
+        lines.next().map(|line| line.contains("PreventUserIdleSystemSleep"))
+    };
+    assert_eq!(is_held(), None);
+    let work = KeptAwake::hold(&why).unwrap();
+    let more = KeptAwake::hold(&why).unwrap();
+    assert_eq!(is_held(), Some(true), "the computer, not its screen");
+    drop(work);
+    assert_eq!(is_held(), Some(true), "other work still runs");
+    drop(more);
+    assert_eq!(is_held(), None);
 }

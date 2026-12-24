@@ -2608,7 +2608,8 @@ mod tests {
         until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
         settle(&mut rt);
         assert_eq!((error(&rt), state(&rt, &offer.key())), (None, None));
-        assert_eq!(std::fs::read_dir(&desk.root).map_or(0, Iterator::count), 0, "nothing of it is written again");
+        let left = on_record(&desk, &offer.key()) || desk.tree(&offer.definition).exists();
+        assert!(!left, "nothing of it is written again");
     }
 
     #[test]

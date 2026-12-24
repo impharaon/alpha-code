@@ -243,6 +243,23 @@ pub(super) mod tests {
             let shown = ask(&terminals, session, &read, "read=1.");
             assert!(!shown.contains("cp-secret-7f3a"), "{shown}");
         }
+
+        // What the system starts for the user is open like any folder; what it starts this application by is not.
+        let jobs = home.join("Library/LaunchAgents");
+        sh("mkdir -p \"$1\"", &jobs);
+        let own = jobs.join("com.tide.codepuppy.wake.automations.plist");
+        let rule = folder_rule(&real(&jobs).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        let session = open(4);
+        for another in ["com.example.sync.plist", "com.tide.codepuppy.plist", "com.tide.codepuppy.wake-me.plist"] {
+            assert!(writes(session, &jobs.join(another)), "{another}");
+        }
+        assert!(!writes(session, &own), "a job of ours that is not there yet");
+        sh("printf kept >\"$1\"", &own);
+        assert!(!writes(session, &own));
+        let away = format!("mv '{0}' '{0}.away' 2>/dev/null; echo tried=$((0+1)).", own.display());
+        ask(&terminals, session, &away, "tried=1.");
+        assert_eq!(sh("cat \"$1\"", &own), "kept");
         assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
         sh("rm -rf \"$1\"", &base);
     }

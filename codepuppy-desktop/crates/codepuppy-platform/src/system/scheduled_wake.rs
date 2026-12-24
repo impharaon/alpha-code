@@ -41,6 +41,20 @@ const NO_SUCH_JOB: i32 = 113;
 const MARK: &str = "CODEPUPPY_WAKE_JOB";
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 
+/// Where the system reads the jobs of a user from.
+const AGENTS_IN_HOME: &str = "Library/LaunchAgents";
+
+/// What the label of every job of `application` begins with.
+fn label_prefix(application: &str) -> String {
+    format!("{application}.wake.")
+}
+
+/// What the path of every job of this application, whatever its channel, begins with below the home of its
+/// user.
+pub fn jobs_in_home() -> [String; 3] {
+    crate::data_root::ELECTRON_DATA_DIRS.map(|application| format!("{AGENTS_IN_HOME}/{}", label_prefix(application)))
+}
+
 /// Registers what is due with the system. Used on a lane.
 pub trait ScheduledWakePort: Send + Sync {
     /// Registers `job`, in the place of the one that has its name. When the system refuses it, that one
@@ -170,11 +184,11 @@ impl LaunchdWakes {
     /// The jobs of the application for the user whose home folder is `home`. While the system says that it
     /// is another one, this is `Unsupported`.
     pub fn of_user(application: &str, home: &Path) -> Self {
-        Self { home: Some(home.to_path_buf()), ..Self::new(application, home.join("Library/LaunchAgents")) }
+        Self { home: Some(home.to_path_buf()), ..Self::new(application, home.join(AGENTS_IN_HOME)) }
     }
 
     fn prefix(&self) -> String {
-        format!("{}.wake.", self.application)
+        label_prefix(&self.application)
     }
 
     fn label(&self, name: &WakeName) -> String {

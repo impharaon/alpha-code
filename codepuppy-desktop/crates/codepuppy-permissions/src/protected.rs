@@ -103,6 +103,13 @@ impl ProtectedRoots {
         self
     }
 
+    /// The same with `folder`, which keeps credentials outside of every data root.
+    #[must_use]
+    pub fn with_credentials(mut self, folder: &CanonicalDirectory) -> Self {
+        self.credentials.push(ProtectedLocation::Subtree(folder.as_str().to_owned()));
+        self
+    }
+
     /// The same with the tool policy in the engine's data folder `engine_data`, wherever that is.
     #[must_use]
     pub fn with_engine_data(mut self, engine_data: &CanonicalDirectory) -> Self {

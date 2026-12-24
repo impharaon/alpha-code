@@ -21,7 +21,7 @@ bun scripts/native-pages/shot.ts native   <页|all> <light|dark|both>
 bun scripts/native-pages/shot.ts sheet    <页|all>
 ```
 
-页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations`。
+页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations` `automations-new` `automations-content` `automations-settings`。
 
 - 图在仓外：`~/.cache/cp-native-u30/shots/pages/`，用 `CODEPUPPY_SHOTS` 可改。每页有 `<页>-<明暗>-<released|native>.png`，拼图是 `sheet-<页>.png`：左正式版、右原生端，上明下暗。
 - 每张图旁边有同名 `.txt`，写着画出的每个控件和文字的位置与大小；正式版一侧还有字号、字重、颜色、底色和圆角。照着它量，不用在图上数像素。
@@ -231,9 +231,10 @@ bun scripts/native-pages/shot.ts sheet    <页|all>
 
 | 号 | 类 | 正式版 | 原生端 |
 | --- | --- | --- | --- |
-| T-15 | 缺 | 左栏标题下有搜索框「搜索… ⌘K」 | 没有。它是各页左栏共用的件，随共用左栏接上 |
-| T-16 | 位 | 运行记录表里结果一列最宽（470），状态、用时窄 | 五列按内容分宽，结果列往右 97 点。表格组件没有列宽可设 |
-| T-17 | 位 | 左栏每行高 44，详情头里名字与下一行隔 4 点 | 每行高 46.8；两行贴着，往下的三格数字和标签因此高 8 点 |
+| T-18 | 位 | 运行记录「操作」一列右边留 8 点，按钮之间隔 2 点 | 右边留 12，隔 6，与其余各列同一种边距 |
+| T-19 | 位 | 详情里三格数字和标签往下 | 高 2 到 4 点 |
+| T-20 | 位 | 「时间」「单次最长」的选择框宽 65 和 75 | 各宽 4 点 |
+| T-21 | 文 | 运行位置：「本机运行时需要 Code Puppy 保持打开，消耗平台额度」 | 「Code Puppy 退出后也会到点运行，电脑关机时不运行」。原生端退出后由系统叫醒，前半句不再成立；没有说额度 |
 
 ## 没有比的
 
@@ -241,5 +242,4 @@ bun scripts/native-pages/shot.ts sheet    <页|all>
 - 悬停、按下、拖动、动画、滚动条，以及 960 宽和更窄的窗口。
 - Windows。
 - 正式版的主进程和引擎。替身给不出的只有三处，画面上看不到：右栏预览的按键、扩展包已看过的标记、会话已看过的回执。
-- 自动化的「新建」「任务内容」「设置」：原生端照正式版源码做，两侧没有成对的图。
 - 数据本身的不同，不算差异：正式版在批准前多一句「我先看看文件夹里有什么。」；自动化的那次运行，正式版在 09:00、用时 2 分 29 秒，原生端在 12:00、刚跑完。

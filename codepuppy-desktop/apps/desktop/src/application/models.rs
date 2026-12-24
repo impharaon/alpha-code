@@ -1049,7 +1049,6 @@ impl HostCore {
                 HostError::CustomProvidersNotSaved(None)
             }
         };
-        self.models.custom.pending = None;
         self.models.custom.error = Some(failure.clone());
         Err(failure)
     }
@@ -2084,6 +2083,49 @@ mod tests {
         assert_eq!(form.editing, Some(ProviderId::new("my-lab").unwrap()), "the endpoint exists by now");
         assert_eq!(form.api_key.expose_secret(), API_KEY);
         assert!(host.job_error(page.window).is_some() && !page.said.contains(API_KEY));
+    }
+
+    /// Each save has what the ones before it added. One that failed is told, and takes none of those behind it
+    /// away from the next one.
+    #[test]
+    fn a_save_that_fails_loses_nothing_of_the_saves_behind_it() {
+        let root = Root::new();
+        let host = start(&root, &Engine::over(&root, &[]), account(false, false, false), StartOrder::BeforeFirstFrame);
+        let page = Page::open(&host);
+        let add = |id: &str| {
+            let entry = codepuppy_models::custom_providers::CustomProviderEntryV1 {
+                provider_id: ProviderId::new(id).unwrap(),
+                display_name: id.to_owned(),
+                protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+                base_url: String::from("https://lab.example.com/v1"),
+                models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+                    id: ModelId::new("lab-large").unwrap(),
+                    image_input: false,
+                }],
+                enabled: true,
+                has_credential: false,
+            };
+            let mut core = host.core.borrow_mut();
+            core.submit_custom_edit(Some(page.window), CustomProviderEdit::Add(entry)).unwrap();
+        };
+        let hold = || host.core.borrow_mut().hold_lane(LaneName::Host);
+        write(&root.document_path().join("in-the-way"), b"");
+        let first = hold();
+        add("lab-a");
+        let second = hold();
+        add("lab-b");
+        drop(first);
+        // The second hold is what the lane is at: the first save failed, and the next one was not begun.
+        while host.job_error(page.window).is_none() {
+            host.poll_background();
+        }
+        root.clear();
+        add("lab-c");
+        drop(second);
+        host.flush_background();
+        let stored: Vec<String> = root.stored().iter().map(|entry| entry["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(stored, ["lab-a", "lab-b", "lab-c"]);
+        assert_eq!(page.models().custom_providers.unwrap().entries().len(), 3);
     }
 
     #[test]

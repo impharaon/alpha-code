@@ -5,7 +5,7 @@
 //   killed      — the process is killed (SIGKILL) inside each of the 20 new migrations, one after the other on one file
 //   refused     — a migration fails; the engine does not start, the file is as before that migration, the next start finishes
 import { Database } from "bun:sqlite"
-import type { ChildProcess } from "node:child_process"
+import { spawnSync, type ChildProcess } from "node:child_process"
 import { createHash } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -44,6 +44,10 @@ async function startOver() {
   rmSync(own, { recursive: true, force: true })
   return sandbox("node24", "user")
 }
+/** The process that holds the file's one write lock (the byte of SQLite's `-shm` that stands for it), or 0. */
+const writer = (file: string) => Number(spawnSync("/usr/bin/python3", ["-I", "-c", `import fcntl, struct, sys
+with open(sys.argv[1], "rb+") as shm:
+    print(struct.unpack("qqihh", fcntl.fcntl(shm, fcntl.F_GETLK, struct.pack("qqihh", 120, 1, 0, fcntl.F_WRLCK, 0)))[2])`, `${file}-shm`], { encoding: "utf8" }).stdout.trim() || 0)
 async function open(name: string) {
   const box = await startOver()
   mkdirSync(dirname(box.storage.dataHome), { recursive: true })
@@ -116,7 +120,7 @@ try {
 
   results.push(await scenario("killed", async (box, check) => {
     const file = box.storage.database
-    const cut: Array<{ id: string; recorded: number; signal: string | null; integrity: string }> = []
+    const cut: Array<{ id: string; inside: boolean; heldMs: number; recorded: number; signal: string | null; integrity: string }> = []
     for (const id of fresh) {
       // The journal row is written last inside the migration's transaction; this makes that write take minutes, so the kill
       // lands after the migration did its work and before it commits.
@@ -126,20 +130,27 @@ try {
       const held = fresh.indexOf(id) + before.length
       let proc!: ChildProcess
       const start = box.boot({}, (spawned) => (proc = spawned)).then(() => "listened", (error) => String(error).split("\n")[0]!)
-      for (let i = 0; i < 400 && journal(file).length < held; i++) await sleep(25)
-      await sleep(400)
+      // Inside this migration: everything before it is recorded, it is not, and this process has the write lock and keeps it.
+      // Migrations run one after the other and only this one's last write takes longer than an instant.
+      const holds = () => writer(file) === proc.pid && journal(file).length === held
+      let since = 0
+      for (const until = Date.now() + 25_000; Date.now() < until && !(since && Date.now() - since > 500); await sleep(25)) since = holds() ? since || Date.now() : 0
+      // Stopped, it can neither commit nor go on: what is read now is what the kill finds.
+      proc.kill("SIGSTOP")
+      const inside = since > 0 && holds() && !journal(file).includes(id)
+      const heldMs = since ? Date.now() - since : 0
       proc.kill("SIGKILL")
       const outcome = await start
       if (outcome === "listened") throw new Error(`${id} was not held`)
       const now = journal(file)
-      cut.push({ id, recorded: now.length, signal: proc.signalCode, integrity: sound(file).integrity })
+      cut.push({ id, inside, heldMs, recorded: now.length, signal: proc.signalCode, integrity: sound(file).integrity })
       if (now.length !== held || now.includes(id)) throw new Error(`${id}: ${now.length} recorded, ${held} expected`)
       const clean = new Database(file)
       clean.exec("DROP TRIGGER t06_hold")
       clean.close()
       // The next round lets this one through and holds the next.
     }
-    check("killed inside each of the 20 new migrations: none is half done, the file is sound, the next start takes up there", cut.length === 20 && cut.every((item, index) => item.recorded === before.length + index && item.signal === "SIGKILL" && item.integrity === "ok"), cut)
+    check("killed inside each of the 20 new migrations: none is half done, the file is sound, the next start takes up there", cut.length === 20 && cut.every((item, index) => item.inside && item.recorded === before.length + index && item.signal === "SIGKILL" && item.integrity === "ok"), cut)
     await goesOn(box, check)
     check("the file ends as in one go", journal(file).length === 79 && same(box).length === 0 && sound(file).foreign === 0, same(box))
   }))

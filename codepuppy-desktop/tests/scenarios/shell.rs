@@ -24,7 +24,7 @@ use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_KEY, SIDEBAR_KEY, TITLE_BAR_KEY, TITLE_KEY,
 };
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::list_item_key;
 use entrypoints::*;
 use feature_conversation::COMPOSER;
@@ -171,6 +171,25 @@ fn a_press_that_fails_says_so_in_the_corner_until_that_is_closed() {
     assert!(element(&rt, NOTICES_KEY).is_none());
     refresh(&mut rt);
     assert_eq!(host.place(id_of(&rt), Place::Notices), None, "it does not come back by itself");
+}
+
+/// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What
+/// else a key leads to is done in one place: without that, nothing happens, whatever has the focus.
+#[test]
+fn a_key_reaches_the_window_once() {
+    let world = World::new("shell-key");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    press(&mut rt, COMPOSER);
+    ["a", " ", "b"].into_iter().for_each(|letter| type_text(&mut rt, letter));
+    assert_eq!(value(&rt, COMPOSER), "a b");
+    tab_to(&mut rt, Surface::Settings.tab_key());
+    let heard = rt.on_key.take();
+    key(&mut rt, Key::Command(','), Mods::CMD);
+    assert!(host.shows(id_of(&rt), Surface::Conversation), "a second listener took it");
+    rt.on_key = heard;
+    key(&mut rt, Key::Command(','), Mods::CMD);
+    assert!(host.shows(id_of(&rt), Surface::Settings));
 }
 
 /// The chats of the folder are in the sidebar; a press goes to one, the button starts another, and the

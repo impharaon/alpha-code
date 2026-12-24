@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
     Titlebar, Tx, WindowSpec, col, open_window,
@@ -668,7 +668,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
+            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
             .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
             })
@@ -678,6 +678,21 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             // Runs before what the press does: a press puts the caret back, whatever it is on.
             .on_any_press(|shell: &mut WindowShell, _, _, _| shell.editing.deselect())
         }
+    }
+}
+
+impl WindowShell {
+    /// Writes a key in the text that has the focus. The text hears it first: Rune makes a press of the space
+    /// bar and Return on what has the focus.
+    fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
+        let focused = tx.focused();
+        if self.host.edit_before_key(self.window, event, focused, &mut self.editing) {
+            return true;
+        }
+        let taken = self.host.handle_key(self.window, event, focused);
+        let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
+        self.host.edit_done(self.window, focused, origin, &mut self.editing);
+        taken
     }
 }
 
@@ -711,7 +726,7 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     taken
 }
 
-/// Keys no focused control handled, or every key while nothing has focus.
+/// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
     if event.key == Key::Escape && event.mods == Mods::NONE {
@@ -728,13 +743,12 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None => {}
         }
     }
-    let focused = tx.focused();
-    if shell.host.edit_before_key(shell.window, event, focused, &mut shell.editing) {
+    // A dialog keeps its keys from the page behind it, where a text would have heard them.
+    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
         return true;
     }
-    let taken = shell.host.handle_key(shell.window, event, focused);
-    let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
-    shell.host.edit_done(shell.window, focused, origin, &mut shell.editing);
+    let taken = shell.host.run_key(shell.window, event);
+    shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
     shell.show_new_windows();
     taken
 }

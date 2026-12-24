@@ -658,9 +658,12 @@ impl HostCore {
         request: codepuppy_preview::PreviewRequestId,
         read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
     ) {
-        let Ok(chunks) = read else {
-            self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
-            return;
+        let chunks = match read {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                self.preview(codepuppy_preview::Command::ReadFailed { window, request, error }).ok();
+                return;
+            }
         };
         for (index, bytes) in chunks.into_iter().enumerate() {
             let Ok(index) = u32::try_from(index) else { break };
@@ -4002,7 +4005,7 @@ mod tests {
             host.flush_background();
         };
         open("deck.pptx");
-        assert_eq!(page_state(&host, window), PreviewPaneState::Failed);
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotConverted);
         let digest = codepuppy_platform::crypto::sha256(b"<h1>page</h1>");
         assert_eq!(host.preview_document(&digest), None);
         open("page.html");

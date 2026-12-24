@@ -416,3 +416,39 @@ fn an_answer_that_did_not_settle_says_how_the_request_is_settled() {
     assert_eq!(sent().last(), Some(&Reply::Reject), "the late answer reached nobody");
     assert_eq!(host.draft(rt.state.window()), "meanwhile");
 }
+
+// ── what the host hears from an adapter ─────────────────────────────────────────────────────
+
+/// A file that is found and then not read, and a document nothing makes pages of: each says which, and
+/// the button beside it loads the same file once that is mended.
+#[test]
+fn a_file_that_is_not_read_and_a_document_that_is_not_converted_are_two_reasons() {
+    let world = World::new("reasons-read");
+    let folder = &world.folder.path;
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/codepuppy-preview/samples");
+    write(&folder.join("notes.md"), b"the notes\n");
+    write(&folder.join("minutes.docx"), b"no document");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Workspace);
+    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
+    let reason = |rt: &Runtime<WindowShell>| says(rt, "workspace/preview-failed");
+    let shows_text = |rt: &Runtime<WindowShell>, text: &str| {
+        rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|shown| shown.contains(text)))
+    };
+
+    allow(&folder.join("notes.md"), 0o000);
+    choose(&mut rt, "workspace/file", "notes.md");
+    until(&mut rt, "a reason", |rt| reason(rt).is_some());
+    allow(&folder.join("notes.md"), 0o600);
+    assert_eq!(reason(&rt), Some(Message::WorkspaceFileNoPermission.key()));
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the notes", |rt| shows_text(rt, "the notes"));
+
+    choose(&mut rt, "workspace/file", "minutes.docx");
+    until(&mut rt, "a reason", |rt| reason(rt).is_some());
+    assert_eq!(reason(&rt), Some(Message::WorkspacePreviewNotConverted.key()));
+    std::fs::copy(samples.join("textutil.docx"), folder.join("minutes.docx")).unwrap();
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the pages", |rt| shows_text(rt, "会议纪要"));
+    assert_eq!(reason(&rt), None);
+}

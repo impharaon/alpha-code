@@ -95,8 +95,13 @@ struct Press {
     number: u64,
 }
 
-/// What the extensions do for others: nothing yet.
-pub(super) enum ExtensionsEffect {}
+/// What the extensions do for their own receipts.
+pub(super) enum ExtensionsEffect {
+    /// Show the ledger as it is: a change of it did not say how it ended.
+    LookAgain,
+    /// Engines may not have heard that these plugins were switched off.
+    TellAgain(Vec<ConnectorTurn>),
+}
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
 /// its first frame, or an engine that asks about the installed packages before that.
@@ -398,7 +403,11 @@ impl Own<'_, ExtensionsScope> {
 
 impl HostCore {
     pub(super) fn extensions_effect(&mut self, effect: ExtensionsEffect) -> Result<(), HostError> {
-        match effect {}
+        match effect {
+            ExtensionsEffect::LookAgain => self.extensions.look_again(),
+            ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
+        }
+        Ok(())
     }
 
     pub(super) fn extensions_host(&self) -> MutexGuard<'_, ExtensionsHost> {
@@ -417,7 +426,7 @@ impl HostCore {
             });
             settle
         });
-        self.queue(open.if_lost(|own, _, _| own.look_again()))
+        self.queue(open.if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))
     }
 
     /// [`Self::open_stored_extensions`] on this thread. Off the frame only.
@@ -614,7 +623,8 @@ impl HostCore {
                 host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
                 nothing::<ExtensionsScope>()
             });
-            self.submit(tell.if_lost(move |own, _, _| own.lock().tell_again(turned))).is_ok()
+            self.submit(tell.if_lost(move |_, _, effects| effects.look_again(ExtensionsEffect::TellAgain(turned))))
+                .is_ok()
         });
         if told {
             held.told_turned();
@@ -653,7 +663,8 @@ impl HostCore {
             }
             result.err().map(HostError::from)
         });
-        Ok(self.submit(change.asked_in(window).if_lost(|own, _, _| own.look_again()))?)
+        Ok(self
+            .submit(change.asked_in(window).if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))?)
     }
 
     /// Runs the first step of a press of `window`, which says that it is on its way until it is answered.

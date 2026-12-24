@@ -612,7 +612,7 @@ impl HostCore {
             self.account.wipe = EpochWipe::Due;
         }
         self.wipe_ended_epochs();
-        let ended = self.kernel.lanes.account.finish_until(deadline).ended;
+        let ended = self.kernel.lanes.account.finish_until(deadline);
         self.absorb_jobs(ended);
         self.account.wipe != EpochWipe::Settled
     }

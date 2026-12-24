@@ -29,7 +29,7 @@ use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
 use crate::composition::local::MemoryContext;
-use crate::runtime::{DrainOutcome, LaneGauge, LaneOutcome, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -227,7 +227,7 @@ impl SettingsWriter {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().map(|outcome| match outcome {
             LaneOutcome::Completed { meta: (window, seq), result: effect } => WriteDone { window, seq, effect },
-            LaneOutcome::Aborted { meta } => WriteDone::refused(meta),
+            LaneOutcome::Aborted { meta } | LaneOutcome::NotBegun { meta } => WriteDone::refused(meta),
         }));
         ready.sort_by_key(|done| done.seq);
         ready
@@ -246,11 +246,17 @@ impl SettingsWriter {
         self.settled(ended)
     }
 
-    /// [`Self::finish`] for as long as `deadline` allows; the jobs left are counted. For the end of
-    /// the application.
-    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<WriteDone> {
-        let DrainOutcome { ended, unconfirmed } = self.lane.finish_until(deadline);
-        DrainOutcome { ended: self.settled(ended), unconfirmed }
+    /// [`Self::finish`] for as long as `deadline` allows. For the end of the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> Vec<WriteDone> {
+        let ended = self.lane.finish_until(deadline);
+        self.settled(ended)
+    }
+
+    /// How every job ended that is left once the writer was stopped, counted in `left`.
+    pub fn end(&mut self, left: &mut LeftWork) -> Vec<WriteDone> {
+        let ended = self.lane.end();
+        left.count(&ended);
+        self.settled(ended)
     }
 
     /// Accepts nothing more; what was accepted still runs.

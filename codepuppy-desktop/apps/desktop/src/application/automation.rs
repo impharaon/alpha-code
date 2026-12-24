@@ -189,6 +189,8 @@ impl AutomationWindow {
 pub(super) enum AutomationEffect {
     /// Record how far the cloud said these jobs are.
     JobsHeard(Vec<JobStatus>),
+    /// Show the automations as the ledger has them: a change of them did not say how it ended.
+    ReadBack,
     /// Show the report of a run in the window that asked for it.
     ShowReport { window: WindowId, report: PreviewResourceRef },
 }
@@ -291,7 +293,9 @@ impl AutomationScope {
                 settled(own, effects, result)
             })
         };
-        Job::on(LaneName::Automation, work).asked_in(window).if_lost(|own, _, _| own.read_back())
+        Job::on(LaneName::Automation, work)
+            .asked_in(window)
+            .if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack))
     }
 
     /// Takes `step` on the engine lane, and the next one as soon as it is known where that led. What
@@ -367,6 +371,7 @@ impl HostCore {
     pub(super) fn automation_effect(&mut self, effect: AutomationEffect) -> Result<(), HostError> {
         match effect {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
+            AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
         }
         Ok(())
@@ -388,7 +393,7 @@ impl HostCore {
             });
             settle
         });
-        self.queue(open.if_lost(|own, _, _| own.read_back()))
+        self.queue(open.if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack)))
     }
 
     /// [`Self::open_stored_automations`] on this thread. Off the frame only.

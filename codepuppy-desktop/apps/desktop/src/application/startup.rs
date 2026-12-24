@@ -236,16 +236,27 @@ impl HostCore {
         }
     }
 
-    /// Applies what every lane finishes by `deadline`. Returns how much of their work is not
-    /// confirmed then.
-    fn finish_lanes(&mut self, deadline: Instant) -> usize {
-        let mut unconfirmed = self.finish_settings_until(deadline);
+    /// Applies what every lane finishes by `deadline`.
+    fn finish_lanes(&mut self, deadline: Instant) {
+        self.finish_settings_until(deadline);
         for lane in LaneName::ALL {
-            let jobs = self.lane(lane).finish_until(deadline);
-            self.absorb_jobs(jobs.ended);
-            unconfirmed += jobs.unconfirmed;
+            let ended = self.lane(lane).finish_until(deadline);
+            self.absorb_jobs(ended);
         }
-        unconfirmed
+    }
+
+    /// Settles what the stopped lanes have left, each job by the rule of its use case: what was begun and
+    /// did not come back as unknown, what was not as not carried out. No job is without an end after this.
+    fn end_lanes(&mut self) -> LeftWork {
+        self.kernel.has_ended = true;
+        let mut left = LeftWork::default();
+        self.end_settings(&mut left);
+        for lane in LaneName::ALL {
+            let ended = self.lane(lane).end();
+            left.count(&ended);
+            self.absorb_jobs(ended);
+        }
+        left
     }
 
     /// Ends every background worker, all of them by `deadline`. One that does not return is left
@@ -358,8 +369,8 @@ impl DesktopHost {
     /// Ends the host's background work: later launches are not taken any more, waiting requests are told,
     /// engines and terminals this process started stop and other engines are only disconnected, settings
     /// and memory writes land and the lanes finish what they hold. All of it shares the one deadline
-    /// `within` from now. What is not done by then is left behind and counted in the report, never waited
-    /// for.
+    /// `within` from now. What is not done by then is never waited for: work that was not begun never is,
+    /// what was begun is left behind, and either has its end where its use case keeps it.
     pub fn shutdown(&self, within: Duration) -> ShutdownReport {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
@@ -385,10 +396,11 @@ impl DesktopHost {
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.
         let terminals = end_terminals();
+        let left = core.end_lanes();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
-            // Asked again: what landed while another lane was waited for is confirmed too.
-            unconfirmed_work: core.finish_lanes(deadline) + usize::from(unwiped),
+            unconfirmed_work: left.unconfirmed + usize::from(unwiped),
+            work_not_begun: left.not_begun,
             ..engines
         }
     }

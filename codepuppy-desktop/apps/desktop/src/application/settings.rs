@@ -406,13 +406,20 @@ impl HostCore {
         self.absorb_memory(jobs);
     }
 
-    /// [`Self::finish_settings`] until `deadline`. Returns how much of the work is not confirmed then.
-    pub(super) fn finish_settings_until(&mut self, deadline: Instant) -> usize {
+    /// [`Self::finish_settings`] until `deadline`.
+    pub(super) fn finish_settings_until(&mut self, deadline: Instant) {
         let writes = self.settings.writer.finish_until(deadline);
-        self.absorb(writes.ended);
+        self.absorb(writes);
         let jobs = self.settings.memory.finish_until(deadline);
-        self.absorb_memory(jobs.ended);
-        writes.unconfirmed + jobs.unconfirmed
+        self.absorb_memory(jobs);
+    }
+
+    /// Ends what the stopped writers have left, counted in `left`.
+    pub(super) fn end_settings(&mut self, left: &mut LeftWork) {
+        let writes = self.settings.writer.end(left);
+        self.absorb(writes);
+        let jobs = self.settings.memory.end(left);
+        self.absorb_memory(jobs);
     }
 
     /// The data root was emptied: every window reads the memory again, and the capability document when it
@@ -1047,7 +1054,9 @@ mod tests {
             host.poll_background();
         }
         // The step that empties it is on its way; its end is only heard of once the host looks again.
-        std::thread::sleep(Duration::from_millis(50));
+        while host.runtime_diagnostics().lane_loads()["engine"].unread == 0 {
+            std::thread::yield_now();
+        }
         host.settings_action(other, SettingsAction::SetFontSize(19)).unwrap();
         host.flush_settings();
         assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19));
@@ -1092,6 +1101,12 @@ mod tests {
             assert_eq!(host.job_error(window), Some(if stays { CLEAR_FAILED } else { HostError::Interrupted }));
             assert_eq!(root.is_filled(), Some(true), "nothing goes while something may still write");
             assert!(!is_off(&host, window, "settings/clear-data"), "it can be tried again");
+            if !stays {
+                host.settings_action(window, SettingsAction::ClearData).unwrap();
+                host.flush_background();
+                assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+                assert_eq!(root.is_filled(), Some(false), "without starting the application again");
+            }
         }
     }
 

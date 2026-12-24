@@ -159,6 +159,8 @@ pub(super) struct Kernel {
     /// Whether what is being done settles something whose account or data root has gone: no lane takes work
     /// for it.
     pub(super) is_over: bool,
+    /// Whether the lanes were stopped for good: the application quits.
+    pub(super) has_ended: bool,
     /// The number of the last request of each kind a window made.
     asked: BTreeMap<(Option<WindowId>, &'static str), u64>,
 }
@@ -184,6 +186,7 @@ impl Kernel {
             generation: 0,
             root: 0,
             is_over: false,
+            has_ended: false,
             asked: BTreeMap::new(),
         }
     }

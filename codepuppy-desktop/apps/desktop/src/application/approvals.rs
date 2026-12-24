@@ -76,6 +76,8 @@ struct SavedRules {
 pub(super) enum ApprovalsEffect {
     /// A rule was taken back: every window that lists the rules reads them again.
     RulesChanged,
+    /// The desk is shown as it is: a decision did not say how it ended.
+    ReadDesk,
 }
 
 /// A change of the desk.
@@ -126,10 +128,12 @@ impl ApprovalHost {
         self.view = view;
     }
 
-    /// `work` on the desk for the decision lane, asked for in `window`.
+    /// `work` on the desk for the decision lane, asked for in `window`. It decides `card`, which waits for
+    /// the user again when nobody hears how that ended.
     fn desk_job(
         &self,
         window: Option<WindowId>,
+        card: Option<PendingApproval>,
         work: impl FnOnce(&mut ApprovalDesk) -> Result<Option<ApprovalReceipt>, ApprovalError> + Send + 'static,
     ) -> Job<Self> {
         let desk = Arc::clone(&self.desk);
@@ -151,9 +155,10 @@ impl ApprovalHost {
                 failure
             })
         };
-        Job::on(LaneName::Decision, work).asked_in(window).if_lost(|own, standing, _| {
+        Job::on(LaneName::Decision, work).asked_in(window).if_lost(move |own, standing, effects| {
             if standing.is_current() && !own.fence_due {
-                own.publish();
+                own.view.pending.extend(card);
+                effects.look_again(ApprovalsEffect::ReadDesk);
             }
         })
     }
@@ -201,6 +206,7 @@ impl HostCore {
     pub(super) fn approvals_effect(&mut self, effect: ApprovalsEffect) -> Result<(), HostError> {
         match effect {
             ApprovalsEffect::RulesChanged => self.follow_saved_rules(true),
+            ApprovalsEffect::ReadDesk => self.approvals.publish(),
         }
         Ok(())
     }
@@ -221,7 +227,7 @@ impl HostCore {
 
     /// Has the desk do `work`, after every decision queued before it.
     pub(super) fn submit_desk_work(&mut self, work: DeskWork) -> Result<(), TaskSubmitError> {
-        let work = self.approvals.desk_job(None, move |desk| work(desk).map(|()| None));
+        let work = self.approvals.desk_job(None, None, move |desk| work(desk).map(|()| None));
         self.submit(work)
     }
 
@@ -502,7 +508,8 @@ impl HostCore {
         let agrees = choice != ApprovalChoice::Deny;
         let agreed = self.dispatched_project(&target).filter(|_| agrees);
         let engine = self.server.engine().cloned();
-        let decision = self.approvals.desk_job(window, move |desk| {
+        let card = self.approvals.view.pending.iter().find(|pending| pending.request == request).cloned();
+        let decision = self.approvals.desk_job(window, card, move |desk| {
             let protected = protected_for_user(protected());
             let directory = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },

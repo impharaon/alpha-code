@@ -85,9 +85,11 @@ fn send_job(
         })
     };
     let send = Job::on(LaneName::Prompt, send).asked_in(window).within(&[Scope::Account]).lost_untold();
-    send.if_lost(move |own, standing, effects| {
+    let unsent = message_id.clone();
+    let send = send.if_lost(move |own, standing, effects| {
         own.prompt_ended(window, &message_id, PromptReceipt::unanswered(), standing, effects);
-    })
+    });
+    send.if_not_begun(move |own, _, _| own.session.prompt_not_sent(&unsent))
 }
 
 impl HostCore {

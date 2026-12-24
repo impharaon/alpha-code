@@ -11,8 +11,9 @@
 //! account or the data root it was for is gone. What has things looked at again, for whoever is there now,
 //! is [`Effects::look_again`]. The window hears of no failure of a receipt that is not current any more.
 //!
-//! A job that was accepted always ends: with its receipt, or as lost when its worker ended first. What
-//! being lost means is the use case's to say ([`Job::if_lost`]).
+//! A job that was accepted always ends: with its receipt, or as lost when its worker ended first or did not
+//! return before the application quit. What being lost means is the use case's to say ([`Job::if_lost`]),
+//! and so is what it means that nothing of it was begun ([`Job::if_not_begun`]).
 
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
@@ -69,6 +70,7 @@ pub(super) struct Job<S: UseCase> {
     request: Option<&'static str>,
     work: Box<dyn FnOnce() -> Settle<S> + Send>,
     lost: Option<Settle<S>>,
+    not_begun: Option<Settle<S>>,
     is_told: bool,
     has_kept_place: bool,
 }
@@ -83,6 +85,7 @@ impl<S: UseCase> Job<S> {
             request: None,
             work: Box::new(work),
             lost: None,
+            not_begun: None,
             is_told: true,
             has_kept_place: false,
         }
@@ -107,15 +110,24 @@ impl<S: UseCase> Job<S> {
     }
 
     /// `lost` puts back what the use case marked as on its way, or has it looked up, when the worker ended
-    /// first or no lane took the job as the next step of another. Nothing is done again by itself.
+    /// first or no lane took the job as the next step of another. Nothing is done again by itself. At the
+    /// end of the application the worker may still be at it, so nothing here waits for what a worker locks:
+    /// [`Effects::look_again`] is for that.
     pub(super) fn if_lost(
         mut self,
         lost: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static,
     ) -> Self {
-        self.lost = Some(Box::new(move |own, standing, effects| {
-            lost(own, standing, effects);
-            None
-        }));
+        self.lost = Some(told(lost));
+        self
+    }
+
+    /// `not_begun` in the place of [`Self::if_lost`] when it is certain that nothing of the job was done:
+    /// the application quit before its lane came to it.
+    pub(super) fn if_not_begun(
+        mut self,
+        not_begun: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static,
+    ) -> Self {
+        self.not_begun = Some(told(not_begun));
         self
     }
 
@@ -132,6 +144,13 @@ impl<S: UseCase> Job<S> {
     }
 }
 
+fn told<S: UseCase>(end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static) -> Settle<S> {
+    Box::new(move |own, standing, effects| {
+        end(own, standing, effects);
+        None
+    })
+}
+
 /// A [`Job`] of any use case.
 pub(super) struct HostWork {
     lane: LaneName,
@@ -140,13 +159,14 @@ pub(super) struct HostWork {
     request: Option<&'static str>,
     work: Box<dyn FnOnce() -> HostReceipt + Send>,
     lost: Option<HostReceipt>,
+    not_begun: Option<HostReceipt>,
     is_told: bool,
     has_kept_place: bool,
 }
 
 impl<S: UseCase> From<Job<S>> for HostWork {
     fn from(job: Job<S>) -> Self {
-        let Job { lane, window, within, request, work, lost, is_told, has_kept_place } = job;
+        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
         Self {
             lane,
             window,
@@ -154,6 +174,7 @@ impl<S: UseCase> From<Job<S>> for HostWork {
             request,
             work: Box::new(move || S::receipt(work())),
             lost: lost.map(S::receipt),
+            not_begun: not_begun.map(S::receipt),
             is_told,
             has_kept_place,
         }
@@ -177,6 +198,7 @@ pub(super) struct Origin {
 pub(super) struct Ticket {
     origin: Origin,
     lost: Option<HostReceipt>,
+    not_begun: Option<HostReceipt>,
     is_told: bool,
 }
 
@@ -252,8 +274,8 @@ impl HostCore {
     /// Refused work comes back with its reason and what settles it as lost. The next step of something is not
     /// run any more once its account has gone from the account domain, which this thread may not know yet.
     fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
-        let HostWork { lane, window, within, request, work, lost, is_told, has_kept_place } = job;
-        let ticket = Ticket { origin: self.origin(window, within, request), lost, is_told };
+        let HostWork { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
+        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told };
         let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
         let epoch = ticket.origin.account;
@@ -307,10 +329,12 @@ impl HostCore {
         for outcome in ended {
             match outcome {
                 LaneOutcome::Completed { meta, result: Some(receipt) } => self.end(&meta.origin, Some(receipt), None),
-                LaneOutcome::Completed { meta, result: None } => self.end(&meta.origin, meta.lost, None),
-                // Nobody heard how it ended, or it never began. What it changed is read back from where it
-                // writes; nothing is run again.
-                LaneOutcome::Aborted { meta: Ticket { origin, lost, is_told } } => {
+                LaneOutcome::Completed { meta, result: None } | LaneOutcome::NotBegun { meta } => {
+                    self.end(&meta.origin, meta.not_begun.or(meta.lost), None);
+                }
+                // Nobody heard how it ended. What it changed is read back from where it writes; nothing is
+                // run again.
+                LaneOutcome::Aborted { meta: Ticket { origin, lost, is_told, .. } } => {
                     self.end(&origin, lost, is_told.then_some(HostError::Interrupted));
                 }
             }
@@ -346,6 +370,8 @@ impl HostCore {
         let mut done = Ok(());
         for raised in raised {
             let one = match raised {
+                // Nobody is there any more, and a worker that was left behind may hold what is looked at.
+                Raised::Effect { is_look: true, .. } if self.kernel.has_ended => continue,
                 Raised::Effect { effect, is_look } => {
                     let outer = std::mem::replace(&mut self.kernel.is_over, is_gone && !is_look);
                     let done = self.carry(*effect);

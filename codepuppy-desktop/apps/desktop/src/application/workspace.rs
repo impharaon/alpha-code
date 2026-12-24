@@ -1361,6 +1361,10 @@ impl HostCore {
         let write = Job::on(LaneName::Folder, write).asked_in(window).if_lost(move |own, _, effects| {
             own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, effects);
         });
+        let unsent = key.clone();
+        let write = write.if_not_begun(move |own, _, _| {
+            own.service.with_work(window, |work| work.save_not_sent(&unsent));
+        });
         let submitted = self.submit(write);
         if submitted.is_err() {
             self.workspace.service.with_work(window, |work| work.save_not_sent(&key));
@@ -3034,7 +3038,9 @@ mod tests {
         assert_eq!(shown.typed, "one mine");
         assert_eq!(shown.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileUnconfirmed);
         assert_eq!(folder.read("a.txt"), "one mine\n", "it was written before");
+        // Another worker looks it up, and finds it.
         page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
         assert_eq!(faulty.writes.load(Ordering::SeqCst), 1);
     }
 

@@ -216,7 +216,9 @@ const fn refused_field(error: &CustomProviderError) -> CustomProviderField {
         | CustomProviderError::ReservedId(_)
         | CustomProviderError::DuplicateProvider(_)
         | CustomProviderError::UnknownProvider(_)
-        | CustomProviderError::NotLoaded => CustomProviderField::Id,
+        | CustomProviderError::NotLoaded
+        | CustomProviderError::Unreadable
+        | CustomProviderError::Damaged => CustomProviderField::Id,
         CustomProviderError::MissingName => CustomProviderField::Name,
         CustomProviderError::BaseUrl(_) => CustomProviderField::BaseUrl,
         CustomProviderError::NoModels | CustomProviderError::DuplicateModel(_) => CustomProviderField::Model,

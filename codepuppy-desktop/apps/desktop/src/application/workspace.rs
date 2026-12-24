@@ -2824,10 +2824,11 @@ mod tests {
             &self,
             root: &CanonicalDirectory,
             place: &str,
+            expected: Option<&[u8]>,
             bytes: &[u8],
         ) -> Result<(), MutationFailure<FileFailure>> {
             self.writes.fetch_add(1, Ordering::SeqCst);
-            let written = || self.disk.store.replace(root, place, bytes);
+            let written = || self.disk.store.replace(root, place, expected, bytes);
             let fault = self.write.lock().unwrap().take();
             match fault {
                 None => written(),

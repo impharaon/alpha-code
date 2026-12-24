@@ -123,6 +123,7 @@ messages! {
         zh: "本地记录读不出来，原文件没有改动",
         en: "The local records can’t be read. The file was left as it is."
     }
+    AppLinkUnusable = "app.link-unusable" { zh: "这个链接打不开，没有执行任何操作", en: "This link can’t be opened. Nothing was done." }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",
         en: "Sending while answering: queue"
@@ -191,6 +192,23 @@ messages! {
     ModelsCustomUrlLabel = "models.custom.url.label" { zh: "接口地址", en: "Base URL" }
     ModelsCustomModelLabel = "models.custom.model.label" { zh: "模型标识", en: "Model ID" }
     ModelsCustomKeyLabel = "models.custom.key.label" { zh: "访问密钥", en: "API key" }
+    ModelsCatalogFailed = "models.catalog.failed" {
+        zh: "模型目录没有更新，仍用上次的内容，请稍后重试",
+        en: "The model list wasn’t updated, so the last one is still in use. Try again later."
+    }
+    ModelsCustomUnconfirmed = "models.custom.unconfirmed" {
+        zh: "节点可能已保存但未确认，请先在列表里核对",
+        en: "The endpoint may be saved but isn’t confirmed. Check the list first."
+    }
+    ModelsCustomUnreadable = "models.custom.unreadable" {
+        zh: "读不到已保存的自定义节点，没有保存，原文件没有改动",
+        en: "Your saved endpoints can’t be read, so nothing was saved. The file was left as it was."
+    }
+    ModelsCustomDamaged = "models.custom.damaged" {
+        zh: "自定义节点文件已损坏，没有保存。修复会先备份原文件，再重新开始",
+        en: "The endpoint file is damaged, so nothing was saved. Repair backs up the file first, then starts a new one."
+    }
+    ModelsCustomRepair = "models.custom.repair" { zh: "修复节点文件", en: "Repair endpoint file" }
     ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }
     ModelsByokConfigured = "models.byok.configured" { zh: "已配置", en: "Configured" }
     ModelsByokNotConfigured = "models.byok.not-configured" { zh: "未配置", en: "Not configured" }
@@ -234,6 +252,10 @@ messages! {
     SettingsErrorReadFailed = "settings.error.read-failed" {
         zh: "读不到当前设置，没有保存，请稍后重试",
         en: "Couldn’t read the current settings, so nothing was saved. Try again."
+    }
+    SettingsErrorNeedsRepair = "settings.error.needs-repair" {
+        zh: "设置文件已损坏，没有保存，请先在设置里修复",
+        en: "The settings file is damaged, so nothing was saved. Repair it in Settings first."
     }
     SettingsErrorRevisionConflict = "settings.error.revision-conflict" {
         zh: "设置已在其他窗口修改，请确认后重新保存",
@@ -343,6 +365,14 @@ messages! {
     SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
     SettingsClearCredentials = "settings.clear.credentials" { zh: "清除登录凭据", en: "Clear sign-in credentials" }
     SettingsClearData = "settings.clear.data" { zh: "重置本地应用数据", en: "Reset local app data" }
+    SettingsClearNotStarted = "settings.clear.not-started" {
+        zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
+        en: "Something is still running, so nothing was cleared. Try again shortly."
+    }
+    SettingsClearIncomplete = "settings.clear.incomplete" {
+        zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
+        en: "Not everything was cleared. The rest is still on this computer. Clear again."
+    }
     SettingsCapabilityLabel = "settings.capability.label" {
         zh: "引擎与扩展能力配置",
         en: "Engine and capability configuration"
@@ -386,6 +416,11 @@ messages! {
         en: "This kind of file can’t be previewed yet."
     }
     WorkspacePreviewFailed = "workspace.preview.failed" { zh: "预览没有载入，请重试", en: "The preview didn’t load. Try again." }
+    WorkspacePreviewNotConverted = "workspace.preview.not-converted" {
+        zh: "这个文档没有转换成功，请重新载入，或用其他应用打开",
+        en: "This document couldn’t be converted. Load it again, or open it in another app."
+    }
+    WorkspacePreviewReload = "workspace.preview.reload" { zh: "重新载入", en: "Load again" }
     WorkspacePreviewTooLarge = "workspace.preview.too-large" {
         zh: "文件太大，请用其他应用打开",
         en: "This file is too large to preview. Open it in another app."
@@ -426,6 +461,10 @@ messages! {
     WorkspaceFileOutside = "workspace.file.outside" {
         zh: "这个文件不在工作目录内，不能编辑",
         en: "This file is outside the open folder and can’t be edited."
+    }
+    WorkspaceFileElsewhere = "workspace.file.elsewhere" {
+        zh: "修改还在，可以放弃修改或选择其他文件",
+        en: "Your changes are still here. Discard them or choose another file."
     }
     WorkspaceDiskFull = "workspace.disk.full" {
         zh: "磁盘空间不足，腾出空间后再试",
@@ -575,6 +614,38 @@ messages! {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
         en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
     }
+    CustomizationReopen = "customization.reopen" {
+        zh: "扩展记录还没恢复，请重新打开应用",
+        en: "Your extensions haven’t recovered yet. Reopen the app."
+    }
+    CustomizationNameConflict = "customization.name-conflict" {
+        zh: "已有扩展提供了同名内容，没有安装，请先卸载那个扩展",
+        en: "Another extension already provides something with this name, so nothing was installed. Uninstall that one first."
+    }
+    CustomizationWithdrawn = "customization.withdrawn" {
+        zh: "这个扩展已下架，没有安装",
+        en: "This extension was withdrawn and wasn’t installed."
+    }
+    CustomizationConsentChanged = "customization.consent-changed" {
+        zh: "扩展需要的权限有变化，没有安装，请重新确认",
+        en: "The permissions this extension needs have changed, so nothing was installed. Review them again."
+    }
+    CustomizationCatalogUntrusted = "customization.catalog-untrusted" {
+        zh: "扩展目录没有通过校验，仍显示上次的内容，请稍后再刷新",
+        en: "The extension list couldn’t be verified, so the last one is still shown. Refresh again later."
+    }
+    CustomizationNotVerified = "customization.not-verified" {
+        zh: "下载的扩展没有通过校验，没有安装，请刷新后重试",
+        en: "The download couldn’t be verified, so nothing was installed. Refresh and try again."
+    }
+    CustomizationCannotRun = "customization.cannot-run" {
+        zh: "这个版本装不了这个扩展，没有安装",
+        en: "This version can’t install this extension. Nothing was installed."
+    }
+    CustomizationCannotTest = "customization.cannot-test" {
+        zh: "这个连接器不能在这里测试",
+        en: "This connector can’t be tested here."
+    }
     CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
@@ -714,6 +785,31 @@ messages! {
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
+    ApprovalGone = "approval.gone" { zh: "这个请求已经处理过或撤回，不用再批准", en: "This request was already answered or withdrawn." }
+    ApprovalChanged = "approval.changed" {
+        zh: "请求内容有变化，还没有执行，请看清后重新回答",
+        en: "The request changed and nothing was run. Read it again and answer."
+    }
+    ApprovalNotRemembered = "approval.not-remembered" {
+        zh: "没有记住这个选择，请求还在等，可以先「允许一次」",
+        en: "Your choice couldn’t be saved. The request is still waiting; you can allow it once."
+    }
+    ApprovalNotDelivered = "approval.not-delivered" {
+        zh: "引擎没有接受这次回答，请重新回答",
+        en: "The engine didn’t accept your answer. Answer again."
+    }
+    ApprovalUnconfirmed = "approval.unconfirmed" {
+        zh: "回答可能已送达但未确认，再选一次同样的回答就会核对",
+        en: "Your answer may have arrived but isn’t confirmed. Give the same answer again to check."
+    }
+    ApprovalScreenUnavailable = "approval.screen-unavailable" {
+        zh: "屏幕已锁定或窗口被挡住，还没有允许，请解锁后重新回答",
+        en: "The screen is locked or the window is covered, so nothing was allowed. Unlock it and answer again."
+    }
+    ApprovalProtected = "approval.protected" {
+        zh: "这个位置受保护，不能授权写入",
+        en: "This location is protected and can’t be opened for writing."
+    }
 
     // ── permission tiers ────────────────────────────────────────────────────────────────
     PermissionTierLabel = "permission.tier.label" { zh: "会话权限", en: "Session permissions" }

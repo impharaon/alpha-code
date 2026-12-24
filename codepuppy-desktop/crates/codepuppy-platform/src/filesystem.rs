@@ -177,13 +177,21 @@ impl PlatformPreviewReader {
     }
 }
 
-fn read_refusal(refusal: ContainmentError) -> PreviewReadError {
-    match refusal {
-        ContainmentError::Missing => PreviewReadError::NotFound,
-        ContainmentError::Outside => PreviewReadError::NotContained,
-        ContainmentError::NotAFile => PreviewReadError::NotAFile,
-        ContainmentError::Io(_) => PreviewReadError::Io,
+impl From<ContainmentError> for PreviewReadError {
+    fn from(refusal: ContainmentError) -> Self {
+        match refusal {
+            ContainmentError::Missing => Self::NotFound,
+            ContainmentError::Outside => Self::NotContained,
+            ContainmentError::NotAFile => Self::NotAFile,
+            ContainmentError::Io(ErrorKind::PermissionDenied) => Self::NoPermission,
+            ContainmentError::Io(_) => Self::Io,
+        }
     }
+}
+
+/// Why the operating system did not read what is there.
+fn unread(error: std::io::Error) -> PreviewReadError {
+    ContainmentError::from(error).into()
 }
 
 impl PreviewReadPort for PlatformPreviewReader {
@@ -195,10 +203,10 @@ impl PreviewReadPort for PlatformPreviewReader {
         let relative = authorised.strip_prefix(root).map_err(|_| PreviewReadError::NotContained)?;
         // The authorised root was a real path. If it now leads elsewhere, containment in that other
         // directory proves nothing.
-        if canonical_path(root).map_err(|error| read_refusal(error.into()))? != root {
+        if canonical_path(root).map_err(unread)? != root {
             return Err(PreviewReadError::NotContained);
         }
-        let contained = resolve_contained_file(root, relative).map_err(read_refusal)?;
+        let contained = resolve_contained_file(root, relative)?;
         // A link anywhere on the path now leads to another file than the one authorised.
         if contained.root != root || contained.file != authorised {
             return Err(PreviewReadError::NotContained);
@@ -206,7 +214,7 @@ impl PreviewReadPort for PlatformPreviewReader {
         if contained.bytes > self.ceiling {
             return Err(PreviewReadError::TooLarge);
         }
-        let (mut file, opened) = open_contained_file(&contained).map_err(read_refusal)?;
+        let (mut file, opened) = open_contained_file(&contained)?;
         if opened.len() > self.ceiling {
             return Err(PreviewReadError::TooLarge);
         }
@@ -220,7 +228,7 @@ impl PreviewReadPort for PlatformPreviewReader {
                     Ok(0) => break,
                     Ok(read) => filled += read,
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => return Err(PreviewReadError::Io),
+                    Err(error) => return Err(unread(error)),
                 }
             }
             if filled == 0 {
@@ -360,7 +368,7 @@ impl TreeListing<'_> {
 /// The bytes of the regular file `relative` of the workspace `root`, as a prompt that names it with
 /// `@` delivers them. More than `ceiling` bytes are refused, never cut.
 pub fn read_pinned_file(root: &CanonicalDirectory, relative: &str, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
-    read_up_to(&pinned_file(root, relative).map_err(read_refusal)?, ceiling)
+    read_up_to(&pinned_file(root, relative)?, ceiling)
 }
 
 /// The regular file `relative` of the workspace `root`, resolved to where it really lies inside it.
@@ -373,18 +381,18 @@ fn pinned_file(root: &CanonicalDirectory, relative: &str) -> Result<ContainedFil
 }
 
 fn read_up_to(contained: &ContainedFile, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
-    let (file, _) = open_contained_file(contained).map_err(read_refusal)?;
+    let (file, _) = open_contained_file(contained)?;
     let mut bytes = Vec::new();
-    file.take(ceiling.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| PreviewReadError::Io)?;
+    file.take(ceiling.saturating_add(1)).read_to_end(&mut bytes).map_err(unread)?;
     if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok(bytes) }
 }
 
 /// The real path of the regular file the user named with `path`, wherever its links lead, and its bytes.
 /// More than `ceiling` bytes are refused, never cut.
 pub fn read_named_file(path: &Path, ceiling: u64) -> Result<(PathBuf, Vec<u8>), PreviewReadError> {
-    let real = canonical_path(path).map_err(|error| read_refusal(error.into()))?;
+    let real = canonical_path(path).map_err(unread)?;
     let (Some(folder), Some(name)) = (real.parent(), real.file_name()) else { return Err(PreviewReadError::NotAFile) };
-    let contained = resolve_contained_file(folder, Path::new(name)).map_err(read_refusal)?;
+    let contained = resolve_contained_file(folder, Path::new(name))?;
     let bytes = read_up_to(&contained, ceiling)?;
     Ok((contained.file, bytes))
 }
@@ -393,12 +401,12 @@ pub fn read_named_file(path: &Path, ceiling: u64) -> Result<(PathBuf, Vec<u8>), 
 /// than `entries` files and folders or `ceiling` bytes, or with one that cannot be read, is refused as a
 /// whole.
 pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<BTreeMap<String, Vec<u8>>, PreviewReadError> {
-    let root = directory_identity(folder).map_err(|error| read_refusal(error.into()))?.canonical;
+    let root = directory_identity(folder).map_err(unread)?.canonical;
     let root = canonical_directory(&root).ok_or(PreviewReadError::NotContained)?;
     let (mut files, mut unread) = (BTreeMap::new(), vec![String::new()]);
     let (mut entries, mut ceiling) = (entries, ceiling);
     while let Some(folder) = unread.pop() {
-        let found = folder_entries(&root, &folder, entries).map_err(read_refusal)?;
+        let found = folder_entries(&root, &folder, entries)?;
         if found.beyond + found.unnamed > 0 {
             return Err(PreviewReadError::TooLarge);
         }

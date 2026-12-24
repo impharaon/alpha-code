@@ -78,14 +78,27 @@ pub fn write_durable(
     confidentiality: Confidentiality,
     hardening: &dyn WriteHardening,
 ) -> Result<(), MutationFailure<StorageFailure>> {
-    let parent = path.parent().ok_or(MutationFailure::definite(StorageFailure::NotAFile))?;
+    write_durable_if(path, bytes, confidentiality, hardening, || Ok(()))
+}
+
+/// [`write_durable`] of a file that `may_replace` still lets go: it is asked last, when only the rename is
+/// left, and its refusal is `Definite`.
+pub(crate) fn write_durable_if<E: From<StorageFailure>>(
+    path: &Path,
+    bytes: &[u8],
+    confidentiality: Confidentiality,
+    hardening: &dyn WriteHardening,
+    may_replace: impl FnOnce() -> Result<(), E>,
+) -> Result<(), MutationFailure<E>> {
+    let failed = |failure: StorageFailure| MutationFailure::definite(E::from(failure));
+    let parent = path.parent().ok_or_else(|| failed(StorageFailure::NotAFile))?;
     if let Ok(metadata) = fs::metadata(path)
         && !metadata.is_file()
     {
-        return Err(MutationFailure::definite(StorageFailure::NotAFile));
+        return Err(failed(StorageFailure::NotAFile));
     }
-    fs::create_dir_all(parent).map_err(|error| MutationFailure::definite(classify(&error)))?;
-    let (mut file, temp) = create_exclusive_temp(path).map_err(MutationFailure::definite)?;
+    fs::create_dir_all(parent).map_err(|error| failed(classify(&error)))?;
+    let (mut file, temp) = create_exclusive_temp(path).map_err(failed)?;
     let staged = (|| -> io::Result<()> {
         if confidentiality == Confidentiality::OwnerOnly {
             hardening.restrict_to_owner(&temp)?;
@@ -94,13 +107,13 @@ pub fn write_durable(
         file.sync_all()
     })();
     drop(file);
-    if let Err(error) = staged {
+    let replaced = staged
+        .map_err(|error| classify(&error).into())
+        .and_then(|()| may_replace())
+        .and_then(|()| fs::rename(&temp, path).map_err(|error| classify(&error).into()));
+    if let Err(error) = replaced {
         let _ = fs::remove_file(&temp);
-        return Err(MutationFailure::definite(classify(&error)));
-    }
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(MutationFailure::definite(classify(&error)));
+        return Err(MutationFailure::definite(error));
     }
     hardening.sync_directory(parent).map_err(|_| MutationFailure::Ambiguous {
         correlation_id: path.display().to_string(),

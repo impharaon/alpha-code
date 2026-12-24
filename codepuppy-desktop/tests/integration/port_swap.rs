@@ -132,6 +132,20 @@ trait Folder {
     fn read(&self, path: &str) -> Option<Vec<u8>>;
     /// Nobody confirms the next write.
     fn unheard(&self);
+    /// The file holds `content` by the time the next write that was let through arrives; `None` when it
+    /// is gone by then.
+    fn meanwhile(&self, path: &str, content: Option<&str>);
+}
+
+/// What somebody else does to a file between the decision to write it and the write.
+type Meanwhile = Arc<Mutex<Option<(String, Option<String>)>>>;
+
+fn happens(meanwhile: &Meanwhile, folder: &dyn Folder) {
+    match meanwhile.lock().unwrap().take() {
+        Some((path, Some(content))) => folder.put(&path, content.as_bytes()),
+        Some((path, None)) => folder.remove(&path),
+        None => {}
+    }
 }
 
 #[derive(Clone, Default)]
@@ -146,6 +160,7 @@ struct MemoryFolder {
     files: Arc<Mutex<BTreeMap<String, MemoryFile>>>,
     staged: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     unheard: Arc<AtomicBool>,
+    meanwhile: Meanwhile,
 }
 
 impl MemoryFolder {
@@ -177,6 +192,10 @@ impl Folder for MemoryFolder {
 
     fn unheard(&self) {
         self.unheard.store(true, Ordering::SeqCst);
+    }
+
+    fn meanwhile(&self, path: &str, content: Option<&str>) {
+        *self.meanwhile.lock().unwrap() = Some((path.to_owned(), content.map(str::to_owned)));
     }
 }
 
@@ -220,9 +239,19 @@ impl FolderFilesPort for MemoryFolder {
 }
 
 impl FileReplacePort for MemoryFolder {
-    fn replace(&self, _: &CanonicalDirectory, place: &str, bytes: &[u8]) -> Result<(), MutationFailure<FileFailure>> {
+    fn replace(
+        &self,
+        _: &CanonicalDirectory,
+        place: &str,
+        expected: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<FileFailure>> {
+        happens(&self.meanwhile, self);
         if self.files.lock().unwrap().get(place).is_some_and(|file| file.closed) {
             return Err(MutationFailure::definite(FileFailure::NoPermission));
+        }
+        if Folder::read(self, place).as_deref() != expected {
+            return Err(MutationFailure::definite(FileFailure::Changed));
         }
         self.put(place, bytes);
         if !self.unheard.swap(false, Ordering::SeqCst) {
@@ -275,9 +304,30 @@ impl FolderGitPort for MemoryFolder {
 }
 
 /// A folder of this computer.
+#[derive(Clone)]
 struct RealFolder {
     root: PathBuf,
     unheard: Arc<AtomicBool>,
+    meanwhile: Meanwhile,
+}
+
+/// The files of this computer, reached a moment after the write was let through.
+struct Late {
+    folder: RealFolder,
+    store: WorkspaceFileStore,
+}
+
+impl FileReplacePort for Late {
+    fn replace(
+        &self,
+        root: &CanonicalDirectory,
+        place: &str,
+        expected: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<FileFailure>> {
+        happens(&self.folder.meanwhile, &self.folder);
+        self.store.replace(root, place, expected, bytes)
+    }
 }
 
 /// Makes a rename durable, unless nobody is to hear of it.
@@ -299,7 +349,8 @@ impl WriteHardening for Syncing {
 impl RealFolder {
     fn new(scratch: &TempRoot) -> Self {
         fs::create_dir_all(&scratch.path).unwrap();
-        let folder = Self { root: fs::canonicalize(&scratch.path).unwrap(), unheard: Arc::default() };
+        let root = fs::canonicalize(&scratch.path).unwrap();
+        let folder = Self { root, unheard: Arc::default(), meanwhile: Arc::default() };
         let made =
             std::process::Command::new("/usr/bin/env").args(["git", "init", "-q"]).current_dir(&folder.root).status();
         assert!(made.unwrap().success());
@@ -308,9 +359,10 @@ impl RealFolder {
 
     fn disk(&self) -> FolderDisk {
         let hardening = Arc::new(Syncing(Arc::clone(&self.unheard)));
+        let store = WorkspaceFileStore::new(hardening, codepuppy_platform::pty::keep_permissions);
         FolderDisk {
             files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
-            store: Arc::new(WorkspaceFileStore::new(hardening, codepuppy_platform::pty::keep_permissions)),
+            store: Arc::new(Late { folder: self.clone(), store }),
             git: Arc::new(codepuppy_platform::PlatformFolderGit),
         }
     }
@@ -345,6 +397,10 @@ impl Folder for RealFolder {
 
     fn unheard(&self) {
         self.unheard.store(true, Ordering::SeqCst);
+    }
+
+    fn meanwhile(&self, path: &str, content: Option<&str>) {
+        *self.meanwhile.lock().unwrap() = Some((path.to_owned(), content.map(str::to_owned)));
     }
 }
 
@@ -479,5 +535,55 @@ fn the_same_edits_over_another_disk_are_decided_the_same_way_without_a_window() 
         "Err(Refused)",
     ] {
         assert!(in_memory.iter().any(|answer| answer.contains(decided)), "{decided}: {in_memory:#?}");
+    }
+}
+
+/// What somebody else does to a file after its save was let through and before it is written is found
+/// there too: their version stays, the edit stays, and the user takes one of them knowingly.
+#[test]
+fn a_change_between_the_decision_and_the_write_is_not_written_over() {
+    let memory = MemoryFolder::default();
+    let scratch = TempRoot::new("ports-meanwhile", BuildChannel::Dev);
+    let real = RealFolder::new(&scratch);
+    for (disk, folder) in [(memory.disk(), &memory as &dyn Folder), (real.disk(), &real)] {
+        let holds = |path: &str| folder.read(path).map(|bytes| String::from_utf8(bytes).unwrap());
+        for path in ["a.txt", "b.txt", "c.txt"] {
+            folder.put(path, b"one\n");
+        }
+        let mut replay = Replay { disk, folder, work: WindowWork::default(), answers: Vec::new() };
+        let told = |replay: &mut Replay<'_>, path: &str, knowingly| {
+            replay.save(path, knowingly);
+            replay.answers.pop().unwrap()
+        };
+
+        replay.open("a.txt", "mine");
+        folder.meanwhile("a.txt", Some("theirs\n"));
+        let answer = told(&mut replay, "a.txt", false);
+        assert_eq!(holds("a.txt").as_deref(), Some("theirs\n"), "{answer}");
+        assert!(answer.contains("ChangedOutside, \"compare-versions\""), "{answer}");
+        assert!(answer.contains("theirs") && answer.contains("mine"), "both are there to compare: {answer}");
+        // Only the version that was shown is written over, not one that came in the same moment.
+        folder.meanwhile("a.txt", Some("theirs again\n"));
+        let answer = told(&mut replay, "a.txt", true);
+        assert_eq!(holds("a.txt").as_deref(), Some("theirs again\n"), "{answer}");
+        told(&mut replay, "a.txt", true);
+        assert_eq!(holds("a.txt").as_deref(), Some("mine\n"));
+
+        replay.open("b.txt", "mine");
+        folder.meanwhile("b.txt", None);
+        let answer = told(&mut replay, "b.txt", false);
+        assert_eq!(holds("b.txt"), None, "{answer}");
+        assert!(answer.contains("Gone, \"write-anew\""), "{answer}");
+        // It is there again by the time it is to be written anew.
+        folder.meanwhile("b.txt", Some("back\n"));
+        let answer = told(&mut replay, "b.txt", true);
+        assert_eq!(holds("b.txt").as_deref(), Some("back\n"), "{answer}");
+        assert!(answer.contains("ChangedOutside"), "{answer}");
+
+        // Somebody wrote just what was to be written.
+        replay.open("c.txt", "mine");
+        folder.meanwhile("c.txt", Some("mine\n"));
+        let answer = told(&mut replay, "c.txt", false);
+        assert!(answer.contains("(None, Saved"), "{answer}");
     }
 }

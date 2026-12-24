@@ -36,7 +36,9 @@ use codepuppy_platform::{
     FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
     xdg_environment,
 };
-use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
+use codepuppy_preview::{
+    AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
+};
 use codepuppy_settings::SettingsService;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
 use codepuppy_workspace::{
@@ -101,8 +103,9 @@ impl LocalPreviewAuthority {
         if !stays_below(relative) {
             return Err(refused);
         }
-        let contained = codepuppy_platform::contained_file(Path::new(root.as_str()), Path::new(relative))
-            .map_err(|_| refused.clone())?;
+        // A file that is gone or closed to the user is not one this application refuses.
+        let contained = codepuppy_platform::resolve_contained_file(Path::new(root.as_str()), Path::new(relative))
+            .map_err(PreviewReadError::from)?;
         let (real_root, real) = (contained.root, contained.file);
         let root = CanonicalDirectory::new(real_root.to_string_lossy().into_owned()).map_err(|_| refused.clone())?;
         let real_path = real.to_string_lossy().into_owned();

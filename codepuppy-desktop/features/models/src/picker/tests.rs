@@ -118,6 +118,10 @@ fn every_state_validates_and_every_key_resolves_in_both_locales() {
             form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..editing_lab() }),
             ..props()
         },
+        PickerProps {
+            form: Some(CustomProviderForm { problem: Some(FormProblem::Unconfirmed), ..editing_lab() }),
+            ..props()
+        },
         PickerProps { form: Some(key_of("zhipuai")), ..props() },
         PickerProps {
             form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..key_of("deepseek") }),
@@ -669,7 +673,8 @@ fn the_key_form_takes_one_key_shows_it_as_dots_and_asks_for_its_own_save() {
     let saving = PickerProps { form: Some(CustomProviderForm { saving: Some(1), ..form.clone() }), ..props() };
     assert_eq!(picker_intent_action(&saving, save), None, "it is on its way");
     assert!(matches!(view_picker(&saving).find("models/byok-save"), Some(Node::Button { enabled: false, .. })));
-    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), FormProblem::NotSaved] {
+    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), FormProblem::NotSaved, FormProblem::Unconfirmed]
+    {
         let mut refused = CustomProviderForm { problem: Some(problem), ..form.clone() };
         assert!(view_form(&refused).find("models/custom-problem").is_some(), "{problem:?}");
         refused.set_text(CustomProviderField::ApiKey, String::from("sk-2"));
@@ -724,4 +729,23 @@ fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_li
     let plain = crate::ViewProps { picker: None, ..page };
     let tree = crate::view(&plain);
     assert!(tree.find("models/picker-root").is_none(), "without a picker the plain lists are drawn");
+}
+
+/// A save nobody confirmed is not a save that failed: only the second can simply be pressed again.
+#[test]
+fn a_form_tells_a_save_that_failed_from_one_nobody_confirmed() {
+    let said = |form: CustomProviderForm, problem| {
+        let form = CustomProviderForm { problem: Some(problem), ..form };
+        match view_form(&form).find("models/custom-problem") {
+            Some(Node::Alert { message, .. }) => *message,
+            other => panic!("{other:?}"),
+        }
+    };
+    for form in [editing_lab(), key_of("deepseek")] {
+        let [failed, unconfirmed] =
+            [FormProblem::NotSaved, FormProblem::Unconfirmed].map(|problem| said(form.clone(), problem));
+        assert_eq!(failed, Message::SettingsErrorWriteFailed.key());
+        assert_ne!(unconfirmed, failed);
+    }
+    assert_eq!(said(editing_lab(), FormProblem::Unconfirmed), Message::ModelsCustomUnconfirmed.key());
 }

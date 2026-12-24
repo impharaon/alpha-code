@@ -1071,3 +1071,57 @@ fn a_read_port_serves_only_the_granted_path_and_the_domain_still_verifies_its_by
     let ungranted = ReadGrant { location: None, ..grant };
     assert_eq!(elsewhere.read_chunks(&ungranted), Err(PreviewReadError::NotContained));
 }
+
+/// The adapter that looks a file up: it is granted, and `why` there is nothing to read of it.
+struct Unread(Mutex<Option<PreviewReadError>>, Adapter);
+
+impl Ports for Unread {
+    fn authorise(&self, resource: &PreviewResourceRef, fence: &EpochFence) -> Result<AuthorisedResource, DomainError> {
+        match *self.0.lock().unwrap() {
+            Some(why) => Err(why.into()),
+            None => self.1.authorise(resource, fence),
+        }
+    }
+}
+
+/// Why there is nothing to read is told whether it was found while the file was looked up or while it was
+/// read. What was shown before goes at once, and the entry is read as soon as it can be.
+#[test]
+fn a_file_that_cannot_be_read_is_not_one_that_is_refused() {
+    let reasons = [
+        (PreviewReadError::NotFound, PreviewStatus::Failed(PreviewFailure::Gone)),
+        (PreviewReadError::NoPermission, PreviewStatus::Failed(PreviewFailure::NoPermission)),
+        (PreviewReadError::TooLarge, PreviewStatus::Failed(PreviewFailure::TooLarge)),
+        (PreviewReadError::Io, PreviewStatus::Failed(PreviewFailure::FetchFailed)),
+        (PreviewReadError::NotAFile, PreviewStatus::Unsupported),
+        (PreviewReadError::NotContained, PreviewStatus::BlockedNotAuthorised),
+    ];
+    for (why, shown) in reasons {
+        let adapter = Unread(Mutex::new(None), Adapter::default());
+        let chunks = serve_file(&adapter.1, "notes.md", b"notes");
+        let mut service = service_in_workspace(&adapter.1);
+        let open = Command::Open { window: WINDOW, resource: file("notes.md") };
+        let (request, _) = fetch_of(&service.apply(open.clone(), &adapter).unwrap());
+        deliver(&mut service, &adapter.1, request, &chunks);
+        assert_eq!(shown_text(&service).as_deref(), Some("notes"));
+
+        *adapter.0.lock().unwrap() = Some(why);
+        service.apply(Command::Reauthorise, &adapter).unwrap();
+        assert_eq!(status(&service), shown, "{why:?} takes away what was shown");
+        service.apply(open.clone(), &adapter).unwrap();
+        assert_eq!(status(&service), shown, "{why:?}");
+        *adapter.0.lock().unwrap() = None;
+        let again = service.apply(Command::Reauthorise, &adapter).unwrap();
+        let reads = again.effects.iter().any(|effect| matches!(effect, Effect::Fetch { .. }));
+        let refused = matches!(why, PreviewReadError::NotFound | PreviewReadError::NoPermission)
+            || shown == PreviewStatus::BlockedNotAuthorised;
+        assert_eq!(reads, refused, "{why:?}");
+
+        let (request, _) = fetch_of(&service.apply(open, &adapter).unwrap());
+        let failed = |request| Command::ReadFailed { window: WINDOW, request, error: why };
+        service.apply(failed(PreviewRequestId::new(u64::MAX)), &adapter).unwrap();
+        assert!(matches!(status(&service), PreviewStatus::Loading { .. }), "an answer to another read");
+        service.apply(failed(request), &adapter).unwrap();
+        assert_eq!(status(&service), shown, "{why:?} while it was read");
+    }
+}

@@ -72,6 +72,10 @@ pub struct PreviewDescriptor {
 /// Why a preview could not be shown, other than access or integrity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreviewFailure {
+    /// The file was deleted or moved away.
+    Gone,
+    /// The operating system does not let this user read it.
+    NoPermission,
     /// The adapter could not read the bytes.
     FetchFailed,
     /// The source is larger than the preview reads.
@@ -196,6 +200,12 @@ pub enum Command {
         window: WindowId,
         request: PreviewRequestId,
     },
+    /// The read `request` delivered nothing, for the reason its reader gave.
+    ReadFailed {
+        window: WindowId,
+        request: PreviewRequestId,
+        error: PreviewReadError,
+    },
     /// Pages of the conversion `request`, rendered from `source_digest`.
     OfficePagesArrived {
         window: WindowId,
@@ -278,6 +288,7 @@ impl Command {
             | Self::ChunkArrived { window, .. }
             | Self::FetchFinished { window, .. }
             | Self::FetchFailed { window, .. }
+            | Self::ReadFailed { window, .. }
             | Self::OfficePagesArrived { window, .. }
             | Self::OfficeFailed { window, .. }
             | Self::PictureDecoded { window, .. }
@@ -344,6 +355,9 @@ pub struct Outcome {
 pub enum DomainError {
     #[error("access to the preview resource was not re-authorised")]
     NotAuthorised,
+    /// Nobody refused it, and there is nothing to read.
+    #[error(transparent)]
+    Unread(#[from] PreviewReadError),
     #[error("there is no history entry in that direction")]
     NoHistory,
     #[error("the preview bytes do not match their record")]
@@ -388,7 +402,7 @@ pub trait Ports: Send + Sync {
     fn authorise(&self, resource: &PreviewResourceRef, fence: &EpochFence) -> Result<AuthorisedResource, DomainError>;
 }
 
-/// Why reading the bytes of a granted resource delivered nothing. Every case reads nothing.
+/// Why a resource delivered no bytes. Every case reads nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PreviewReadError {
     #[error("the granted resource no longer exists")]
@@ -399,6 +413,8 @@ pub enum PreviewReadError {
     NotContained,
     #[error("the granted resource is larger than a preview reads")]
     TooLarge,
+    #[error("the operating system does not let this user read the granted resource")]
+    NoPermission,
     #[error("the granted resource could not be read")]
     Io,
 }

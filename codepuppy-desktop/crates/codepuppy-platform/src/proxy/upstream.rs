@@ -30,7 +30,7 @@ impl EgressDialer for UserProxyDialer {
         if scope == DialScope::OwnLoopback {
             return DirectDialer.dial(target, scope, within);
         }
-        if target.host.is_non_public() {
+        if target.host.is_this_computer() {
             return Err(DialFailure::NonPublic);
         }
         let deadline = Instant::now() + within;
@@ -474,9 +474,11 @@ mod tests {
         assert!(carries(&dial("git.invalid", DialScope::Authorized).unwrap()));
         assert!(carries(&dial("8.8.8.8", DialScope::PublicOnly).unwrap()));
         assert_eq!(proxy.asked.iter().take(2).filter(|asked| asked.contains("8.8.8.8:443")).count(), 1);
-        // What no engine may reach is not to be had through the proxy either.
-        for scope in [DialScope::Authorized, DialScope::PublicOnly] {
-            assert_eq!(dial("10.0.0.8", scope).unwrap_err(), DialFailure::NonPublic);
+        // What the user set up in their own network is asked for as everything else, and nothing beside it.
+        assert!(carries(&dial("10.0.0.8", DialScope::Authorized).unwrap()));
+        assert_eq!(proxy.asked.iter().take(1).filter(|asked| asked.contains("10.0.0.8:443")).count(), 1);
+        for (host, scope) in [("10.0.0.8", DialScope::PublicOnly), ("127.0.0.1", DialScope::Authorized)] {
+            assert_eq!(dial(host, scope).unwrap_err(), DialFailure::NonPublic, "{host}");
         }
         assert_eq!(dial("no-such-name.invalid", DialScope::PublicOnly).unwrap_err(), DialFailure::Unresolved);
         let own = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

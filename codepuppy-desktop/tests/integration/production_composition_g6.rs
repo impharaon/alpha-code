@@ -1711,10 +1711,16 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     let custom = json!({ "v": 1, "providers": [
         { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.example.test:8443/v1",
           "models": ["m"] },
+        { "id": "home", "name": "Home", "compat": "openai", "baseURL": "https://192.168.1.50:8443/v1",
+          "models": ["m"] },
     ] });
-    let notes = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "notes", "transport": "streamable-http",
-        "url": ["https://notes.example.test/mcp"] });
-    let snapshot = json!({ "v": 1, "packages": [{ "entries": [{ "entry": notes }] }] });
+    let server = |name: &str, url: &str| {
+        let entry = json!({ "kind": "mcp", "id": format!("mcp:{name}"), "sourceName": name,
+            "transport": "streamable-http", "url": [url] });
+        json!({ "entry": entry })
+    };
+    let servers = [server("notes", "https://notes.example.test/mcp"), server("own", "https://100.80.1.2/mcp")];
+    let snapshot = json!({ "v": 1, "packages": [{ "entries": servers }] });
     let write = |path: &Path, document: &Value| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, document.to_string()).unwrap();
@@ -1735,8 +1741,15 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     };
     let status = |client: &mut TcpStream| proxied(client, &dialer);
     let engine = way_out(host.account_snapshot().unwrap().epoch);
-    let set_up =
-        ["registry.npmjs.org:443", "platform.example.test:443", "relay.example.test:8443", "notes.example.test:443"];
+    // Two of them are in the user's own network.
+    let set_up = [
+        "registry.npmjs.org:443",
+        "platform.example.test:443",
+        "relay.example.test:8443",
+        "192.168.1.50:8443",
+        "notes.example.test:443",
+        "100.80.1.2:443",
+    ];
     for authority in set_up {
         assert_eq!(status(&mut connect(&engine, authority)), "HTTP/1.1 200", "{authority}");
     }
@@ -1744,7 +1757,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     host.poll_background();
     assert!(host.pending_approvals().is_empty(), "nobody was asked about what was set up");
 
-    // The same hosts on another port were not set up, nor was anything else.
+    // The same hosts on another port were not set up, nor was anything else. In that network nobody is asked.
+    assert_eq!(status(&mut connect(&engine, "192.168.1.50:443")), "HTTP/1.1 403");
     let mut held = connect(&engine, "relay.example.test:443");
     poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
     assert_eq!(dialer.dialled.lock().unwrap().len(), set_up.len(), "nothing is dialled before the answer");

@@ -391,6 +391,13 @@ impl WindowManager {
         self.windows.keys().copied().collect()
     }
 
+    /// `window` has the system do `ask` with its next poll.
+    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.asks.push(ask);
+        }
+    }
+
     /// Something changed that `window` alone shows: its page and look, where it is scrolled, what is typed in it.
     pub(crate) fn redraw(&mut self, window: WindowId) {
         self.changes += 1;
@@ -418,13 +425,6 @@ impl WindowManager {
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &WindowState> {
         self.windows.values()
-    }
-
-    /// `window` has the system do `ask` with its next poll.
-    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.asks.push(ask);
-        }
     }
 
     /// `window` says why something failed, until a later press of it is accepted.

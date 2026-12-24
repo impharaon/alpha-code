@@ -88,7 +88,7 @@ fn a_setting_outlives_the_first_start(world: &World) {
 fn an_account_and_a_model_of_ones_own(world: &World, rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Account);
     sign_in(world, rt, "account/sign-in", "acct_h");
-    assert_eq!(value(rt, "account/balance"), yuan(100_000));
+    assert_eq!(balance(rt), yuan(100_000));
     go(rt, Surface::Models);
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());

@@ -15,6 +15,7 @@ use codepuppy_session::{
     Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, StartedChat, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
+use feature_account::AccountRead;
 
 use self::composer::ComposerList;
 pub(crate) use self::inspect::Export;
@@ -590,6 +591,8 @@ impl HostCore {
             self.server.chats_changed();
             if matches!(turn, TurnChange::Ended(_)) {
                 self.archive_turns(&session);
+                // It cost something, however it ended.
+                self.read_account(AccountRead::Overview);
                 self.usage_due(&session);
             }
         }

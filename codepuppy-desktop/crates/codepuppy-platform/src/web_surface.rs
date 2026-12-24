@@ -289,6 +289,8 @@ pub struct WebsiteSession {
     /// The value of the session cookie.
     pub ticket: Redacted<String>,
     pub expires_at: UtcTimestamp,
+    /// The page of the website that is asked for: its path, with what it is to show.
+    pub page: &'static str,
 }
 
 /// The session cookie of one wallet partition. It goes to `origin` and to no other host, no script of a

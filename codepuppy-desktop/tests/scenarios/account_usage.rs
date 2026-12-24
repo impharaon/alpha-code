@@ -1,0 +1,355 @@
+//! Scenario (`ipc.account`): the page of the account and the menu of its picture over a local account
+//! service that answers with the samples of the released client: what the account has and what it paid for,
+//! the bills as a file, what is not answered and how it is asked for again, and when the account is asked
+//! for anew. Nothing here reaches the real service, a browser or a keychain.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::path::Path;
+
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
+use codepuppy_ui::Message;
+use codepuppy_ui::frame::ACCOUNT_KEY;
+use codepuppy_ui::host::{Env, Runtime};
+use entrypoints::*;
+use serde_json::{Value, json};
+use support::*;
+
+const SUMMARY: &str = "GET /v1/account/summary";
+const LEDGER: &str = "GET /v1/billing/transactions";
+const DAY_MS: i64 = 86_400_000;
+
+fn window(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
+    opened(host.open_window(surface).headless(VIEWPORT, Env::new(false, 2.0)))
+}
+
+/// A line of the ledger in the shape of the sample.
+fn line(seq: u64, kind: &str, (domain, amount): (&str, i64), days_ago: i64, action: Option<&str>) -> Value {
+    let mut line = sample(LEDGER_PAGE)["transactions"][0].take();
+    line["seq"] = json!(seq);
+    line["op_id"] = json!(format!("op_{seq}"));
+    line["kind"] = json!(kind);
+    line["domain"] = json!(domain);
+    line["amount"] = json!(amount);
+    line["reservation_id"] = json!(format!("rsv_{seq}"));
+    line["created_at"] = json!(NOW - days_ago * DAY_MS);
+    match action {
+        Some(action) => line["action_id"] = json!(action),
+        None => drop(line.as_object_mut().unwrap().remove("action_id")),
+    }
+    line
+}
+
+/// A world eight hours ahead of UTC whose account talked, looked at a page and paid.
+fn world(name: &str) -> World {
+    let world = World::new(name);
+    world.clock.move_to_offset(480);
+    world.platform.state().ledger["transactions"] = json!([
+        line(9, "usage_settled", ("wallet", -1250), 0, Some("model.invoke.chat")),
+        line(8, "allowance_consumed", ("allowance", -8), 0, Some("model.invoke.chat")),
+        line(7, "usage_settled", ("wallet", -30), 3, Some("tool.web_fetch")),
+        line(6, "payment_credited", ("wallet", 20_000), 4, None),
+    ]);
+    world
+}
+
+fn says(rt: &Runtime<WindowShell>, words: &str) -> bool {
+    rt.elements().iter().any(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == words))
+}
+
+fn error(rt: &Runtime<WindowShell>) -> Option<HostError> {
+    host_of(rt).job_error(id_of(rt))
+}
+
+#[test]
+fn the_page_shows_what_the_account_has_and_paid_for_and_saves_the_bills() {
+    let world = world("account-page");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    assert_eq!((world.platform.count(SUMMARY), world.platform.count(LEDGER)), (0, 0), "nobody is signed in");
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+
+    assert_eq!(balance(&rt), "¥1,000.00");
+    assert_eq!(label_of(&rt, "account/picture").as_deref(), Some("acct_a@example.test"));
+    // The sample: 10,400 of 16,000 used, and 5,520 minutes to go from noon of 22 December.
+    for words in ["Pro", "65%", "5,600 left", "· resets on 12-26"] {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+    // The last seven days of UTC, today last.
+    for words in [
+        "12-16",
+        "12-21",
+        "Today",
+        "Total",
+        "¥12.80",
+        "Today:¥12.50(Chat ¥12.50)",
+        "12-19:¥0.30(Web search and pages ¥0.30)",
+    ] {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+    for words in ["12-22 12:00", "−¥12.50", "−8 allowance", "12-18 12:00", "+¥200.00"] {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+
+    // Closing the dialog saves nothing; the first press is what an open one answers.
+    let place = world.folder.path.join("账单.csv");
+    press(&mut rt, "account/bills-export");
+    refresh(&mut rt);
+    press(&mut rt, "account/bills-export");
+    refresh(&mut rt);
+    let (_, options) = rt.file_dialog().expect("the user says where it goes");
+    assert_eq!(options.file_name.as_deref(), Some("Bills.csv"));
+    rt.resolve_file_dialog(None).unwrap();
+    refresh(&mut rt);
+    assert!(rt.file_dialog().is_none() && !place.exists());
+
+    // Where nothing can be written is said, and another place takes it.
+    let save = |rt: &mut Runtime<WindowShell>, place: &Path| {
+        press(rt, "account/bills-export");
+        refresh(rt);
+        rt.resolve_file_dialog(Some(place.to_owned())).unwrap();
+        refresh(rt);
+    };
+    let refused = HostError::OperationRefused(Message::AccountBillsNotExported);
+    save(&mut rt, &world.folder.path.join("no such folder").join("bills.csv"));
+    until(&mut rt, "the refusal", |rt| error(rt) == Some(refused.clone()));
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_some());
+    save(&mut rt, &place);
+    until(&mut rt, "the file", |_| place.exists());
+    assert_eq!(error(&rt), None);
+    let saved = std::fs::read_to_string(&place).unwrap();
+    let lines: Vec<&str> = saved.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(lines[0], "Time,What for,Kind,Amount");
+    assert_eq!(lines[1], "2026-12-22 12:00:00,Chat,Usage,-12.5");
+    assert_eq!(lines[4], "2026-12-18 12:00:00,Top-up,—,200");
+    world.nothing_left_this_computer();
+}
+
+#[test]
+fn whoever_has_no_plan_and_no_bills_sees_a_way_to_a_plan() {
+    let world = world("account-empty");
+    world.platform.state().without_credit.insert("acct_n".into());
+    world.platform.state().ledger["transactions"] = json!([]);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_n");
+    assert_eq!(balance(&rt), "−¥0.01");
+    assert!(says(&rt, "No membership") && says(&rt, "No bills yet"), "{:?}", drawn(&rt));
+    assert!(element(&rt, "account/week").is_none() && element(&rt, "account/bills-export").is_none());
+    press(&mut rt, "account/plans");
+    let plans = format!("{}/wallet?tab=subscription", world.platform.url);
+    assert_eq!(host.epoch_log().pop().unwrap().wiped.wallet, Some(plans));
+}
+
+#[test]
+fn what_is_not_answered_is_said_where_it_belongs_and_can_be_asked_for_again() {
+    let world = world("account-failed");
+    let refuse = |line: &str, status: u16| {
+        world.platform.state().account_errors.insert(line.to_owned(), status);
+    };
+    refuse(SUMMARY, 500);
+    refuse(LEDGER, 403);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    assert!(says(&rt, "The account service answered with an error (http-5xx)"), "{:?}", drawn(&rt));
+    assert!(element(&rt, "account/identity").is_none() && error(&rt).is_none());
+    // What the money went to is a question of its own.
+    let shown = |rt: &Runtime<WindowShell>, key: &str| element(rt, key).is_some();
+    assert!(["account/spend:retry", "account/bills:retry"].iter().all(|key| shown(&rt, key)), "{:?}", drawn(&rt));
+    world.platform.state().account_errors.remove(LEDGER);
+    press(&mut rt, "account/bills:retry");
+    refresh(&mut rt);
+    assert!(["account/spend-chart", "account/bills-export"].iter().all(|key| shown(&rt, key)), "{:?}", drawn(&rt));
+    press(&mut rt, "account/overview:retry");
+    refresh(&mut rt);
+    assert!(shown(&rt, "account/overview:retry"), "it still does not answer");
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "account/overview:retry");
+    refresh(&mut rt);
+    assert_eq!(balance(&rt), "¥1,000.00");
+
+    // What was read stays when a later question is not answered.
+    refuse(SUMMARY, 503);
+    refuse(LEDGER, 503);
+    let before = world.platform.count(SUMMARY);
+    look_at_account_again(&mut rt);
+    assert!(world.platform.count(SUMMARY) > before);
+    assert_eq!(balance(&rt), "¥1,000.00");
+    assert!(element(&rt, "account/bills-export").is_some() && error(&rt).is_none());
+}
+
+#[test]
+fn an_answer_that_takes_its_time_is_waited_for_and_never_shown_to_another_account() {
+    let world = world("account-slow");
+    world.platform.state().wallets.insert("acct_b".into(), 700);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    let gate = std::sync::Arc::new(StepGate::default());
+    world.platform.state().account_reads = Some(gate.clone());
+    world.platform.state().signing_in = "acct_a".into();
+    press(&mut rt, "account/sign-in");
+    let link = format!("codepuppy://auth/callback?state={}&code=code-a", world.browser.last_state());
+    host.ingest_deep_link(&link).unwrap();
+    until(&mut rt, "the question", |_| gate.entered() == 1);
+    until(&mut rt, "the page", |rt| element(rt, "account/overview:loading").is_some());
+    assert_eq!(balance(&rt), "", "nothing is said of what is not known yet");
+
+    // Another account signs in while the answer for the first one is on its way.
+    let second = std::sync::Arc::new(StepGate::default());
+    world.platform.state().account_reads = Some(second.clone());
+    world.platform.state().signing_in = "acct_b".into();
+    let first = world.browser.last_state();
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
+    until(&mut rt, "the browser", |_| world.browser.last_state() != first);
+    let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
+    host.ingest_deep_link(&link).unwrap();
+    until(&mut rt, "the switch", |rt| production::account_of(host_of(rt)).as_deref() == Some("acct_b"));
+    gate.open();
+    until(&mut rt, "the question for the other account", |_| second.entered() == 1);
+    for _ in 0..3 {
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    // What became of the first question is nothing to the account that is there now.
+    let shown = |key: &str| element(&rt, key).is_some();
+    assert!(shown("account/overview:loading") && !shown("account/overview:retry"), "{:?}", drawn(&rt));
+    second.open();
+    refresh(&mut rt);
+    assert_eq!(balance(&rt), "¥7.00");
+    assert_eq!(label_of(&rt, "account/picture").as_deref(), Some("acct_b@example.test"));
+    assert_eq!((gate.overstayed(), second.overstayed()), (0, 0));
+}
+
+#[test]
+fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something() {
+    let world = world("account-again");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let asked = || world.platform.count(SUMMARY);
+    let back = |rt: &mut Runtime<WindowShell>| {
+        rt.window_focus(false);
+        rt.window_focus(true);
+        refresh(rt);
+    };
+
+    // A window that comes back asks when what it shows is older than half a minute.
+    let before = asked();
+    back(&mut rt);
+    assert_eq!(asked(), before, "it was asked for just now");
+    world.clock.advance_millis(31_000);
+    back(&mut rt);
+    assert_eq!(asked(), before + 1, "{:?}", world.platform.state().asked);
+    // Whoever opens the menu looks at it.
+    world.platform.state().wallets.insert("acct_a".into(), 90_000);
+    press(&mut rt, ACCOUNT_KEY);
+    refresh(&mut rt);
+    assert_eq!(asked(), before + 2);
+    assert!(says(&rt, "¥900.00"), "{:?}", drawn(&rt));
+    press(&mut rt, ACCOUNT_KEY);
+
+    // Where one pays: the next look is a new question, however soon it is.
+    go(&mut rt, Surface::Account);
+    let before = asked();
+    press(&mut rt, "account/top-up");
+    back(&mut rt);
+    assert_eq!(asked(), before + 1);
+    back(&mut rt);
+    assert_eq!(asked(), before + 1, "once");
+
+    // A turn costs something.
+    go(&mut rt, Surface::Conversation);
+    let before = asked();
+    let session = send(&world, &mut rt, "one question");
+    assert_eq!(asked(), before);
+    world.engine.end_turn(&session);
+    until(&mut rt, "the balance after the turn", |_| asked() > before);
+}
+
+#[test]
+fn the_menu_of_the_picture_leads_everywhere_and_out() {
+    let world = world("account-menu");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    press(&mut rt, ACCOUNT_KEY);
+    assert!(element(&rt, "account/sign-out").is_none() && element(&rt, "account/menu-page").is_none());
+    // The way in is there too, and closes the menu.
+    world.platform.state().signing_in = "acct_a".into();
+    sign_in(&world, &mut rt, "account/menu-sign-in", "acct_a");
+    assert!(element(&rt, "account/menu-settings").is_none());
+
+    let open = |rt: &mut Runtime<WindowShell>| {
+        press(rt, ACCOUNT_KEY);
+        refresh(rt);
+    };
+    open(&mut rt);
+    for words in ["acct_a@example.test", "Pro", "5,600 left", "¥1,000.00", "1.9M"] {
+        assert!(says(&rt, words), "{words} in {:?}", drawn(&rt));
+    }
+    press(&mut rt, "account/menu-page");
+    assert!(host.shows(id_of(&rt), Surface::Account) && element(&rt, "account/menu-page").is_none());
+    open(&mut rt);
+    press(&mut rt, "account/menu-settings");
+    assert!(host.shows(id_of(&rt), Surface::Settings));
+    open(&mut rt);
+    press(&mut rt, "account/menu-help");
+    refresh(&mut rt);
+    assert_eq!(rt.take_url_requests(), ["https://codepuppy.cn/feedback"]);
+
+    // The look changes where one sees it: the menu stays.
+    open(&mut rt);
+    press(&mut rt, "account/menu-scheme#1");
+    refresh(&mut rt);
+    let scheme = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;
+    assert_eq!(scheme, codepuppy_contracts::settings::ColorScheme::Dark);
+
+    press(&mut rt, "account/menu-version");
+    refresh(&mut rt);
+    let copied = rt.take_copy_request().expect("the version");
+    let text = copied.content().text().to_owned();
+    assert!(text.starts_with(&format!("Code Puppy {}", env!("CARGO_PKG_VERSION"))), "{text}");
+    assert!(!says(&rt, "Copied"), "nobody knows yet");
+    rt.complete_copy(copied.id().unwrap(), Ok(()));
+    refresh(&mut rt);
+    assert!(says(&rt, "Copied"));
+    world.clock.advance_millis(1_600);
+    refresh(&mut rt);
+    assert!(!says(&rt, "Copied"), "only for a moment");
+
+    press(&mut rt, "account/sign-out");
+    until(&mut rt, "the sign-out", |rt| production::account_of(host_of(rt)).is_none());
+    refresh(&mut rt);
+    go(&mut rt, Surface::Account);
+    assert!(element(&rt, "account/sign-in").is_some() && !says(&rt, "acct_a@example.test"));
+    world.nothing_left_this_computer();
+}
+
+#[test]
+fn the_account_is_there_again_after_a_restart() {
+    let world = world("account-restart");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    world.platform.state().wallets.insert("acct_a".into(), 50_000);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    until(&mut rt, "the account", |rt| balance(rt) == "¥500.00");
+    until(&mut rt, "its bills", |rt| element(rt, "account/bills-export").is_some());
+}

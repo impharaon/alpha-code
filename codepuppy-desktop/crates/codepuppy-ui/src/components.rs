@@ -79,10 +79,12 @@ pub(crate) mod keys;
 pub(crate) mod memory;
 
 mod approval;
+mod avatar;
 mod badge;
 mod button;
 mod catalog;
 mod changes;
+mod chart;
 mod code;
 mod dialog;
 mod field;
@@ -107,10 +109,12 @@ mod toggle;
 mod tree;
 
 pub use approval::{ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Decision, Pending};
+pub use avatar::Avatar;
 pub use badge::{Badge, BadgeLook, Risk, RiskTag};
 pub use button::{Button, ButtonLook, IconButton, Pressable, Size};
 pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, open_key};
 pub use changes::{ChangesHead, all_files_key};
+pub use chart::{BarChart, BarSeries, Sparkline};
 pub use code::CodeView;
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
@@ -344,14 +348,14 @@ macro_rules! components {
 pub struct OtherNode;
 
 components! {
-    AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
-    ChangesHead, Checkbox, CodeView, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow,
-    Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph,
-    IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter,
-    NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture,
-    RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,
-    Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField,
-    Toasts, Tooltip, Tree, UploadRing,
+    AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Avatar, Badge, Banner, BarChart, Breadcrumb,
+    Button, CatalogCard, ChangesHead, Checkbox, CodeView, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable,
+    Dialog, DirectoryRow, Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form,
+    FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown,
+    Menu, Meter, NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading,
+    PreviewPicture, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet,
+    ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs,
+    Text, TextArea, TextField, Toasts, Tooltip, Tree, UploadRing,
 }
 
 /// Nodes of a page from components and nodes alike: `nodes![Text::new(..), Button::new(..)]`.

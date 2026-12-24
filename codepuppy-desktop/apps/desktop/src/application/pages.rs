@@ -17,6 +17,8 @@ pub enum Place {
     Rail,
     /// Left of the page: where its mode leads.
     Sidebar,
+    /// The foot of the narrow bar: the picture of the account with its menu.
+    Account,
     /// The right end of the title bar.
     Tools,
     /// The lower right corner: what became of something the user does not see on the page.
@@ -26,7 +28,8 @@ pub enum Place {
 }
 
 impl Place {
-    pub const ALL: [Place; 6] = [Place::Page, Place::Rail, Place::Sidebar, Place::Tools, Place::Notices, Place::Dialog];
+    pub const ALL: [Place; 7] =
+        [Place::Page, Place::Rail, Place::Sidebar, Place::Account, Place::Tools, Place::Notices, Place::Dialog];
 }
 
 /// What the places of one window are drawn from in one frame.
@@ -50,6 +53,7 @@ impl HostCore {
             Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
             Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
+            Place::Account => Some(feature_account::menu::view(&self.account_menu(drawing.state, settings))),
             Place::Notices => {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
@@ -81,7 +85,7 @@ impl HostCore {
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),
             Surface::Settings => feature_settings::view(&page?.settings()?.props),
-            Surface::Account => feature_account::view(&self.account_page(window, settings)),
+            Surface::Account => feature_account::view(&self.account_page(window)),
         })
     }
 
@@ -136,6 +140,7 @@ impl DesktopHost {
             Place::Page => self.take_on_page(window, surface, intent),
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
+            Place::Account => self.account_menu_intent(window, intent),
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),

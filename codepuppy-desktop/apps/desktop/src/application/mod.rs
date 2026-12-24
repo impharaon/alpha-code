@@ -90,6 +90,7 @@ use crate::runtime::{
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
 
+use self::account::menu::AccountWindow;
 use self::account::{AccountEffect, AccountScope, AccountStart};
 use self::approval_desk::{
     ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
@@ -116,7 +117,7 @@ use self::use_cases::{Own, WindowPart, put_back};
 use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
-mod account;
+pub(crate) mod account;
 pub mod approval_desk;
 pub(crate) mod approvals;
 mod automation;
@@ -149,6 +150,7 @@ mod web_views;
 mod window;
 mod workspace;
 
+pub(crate) use account::wallet::WalletFrame;
 pub(crate) use customization::CustomizationWindow;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
@@ -518,11 +520,12 @@ impl HostCore {
 
     /// The account epoch `window` showed, or the current one before its first frame.
     pub(super) fn shown_epoch(&self, window: WindowId) -> AccountEpoch {
+        self.epoch_shown_in(self.windows.get(&window))
+    }
+
+    fn epoch_shown_in(&self, window: Option<&WindowState>) -> AccountEpoch {
         let current = self.account.service().map_or(self.account.epoch(), |account| account.snapshot().epoch);
-        self.windows
-            .get(&window)
-            .and_then(|state| state.presented.as_ref())
-            .map_or(current, |presented| presented.account_epoch)
+        window.and_then(|state| state.presented.as_ref()).map_or(current, |presented| presented.account_epoch)
     }
 }
 

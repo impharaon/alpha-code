@@ -163,7 +163,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let frame = WindowFrame {
         modes_label: catalog.text(Message::NavLabel),
         modes: &modes,
-        account: ("U", "u"),
+        account: Some(action_button("app/account", "u", true, false, &theme, |_: &mut Shell| {})),
         controls_end: 0.0,
         title: "",
         tools: None,

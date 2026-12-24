@@ -752,76 +752,77 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
-/// T18: the wallet of an account is drawn in the window that opened it, where the layout has its region,
-/// and in no other window. Its button closes it, and so does the end of that window.
+/// T18: the pages of the website are drawn in the one window there is for them, where the layout has their
+/// place. The window that asked for one may close; the page goes with its own window.
 #[test]
-fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_window() {
+fn the_wallet_is_drawn_in_the_window_it_has_and_closes_with_that() {
     let root = TempRoot::new("g6-wallet-page", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    has_an_account(&outside);
     sign_in(&host, &outside, window, SUBJECT);
-    let (_, mut other) = open_drawn(&host, Surface::Account);
     poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
-    let step = |rt: &mut Runtime<WindowShell>| {
+    fn step<S>(host: &DesktopHost, rt: &mut Runtime<S>) {
         for _ in 0..2 {
             host.flush_background();
             rt.invalidate();
             rt.frame(1.0 / 60.0);
             rt.settle_all();
         }
-    };
-    let open = |rt: &mut Runtime<WindowShell>, wallet: WebSurfaceHandle| {
+    }
+    let open = |rt: &mut Runtime<WindowShell>| {
         let cookie = ("Set-Cookie".to_owned(), "alpha_session=ticket; Path=/; HttpOnly".to_owned());
         let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
         let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
         outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
-        press(rt, "account/wallet");
-        poll_until(&host, "the wallet", |_| carrier.backend().surface(wallet).is_some());
-        step(rt);
+        press(rt, "account/top-up");
+        poll_until(&host, "the wallet", |host| host.pending_background_jobs() == 0);
+        step(&host, rt);
     };
-    let address = |rt: &Runtime<WindowShell>| text_of(rt, "account/wallet-address");
 
-    step(&mut rt);
+    step(&host, &mut rt);
     let used = host.runtime_diagnostics().frame().blocking_io();
     let first = WebSurfaceHandle(1);
-    open(&mut rt, first);
-    step(&mut other);
-    let [x, y, width, height] = element(&rt, feature_account::WALLET_VIEW_KEY).unwrap().rect.map(f32::round);
+    open(&mut rt);
+    assert!(carrier.backend().surface(first).is_some());
+    let mut wallet = host.open_wallet().unwrap().headless(codepuppy_ui::host::Env::new(false, 2.0));
+    wallet.frame(0.0);
+    step(&host, &mut wallet);
+    let [x, y, width, height] =
+        element(&wallet, feature_account::wallet::WALLET_VIEW_KEY).unwrap().rect.map(f32::round);
     let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
+    assert_eq!((bounds.width as f32, bounds.height as f32), codepuppy_desktop::WALLET_SIZE);
     let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
     assert_eq!(carrier.placement(first), placed);
-    assert!(address(&rt).is_some_and(|address| address.ends_with("/wallet")));
-    assert_eq!(address(&other), None, "the other window shows no wallet");
 
     host.set_surface(window, Surface::Settings);
-    step(&mut rt);
-    step(&mut other);
-    assert_eq!(carrier.placement(first), Some(SurfacePlacement::Detached), "it covers no other page");
+    step(&host, &mut rt);
+    step(&host, &mut wallet);
+    assert_eq!(carrier.placement(first), placed, "what another window shows is nothing to it");
     host.set_surface(window, Surface::Account);
-    step(&mut rt);
-    assert_eq!(carrier.placement(first), placed);
+    step(&host, &mut rt);
+    open(&mut rt);
+    assert!(carrier.backend().surface(WebSurfaceHandle(2)).is_none(), "the next page comes in the same place");
 
-    press(&mut rt, "account/wallet-close");
-    step(&mut rt);
-    assert!(carrier.backend().surface(first).is_none());
-    assert_eq!(address(&rt), None);
+    host.close_wallet_window(wallet.state.window());
+    assert!(carrier.backend().surface(first).is_none() && host.open_wallet().is_none());
+    step(&host, &mut rt);
     let second = WebSurfaceHandle(2);
-    open(&mut rt, second);
+    open(&mut rt);
     host.close_window(window);
-    assert!(carrier.backend().surface(second).is_none(), "closed with its window");
+    assert!(carrier.backend().surface(second).is_some(), "the window that asked is not needed for it");
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
-/// The website answers when it does. A window that closed by then, or that closed the wallet it had, gets
-/// none, and the wallet another window shows is not taken from it.
+/// The website answers when it does. A window that was closed by then gets no page, and one that was opened
+/// since gets its own.
 #[test]
 fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away() {
     let root = TempRoot::new("g6-wallet-late", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    has_an_account(&outside);
     sign_in(&host, &outside, window, SUBJECT);
-    let (kept, mut other) = open_drawn(&host, Surface::Account);
-    poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
     let answers = |ticket: &str| {
         let cookie = ("Set-Cookie".to_owned(), format!("alpha_session={ticket}; Path=/; HttpOnly"));
         let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
@@ -838,40 +839,31 @@ fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away
         rt.settle_all();
     };
 
-    // The only window that asked is gone before the answer.
+    // The window is there at once, and closed before the answer.
     rest(&mut rt);
     answers("late");
     let website = outside.http.hold();
-    press_only(&mut rt, "account/wallet");
+    press_only(&mut rt, "account/top-up");
     website.wait_entered(1);
-    host.close_window(window);
+    let first = host.open_wallet().unwrap().window();
+    host.close_wallet_window(first);
     website.open();
-    rest(&mut other);
+    rest(&mut rt);
     assert_eq!(surfaces(), [] as [u64; 0], "a view nobody can close");
+    assert!(host.open_wallet().is_none());
 
-    // Another window asks and gets it.
+    // The next one gets its page, and keeps it whatever closes: nobody has the window of before any more.
     answers("kept");
-    press(&mut other, "account/wallet");
-    rest(&mut other);
+    press(&mut rt, "account/top-up");
+    rest(&mut rt);
     let shown = surfaces();
-    assert_eq!(shown.len(), 1);
-    assert!(text_of(&other, "account/wallet-address").is_some());
-
-    // A third one asks and closes: the wallet stays where it is.
-    let (third, mut asking) = open_drawn(&host, Surface::Account);
-    rest(&mut asking);
-    answers("late again");
-    let again = outside.http.hold();
-    press_only(&mut asking, "account/wallet");
-    again.wait_entered(1);
-    host.close_window(third);
-    again.open();
-    rest(&mut other);
-    assert_eq!(surfaces(), shown);
-    assert!(text_of(&other, "account/wallet-address").is_some(), "the wallet of the other window is gone");
-    host.close_window(kept);
+    let second = host.open_wallet().unwrap().window();
+    assert!(shown.len() == 1 && second != first);
+    host.close_wallet_window(first);
+    assert_eq!((surfaces(), host.open_wallet().map(|shell| shell.window())), (shown, Some(second)));
+    host.close_wallet_window(second);
     assert_eq!(surfaces(), [] as [u64; 0]);
-    assert_eq!((website.overstayed(), again.overstayed()), (0, 0));
+    assert_eq!(website.overstayed(), 0);
 }
 
 /// The directories below `Partitions/` of `root`.
@@ -908,6 +900,15 @@ fn restored_host(
     let (window, rt) = open_drawn(&host, Surface::Account);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     (host, carrier, window, rt)
+}
+
+/// The account service says what somebody has, so that the page offers to pay more in.
+fn has_an_account(outside: &Outside) {
+    const SUMMARY: &str = include_str!(
+        "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-account/fixtures/consumers/alpha-code/account-summary.json"
+    );
+    let sample: Value = serde_json::from_str(SUMMARY).unwrap();
+    outside.http.always("/v1/account/summary", &sample["value"]);
 }
 
 /// AC-08, RT-13, R5: signing out ends the wallet session in the frame that says so without using the

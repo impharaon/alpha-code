@@ -46,12 +46,6 @@ impl HostCore {
         Some(Places { nodes, workspace, page, sidebar })
     }
 
-    /// What the avatar shows and is read as.
-    fn avatar(&self, locale: Locale) -> (String, String) {
-        let account = self.account.service();
-        account_binding::avatar(account.map(|account| account.snapshot()).as_ref(), &I18nCatalog::new(locale))
-    }
-
     /// The title of `state`, in its title bar.
     fn title(&self, state: &WindowState) -> String {
         let catalog = I18nCatalog::new(state.summary.locale);
@@ -111,8 +105,6 @@ pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
     pub(crate) title: String,
-    /// What the avatar shows and is read as.
-    pub(crate) account: (String, String),
     pub(crate) columns: Columns,
     pub(crate) places: BTreeMap<Place, Node>,
     pub(crate) account_epoch: AccountEpoch,
@@ -142,8 +134,6 @@ impl DesktopHost {
         let ui = ui_value(&settings);
         let places = core.places(window, &settings);
         let title = core.windows.get(&window).map(|state| core.title(state));
-        let locale = core.windows.get(&window).map_or(core.kernel.locale, |state| state.summary.locale);
-        let account = core.avatar(locale);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
@@ -185,7 +175,7 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
-        Frame::Open(Box::new(OpenFrame { summary, theme, title, account, columns, places, account_epoch }))
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, columns, places, account_epoch }))
     }
 }
 

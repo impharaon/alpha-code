@@ -87,7 +87,10 @@ impl Part for SettingGroup {
             wrapping_row().gap(8.0).pl(4.0).pb(8.0).child(words).child(actions)
         });
         let card = |card: El| {
-            let card = card.radius(radius::LG).clip_rounded(radius::LG).fill(palette.panel_background.color());
+            // The line has a place of its own around what is in the card, and what cuts that off at the corners
+            // would cut the shadow off as well.
+            let inside = card.radius(radius::LG - 1.0).clip_rounded(radius::LG - 1.0);
+            let card = col().px(1.0).py(1.0).radius(radius::LG).fill(palette.panel_background.color()).child(inside);
             outlined(raised(card, draw.theme.shadows.xs), palette.border)
         };
         let body = match self.body {

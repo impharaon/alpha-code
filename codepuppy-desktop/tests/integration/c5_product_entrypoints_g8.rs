@@ -97,9 +97,8 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     sign_in(&world, &mut rt, "account/sign-in", "acct_a");
     let opened = world.browser.opened().pop().unwrap();
     assert!(opened.contains("code_challenge_method=S256"), "{opened}");
-    assert_eq!(value(&rt, "account/balance"), yuan(100_000));
-    assert_text_fields(&rt, "account/balance");
-    assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
+    assert_eq!(balance(&rt), yuan(100_000));
+    assert_eq!(label_of(&rt, "account/picture").as_deref(), Some("acct_a@example.test"));
     let offered = host.models_snapshot().choices;
     assert!(offered.iter().any(|model| model.key.model_id.as_str() == "deepseek-v4-flash"), "{offered:?}");
     assert_eq!(world.platform.askers("GET /v1/models"), ["acct_a"]);
@@ -108,11 +107,13 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     // The browser, which may be signed in as somebody else, is not asked for anything.
     let kept = || std::fs::read_dir(&partitions).into_iter().flatten().count();
     let pages = world.browser.opened();
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None));
-    press(&mut rt, "account/wallet");
+    let wallet = || host.epoch_log().pop().unwrap().wiped.wallet;
+    assert_eq!((kept(), wallet()), (0, None));
+    press(&mut rt, "account/top-up");
     assert_eq!(world.platform.count("POST /api/auth/desktop-session"), 1);
     assert_eq!(world.browser.opened(), pages, "no page but the one of the sign-in");
-    assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));
+    assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));
+    assert!(host.open_wallet().is_some(), "it has a window of its own");
     assert_eq!(kept(), 1);
 
     // The user's dispatch and three tools of an engine are refused at the same moment. One renewal
@@ -166,7 +167,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
 
     // The user switches; the browser signs account b in while that answer is still on its way.
     world.platform.state().signing_in = "acct_b".into();
-    press_only(&mut rt, "account/switch");
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
     until(&mut rt, "the authorize page", |_| world.browser.opened().last().unwrap().contains("/auth/authorize"));
     let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
     host.ingest_deep_link(&link).unwrap();
@@ -179,15 +180,17 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!(change.wiped.closed.len(), 1, "the wallet of account a is closed: {change:?}");
     assert_eq!(change.wiped.wiped.len(), 1, "the wallet's partition is gone: {change:?}");
     assert_eq!(change.wiped.failures, []);
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None), "account b has opened none");
+    assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
+    assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
     assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");
     assert_eq!(proxy_status(&mut connect(&out, "registry.npmjs.org:443")), "HTTP/1.1 407");
     let late = late.recv().unwrap();
     assert!(matches!(late, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{late:?}");
-    assert_eq!(value(&rt, "account/balance"), yuan(700), "account b sees its own balance");
-    assert!(element(&rt, "account/cloud-empty").is_some(), "and none of the tasks of account a");
+    assert_eq!(balance(&rt), yuan(700), "account b sees its own balance");
+    let of_b = |run: &&codepuppy_cloud::PendingRun| run.epoch == change.epoch;
+    assert_eq!(host.cloud_snapshot().unwrap().pending.iter().filter(of_b).count(), 0, "and no task of account a");
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
 }
@@ -265,8 +268,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
     world.platform.state().models.retain(|model| model != "deepseek-v4-pro");
     world.engine.state().platform.retain(|(_, model)| model != "deepseek-v4-pro");
+    // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     let gone = SelectedInvalidReason::ProviderGone;
     go(&mut rt, Surface::Models);
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro), "the choice is the user's");
@@ -283,8 +286,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
     assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     world.platform.state().without_credit.insert("acct_m".into());
+    // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     let credit = SelectedInvalidReason::NeedsCredit;
     go(&mut rt, Surface::Settings);
     assert_eq!(says(&rt, "settings/models-needs-credit"), Some(Message::selected_invalid(credit).key()));
@@ -1147,7 +1150,7 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     }
     ready_to_chat(&world, &mut rt, "acct_w");
     go(&mut other, Surface::Account);
-    assert_eq!(value(&other, "account/balance"), yuan(100_000), "one sign-in serves both");
+    assert_eq!(balance(&other), yuan(100_000), "one sign-in serves both");
     go(&mut other, Surface::Conversation);
     fill(&mut rt, COMPOSER, "from the first");
     fill(&mut other, COMPOSER, "from the second");
@@ -1166,7 +1169,6 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     // doing nothing.
     world.platform.state().models.retain(|model| model != "deepseek-v4-flash");
     go(&mut other, Surface::Account);
-    press(&mut other, "account/refresh");
     go(&mut other, Surface::Conversation);
     press(&mut other, "conversation/send");
     assert!(element(&other, WINDOW_ERROR_KEY).is_some());

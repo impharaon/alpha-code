@@ -264,7 +264,7 @@ export const IPC: Record<string, Binding> = {
       in: "an_account_and_models",
       says: ['sign_in(&run.machine.world, &mut run.rt, "account/sign-in", SUBJECT);', "assert!(epoch(run) > before);"],
     },
-    seen: ["account/", "sign_in"],
+    seen: ["account/", "sign_in", "ACCOUNT_KEY"],
     says: { gap: "余额", justification: "auth-set-mode" },
     published: /^(codepuppy-endpoints|auth-.+|account-(refresh|summary)|cloud-account-status)$/,
   },
@@ -285,15 +285,15 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.wallet": {
     action: "PlatformWebSurfaceBackend",
-    unserved: 2,
     proof: {
       says: [
-        'press(&mut rt, "account/wallet");',
-        'assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));',
+        'press(&mut rt, "account/top-up");',
+        'assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));',
+        'assert!(host.open_wallet().is_some(), "it has a window of its own");',
         "assert_eq!(change.wiped.closed.len(), 1,",
       ],
     },
-    seen: ["open_wallet", "account/wallet"],
+    seen: ["open_wallet", "account/top-up", "account/bills-export"],
     absent: ["WebView2"],
     says: { gap: "WalletSession" },
     published: /^(cloud-open-billing-page|account-(transactions|daily-usage))$/,
@@ -742,7 +742,7 @@ export const IPC: Record<string, Binding> = {
     action: "submit_feedback",
     unserved: 2,
     seen: ["RuntimeInvariantReport"],
-    absent: ["feedback", "submit_feedback", "export_debug_logs"],
+    absent: ["submit_feedback", "export_debug_logs"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
@@ -1013,7 +1013,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       says: [
         'sign_in(&world, &mut rt, "account/sign-in", "acct_a");',
-        'assert_eq!(value(&rt, "account/balance"), yuan(100_000));',
+        'assert_eq!(balance(&rt), yuan(100_000));',
       ],
     },
     seen: ["CustomizationRefresh"],
@@ -1058,7 +1058,7 @@ export const CALLBACKS: Record<string, Binding> = {
   "feedback-report": {
     action: "submit_feedback",
     seen: ["RuntimeInvariantReport"],
-    absent: ["feedback", "submit_feedback"],
+    absent: ["submit_feedback"],
     says: { gap: "反馈报告" },
     published: /(?!)/,
   },

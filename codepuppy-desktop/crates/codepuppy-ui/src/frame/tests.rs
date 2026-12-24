@@ -4,8 +4,11 @@
 use rune::{Cx, ElementInfo, Env, Runtime};
 
 use super::*;
+use crate::components::{Avatar, Pressable};
+use crate::render::{RenderContext, render_node};
 use crate::theme::ThemeChoice;
 use crate::widgets::action_button;
+use crate::{I18nCatalog, Locale, nodes};
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
 const MODES: [(&str, &str, IconName); 4] = [
@@ -60,10 +63,14 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
     let column =
         |body, width, label, edge_label| ColumnSlot { body, width, most: 480.0, label, edge_label, focus_return: None };
     let answer = action_button("dialog/yes", "Yes", true, true, &theme, |_: &mut Window| {});
+    let picture = Avatar::new("account/picture", String::from("U"), String::from("user"));
+    let picture = Pressable::new(ACCOUNT_KEY, String::from("user"), nodes![picture]).corner(8).padding([3; 4]).into();
+    let catalog = I18nCatalog::new(Locale::EnUs);
+    let context = RenderContext { catalog: &catalog, theme: &theme };
     let frame = WindowFrame {
         modes_label: "Modes",
         modes: &modes,
-        account: ("U", "user"),
+        account: Some(render_node(&picture, context, |_: &mut Window, _| {})),
         controls_end: 72.0,
         title: "A chat",
         tools: None,

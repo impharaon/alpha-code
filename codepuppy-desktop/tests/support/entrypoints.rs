@@ -76,6 +76,15 @@ pub const CLIP_RESULT: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"
 );
 
+/// What the released client reads of the account service: the balance, the plan and the usage.
+pub const ACCOUNT_SUMMARY: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-account/fixtures/consumers/alpha-code/account-summary.json"
+);
+
+/// The bills as the released client reads them.
+pub const LEDGER_PAGE: &str =
+    include_str!("../../../packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-640/ledger-page.json");
+
 pub const KEYWORDS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
 );
@@ -200,6 +209,14 @@ pub struct PlatformState {
     /// While set, a dispatch waits here before it is answered.
     pub dispatches: Option<Arc<StepGate>>,
     pub wallets: BTreeMap<String, i64>,
+    /// What the account service says of a plan and the usage; the balance is the wallet's.
+    pub summary: Value,
+    /// The page of the ledger.
+    pub ledger: Value,
+    /// The status the account service refuses a question with, by the line of it; 0 ends its connection.
+    pub account_errors: BTreeMap<String, u16>,
+    /// While set, a question about the account waits here before it is answered.
+    pub account_reads: Option<Arc<StepGate>>,
     /// Who has neither a plan nor credit.
     pub without_credit: BTreeSet<String>,
     /// The models the platform offers now, by their ids in the recorded catalog.
@@ -216,6 +233,15 @@ pub struct PlatformState {
 
 /// A page the website ends the connection for instead of sending it.
 pub const LOST_PAGE: &str = "(lost)";
+
+/// How the website refuses a sign-in that is used again, if it does: as [`PlatformState::account_errors`] has
+/// it, or a session because its token is [not taken any more](PlatformState::expired).
+fn refused_sign_in(state: &PlatformState, asked: &Asked) -> Option<u16> {
+    let token = asked.body["refresh_token"].as_str()?;
+    let is_renewal = asked.body["grant_type"] == "refresh_token";
+    let refused = (!is_renewal && state.expired.contains(token)).then_some(401);
+    state.account_errors.get(&asked.line).copied().or(refused)
+}
 
 /// The website, the model gateway, the cloud and the published catalog.
 pub struct Platform {
@@ -267,6 +293,8 @@ impl Platform {
     pub fn start() -> Platform {
         let state = PlatformState {
             models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
+            summary: sample(ACCOUNT_SUMMARY),
+            ledger: sample(LEDGER_PAGE),
             ..PlatformState::default()
         };
         let state = Arc::new(Mutex::new(state));
@@ -318,8 +346,23 @@ impl Platform {
             }
             return Reply::Json(202, json!({ "schema_version": 1, "job_id": job, "status": "queued" }));
         }
+        if matches!(asked.line.as_str(), "GET /v1/account/summary" | "GET /v1/billing/transactions") {
+            let held = state.lock().unwrap().account_reads.clone();
+            if let Some(gate) = held {
+                gate.pass();
+            }
+            let status = state.lock().unwrap().account_errors.get(&asked.line).copied();
+            match status {
+                None => {}
+                Some(0) => return Reply::Lost,
+                Some(status) => return Reply::Json(status, json!({ "error": "refused" })),
+            }
+        }
         let mut state = state.lock().unwrap();
         match asked.line.as_str() {
+            "POST /auth/token" | "POST /api/auth/desktop-session" if refused_sign_in(&state, asked).is_some() => {
+                Reply::Json(refused_sign_in(&state, asked).unwrap(), json!({ "error": "invalid_grant" }))
+            }
             "POST /auth/token" if asked.body["grant_type"] == "refresh_token" => {
                 let subject = subject_of(asked.body["refresh_token"].as_str().unwrap());
                 Reply::Json(200, state.grant(&subject))
@@ -345,6 +388,16 @@ impl Platform {
                 }
                 Reply::Json(200, status)
             }
+            "GET /v1/account/summary" => {
+                let mut summary = state.summary.clone();
+                summary["balanceFen"] = json!(state.wallets.get(&subject).copied().unwrap_or(100_000));
+                if state.without_credit.contains(&subject) {
+                    summary["balanceFen"] = json!(-1);
+                    summary["plan"] = json!({ "id": "none", "status": "none" });
+                }
+                Reply::Json(200, summary)
+            }
+            "GET /v1/billing/transactions" => Reply::Json(200, state.ledger.clone()),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             "GET /wallet" if !state.wallet_page.is_empty() => {
@@ -1392,7 +1445,8 @@ pub fn choose(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
 pub fn sign_in(world: &World, rt: &mut Runtime<WindowShell>, button: &str, subject: &str) {
     world.platform.state().signing_in = subject.to_owned();
     let opened = world.browser.opened().len();
-    press(rt, button);
+    start_sign_in(rt, button);
+    settle_writes(rt);
     assert_eq!(world.browser.opened().len(), opened + 1, "{button} opens the authorize page");
     let link = format!("codepuppy://auth/callback?state={}&code=code-{subject}", world.browser.last_state());
     assert_eq!(host_of(rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn);

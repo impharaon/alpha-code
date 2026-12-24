@@ -26,7 +26,7 @@ pub const TITLE_BAR_KEY: &str = "app/title-bar";
 pub const TITLE_KEY: &str = "app/title";
 /// Key of the bar with the modes.
 pub const NAV_KEY: &str = "app/nav";
-/// Key of the avatar at the end of that bar.
+/// Key of the picture of the account at the end of that bar, which opens its menu.
 pub const ACCOUNT_KEY: &str = "app/account";
 /// Key of the raised surface the sidebar, the page and the rail stand on.
 pub const SURFACE_KEY: &str = "app/surface";
@@ -68,7 +68,6 @@ pub(crate) struct Colours {
     pub(crate) selected: Swatch,
     pub(crate) active: Swatch,
     scrim: Swatch,
-    avatar: [Swatch; 2],
     count: Swatch,
 }
 
@@ -80,7 +79,6 @@ const LIGHT: Colours = Colours {
     selected: Swatch::rgba(0x0909_0b0f),
     active: Swatch::rgba(0x0909_0b12),
     scrim: Swatch::rgba(0x0909_0b66),
-    avatar: [Swatch::opaque(0x5b6474), Swatch::opaque(0x2f3540)],
     count: Swatch::opaque(0xdc2626),
 };
 
@@ -92,7 +90,6 @@ const DARK: Colours = Colours {
     selected: Swatch::rgba(0xffff_ff14),
     active: Swatch::rgba(0xffff_ff17),
     scrim: Swatch::rgba(0x0000_0099),
-    avatar: [Swatch::opaque(0x5b6474), Swatch::opaque(0x2f3540)],
     count: Swatch::opaque(0xdc2626),
 };
 
@@ -129,7 +126,7 @@ pub struct RailToggle<'a> {
 /// What the user did to the frame itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameIntent {
-    /// Pressed the button with this key: a mode, the avatar or the toggle of the rail.
+    /// Pressed the button with this key: a mode or the toggle of the rail.
     Pressed(&'static str),
     /// Dragged the edge of a column, which is that wide now.
     Resized(Column, f32),
@@ -174,8 +171,8 @@ pub struct WindowFrame<'a> {
     /// Names the list of modes.
     pub modes_label: &'a str,
     pub modes: &'a [ModeButton<'a>],
-    /// What the avatar shows and is read as.
-    pub account: (&'a str, &'a str),
+    /// The foot of the narrow bar: the picture of the account with its menu.
+    pub account: Option<El>,
     /// Where the buttons of the operating system end.
     pub controls_end: f32,
     pub title: &'a str,
@@ -187,6 +184,11 @@ pub struct WindowFrame<'a> {
     pub rail: Option<ColumnSlot<'a>>,
     pub notice: Option<NoticeSlot<'a>>,
     pub dialog: Option<El>,
+}
+
+/// A window for one page and nothing beside it. It has the frame of the system.
+pub fn page_window(page: El, theme: &DesktopTheme) -> El {
+    col().w_full().h_full().fill(colours(theme).raised.color()).child(page)
 }
 
 /// Draws the frame. `on_intent` hears what the user did to the frame itself; the trees in the places have
@@ -355,7 +357,7 @@ pub(crate) fn medium(theme: &DesktopTheme, size: f32) -> TextStyle {
 fn mode_bar<S, F>(
     label: &str,
     modes: &[ModeButton<'_>],
-    (initials, name): (&str, &str),
+    account: Option<El>,
     theme: &DesktopTheme,
     on_intent: &Rc<F>,
 ) -> El
@@ -363,34 +365,15 @@ where
     S: 'static,
     F: Fn(&mut S, FrameIntent) + 'static,
 {
-    let colours = colours(theme);
     let list = col().key(NAV_KEY).role("navigation").label(label).grow(1.0).min_h(0.0).items_center().gap(4.0);
     let buttons = |is_last: bool| modes.iter().filter(move |mode| mode.is_last == is_last);
     let list = list
         .children(buttons(false).map(|mode| mode_button(mode, theme, on_intent)))
         .child(el().grow(1.0))
         .children(buttons(true).map(|mode| mode_button(mode, theme, on_intent)));
-    let pressed = Rc::clone(on_intent);
-    let picture = el()
-        .size(28.0, 28.0)
-        .radius(14.0)
-        .center()
-        .linear_gradient(135.0, [(0.0, colours.avatar[0].color()), (1.0, colours.avatar[1].color())])
-        .child(control_label(initials, theme.typography.strong(12.0), Swatch::opaque(0xffffff)));
-    let avatar = el()
-        .key(ACCOUNT_KEY)
-        .role(Role::Button.aria())
-        .label(name)
-        .help(name)
-        .focusable(true)
-        .press_on_return()
-        .size(34.0, 34.0)
-        .radius(CONTROL_RADIUS)
-        .center()
-        .hover_fill(colours.hover.color())
-        .child(picture)
-        .on_press(move |state: &mut S| pressed(state, FrameIntent::Pressed(ACCOUNT_KEY)));
-    col().w(MODE_BAR_WIDTH).h_full().items_center().gap(4.0).pt(4.0).pb(10.0).child(list).child(avatar)
+    // As big as a mode, whatever it is wrapped in.
+    let account = account.map(|account| col().size(34.0, 34.0).child(account));
+    col().w(MODE_BAR_WIDTH).h_full().items_center().gap(4.0).pt(4.0).pb(10.0).child(list).children(account)
 }
 
 fn mode_button<S, F>(mode: &ModeButton<'_>, theme: &DesktopTheme, on_intent: &Rc<F>) -> El

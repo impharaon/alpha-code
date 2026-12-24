@@ -696,32 +696,19 @@ messages! {
     WorkspaceAutoSaveFailed = "workspace.auto-save.failed" { zh: "没有保存下来", en: "Couldn’t save" }
     WorkspaceAutoSaveUnconfirmed = "workspace.auto-save.unconfirmed" { zh: "保存结果未确认", en: "Not sure it was saved" }
     AccountSignIn = "account.sign-in" { zh: "登录 Code Puppy", en: "Sign in to Code Puppy" }
-    AccountTitle = "account.title" { zh: "Code Puppy 账户", en: "Code Puppy account" }
     AccountSignedOutPrompt = "account.signed-out.prompt" {
         zh: "登录后即可使用 Code Puppy 模型与云能力",
         en: "Sign in to use Code Puppy models and cloud features."
     }
-    AccountEditionLabel = "account.edition.label" { zh: "服务区域", en: "Service region" }
-    AccountEditionCn = "account.edition.cn" { zh: "中国大陆", en: "Mainland China" }
-    AccountEditionIntl = "account.edition.intl" { zh: "国际版", en: "International" }
     AccountPkceWaiting = "account.pkce.waiting" {
         zh: "请在浏览器中完成登录，完成后会自动回到这里",
         en: "Finish signing in in your browser. You’ll come back here automatically."
     }
     AccountPkceCancel = "account.pkce.cancel" { zh: "取消登录", en: "Cancel sign-in" }
     AccountPkceHint = "account.pkce.hint" { zh: "浏览器页面上应显示的代码", en: "Code your browser should show" }
-    AccountIdentityLabel = "account.identity.label" { zh: "当前账户", en: "Signed in as" }
-    AccountRouteLabel = "account.route.label" { zh: "连接方式", en: "Connection" }
-    AccountRouteRelay = "account.route.relay" { zh: "平台中继", en: "Platform relay" }
-    AccountRouteDirect = "account.route.direct" { zh: "直连", en: "Direct" }
-    AccountMembershipActive = "account.membership.active" { zh: "会员有效", en: "Membership active" }
-    AccountMembershipGrace = "account.membership.grace" { zh: "会员宽限期", en: "Membership grace period" }
-    AccountMembershipSuspended = "account.membership.suspended" { zh: "会员已暂停", en: "Membership suspended" }
     AccountMembershipNone = "account.membership.none" { zh: "未开通会员", en: "No membership" }
     AccountBalanceLabel = "account.balance.label" { zh: "余额", en: "Balance" }
-    AccountBalanceUnknown = "account.balance.unknown" { zh: "余额暂不可用", en: "Balance unavailable" }
     AccountSignOut = "account.sign-out" { zh: "退出登录", en: "Sign out" }
-    AccountSwitch = "account.switch" { zh: "切换账户", en: "Switch account" }
     AccountReauthRequired = "account.reauth.required" {
         zh: "登录已失效，请重新登录",
         en: "Your sign-in has expired. Sign in again."
@@ -756,15 +743,79 @@ messages! {
         en: "The account changed, so this wasn’t done. Try again."
     }
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
-    AccountRefresh = "account.refresh" { zh: "刷新账户状态", en: "Refresh account" }
-    AccountWalletOpen = "account.wallet.open" { zh: "打开钱包", en: "Open wallet" }
-    AccountWalletClose = "account.wallet.close" { zh: "关闭钱包", en: "Close wallet" }
     AccountWalletUnavailable = "account.wallet.unavailable" {
         zh: "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
         en: "Built-in wallet view is unavailable; open your account in the browser."
     }
-    AccountCloudTasksLabel = "account.cloud-tasks.label" { zh: "云端任务", en: "Cloud tasks" }
-    AccountCloudEmpty = "account.cloud-tasks.empty" { zh: "暂无运行中的云端任务", en: "No active cloud tasks" }
+    AccountSignedOutTitle = "account.signed-out.title" {
+        zh: "登录后可以查看账户与用量",
+        en: "Sign in to see your account and usage"
+    }
+    AccountSignInShort = "account.sign-in.short" { zh: "登录", en: "Sign in" }
+    AccountNameless = "account.nameless" { zh: "我的账户", en: "My account" }
+    AccountFreeAllowance = "account.free-allowance" {
+        zh: "免费用户每月有免费额度",
+        en: "Free accounts have a free allowance every month"
+    }
+    AccountPlans = "account.plans" { zh: "查看套餐", en: "See plans" }
+    AccountManage = "account.manage" { zh: "管理账户", en: "Manage account" }
+    AccountTopUp = "account.top-up" { zh: "充值", en: "Top up" }
+    AccountWeekQuota = "account.week-quota" { zh: "7 天额度", en: "7-day quota" }
+    AccountSpend = "account.spend" { zh: "最近 7 日花费", en: "Spent in the last 7 days" }
+    AccountSpendTotal = "account.spend.total" { zh: "合计", en: "Total" }
+    AccountSpendNothing = "account.spend.nothing" { zh: "花费", en: "Spent" }
+    AccountToday = "account.today" { zh: "今天", en: "Today" }
+    AccountSpendChat = "account.spend.chat" { zh: "对话", en: "Chat" }
+    AccountSpendWeb = "account.spend.web" { zh: "联网搜索与读网页", en: "Web search and pages" }
+    AccountSpendVision = "account.spend.vision" { zh: "识图与视频", en: "Images and video" }
+    AccountSpendGenerate = "account.spend.generate" { zh: "生成图片与文档", en: "Made images and documents" }
+    AccountSpendDecide = "account.spend.decide" { zh: "批量判断", en: "Batch decisions" }
+    AccountSpendOther = "account.spend.other" { zh: "其它", en: "Other" }
+    AccountBills = "account.bills" { zh: "账单", en: "Bills" }
+    AccountBillsEmpty = "account.bills.empty" { zh: "还没有账单记录", en: "No bills yet" }
+    AccountBillsExport = "account.bills.export" { zh: "导出", en: "Export" }
+    AccountBillsNotExported = "account.bills.not-exported" {
+        zh: "账单没有存下来，请换个位置重试",
+        en: "The bills weren’t saved. Try another place."
+    }
+    AccountBillTime = "account.bill.time" { zh: "时间", en: "Time" }
+    AccountBillContent = "account.bill.content" { zh: "内容", en: "What for" }
+    AccountBillKind = "account.bill.kind" { zh: "类型", en: "Kind" }
+    AccountBillAmount = "account.bill.amount" { zh: "金额", en: "Amount" }
+    LedgerPayment = "account.ledger.payment" { zh: "充值", en: "Top-up" }
+    LedgerBonus = "account.ledger.bonus" { zh: "赠送", en: "Gift" }
+    LedgerSubscription = "account.ledger.subscription" { zh: "开通会员", en: "Membership" }
+    LedgerHeld = "account.ledger.held" { zh: "预扣冻结", en: "Held" }
+    LedgerSettled = "account.ledger.settled" { zh: "结算", en: "Settled" }
+    LedgerReleased = "account.ledger.released" { zh: "预扣释放", en: "Released" }
+    LedgerUsage = "account.ledger.usage" { zh: "用量结算", en: "Usage" }
+    LedgerAllowanceUsed = "account.ledger.allowance-used" { zh: "额度使用", en: "Allowance used" }
+    LedgerAllowanceReset = "account.ledger.allowance-reset" { zh: "额度重置", en: "Allowance reset" }
+    LedgerAllowanceExpired = "account.ledger.allowance-expired" { zh: "额度过期", en: "Allowance expired" }
+    LedgerDebt = "account.ledger.debt" { zh: "欠费", en: "Owed" }
+    LedgerRefund = "account.ledger.refund" { zh: "退款", en: "Refund" }
+    LedgerCorrection = "account.ledger.correction" { zh: "调整", en: "Correction" }
+    AccountServiceUnreachable = "account.service.unreachable" {
+        zh: "暂时连不上账户服务",
+        en: "The account service can’t be reached right now"
+    }
+    AccountMenu = "account.menu" { zh: "账户与偏好", en: "Account and preferences" }
+    AccountMenuReading = "account.menu.reading" { zh: "正在读取账户…", en: "Reading your account…" }
+    AccountMenuSignedIn = "account.menu.signed-in" { zh: "已登录", en: "Signed in" }
+    AccountMenuPlatform = "account.menu.platform" { zh: "平台计费", en: "Billed by Code Puppy" }
+    AccountMenuSignedOut = "account.menu.signed-out" {
+        zh: "登录后同步平台额度与云能力",
+        en: "Sign in for your allowance and the cloud"
+    }
+    AccountMenuSignIn = "account.menu.sign-in" { zh: "登录 / 注册", en: "Sign in / sign up" }
+    AccountMenuMember = "account.menu.member" { zh: "会员", en: "Membership" }
+    AccountMenuToday = "account.menu.today" { zh: "今日用量", en: "Used today" }
+    AccountMenuPlan = "account.menu.plan" { zh: "管理订阅", en: "Manage plan" }
+    AccountMenuAppearance = "account.menu.appearance" { zh: "外观", en: "Appearance" }
+    AccountMenuNotCopied = "account.menu.not-copied" { zh: "没能复制", en: "It couldn’t be copied" }
+    AccountMenuFollowsSystem = "account.menu.follows-system" { zh: "系统", en: "System" }
+    AccountMenuHelp = "account.menu.help" { zh: "帮助与反馈", en: "Help and feedback" }
+    AccountMenuCopied = "account.menu.copied" { zh: "已复制", en: "Copied" }
     CloudUnreachable = "cloud.unreachable" {
         zh: "云服务暂时连不上，请检查网络后重试",
         en: "The cloud can’t be reached. Check your connection and try again."
@@ -1448,28 +1499,46 @@ impl Message {
     }
 }
 
+/// `number` with a comma between thousands.
+pub fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut shown = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            shown.push(',');
+        }
+        shown.push(digit);
+    }
+    shown
+}
+
+/// `fen` in yuan: `¥1,234.50`.
+pub fn yuan(fen: u64) -> String {
+    format!("¥{}.{:02}", grouped(fen / 100), fen % 100)
+}
+
 /// A money amount as shown to the user, from integer minor units (never through a float):
-/// `¥12.34`, `$0.05`, `-¥1.00`; currencies without a symbol here read `12.34 EUR`. The same in
+/// `¥1,234.50`, `$0.05`, `−¥1.00`; currencies without a symbol here read `12.34 EUR`. The same in
 /// every locale.
 pub fn format_money(money: &MoneyMinor) -> String {
     let code = money.currency.as_str();
-    let decimals: u32 = match code {
-        "JPY" | "KRW" => 0,
-        _ => 2,
-    };
     let magnitude = money.amount_minor.unsigned_abs();
-    let sign = if money.amount_minor < 0 { "-" } else { "" };
-    let number = if decimals == 0 {
-        magnitude.to_string()
-    } else {
-        let scale = 10u64.pow(decimals);
-        format!("{}.{:0width$}", magnitude / scale, magnitude % scale, width = decimals as usize)
+    let sign = if money.amount_minor < 0 { "−" } else { "" };
+    let number = match code {
+        "JPY" | "KRW" => grouped(magnitude),
+        _ => format!("{}.{:02}", grouped(magnitude / 100), magnitude % 100),
     };
     match code {
         "CNY" => format!("{sign}¥{number}"),
         "USD" => format!("{sign}${number}"),
         _ => format!("{sign}{number} {code}"),
     }
+}
+
+/// [`format_money`] of what an amount was changed by: `+¥1,234.50`.
+pub fn format_change(money: &MoneyMinor) -> String {
+    let sign = if money.amount_minor > 0 { "+" } else { "" };
+    format!("{sign}{}", format_money(money))
 }
 
 /// The catalog of one locale.
@@ -1648,6 +1717,7 @@ impl I18nCatalog {
             | Node::Code { .. }
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }
+            | Node::NativePage { .. }
             | Node::ApprovalBanner { .. } => {}
             Node::Terminal { foot, .. } => {
                 for part in foot {
@@ -1817,12 +1887,14 @@ mod tests {
         let money = |amount, code| MoneyMinor::new(amount, CurrencyCode::parse(code).unwrap());
         assert_eq!(format_money(&money(1234, "CNY")), "¥12.34");
         assert_eq!(format_money(&money(5, "USD")), "$0.05");
-        assert_eq!(format_money(&money(-100, "CNY")), "-¥1.00");
+        assert_eq!(format_money(&money(-100, "CNY")), "−¥1.00");
         assert_eq!(format_money(&money(0, "CNY")), "¥0.00");
         assert_eq!(format_money(&money(1999, "EUR")), "19.99 EUR");
-        assert_eq!(format_money(&money(1500, "JPY")), "1500 JPY");
-        assert_eq!(format_money(&money(i64::MIN, "USD")), "-$92233720368547758.08");
-        assert_eq!(format_money(&money(250_000, "USD")), "$2500.00");
+        assert_eq!(format_money(&money(1500, "JPY")), "1,500 JPY");
+        assert_eq!(format_money(&money(i64::MIN, "USD")), "−$92,233,720,368,547,758.08");
+        assert_eq!(format_money(&money(250_000, "USD")), "$2,500.00");
+        assert_eq!(yuan(123_450), "¥1,234.50");
+        assert_eq!([5, 0, -5].map(|amount| format_change(&money(amount, "CNY"))), ["+¥0.05", "¥0.00", "−¥0.05"]);
     }
 
     #[test]
@@ -1834,10 +1906,6 @@ mod tests {
         assert_eq!(zh.text(Message::risk(RiskClassification::High)), "高风险");
         assert_eq!(en.text(Message::risk(RiskClassification::High)), "High risk");
         assert_eq!(zh.text(Message::ToolProvenanceCloud), "Code Puppy 云能力");
-        assert_eq!(zh.text(Message::AccountEditionCn), "中国大陆");
-        assert_eq!(zh.text(Message::AccountEditionIntl), "国际版");
-        assert_eq!(zh.text(Message::AccountRouteRelay), "平台中继");
-        assert_eq!(zh.text(Message::AccountRouteDirect), "直连");
         assert_eq!(zh.text(Message::CustomizationSkills), "技能");
         assert_eq!(zh.text(Message::CustomizationAgents), "助手");
         assert_eq!(zh.text(Message::CustomizationConnectors), "连接器");
@@ -1903,11 +1971,6 @@ mod tests {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, chinese, english) in [
-            (Message::AccountWalletOpen, "打开钱包", "Open wallet"),
-            (Message::AccountWalletClose, "关闭钱包", "Close wallet"),
-            (Message::AccountRefresh, "刷新账户状态", "Refresh account"),
-            (Message::AccountCloudTasksLabel, "云端任务", "Cloud tasks"),
-            (Message::AccountCloudEmpty, "暂无运行中的云端任务", "No active cloud tasks"),
             (
                 Message::AccountWalletUnavailable,
                 "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",

@@ -386,6 +386,7 @@ impl HostEnvironment {
             awaited: Mutex::default(),
             changed: false.into(),
             failed: Mutex::default(),
+            titled: Mutex::default(),
         });
         let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone() };
         ports.web_surfaces.backend().report_to(Arc::new(news));
@@ -475,6 +476,10 @@ impl PageEvents for PageNews {
         self.wallet.failed(handle);
     }
 
+    fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+        self.wallet.titled(handle, title);
+    }
+
     fn leaves(&self, handle: WebSurfaceHandle, url: &str) {
         self.wallet.leaves(handle, url);
     }
@@ -516,9 +521,6 @@ fn office_page(executable: &Path) -> Option<PathBuf> {
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
 
-/// Path of the wallet page below the website.
-const WALLET_PATH: &str = "/wallet";
-
 /// The wallet of the account that is signed in: an isolated surface with a partition of its own, signed
 /// in with the session the website answered with for that very account. The user's browser takes no part
 /// in that: it may be signed in as somebody else.
@@ -534,13 +536,15 @@ struct WalletPages {
     browser: Arc<dyn BrowserOpener>,
     /// The surface that was opened last. The carrier closes it when its account goes.
     open: Mutex<Option<OpenWallet>>,
-    /// The windows that asked for the wallet and closed neither it nor themselves since. The answer of the
-    /// website comes later, and only these get one.
+    /// The windows that asked for the wallet and did not close since. The answer of the website comes later,
+    /// and only these get one.
     awaited: Mutex<BTreeSet<WindowId>>,
-    /// Whether a page of the wallet was loaded, or the wallet closed, since a window last asked.
+    /// Whether a page of the wallet was loaded since a window last asked.
     changed: AtomicBool,
     /// The surface whose page could not be loaded last, until its window asks.
     failed: Mutex<Option<WebSurfaceHandle>>,
+    /// The surface whose page is called something new, and what, until its window asks.
+    titled: Mutex<Option<(WebSurfaceHandle, String)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -562,10 +566,21 @@ impl WalletPages {
     fn failed_last(&self) -> MutexGuard<'_, Option<WebSurfaceHandle>> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn titled_last(&self) -> MutexGuard<'_, Option<(WebSurfaceHandle, String)>> {
+        self.titled.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The surface `window` shows.
+    fn shown_in(&self, window: WindowId) -> Option<WebSurfaceHandle> {
+        self.open().filter(|open| open.window == Some(window)).map(|open| open.surface)
+    }
 }
 
 impl PageEvents for WalletPages {
+    /// Whatever did not come before, this page did.
     fn loaded(&self, handle: WebSurfaceHandle) {
+        self.failed_last().take_if(|failed| *failed == handle);
         if self.open().is_some_and(|open| open.surface == handle) {
             self.changed.store(true, Ordering::Release);
         }
@@ -574,6 +589,11 @@ impl PageEvents for WalletPages {
     /// It may come before the wallet is known here.
     fn failed(&self, handle: WebSurfaceHandle) {
         *self.failed_last() = Some(handle);
+    }
+
+    /// It may come before the wallet is known here, too.
+    fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+        *self.titled_last() = Some((handle, title.to_owned()));
     }
 
     /// Another website's page opens in the user's browser. The launcher may take its time, and this is the
@@ -589,11 +609,11 @@ impl PageEvents for WalletPages {
 }
 
 impl WalletSurface {
-    /// Opens the wallet of `epoch` with `session`. One that comes after its account is gone opens nothing
+    /// Opens the page `session` asks for in the wallet of `epoch`. One that comes after its account is gone opens nothing
     /// and is no failure.
     fn open_with(&self, epoch: AccountEpoch, session: WebsiteSession) -> EpochWipeReport {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
-        let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
+        let url = website.map(|web| format!("{}{}", web.trim_end_matches('/'), session.page)).unwrap_or_default();
         // What became of the page before is no news of this one.
         self.pages.failed_last().take();
         let opened = self.carrier.open_wallet(epoch, &url, session);
@@ -652,14 +672,9 @@ impl WalletPagePort for WalletSurface {
         Ok(())
     }
 
-    fn is_shown_in(&self, window: WindowId) -> bool {
-        self.pages.open().is_some_and(|open| open.window == Some(window))
-    }
-
     fn draw_in(&self, window: WindowId, place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         // Not held for the carrier: it asks the web view, which may say at once that a page was loaded.
-        let open = *self.pages.open();
-        if let Some(OpenWallet { surface, .. }) = open.filter(|open| open.window == Some(window)) {
+        if let Some(surface) = self.pages.shown_in(window) {
             // An account that went took its wallet along, and nothing is drawn any more.
             self.carrier.set_bounds(surface, place.map(|(_, bounds)| bounds)).ok();
             if let Some((container, _)) = place {
@@ -670,8 +685,13 @@ impl WalletPagePort for WalletSurface {
     }
 
     fn take_failure_in(&self, window: WindowId) -> bool {
-        let shown = self.pages.open().filter(|open| open.window == Some(window));
-        shown.is_some_and(|open| self.pages.failed_last().take_if(|failed| *failed == open.surface).is_some())
+        let shown = self.pages.shown_in(window);
+        shown.is_some_and(|shown| self.pages.failed_last().take_if(|failed| *failed == shown).is_some())
+    }
+
+    fn take_title_in(&self, window: WindowId) -> Option<String> {
+        let shown = self.pages.shown_in(window)?;
+        self.pages.titled_last().take_if(|(titled, _)| *titled == shown).map(|(_, title)| title)
     }
 
     fn close_wallet_page(&self, window: WindowId) {
@@ -679,7 +699,6 @@ impl WalletPagePort for WalletSurface {
         let closed = self.pages.open().take_if(|open| open.window == Some(window));
         if let Some(OpenWallet { surface, .. }) = closed {
             self.carrier.close(surface).ok();
-            self.pages.changed.store(true, Ordering::Release);
         }
     }
 }

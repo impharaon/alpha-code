@@ -6,7 +6,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf, absolute};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -166,6 +166,17 @@ impl SystemFilesPort for SystemFiles {
     }
 }
 
+/// Writes `text` to `to`, in the place of what is there: the dialog of the system has asked. Used on a lane.
+pub fn save_text(text: &str, to: &Path) -> Result<(), SystemFailure> {
+    let there = fs::canonicalize(to).ok();
+    let to = there.as_deref().unwrap_or(to);
+    match put_in_place(to, |_, mut file| file.write_all(text.as_bytes())) {
+        // The user chose this one place, and beside it the system may let us write nothing.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(fs::write(to, text)?),
+        written => Ok(written?),
+    }
+}
+
 /// Makes the folder at `path`, with those above it. One that is there stays as it is; anything else in its
 /// place is refused.
 pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
@@ -251,6 +262,27 @@ mod tests {
 
     /// Two copies to one place that is still empty: the one that fails takes nothing away but what it began.
     #[cfg(unix)]
+    #[test]
+    fn words_are_written_where_the_user_chose_and_a_refusal_leaves_what_there_was() {
+        let folder = folder("words");
+        let to = folder.join("账单.csv");
+        fs::write(&to, "older and longer").unwrap();
+        save_text("时间,内容", &to).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "时间,内容");
+        assert_eq!(save_text("new", &folder.join("missing/words.csv")), Err(SystemFailure::Gone));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+            let refused = save_text("newer", &to);
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(refused, Err(SystemFailure::NotPermitted));
+        }
+        assert_eq!(fs::read_to_string(&to).unwrap(), "时间,内容");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn a_copy_that_fails_leaves_what_another_one_wrote_meanwhile() {
         let folder = folder("two");

@@ -3,8 +3,10 @@
 // (HC-05) through the real window. Four parts:
 // - feature-action: a press is followed from the page to its effect. Each command a `view` draws is taken by the
 //   `intent_action` of that page, each variant of the seven `FeatureAction` enums is asked for there or by a key, and
-//   the application has an arm that acts on it. No arm answers an action, or a choice inside one, with
-//   `HostError::NotConnected`; an answer that depends on the state (an adapter that is not there) stays allowed.
+//   the application has an arm that acts on it. A module of the page with a `view` and an `intent_action` of its own is
+//   another place of it, such as the menu at the picture of the account, and is held to the same. No arm answers an
+//   action, or a choice inside one, with `HostError::NotConnected`; an answer that depends on the state (an adapter
+//   that is not there) stays allowed.
 // - surface-route: each `Surface` is drawn by the `view` of its own page and pressed into the use case of its own page.
 // - accessible-view, input-route: the pages are built of keyed `Node`s, a text box reaches a screen reader as a text
 //   input, and every place that takes typing takes keys, compositions and commits, without a file or the network.
@@ -324,9 +326,20 @@ export function collectG8Violations(
       const found = resolve(file, offset, path)
       return found?.[0] === ident && found.at(-1) === ACTION
     }
-    /** The actions the page nests in its own (`Picker(PickerAction)`) are held to the same. */
+    const own = modules.flatMap(functionsOf)
+    const ownByName = Map.groupBy(own, one => one.name)
+    /** The module the crate root offers `name` from: its own, or the one it re-exports it from. */
+    const homeOf = (name: string) => resolve(crate.root.file, 0, [name])?.slice(1, -1).join("::")
+    const inModule = (name: string, module: string | undefined) => own.filter(one => one.name === name && !one.owner && one.node.path.join("::") === module)
+    const offeredAs = (name: string) => inModule(name, homeOf(name))
+    /** The other places of the page: the modules that draw and take presses themselves. */
+    const places = modules.map(node => node.path.join("::"))
+      .filter(module => module !== homeOf("view") && inModule("view", module).length && inModule("intent_action", module).length)
+    const answersWith = (name: string) => places.flatMap(module => inModule("intent_action", module))
+      .some(one => one.node.tokens.slice(one.item.head, one.item.body![0]).some(tok => tok.kind === "ident" && tok.value === name))
+    /** The actions the page nests in its own (`Picker(PickerAction)`) and those of its other places are held to the same. */
     const inner = modules.flatMap(node => node.items.flatMap(nested => nested.kind === "enum" && nested.name !== ACTION && nested.name?.endsWith("Action")
-      && owner.tokens.slice(...item.body!).some(tok => tok.kind === "ident" && tok.value === nested.name) ? [{ node, item: nested }] : []))
+      && (answersWith(nested.name) || owner.tokens.slice(...item.body!).some(tok => tok.kind === "ident" && tok.value === nested.name)) ? [{ node, item: nested }] : []))
     const kinds = new Set([ACTION, ...inner.map(({ item }) => item.name!)])
     const variants = [{ node: owner, item }, ...inner].flatMap(({ node, item }) => variantsOf(node.tokens, item)
       .map(({ name, offset }) => ({ kind: item.name!, name, file: node.file, offset, subject: area + "/" + item.name + "::" + name })))
@@ -409,20 +422,31 @@ export function collectG8Violations(
     }
 
     // ── what the page asks for ──
-    const own = modules.flatMap(functionsOf)
-    const ownByName = Map.groupBy(own, one => one.name)
-    /** The function the crate root offers under `name`; the module it re-exports it from may be another one. */
-    const offeredAs = (name: string) => {
-      const home = resolve(crate.root.file, 0, [name])?.slice(1, -1).join("::")
-      return own.filter(one => one.name === name && !one.owner && one.node.path.join("::") === home)
+    /** What `one` names of this page. */
+    const namesOf = (one: Func) => [...chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])].flatMap(({ path, at: idx }) => {
+      const found = placed(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)
+      return found?.crate === ident ? [found.path] : []
+    })
+    /** The surface of the page, then its other places: what draws each, what says what a press there means, and the use
+     *  case that takes the presses. One is not reached from another because the functions have the same name. */
+    const sites = [undefined, ...places].map(module => {
+      const entry = (name: string) => module === undefined ? offeredAs(name) : inModule(name, module)
+      const foreign = new Set(["view", "intent_action"].flatMap(name => [undefined, ...places].filter(other => other !== module)
+        .flatMap(other => other === undefined ? offeredAs(name) : inModule(name, other))))
+      const known = Map.groupBy(own.filter(one => !foreign.has(one)), one => one.name)
+      const uses = appFunctions.filter(one => inApplication(one) && (module === undefined ? one.name === area + "_intent"
+        : namesOf(one).some(path => path.at(-1) === "intent_action" && path.slice(1, -1).join("::") === module)))
+      /** What else the use case asks the page about a press, such as a move of its own window. */
+      const moving = uses.flatMap(one => namesOf(one).flatMap(path => entry(path.at(-1)!)))
+      const [asking, moves, drawing] = [entry("intent_action"), moving, entry("view")].map(from => reachOf(from, known))
+      return { module, uses, asking: asking!, moves: moves!, drawing: drawing! }
+    })
+    const uses = sites.flatMap(site => site.uses), asking = sites.flatMap(site => site.asking)
+    for (const site of sites) {
+      if (!site.asking.length) report("feature-action", area, crate.root.file, "feature-" + area + " has no intent_action that says what a press means")
+      if (!site.uses.length) report("feature-action", area, home, "the application has no " + (site.module === undefined
+        ? area + "_intent that takes the presses of feature-" + area : "use case that takes the presses of " + site.module + " of feature-" + area))
     }
-    const uses = appFunctions.filter(one => inApplication(one) && one.name === area + "_intent")
-    const asking = reachOf(offeredAs("intent_action"), ownByName)
-    /** What else the use case asks the page about a press, such as a move of its own window. */
-    const moving = uses.flatMap(one => [...chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])].flatMap(({ path, at: idx }) =>
-      placed(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)?.crate === ident ? offeredAs(path.at(-1)!) : []))
-    if (!asking.length) report("feature-action", area, crate.root.file, "feature-" + area + " has no intent_action that says what a press means")
-    if (!uses.length) report("feature-action", area, home, "the application has no " + area + "_intent that takes the presses of feature-" + area)
     for (const one of uses) {
       const calls = [...chainsIn(one.node.tokens, one.item.body![0], one.item.body![1])]
       const asks = calls.some(({ path, at: idx }) => {
@@ -507,8 +531,6 @@ export function collectG8Violations(
       if (expr.kind === "opaque" && expr.parts.length > 1) for (const name of namedIn(file, expr)) taken.add(name)
       for (const part of partsOf(expr)) take(file, part)
     }
-    for (const one of new Set([...asking, ...reachOf(moving, ownByName), ...uses])) take(one.node.file, one.body)
-    const drawing = reachOf(offeredAs("view"), ownByName)
     /** The key of a list whose entries are pressed, or of the helper that draws one under a key it is given. */
     const listKeys = (one: Func) => (one.body ? [...below(one.body)] : []).flatMap(expr => {
       if (expr.kind !== "struct" || !["Listbox", "Tabs", "ActionList"].includes(expr.segments.at(-1)!) || expr.segments.at(-2) !== "Node") return []
@@ -516,27 +538,31 @@ export function collectG8Violations(
       if (expr.fields.some(field => field.name === "enabled" && isName(field.value, "false"))) return []
       return expr.fields.flatMap(field => field.name === "key" && field.value.kind === "path" ? [field.value] : [])
     })
-    const listHelpers = new Map(drawing.flatMap((one): Array<[string, number]> => {
-      const at = listKeys(one).map(key => paramsOf(one).indexOf(key.segments.join("::"))).find(at => at !== -1)
-      return at === undefined ? [] : [[one.name, at]]
-    }))
-    const missed = new Set<string>()
-    for (const one of drawing) {
-      if (one.unread) report("accessible-view", area, place(one), one.name + " cannot be read (" + one.unread + ")")
-      // The function a choice answers its command with is read where it is called.
-      if (!one.body || /(?:^|_)command$/.test(one.name)) continue
-      const { file } = one.node
-      const keys = new Set<Expr>(listKeys(one))
-      for (const expr of below(one.body)) {
-        const helper = expr.kind === "call" && expr.callee.kind === "path" ? listHelpers.get(expr.callee.segments.at(-1)!) : undefined
-        if (helper !== undefined && expr.kind === "call" && expr.args[helper]) keys.add(expr.args[helper])
-        const literal = expr.kind === "struct" ? expr.fields.filter(field => /^command$|_cmd$/.test(field.name) && field.value.kind === "text") : []
-        const names = expr.kind === "path" ? [keys.has(expr) ? constantOf(file, expr.offset, expr.segments) : commandOf(file, expr.offset, expr.segments)]
-          : [readCommand(expr), ...literal.map(field => field.value.kind === "text" ? field.value.value : undefined)]
-        for (const name of names) {
-          if (!name || taken.has(name) || missed.has(name)) continue
-          missed.add(name)
-          report("feature-action", area + "/" + name, at(file, expr.offset), "the page of feature-" + area + " draws a control for " + name + ", which its intent_action answers with nothing")
+    for (const site of sites) {
+      taken.clear()
+      for (const one of new Set([...site.asking, ...site.moves, ...site.uses])) take(one.node.file, one.body)
+      const listHelpers = new Map(site.drawing.flatMap((one): Array<[string, number]> => {
+        const at = listKeys(one).map(key => paramsOf(one).indexOf(key.segments.join("::"))).find(at => at !== -1)
+        return at === undefined ? [] : [[one.name, at]]
+      }))
+      const missed = new Set<string>()
+      for (const one of site.drawing) {
+        if (one.unread) report("accessible-view", area, place(one), one.name + " cannot be read (" + one.unread + ")")
+        // The function a choice answers its command with is read where it is called.
+        if (!one.body || /(?:^|_)command$/.test(one.name)) continue
+        const { file } = one.node
+        const keys = new Set<Expr>(listKeys(one))
+        for (const expr of below(one.body)) {
+          const helper = expr.kind === "call" && expr.callee.kind === "path" ? listHelpers.get(expr.callee.segments.at(-1)!) : undefined
+          if (helper !== undefined && expr.kind === "call" && expr.args[helper]) keys.add(expr.args[helper])
+          const literal = expr.kind === "struct" ? expr.fields.filter(field => /^command$|_cmd$/.test(field.name) && field.value.kind === "text") : []
+          const names = expr.kind === "path" ? [keys.has(expr) ? constantOf(file, expr.offset, expr.segments) : commandOf(file, expr.offset, expr.segments)]
+            : [readCommand(expr), ...literal.map(field => field.value.kind === "text" ? field.value.value : undefined)]
+          for (const name of names) {
+            if (!name || taken.has(name) || missed.has(name)) continue
+            missed.add(name)
+            report("feature-action", area + "/" + name, at(file, expr.offset), "the page of feature-" + area + " draws a control for " + name + ", which its intent_action answers with nothing")
+          }
         }
       }
     }
@@ -556,6 +582,7 @@ export function collectG8Violations(
       continue
     }
     let keyed = 0
+    const drawing = new Set(sites.flatMap(site => site.drawing))
     for (const one of drawing) {
       const { tokens, file } = one.node
       for (const { path, at: idx, end } of chainsIn(tokens, one.item.body![0], one.item.body![1])) {

@@ -18,7 +18,9 @@ use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_desktop::runtime::ResourceKind;
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
+use codepuppy_desktop::{
+    Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, Surface, WindowShell,
+};
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
@@ -27,8 +29,10 @@ use codepuppy_models::{
 use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
 use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
-use codepuppy_ui::Locale;
+use codepuppy_ui::components::Component;
+use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Node};
 
 /// Tall enough that every settings section, with its full option lists, is drawn without scrolling.
 pub const VIEWPORT: (f32, f32) = (960.0, 4000.0);
@@ -491,12 +495,12 @@ pub fn refresh(rt: &mut Runtime<WindowShell>) {
     rt.frame(0.0);
 }
 
-pub fn element(rt: &Runtime<WindowShell>, key: &str) -> Option<ElementInfo> {
+pub fn element<S>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
     rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting)
 }
 
 /// The text a keyed text element shows.
-pub fn text_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+pub fn text_of<S>(rt: &Runtime<S>, key: &str) -> Option<String> {
     element(rt, key).and_then(|info| info.text)
 }
 
@@ -506,7 +510,7 @@ pub fn label_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
 }
 
 /// Presses `key` and draws the next frames, without waiting for queued settings writes.
-pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
+pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -524,6 +528,55 @@ pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
 
 pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     press_only(rt, key);
+    settle_writes(rt);
+}
+
+/// Not a button of the page: signing in as somebody else goes by its command while an account is signed in.
+pub const OTHER_ACCOUNT: &str = "command:account.sign-in";
+
+/// Starts a sign-in with `button` of the page, or as somebody else ([`OTHER_ACCOUNT`]).
+pub fn start_sign_in(rt: &mut Runtime<WindowShell>, button: &str) {
+    if button != OTHER_ACCOUNT {
+        return press_only(rt, button);
+    }
+    let window = rt.state.window();
+    rt.state.host().run_command(window, Command::AccountSignIn).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+/// Signs out the way a user does: at the end of the menu of the picture.
+pub fn sign_out_by_menu(rt: &mut Runtime<WindowShell>) {
+    press_only(rt, ACCOUNT_KEY);
+    press(rt, "account/sign-out");
+}
+
+/// The balance the page of the account shows; empty while it is not read.
+pub fn balance(rt: &Runtime<WindowShell>) -> String {
+    let page = rt.state.host().page(rt.state.window()).unwrap();
+    match page.find("account/balance") {
+        Some(Node::Component(Component::Figure(balance))) => match &balance.value {
+            ChoiceLabel::Text(shown) => shown.clone(),
+            other => panic!("{other:?}"),
+        },
+        None => String::new(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Leaves the page of the account and opens it again, which has everything asked for anew. Waits for no answer.
+pub fn reopen_account(rt: &mut Runtime<WindowShell>) {
+    let window = rt.state.window();
+    for surface in [Surface::Conversation, Surface::Account] {
+        rt.state.host().set_surface(window, surface);
+    }
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+}
+
+/// The same, and waits for the answers.
+pub fn look_at_account_again(rt: &mut Runtime<WindowShell>) {
+    reopen_account(rt);
     settle_writes(rt);
 }
 

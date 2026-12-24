@@ -13,10 +13,12 @@
 //!   honest classification of content-policy blocks for chat and unattended automation runs.
 //! - [`wallet`]: the short-lived wallet session grant bound to one account epoch, and ledger
 //!   pages decoded into integer money.
+//! - [`spend`]: what the charges of a ledger page were for, and what each of the last days cost.
 
 pub mod archive;
 pub mod moderation;
 pub mod request;
+pub mod spend;
 pub mod video;
 pub mod wallet;
 
@@ -29,6 +31,7 @@ pub use moderation::{
     ModerationRefresh, ModerationVerdict, classify_content, decode_keywords_response, match_keywords,
 };
 pub use request::{CutClip, EndedVideo, VideoAction, VideoAsk, VideoFailure, VideoStanding, VideoState};
+pub use spend::{DaySpend, SpendSource, daily_spend, spend_sources};
 pub use video::{
     ClipRequest, MAX_CLIP_BYTES, ResumableVideoJob, SourceRange, VideoAnswer, VideoCloudRecovery, VideoPlan,
     VideoSource, VideoTranscript, decode_video_result,

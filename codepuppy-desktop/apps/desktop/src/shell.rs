@@ -39,11 +39,17 @@ use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
 
+mod wallet;
+
+pub use self::wallet::{WALLET_SIZE, WalletShell};
+
 /// What only the window itself can have the system do. The application leaves it for its next poll.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SystemAsk {
     /// This text goes to the clipboard. Of what was said in a chat the window says what became of it.
     Copy { text: String, is_chat: bool },
+    /// The version of this build goes to the clipboard; the menu of the account says so.
+    CopyVersion(String),
     /// The browser opens this address.
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
@@ -56,6 +62,8 @@ pub(crate) enum SystemAsk {
     ChooseFolder { start: Option<PathBuf> },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
+    /// The user says where a file called `name` goes, and it holds `text`.
+    SaveText { name: String, text: String },
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -71,6 +79,9 @@ const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 /// leaves that space behind, black and empty.
 const LEAVES_FULL_SCREEN_WITHIN: Duration = Duration::from_secs(1);
 
+/// The window of the website's pages that is on the screen.
+type ShownWallet = (WindowId, AppHandle<WalletShell>);
+
 /// The windows of a live application as the operating system has them, by the window of the host each
 /// one shows. All of them share it. A headless window has none and reaches no operating system.
 #[derive(Clone)]
@@ -79,13 +90,17 @@ struct Screen {
     windows: Arc<Mutex<BTreeMap<WindowId, AppHandle<WindowShell>>>>,
     /// Closed windows that still leave full screen, and when each is hidden.
     leaving: Arc<Mutex<BTreeMap<WindowId, Instant>>>,
+    /// The window of the website's pages about the account. It is beside the others: the last of them is
+    /// closed as if it were not there.
+    wallet: Arc<Mutex<Option<ShownWallet>>>,
     /// A window that quit has shut the host down.
     ended: Arc<AtomicBool>,
 }
 
 impl Screen {
     fn new(title: &'static str) -> Self {
-        Self { title, windows: Arc::default(), leaving: Arc::default(), ended: Arc::default() }
+        let (windows, leaving, wallet, ended) = Default::default();
+        Self { title, windows, leaving, wallet, ended }
     }
 
     fn windows(&self) -> MutexGuard<'_, BTreeMap<WindowId, AppHandle<WindowShell>>> {
@@ -95,6 +110,40 @@ impl Screen {
     /// Runs the poll of every window, a hidden one's too. Any thread may call it; it waits for none.
     fn wake(&self) {
         self.windows().values().for_each(AppHandle::wake);
+        if let Some((_, wallet)) = &*self.wallet() {
+            wallet.wake();
+        }
+    }
+
+    fn wallet(&self) -> MutexGuard<'_, Option<ShownWallet>> {
+        self.wallet.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the window of the website's pages on the screen for as long as `host` has it, and in front of the
+    /// others whenever somebody asked for a page.
+    fn follow_wallet(&self, host: &DesktopHost) {
+        let wanted = host.wallet_window();
+        let mut shown = self.wallet();
+        if let Some((_, gone)) = shown.take_if(|(window, _)| Some(*window) != wanted) {
+            gone.close();
+        }
+        let Some(window) = wanted else { return };
+        let comes_forward = host.take_wallet_forward(window);
+        match &*shown {
+            Some((_, wallet)) if comes_forward => wallet.open(),
+            Some((_, wallet)) if host.is_wallet_stale(window) => wallet.wake(),
+            Some(_) => {}
+            None => {
+                let app = WalletShell::new(host.clone(), window).on_screen(self.clone());
+                *shown = Some((window, app.handle()));
+                open_window(WindowSpec::from_app(format!("wallet-{}", window.get()), app));
+            }
+        }
+    }
+
+    /// The user closed the window of the website's pages, or it was closed here.
+    fn wallet_gone(&self, window: WindowId) {
+        self.wallet().take_if(|(shown, _)| *shown == window);
     }
 
     fn leaving(&self) -> MutexGuard<'_, BTreeMap<WindowId, Instant>> {
@@ -145,6 +194,13 @@ impl Screen {
     /// Whether another window than `window` is shown.
     fn shows_another(&self, window: WindowId) -> bool {
         self.windows().iter().any(|(other, handle)| *other != window && handle.is_visible())
+    }
+}
+
+/// The application quits. Every window of `screen` hears it; the `host` they share ends once.
+fn quits(host: &DesktopHost, screen: Option<&Screen>, finished: impl FnOnce() + 'static) {
+    if screen.is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
+        host.end(QUIT_WITHIN, finished);
     }
 }
 
@@ -446,10 +502,7 @@ impl WindowShell {
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
-                // Every window hears that the application quits; the host they share ends once.
-                if shell.screen.as_ref().is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
-                    shell.host.end(QUIT_WITHIN, || finished.finish());
-                }
+                quits(&shell.host, shell.screen.as_ref(), || finished.finish());
             })
             .args(Vec::new())
     }
@@ -502,6 +555,7 @@ impl WindowShell {
     /// Puts every window the host opened since on the screen.
     fn show_new_windows(&self) {
         let Some(screen) = &self.screen else { return };
+        screen.follow_wallet(&self.host);
         for shell in self.host.open_windows() {
             let window = shell.window;
             if !screen.windows().contains_key(&window) {
@@ -648,7 +702,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, title, account, columns, places, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
@@ -669,13 +723,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     (place, render_node_in(node, context, parts, take))
                 })
                 .collect();
-            // The account page is drawn under its account epoch: a press on a frame of an earlier account
-            // never reaches the controls of the account that replaced it.
+            // What is about the account is drawn under its account epoch: a press on a frame of an earlier
+            // account never reaches the controls of the account that replaced it.
+            let of_account = |part: El| press_scope(format!("account-epoch-{}", account_epoch.get()), part);
             let page = drawn.remove(&Place::Page).unwrap_or_else(col);
-            let page = match surface {
-                Surface::Account => press_scope(format!("account-epoch-{}", account_epoch.get()), page),
-                _ => page,
-            };
+            let page = if surface == Surface::Account { of_account(page) } else { page };
             let rail_open = columns.shows(Column::Rail, in_chat);
             let toggle = RailToggle {
                 key: Surface::Workspace.tab_key(),
@@ -700,7 +752,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
-                account: (&account.0, &account.1),
+                account: drawn.remove(&Place::Account).map(of_account),
                 controls_end: cx.chrome_insets().leading,
                 title: &title,
                 tools: drawn.remove(&Place::Tools),
@@ -736,6 +788,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             })
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
+            })
+            .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                if is_focused {
+                    shell.host.window_focused();
+                }
             })
             // Runs before what the press does: a press puts the caret back, whatever it is on.
             .on_any_press(|shell: &mut WindowShell, _, _, _| shell.editing.deselect())
@@ -785,12 +842,16 @@ impl WindowShell {
                     self.host.picture_not_copied(self.window, failure);
                 }
             }
+            SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.version_copied(shell.window, copied.is_ok());
+            }),
             // An address the system may not be given is none.
             SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
             // A terminal says by its cursor that it has the keyboard.
             SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
-            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}
+            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
+                if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
                 let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
                 self.has_dialog = true;
@@ -806,6 +867,19 @@ impl WindowShell {
                 tx.save_file(options, move |shell: &mut Self, place, _| {
                     shell.has_dialog = false;
                     shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::SaveText { name, text } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    match place {
+                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text),
+                        // Closed without a place.
+                        Ok(None) => {}
+                        Err(_) => shell.host.text_not_saved(shell.window),
+                    }
                 });
             }
         }

@@ -225,7 +225,7 @@ struct StatusAdmissionWire {
 }
 
 /// Currency of every wallet amount the platform reports (`*_fen`).
-const WALLET_CURRENCY: &str = "CNY";
+pub(crate) const WALLET_CURRENCY: &str = "CNY";
 
 impl AccountStatusV1 {
     pub fn decode(json: &[u8]) -> Result<Self, ClaimsError> {

@@ -31,6 +31,14 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 设置里的一节,滚到最下面。 */
+const toTheEnd = (name: string) => async (view: Page) => {
+  await section(name)(view)
+  await view.getByRole("row").last().scrollIntoViewIfNeeded({ timeout: 15_000 })
+  await view.mouse.move(800, 500)
+  await view.mouse.wheel(0, 4000)
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -40,18 +48,41 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   approval: { go: openChat, sees: ["ls -la", "始终允许"] },
   settings: { go: button("设置"), sees: ["语言"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
+  "account-signed-out": { go: section("账户与用量"), sees: ["登录后可以查看账户与用量"] },
+  "account-used-up": { go: section("账户与用量"), sees: ["账单", "17:00"] },
+  "account-bills": { go: toTheEnd("账户与用量"), sees: ["12-16 11:49"] },
+  "account-loading": { go: section("账户与用量"), sees: ["最近 7 日花费"] },
+  "account-failed": { go: section("账户与用量"), sees: ["最近 7 日花费", "重试"] },
+  "account-menu": { go: button("账户与偏好"), sees: ["退出登录", "今日用量"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
 }
 
-const wanted = PAGES[page ?? ""]
+/** 钱包有自己的窗口(src/main/wallet-window.ts),扣掉标题栏是这么大。网页到来之前和没有来的时候,它都是空的白窗。 */
+const WALLET = { width: 440, height: 728 }
+const BLANK = ["wallet-loading", "wallet-failed"]
+
+const wanted = PAGES[page ?? ""] ?? (BLANK.includes(page ?? "") ? { sees: [] } : undefined)
 if (!wanted || (look !== "light" && look !== "dark") || !out || rest.length) {
-  console.error(`usage: shot.ts <${Object.keys(PAGES).join("|")}> <light|dark> <out.png>`)
+  console.error(`usage: shot.ts <${[...Object.keys(PAGES), ...BLANK].join("|")}> <light|dark> <out.png>`)
   process.exit(2)
 }
 
 /** 与正式版窗口的出厂尺寸相同(src/main/windows.ts createMainWindow),原生端截图用同一个。 */
 const SIZE = { width: 1280, height: 800 }
+
+if (BLANK.includes(page!)) {
+  const browser = await launch()
+  const view = await browser.newPage({ viewport: WALLET, deviceScaleFactor: 2, colorScheme: look })
+  // 画的是窗口的 `backgroundColor`,明暗两种外观都是白的;浏览器自己的空白页随外观变黑。
+  await view.goto("data:text/html,<!doctype html>")
+  mkdirSync(dirname(resolve(out)), { recursive: true })
+  await view.screenshot({ path: out })
+  await Bun.write(out.replace(/\.png$/, ".txt"), "")
+  await browser.close()
+  console.log(out)
+  process.exit(0)
+}
 
 // 按发布构建来:开发才有的浮层(MAP)不进画面。
 process.env.NODE_ENV = "production"

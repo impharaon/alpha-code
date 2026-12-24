@@ -626,7 +626,7 @@ const WALLET_URL: &str = "https://wallet.example.com/wallet";
 
 fn session(name: &str, ticket: &str) -> WebsiteSession {
     let expires_at = UtcTimestamp::from_epoch_millis(1_800_000_000_000);
-    WebsiteSession { account: account(name), ticket: Redacted::new(ticket.to_owned()), expires_at }
+    WebsiteSession { account: account(name), ticket: Redacted::new(ticket.to_owned()), expires_at, page: "/wallet" }
 }
 
 #[test]

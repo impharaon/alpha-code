@@ -87,11 +87,6 @@ impl<S: UseCase> Own<'_, S> {
         self.windows.contains_key(&window)
     }
 
-    /// Whether `window` says why something it asked for failed.
-    pub(super) fn is_told(&self, window: WindowId) -> bool {
-        self.windows.get(&window).is_some_and(|state| state.job_error.is_some())
-    }
-
     /// Whether `window` shows the page `surface` now.
     pub(super) fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -188,7 +183,7 @@ macro_rules! use_cases {
 
 use_cases! {
     Settings(SettingsScope, SettingsWindow, SettingsEffect): settings, settings_effect;
-    Account(AccountScope, (), AccountEffect): account, account_effect;
+    Account(AccountScope, AccountWindow, AccountEffect): account, account_effect;
     Engine(ServerScope, (), EngineEffect): server, engine_effect;
     Models(ModelsScope, ModelsWindow, ModelsEffect): models, models_effect;
     Conversation(ConversationScope, ConversationWindow, ConversationEffect): conversation, conversation_effect;

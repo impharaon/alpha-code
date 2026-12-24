@@ -622,7 +622,7 @@ export const IPC: Record<string, Binding> = {
     action: "LocalFile",
     unserved: 5,
     proof: {
-      in: "a_connector_asks_the_user",
+      in: "a_connector_is_imported",
       says: [
         'fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());',
         'press(&mut run.rt, "customization/import-start");',
@@ -641,7 +641,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_connector_asks_the_user",
       says: [
-        '("call_day", "execute", json!({ "code": code }))',
+        '(call, "execute", json!({ "code": code }))',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
@@ -1317,7 +1317,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     proof: {
       in: "a_connector_asks_the_user",
       says: [
-        'let code = "return await tools.calendar.ask_day({})";',
+        '("return await tools.calendar.ask_day({})", format!("answer to {call}"));',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
@@ -1743,7 +1743,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
   "plugin-local-mcp": {
     action: "LocalProcess",
     proof: {
-      in: "a_connector_asks_the_user",
+      in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
         'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
@@ -1846,7 +1846,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'counted.add(Z::UnusedPluginProcesses, "connector programs that ran", count(started));',
       ],
     },
-    seen: ["EngineConnectors", "capability_counters"],
+    seen: ["EngineConnectors", "manifest_scans"],
     crate: "codepuppy-desktop",
   },
   "location-viewed-not-idle": {

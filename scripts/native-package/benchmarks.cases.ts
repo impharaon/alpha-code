@@ -11,7 +11,7 @@ const measured = (population: Measured["population"], value: number): Measured =
   engine: { source: "candidate", entry: "/tmp/0/app/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js" },
   found: { installed: { ...population }, connectorsKnownToTheEngine: population.connectors, connectorsStarted: 0 },
   milestones: { ProcessEntry: 0, FirstFrame: value },
-  durationsMs: { frame: value, interactive: value, admission: value, permissionContext: value, shutdown: value },
+  durationsMs: { frame: value, interactive: value, admission: value, shutdown: value },
   loopbackObservedMs: Object.fromEntries(Object.values(SPANS).flatMap(({ as }) => as ?? []).map((name) => [name, value])),
   resources: { settled: { processCount: 1 } },
   counters: { releases: 1, manifestScans: population.plugins + population.connectors },
@@ -107,6 +107,7 @@ test("what the engine measured stands apart from the desktop's lookup, and is no
   expect(said).toBe("")
   expect(one.cells[0]!.engineMs!.enginePermission).toMatchObject({ all: { n: 9, p50: 2 }, hit: { n: 6, p50: 1 }, miss: { n: 3, p50: 4 }, bypass: "notApplicable" })
   expect(one.cells[0]!.durationsMs).toEqual(report().cells[0]!.durationsMs)
+  expect(one.cells[0]!.durationsMs.permissionContext).toBe("notOccurred")
   expect("enginePermission" in one.cells[0]!.durationsMs).toBe(false)
 
   expect(engine((runs) => void delete runs.at(-1)!.enginePermission).said).toContain("100+30+20 warm, run 2: the engine told of no model step")
@@ -151,6 +152,7 @@ test("one changed detail of one run is enough, whatever the cells say", () => {
   expect(last((run) => void Object.assign(run.connections.engine, { accepted: 10, eventStreams: 2 }))).toContain("the event streams are")
   expect(last((run) => void (run.connections.gateway.accepted = 7))).toContain("the connections to the gateway are")
   expect(last((run) => void delete run.durationsMs.admission)).toContain("durationsMs.admission is undefined")
+  expect(last((run) => void (run.durationsMs.permissionContext = 0))).toContain("durationsMs.permissionContext is 0, and nothing took that time")
   expect(last((run) => void (run.loopbackObservedMs.sendToModelServerObservedMs = NaN))).toContain("sendToModelServerObservedMs is NaN")
 })
 
@@ -228,6 +230,12 @@ test("the engine that answered is that of the application its channel has, and t
     Object.assign(one, { schemaVersion })
     one.candidate.channel = channel
     for (const run of one.raw) run.measured!.engine.entry = `/tmp/0/app/${bundle}/${ENGINE_DIRECTORY}/sidecar.js`
+    if (schemaVersion === 1) {
+      // That desktop looked its packages up before each send, and said how long it took.
+      one.spans.permissionContext = { source: "contractMilestones", includes: "nothing else" }
+      for (const run of one.raw) run.measured!.durationsMs.permissionContext = 0.01
+      one.cells = cellsOf(one.raw)
+    }
     return reportProblems(one)
   }
   for (const channel of CHANNELS) {

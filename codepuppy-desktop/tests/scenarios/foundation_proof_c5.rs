@@ -1020,8 +1020,6 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     assert!(requests.iter().all(|request| request.route == "POST /v1/chat/completions"), "{requests:?}");
     assert!(requests.iter().all(|request| request.authorization.as_deref() == Some(bearer.as_str())));
     assert_eq!((turn.texts("user"), &turn.body["model"]), (vec![TYPED.to_owned()], &json!("fable")));
-    let counters = desk.host.capability_counters();
-    assert_eq!(counters.full_scans_in_sends, 0, "{counters:?}");
     assert_eq!(desk.frame_waits(), (0, 0));
 
     // Stop. The engine runs turn 2 while the answer to its prompt is still on the way, so the lane

@@ -339,9 +339,8 @@ impl HostCore {
         }
     }
 
-    /// Hands the message of `send` to the prompt lane, which has `call` send it. The turn's capability snapshot
-    /// is taken here, under the generation of the engine it goes to and not of the one before it. What the lane
-    /// refuses is in the draft as it was.
+    /// Hands the message of `send` to the prompt lane, which has `call` send it. What the lane refuses is in the
+    /// draft as it was.
     fn hand_over(
         &mut self,
         send: WaitingSend,
@@ -349,7 +348,6 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let WaitingSend { window, prepared, .. } = send;
         self.kernel.redraw();
-        self.capabilities_for_send(window);
         let submission = prepared.submission().clone();
         let job = send_job(window, submission.message_id.clone(), move || call(&submission));
         let queued = self.submit(job);

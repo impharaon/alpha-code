@@ -15,7 +15,7 @@ import lock from "./baseline/source.lock.json"
 import { readNativeModule, type NativeModule } from "./engine-native"
 import { checkFoundation, type FoundationInputs } from "./foundation"
 import { checkG6, collectG6Violations } from "./g6"
-import { checkG7, collectG7Violations, type RuntimeInputs } from "./g7"
+import { checkG7, collectEngineChanges, collectG7Violations, type RuntimeInputs } from "./g7"
 import { checkG8, collectG8Violations, G8_GATE } from "./g8"
 // What compares with the released client, T24 too, is a test of that client (packages/ui-mac/src/main/native-architecture.test.ts).
 // The suites of G3's wire vectors, G8, G9, G10, G11, T08 and what they stand on live beside their gates and run here, which is where the test gate looks.
@@ -54,6 +54,7 @@ import {
   verifyUpstreamInventory,
 } from "./upstream-inventory"
 import { layoutPaths } from "../../packages/ext/host/main/user-data-layout"
+import { createCatalog } from "../../packages/ext/src/policy/catalog"
 
 const rules = checkPolicy(architecture, catalog.contracts)
 const repoRoot = join(import.meta.dir, "../..")
@@ -1913,7 +1914,6 @@ test.if(hasRealWorkspace)("G6: its behaviour tests stay registered, unskipped an
 const runtimeInputs: RuntimeInputs = { transitions: runtimeTransitions, resources: runtimeResources, components: runtimeComponents, benchmarks: runtimeBenchmarks }
 const RUNTIME_CONTRACT = "crates/codepuppy-contracts/src/runtime.rs"
 const REGISTRY = "apps/desktop/src/runtime/resource_registry.rs"
-const CACHE = "apps/desktop/src/runtime/capability_cache.rs"
 const DIAGNOSTICS = "apps/desktop/src/runtime/diagnostics.rs"
 // The lifecycle lives in the contract crate and the application; the mutations below need no other part of the tree.
 let lifecycleTree: Tree | undefined
@@ -1971,19 +1971,33 @@ test.if(hasRealWorkspace)("G7: a resource kind that is renamed, unlisted, unscop
   for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
 }, 20_000)
 
-test.if(hasRealWorkspace)("G7: each of the 10 invalidation axes must be named, acted on and proven", () => {
-  for (const axis of runtimeComponents.invalidateOn) {
-    const variant = pascal(axis)
-    const unnamed = rewrite(CACHE, new RegExp(`(Self::${variant}(?:\\(_\\))? => )"${axis}"`), '$1"other"')
-    expect(g7Of(unnamed(lifecycleSources())), axis).toContainEqual(expect.stringContaining(axis + " of runtime-components.json invalidateOn is missing in InvalidateReason"))
-    const unhandled = rewrite(CACHE, new RegExp(`(pub fn invalidate[\\s\\S]*?)InvalidateReason::${variant}\\b`), "$1InvalidateReason::Other")
-    expect(g7Of(unhandled(lifecycleSources())), axis).toEqual([expect.stringContaining("CapabilityCache::invalidate has no arm that acts on " + axis)])
-    const unproven = rewrite(G7_TESTS, new RegExp(`InvalidateReason::${variant}\\b`, "g"), "InvalidateReason::Other")
-    expect(g7Of(unproven(lifecycleSources())), axis).toEqual([expect.stringContaining("no test sends after a change of " + axis)])
+/** The changes of `invalidateOn` that are made in the engine; the others are made in the application. */
+const ENGINE_CHANGES = ["policyRevision", "toolIdentity", "registration"]
+test.if(hasRealWorkspace)("G7: a send after each change that is made in the application must be tried", () => {
+  for (const axis of runtimeComponents.invalidateOn.filter(axis => !ENGINE_CHANGES.includes(axis))) {
+    const untried = edit(G7_TESTS, `("${axis}", `, '("other", ')
+    expect(g7Of(untried(lifecycleSources())), axis).toEqual([expect.stringContaining("no test sends after a change of " + axis)])
   }
-  const swallowed = edit(CACHE, "InvalidateReason::PolicyRevision | InvalidateReason::CredentialEpoch => self.snapshots.clear(),", "InvalidateReason::PolicyRevision | InvalidateReason::CredentialEpoch => {}")
-  expect(g7Of(swallowed(lifecycleSources()))).toEqual(["policyRevision", "credentialEpoch"].map(axis => expect.stringContaining("no arm that acts on " + axis)))
-}, 20_000)
+  // A change nobody has yet is one of the application until the engine is asked for it.
+  const listed = { ...runtimeInputs, components: { ...runtimeComponents, invalidateOn: [...runtimeComponents.invalidateOn, "language"] } }
+  expect(collectG7Violations(lifecycleSources(), rules, listed).violations.map(item => item.subject)).toEqual(["language"])
+})
+
+test("G7: the tools of the engine follow each change made in it, and what does not is named", async () => {
+  expect(await collectEngineChanges()).toEqual([])
+  const first = <T>(ask: () => Promise<T>) => {
+    let held: Promise<T> | undefined
+    return () => (held ??= ask())
+  }
+  const cases: Array<[what: string, create: Parameters<typeof collectEngineChanges>[0], missed: string[]]> = [
+    ["the revision of the first step", deps => createCatalog({ ...deps, snapshot: first(deps.snapshot) }), ["policyRevision"]],
+    ["the tools of the first step", deps => createCatalog({ ...deps, tools: first(deps.tools) }), ["toolIdentity", "registration"]],
+    ["nobody asks", () => ({ prune: async () => "hit" }), ENGINE_CHANGES],
+    ["the rules stay", deps => createCatalog({ ...deps, reload: async () => {} }), ENGINE_CHANGES],
+    ["it begins anew at each step", deps => ({ prune: (...step) => createCatalog(deps).prune(...step) }), ENGINE_CHANGES],
+  ]
+  for (const [what, create, missed] of cases) expect((await collectEngineChanges(create)).map(item => item.subject), what).toEqual(missed)
+})
 
 test.if(hasRealWorkspace)("G7: each of the 13 per-run invariants must be named, counted and refused", () => {
   for (const invariant of runtimeBenchmarks.zeroPerRun) {
@@ -2035,7 +2049,7 @@ const races: Array<[race: string, file: string, test: string, assertion: string]
   ["account-fence-revokes-late-and-unclaimed", G7_TESTS, "a_late_result_of_the_earlier_account_changes_nothing_of_the_new_one", "assert_eq!(bench.registry.poll(waited), WaiterPoll::Failed(AcquireError::Fenced));"],
   ["window-close-scoped-lease-release", REGISTRY_TESTS, "closing_one_window_releases_its_leases_and_requests_only", "assert_eq!((view.state(), view.occupancy.leases), (RuntimeState::Ready, 1));"],
   ["external-server-disconnect-only", G7_TESTS, "quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs", "assert_eq!(bench.adapter.disconnects(), 1);"],
-  ["warm-cache-invalidation-scan-bound", G7_TESTS, "one_changed_axis_costs_its_own_partition_and_nothing_else", 'assert_eq!(cache.counters().full_scans_in_sends, 0, "{axis}: no send reads every manifest");'],
+  ["changed-send-scan-bound", G7_TESTS, "a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else", 'assert_eq!(host.manifest_scans(), scans, "a send reads no manifest");'],
 ]
 const missingRace = (race: string, file: string) => expect.stringMatching(new RegExp(`^G7 ${file.replaceAll(".", "\\.")}: no test of its own proves ${race}\\b`))
 

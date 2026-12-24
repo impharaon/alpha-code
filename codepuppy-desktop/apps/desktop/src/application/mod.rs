@@ -84,9 +84,7 @@ use crate::composition::{
     WalletPagePort,
 };
 use crate::navigation::{self, Surface};
-use crate::runtime::{
-    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError,
-};
+use crate::runtime::{DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError};
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
 

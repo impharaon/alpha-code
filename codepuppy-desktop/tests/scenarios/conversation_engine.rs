@@ -122,6 +122,7 @@ impl<'a> Run<'a> {
 
     /// Ends the application and with it its engine.
     fn quits(self) {
+        assert_eq!(self.machine.engine_processes().len(), 1);
         let report = self.host.shutdown(PATIENCE);
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
         assert_eq!(self.machine.engine_processes(), Vec::<String>::new());

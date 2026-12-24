@@ -517,6 +517,8 @@ pub struct Machine {
     home: PathBuf,
     clock: Arc<dyn ClockPort>,
     starts: AtomicU64,
+    /// What every engine on this data root carries on its command line, once the application was started.
+    mark: OnceLock<String>,
 }
 
 impl Machine {
@@ -536,7 +538,8 @@ impl Machine {
     /// The same behind a gateway that is there, with the user's home and the engine's files in `folder`.
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
-        Self { gateway, install, source, home: folder.join("home"), clock, starts: AtomicU64::new(starts), world }
+        let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
+        Self { gateway, install, source, home, clock, starts, mark, world }
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -559,6 +562,7 @@ impl Machine {
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let layout = world.root.layout();
         let instance = world.root.claim();
+        self.mark.get_or_init(|| instance.ownership().mark());
         let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap());
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
@@ -591,9 +595,11 @@ impl Machine {
         (composed.desktop_host(HostConfig { locale, ..world.config(None) }), activator)
     }
 
-    /// The processes of this computer that run this engine, by their command lines.
+    /// The processes of this computer that run the engine on this data root, by their command lines. Another
+    /// machine of the same test runs the same engine when it is the one of a packaged application.
     pub fn engine_processes(&self) -> Vec<String> {
-        processes_of(&self.install)
+        let mark = self.mark.get().expect("the application was started");
+        processes_of(&self.install).into_iter().filter(|line| line.contains(mark)).collect()
     }
 }
 

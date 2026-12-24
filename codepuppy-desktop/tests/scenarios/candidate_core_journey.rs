@@ -763,23 +763,16 @@ fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &S
 /// A window of its own with a terminal in the project.
 fn terminal(run: &Run) -> Runtime<WindowShell> {
     let mut rt = window(&run.host, Surface::Workspace);
-    press(&mut rt, "workspace/terminal-new");
-    until(&mut rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
+    entrypoints::terminal(&mut rt);
     rt
 }
 
 /// Has the terminal of the window do `line` and returns how that ended.
 fn ends_with(rt: &mut Runtime<WindowShell>, what: &str, line: &str) -> String {
-    fill(rt, "workspace/folder-input", &format!("({line}) >/dev/null 2>&1; echo {what}=$?."));
-    press(rt, "workspace/terminal-send");
-    let answer = |rt: &Runtime<WindowShell>| {
-        node(rt, "workspace/terminal-output")?;
-        let output = value(rt, "workspace/terminal-output");
-        let mut said = output.lines().filter_map(|line| line.trim().strip_prefix(what)?.strip_prefix('='));
-        said.find(|said| !said.contains('$')).map(|said| said.trim_end_matches('.').to_owned())
-    };
-    until_within(rt, ENGINE_PATIENCE, what, |rt| answer(rt).is_some());
-    answer(rt).unwrap()
+    let ended = format!("{what}=");
+    let line = format!("({line}) >/dev/null 2>&1; echo {ended}$?.");
+    let said = told(rt, &line, |said| said.starts_with(&ended) && !said.contains('$'));
+    said.trim_start_matches(&ended).trim_end_matches('.').to_owned()
 }
 
 /// EP-12. `early` is a terminal from before a folder was opened for good, and so is the first connector. They

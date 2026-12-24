@@ -2493,7 +2493,7 @@
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "不发系统通知，也不播放提示音。通知开关和声音能保存，但没有功能读取。旧端在自动化、云端任务和备份完成时会通知。",
+      "gap": "不发系统通知，也不播放提示音。`system/notifications.rs` 能发出、撤回并认出点了哪一条，没有功能调用它。通知开关和声音能保存，但没有功能读取。旧端在自动化、云端任务和备份完成时会通知。",
       "absentInNative": ["UNUserNotificationCenter", "NSUserNotification", "show_notification"]
     },
     {

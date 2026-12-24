@@ -553,8 +553,8 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     run.follow("an extension from the chat", Some(&asked), "call_install");
 }
 
-/// A connector of another tool is taken over from its file.
-fn a_connector_is_imported(run: &mut Run, shared: &Shared) {
+/// A connector of another tool is taken over from its file, and the next prompt can use it.
+fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
     let program = shared.folder.join("calendar.mjs");
     write(&program, connector_program("calendar", &shared.started()).as_bytes());
     let runtime = runtime_of(&run.machine.install);
@@ -570,6 +570,8 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared) {
     run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
     let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
     trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
+    a_connector_asks_the_user(run, call);
+    assert!(run.told().contains("the user said friday"), "it is the imported one that asked");
 }
 
 /// The tool of the connector asks the user for something in the chat, and gets what the user typed there.
@@ -785,8 +787,7 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     a_command_is_allowed_for_good(&mut run);
     what_is_planted_in_the_engine_allows_nothing(&mut run);
     an_extension_is_installed_from_the_chat(&mut run);
-    a_connector_is_imported(&mut run, shared);
-    a_connector_asks_the_user(&mut run, "call_day");
+    a_connector_is_imported(&mut run, shared, "call_day");
     folders_outside_the_project(&mut run, shared);
     a_stream_is_shown_and_stopped(&mut run);
     a_broken_stream_is_caught_up(&mut run);
@@ -894,8 +895,7 @@ fn a_connector_is_there_as_soon_as_the_page_says_so(machine: &Machine, shared: &
     run.machine.gateway.says_next("answer one");
     run.send("hello");
     run.answered("answer one");
-    a_connector_is_imported(&mut run, shared);
-    a_connector_asks_the_user(&mut run, "call_imported");
+    a_connector_is_imported(&mut run, shared, "call_imported");
 
     for _ in ["off", "on"] {
         on_the_page_of_the_connector(&mut run, "customization/detail-enabled");

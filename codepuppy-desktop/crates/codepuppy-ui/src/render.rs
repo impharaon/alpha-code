@@ -10,13 +10,14 @@ use codepuppy_contracts::entities::RiskClassification;
 use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
 
 use crate::commands::Command;
+use crate::frame::{column_head, icon_button, nav_entry, nav_list};
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
 use crate::theme::{DesktopTheme, Tone, risk_tone};
 use crate::widgets::{
     BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
 };
-use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
+use crate::{Choice, ChoiceLabel, CodeFace, NavEntry, Node, Role};
 
 /// Key of the heading inside a [`Node::Section`] keyed `key`.
 pub fn section_title_key(key: &str) -> String {
@@ -73,7 +74,11 @@ pub struct RenderContext<'a> {
 
 /// The text a choice shows in `catalog`'s locale.
 pub fn choice_text(choice: &Choice, catalog: &I18nCatalog) -> String {
-    match &choice.label {
+    label_text(&choice.label, catalog)
+}
+
+fn label_text(label: &ChoiceLabel, catalog: &I18nCatalog) -> String {
+    match label {
         ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
         ChoiceLabel::Text(text) => text.clone(),
     }
@@ -302,12 +307,27 @@ where
                 tab_item(key, &option_key(tabs, index), index, tab, label, theme, dispatch)
             }))
         }
-        Node::Badge { key, tone, label } => {
-            let shown = match label {
-                ChoiceLabel::Message(message) => say(message).to_owned(),
-                ChoiceLabel::Text(text) => text.clone(),
-            };
-            status_badge(key, &shown, *tone, theme)
+        Node::Badge { key, tone, label } => status_badge(key, &label_text(label, context.catalog), *tone, theme),
+        Node::Head { key, title, buttons } => {
+            let buttons = buttons.iter().map(|button| {
+                let (dispatch, command) = (Rc::clone(dispatch), button.command);
+                icon_button(button.key, button.icon, say(button.message), theme, move |state: &mut S| {
+                    dispatch(state, UiIntent::Command(command));
+                })
+            });
+            column_head(key, &label_text(title, context.catalog), buttons.collect(), theme)
+        }
+        Node::NavList { key, label_message, is_titled, entries } => {
+            let row_key =
+                |index: usize, entry: &NavEntry| entry.key.map_or_else(|| list_item_key(key, index), str::to_owned);
+            let rows = entries.iter().enumerate().map(|(index, entry)| {
+                let (dispatch, listbox) = (Rc::clone(dispatch), *key);
+                let label = label_text(&entry.label, context.catalog);
+                nav_entry(&row_key(index, entry), &label, entry.icon, entry.is_selected, theme, move |state: &mut S| {
+                    dispatch(state, UiIntent::Choose { listbox, index });
+                })
+            });
+            nav_list(key, say(label_message), *is_titled, rows.collect(), theme)
         }
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {

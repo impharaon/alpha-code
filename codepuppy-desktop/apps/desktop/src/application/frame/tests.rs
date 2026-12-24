@@ -41,8 +41,8 @@ fn window_on(host: &DesktopHost, id: &str) -> WindowId {
 }
 
 fn draw(host: &DesktopHost, window: WindowId) -> Node {
-    let Frame::Open(frame) = host.present(window, Env::new(false, 1.0)) else { panic!("the window is open") };
-    frame.page
+    let Frame::Open(frame) = host.present(window, Env::new(false, 1.0), 1280.0) else { panic!("the window is open") };
+    frame.places[&Place::Page].clone()
 }
 
 /// Draws `windows` until none of them has anything new to show.
@@ -141,12 +141,12 @@ fn a_window_is_drawn_in_the_fonts_of_the_settings_and_remembers_that_it_was() {
     let plain = DesktopTheme::for_env(ThemeChoice::System, env, chosen.font_size);
     assert_ne!(plain.with_fonts(&chosen), plain);
 
-    let Frame::Open(frame) = host.present(window, env) else { panic!("the window is open") };
+    let Frame::Open(frame) = host.present(window, env, 1280.0) else { panic!("the window is open") };
     assert_eq!(frame.theme, plain.with_fonts(&chosen));
     let shown = host.core.borrow().windows.get(&window).unwrap().presented.as_ref().unwrap().theme;
     assert_eq!(shown, frame.theme);
     host.close_window(window);
-    let Frame::Closed { theme, .. } = host.present(window, env) else { panic!("the window was closed") };
+    let Frame::Closed { theme, .. } = host.present(window, env, 1280.0) else { panic!("the window was closed") };
     assert_eq!(theme, plain.with_fonts(&chosen));
 }
 

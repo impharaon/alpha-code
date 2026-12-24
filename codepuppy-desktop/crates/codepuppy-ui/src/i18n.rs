@@ -91,20 +91,24 @@ macro_rules! messages {
 messages! {
     // ── navigation ──────────────────────────────────────────────────────────────────────
     NavConversation = "nav.conversation" { zh: "对话", en: "Chat" }
-    NavModels = "nav.models" { zh: "模型", en: "Models" }
+    NavModels = "nav.models" { zh: "模型与服务商", en: "Models and providers" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
     NavCustomization = "nav.customization" { zh: "定制中心", en: "Customize" }
     NavAutomations = "nav.automations" { zh: "自动化", en: "Automations" }
     NavWorkspace = "nav.workspace" { zh: "工作区", en: "Workspace" }
-    NavAccount = "nav.account" { zh: "账户", en: "Account" }
-    NavLabel = "nav.label" { zh: "主导航", en: "Main navigation" }
+    NavAccount = "nav.account" { zh: "账户与用量", en: "Account and usage" }
+    NavLabel = "nav.label" { zh: "模块", en: "Modules" }
     AppNotResponding = "app.not-responding" {
         zh: "Code Puppy 已在运行，但没有响应",
         en: "Code Puppy is already running but isn’t responding"
     }
     AppQuit = "app.quit" { zh: "退出", en: "Quit" }
     CommonLoading = "common.loading" { zh: "正在载入…", en: "Loading…" }
-    StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
+    FrameRailShow = "app.rail.show" { zh: "展开右栏", en: "Show the right sidebar" }
+    FrameRailHide = "app.rail.hide" { zh: "收起右栏", en: "Hide the right sidebar" }
+    FrameNoticeClose = "app.notice.close" { zh: "关闭", en: "Close" }
+    FrameAvatarSignedOut = "app.avatar.signed-out" { zh: "我", en: "Me" }
+    AccountSignedOut = "account.signed-out" { zh: "未登录", en: "Not signed in" }
     AppOperationFailed = "app.operation.failed" { zh: "操作没有完成，请重试", en: "That didn’t work. Try again." }
     AppOperationUnconfirmed = "app.operation.unconfirmed" {
         zh: "操作可能已生效但未确认，请先核对再继续",
@@ -265,8 +269,11 @@ messages! {
         zh: "没有保存下来，请重试",
         en: "Couldn’t save. Try again."
     }
-    SettingsSectionsLabel = "settings.sections.label" { zh: "设置分组", en: "Settings sections" }
-    SettingsTabGeneral = "settings.tab.general" { zh: "通用", en: "General" }
+    SettingsGroupGeneral = "settings.group.general" { zh: "通用", en: "General" }
+    SettingsGroupAccount = "settings.group.account" { zh: "账户", en: "Account" }
+    SettingsGroupSafety = "settings.group.safety" { zh: "安全", en: "Safety" }
+    SettingsGroupData = "settings.group.data" { zh: "数据", en: "Data" }
+    SettingsTabGeneral = "settings.tab.general" { zh: "常规", en: "General" }
     SettingsTabAppearance = "settings.tab.appearance" { zh: "外观", en: "Appearance" }
     SettingsTabKeybinds = "settings.tab.keybinds" { zh: "快捷键", en: "Shortcuts" }
     SettingsTabPermissions = "settings.tab.permissions" { zh: "权限", en: "Permissions" }
@@ -1112,10 +1119,14 @@ impl I18nCatalog {
                 check(label_message);
                 check(placeholder_message);
             }
-            Node::Badge { label, .. } => {
-                if let crate::ChoiceLabel::Message(message) = label {
-                    check(message);
-                }
+            Node::Badge { label, .. } => label.message_key().into_iter().for_each(check),
+            Node::Head { title, buttons, .. } => {
+                title.message_key().into_iter().for_each(&mut check);
+                buttons.iter().for_each(|button| check(button.message));
+            }
+            Node::NavList { label_message, entries, .. } => {
+                check(label_message);
+                entries.iter().filter_map(|entry| entry.label.message_key()).for_each(check);
             }
             Node::Listbox { message: label, choices, .. } | Node::Tabs { label_message: label, tabs: choices, .. } => {
                 check(label);

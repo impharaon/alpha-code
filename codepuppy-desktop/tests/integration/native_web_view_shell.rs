@@ -184,7 +184,7 @@ fn the_wallet(world: &World, window: &Window, other: WindowId, partitions: &Path
     let read_before = status();
     window.press(OPEN_WALLET_COMMAND);
     until("the page is as large as its place", || last().size.1 == 480 && last().size.0 != 800);
-    assert!((600..960).contains(&last().size.0), "it is as wide as the page of the window: {:?}", last());
+    assert!((600..984).contains(&last().size.0), "it is as wide as the page of the window: {:?}", last());
     until("the balance is read again after a page of the wallet", || status() > read_before);
     until("another website opens in the browser", || {
         world.browser.opened().last().is_some_and(|url| url == "https://elsewhere.example.com/pay")

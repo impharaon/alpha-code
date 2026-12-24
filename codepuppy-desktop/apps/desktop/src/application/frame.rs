@@ -1,50 +1,64 @@
 //! Frame projection: what one window draws now, recorded as what it showed.
 
+use codepuppy_ui::{Columns, I18nCatalog};
+
 use super::*;
 use crate::windows::PresentedWorkspace;
 
-/// Why the last send from the chat of a window went nowhere. The conversation page itself shows only
-/// what became of a prompt that left; the models page has a notice of its own for this.
-fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
-    let stopped = (state.summary.surface == Surface::Conversation).then(|| models::stopped_send(state, models))??;
-    match stopped {
-        SendNotice::Blocked(reason) => Some(HostError::OperationRefused(codepuppy_ui::Message::send_block(reason))),
-        SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
-        SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+impl HostCore {
+    /// What every place of `window` shows now, with what the rail and the sidebar are drawn from.
+    fn places(&self, window: WindowId) -> Option<Places> {
+        let state = self.windows.get(&window)?;
+        let settings = self.settings.shared_snapshot();
+        let models = self.window_models(window);
+        let workspace = state.shows(Surface::Workspace).then(|| PresentedWorkspace {
+            workspace: state.chat.as_ref().map(|chat| chat.workspace.clone()),
+            props: self.workspace_page_props(window, state),
+        });
+        let sidebar = self.sidebar(state);
+        let drawing = Drawing {
+            window,
+            state,
+            settings: &settings,
+            models: &models,
+            workspace: workspace.as_ref(),
+            sidebar: &sidebar,
+        };
+        let mut nodes: BTreeMap<Place, Node> =
+            Place::ALL.into_iter().filter_map(|place| Some((place, self.draw(place, &drawing)?))).collect();
+        if let Some((field, preedit)) = &state.page_composing {
+            nodes.values_mut().for_each(|node| show_composition(node, field, preedit));
+        }
+        Some(Places { nodes, workspace, sidebar })
+    }
+
+    /// What the avatar shows and is read as.
+    fn avatar(&self, locale: Locale) -> (String, String) {
+        let account = self.account.service();
+        account_binding::avatar(account.map(|account| account.snapshot()).as_ref(), &I18nCatalog::new(locale))
+    }
+
+    /// The title of `state`, in its title bar.
+    fn title(&self, state: &WindowState) -> String {
+        let catalog = I18nCatalog::new(state.summary.locale);
+        let surface = state.summary.surface;
+        let page = catalog.text(match surface {
+            Surface::Settings => state.parts.settings().section().message(),
+            surface => surface.label(),
+        });
+        match surface.mode() {
+            SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
+            SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
+            SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
+        }
     }
 }
 
-impl HostCore {
-    /// The page of `window` and, of the workspace page, what it is drawn from; `models` is its own
-    /// resolution ([`HostCore::window_models`]).
-    fn page(
-        &self,
-        window: WindowId,
-        settings: &SettingsSnapshot,
-        models: &ModelsSnapshot,
-    ) -> Option<(Node, Option<PresentedWorkspace>)> {
-        let state = self.windows.get(&window)?;
-        let mut workspace = None;
-        let mut page = match state.summary.surface {
-            Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
-            Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
-            Surface::Workspace => {
-                let props = self.workspace_page_props(window, state);
-                let page = feature_workspace::view(&props);
-                let shown = state.chat.as_ref().map(|chat| chat.workspace.clone());
-                workspace = Some(PresentedWorkspace { workspace: shown, props });
-                page
-            }
-            Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
-            Surface::Automations => feature_automation::view(&self.automation_props(state)),
-            Surface::Settings => feature_settings::view(&self.settings_props(state, settings, models)),
-            Surface::Account => feature_account::view(&self.account_page(window, settings)),
-        };
-        if let Some((field, preedit)) = &state.page_composing {
-            show_composition(&mut page, field, preedit);
-        }
-        Some((page, workspace))
-    }
+/// The trees of one window by the place each stands in.
+struct Places {
+    nodes: BTreeMap<Place, Node>,
+    workspace: Option<PresentedWorkspace>,
+    sidebar: Sidebar,
 }
 
 /// Shows the input method's open composition after the text of the editable field keyed `field`.
@@ -67,11 +81,19 @@ fn show_composition(node: &mut Node, field: &str, composition: &str) {
 }
 
 impl DesktopHost {
-    /// The page tree `window` would render now.
+    /// The page tree `window` would render now; with the rail open beside it, both.
     pub fn page(&self, window: WindowId) -> Option<Node> {
-        let core = self.core.borrow();
-        let settings = core.settings.shared_snapshot();
-        core.page(window, &settings, &core.window_models(window)).map(|(page, _)| page)
+        let mut nodes = self.core.borrow().places(window)?.nodes;
+        let page = nodes.remove(&Place::Page)?;
+        Some(match nodes.remove(&Place::Rail) {
+            Some(rail) => Node::Column { key: "app/pages", children: vec![page, rail] },
+            None => page,
+        })
+    }
+
+    /// What `place` of `window` would show now.
+    pub fn place(&self, window: WindowId, place: Place) -> Option<Node> {
+        self.core.borrow().places(window)?.nodes.remove(&place)
     }
 }
 
@@ -85,21 +107,24 @@ pub(crate) enum Frame {
     Open(Box<OpenFrame>),
 }
 
-/// What an open window draws: its page under its own theme, the status bar, and the account epoch
-/// its account presses carry.
+/// What an open window draws: its places under its own theme, its columns, and the account epoch its
+/// account presses carry.
 pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
-    pub(crate) page: Node,
-    pub(crate) status: Node,
+    pub(crate) title: String,
+    /// What the avatar shows and is read as.
+    pub(crate) account: (String, String),
+    pub(crate) columns: Columns,
+    pub(crate) places: BTreeMap<Place, Node>,
     pub(crate) account_epoch: AccountEpoch,
 }
 
 impl DesktopHost {
     /// Projects `window` for one frame and records it as what the window showed: its next edits
     /// are based on it and its account presses carry its account epoch. On its first frame a
-    /// window takes the deep-link stream and what waited for it.
-    pub(crate) fn present(&self, window: WindowId, env: Env) -> Frame {
+    /// window takes the deep-link stream and what waited for it. `width` is how wide the window is.
+    pub(crate) fn present(&self, window: WindowId, env: Env, width: f32) -> Frame {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::FirstFrame);
@@ -112,13 +137,14 @@ impl DesktopHost {
             state.opening.extend(core.links.mark_ready(window).into_iter().map(Opening::Link));
             core.open_waiting(window);
         }
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.columns.fit(width);
+        }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let models = core.window_models(window);
-        let state = core.windows.get(&window);
-        let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
-        let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
-        let (page, workspace) = core.page(window, &settings, &models).unzip();
+        let places = core.places(window);
+        let title = core.windows.get(&window).map(|state| core.title(state));
+        let account = core.avatar(core.kernel.locale);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
@@ -129,14 +155,13 @@ impl DesktopHost {
             .map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
-        let Some(state) = core.windows.get_mut(&window) else {
+        let (Some(state), Some(places)) = (core.windows.get_mut(&window), places) else {
             let look = DesktopTheme::for_env(ui.appearance.color_scheme, env, ui.appearance.font_size);
             return Frame::Closed { locale: core.kernel.locale, theme: look.with_fonts(&ui.appearance) };
         };
         let summary = state.summary;
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
-        let page = page.unwrap_or(Node::Column { key: "app/empty", children: Vec::new() });
         let account_epoch = account_epoch.unwrap_or(published_epoch);
         state.presented = Some(Presented {
             surface: summary.surface,
@@ -146,16 +171,17 @@ impl DesktopHost {
             account_epoch,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,
-            page: page.clone(),
-            status: status.clone(),
+            places: places.nodes.clone(),
             approval,
             elicitation,
             chats,
-            workspace: workspace.flatten().map(Arc::new),
+            sidebar: places.sidebar,
+            workspace: places.workspace.map(Arc::new),
         });
         state.rendered_generation = generation;
         state.is_changed = false;
-        Frame::Open(Box::new(OpenFrame { summary, theme, page, status, account_epoch }))
+        let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, account, columns, places, account_epoch }))
     }
 }
 

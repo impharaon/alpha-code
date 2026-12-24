@@ -625,7 +625,7 @@ mod conversation {
         assert_eq!(badge(&host, window, "conversation/chip-0"), None, "nothing unreadable stays on the draft");
         assert_eq!(typed(&host, window), missing.to_str().unwrap());
         assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
-        assert!(host.presented(window).unwrap().status.find("app/window-error").is_some(), "the window says so");
+        assert!(host.presented(window).unwrap().find("app/window-error").is_some(), "the window says so");
 
         // The same path works once the file is there; the engine makes no transcript of it.
         write(&missing, b"sound");

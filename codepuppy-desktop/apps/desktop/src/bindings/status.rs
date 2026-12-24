@@ -1,13 +1,9 @@
-//! Status bar binding: a second read-only consumer of the models and settings projections. It
-//! reads the published snapshots as they are, decides nothing and holds no handle that could
-//! change either domain.
+//! What a window says of a press, or of the work it queued, that failed.
 
 use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
 use codepuppy_automation::DomainError as AutomationDomainError;
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::primitives::MutationFailure;
-use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_extensions::DomainError as ExtensionsError;
 use codepuppy_extensions::admission::InstallRefusal;
@@ -16,12 +12,11 @@ use codepuppy_extensions::catalog_trust::CatalogTrustError;
 use codepuppy_extensions::connection::AuthorizationFailure;
 use codepuppy_extensions::settings::SettingRefusal;
 use codepuppy_extensions::supervisor::SupervisorError;
+use codepuppy_models::DomainError as ModelsError;
 use codepuppy_models::custom_providers::CustomProviderError;
-use codepuppy_models::{DomainError as ModelsError, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
-use codepuppy_settings::Snapshot as SettingsSnapshot;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::{Message, Node};
@@ -34,27 +29,12 @@ use crate::application::extensions_host::CustomizationError;
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 
-pub const FOLLOWUP_KEY: &str = "app/status-followup";
-pub const MODELS_KEY: &str = "app/status-models";
 /// Why the window's last press, or the work it queued, failed.
 pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
-/// What the status bar shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatusSummary {
-    /// The committed follow-up delivery, or the default while no valid preference is readable.
-    pub followup: PromptDelivery,
-    /// The models domain's send verdict as a message: ready, or why sending is blocked.
-    pub models: Message,
-}
-
-pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSummary {
-    let followup = settings
-        .ui
-        .as_ref()
-        .map_or_else(|| CodePuppySettings::default().general.followup, |ui| ui.value.general.followup);
-    let models = models.send_block.map_or(Message::StatusReady, Message::send_block);
-    StatusSummary { followup, models }
+/// What a window says of `failure`.
+pub fn view(failure: &HostError) -> Node {
+    Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(failure).key() }
 }
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
@@ -374,16 +354,6 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
         | AutomationDomainError::InvalidState
         | AutomationDomainError::NoReport => Message::AppItemChanged,
     }
-}
-
-/// The status bar of one window: the shared summary, and the window's own failure while it has one.
-pub fn view(summary: &StatusSummary, failure: Option<&HostError>) -> Node {
-    let mut children = vec![
-        Node::Notice { key: FOLLOWUP_KEY, message: Message::status_followup(summary.followup).key() },
-        Node::Notice { key: MODELS_KEY, message: summary.models.key() },
-    ];
-    children.extend(failure.map(|error| Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(error).key() }));
-    Node::Column { key: "app/status", children }
 }
 
 #[cfg(test)]

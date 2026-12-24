@@ -8,7 +8,11 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, 
 
 use super::*;
 use crate::commands::{Command, CommandRegistry};
+use crate::frame::{
+    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
+};
 use crate::i18n::{I18nCatalog, Locale, Message};
+use crate::icons::IconName;
 use crate::render::{RenderContext, UiIntent, render_node};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone};
 use crate::{Choice, Node};
@@ -86,23 +90,20 @@ impl Shell {
 fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let theme = DesktopTheme::for_env(shell.choice, cx.env(), shell.font_size);
     let catalog = I18nCatalog::new(shell.locale);
-    let tabs = [
-        NavTab {
-            key: Surface::Conversation.key(),
-            label: catalog.text(Message::NavConversation),
-            selected: shell.surface == Surface::Conversation,
-        },
-        NavTab {
-            key: Surface::Models.key(),
-            label: catalog.text(Message::NavModels),
-            selected: shell.surface == Surface::Models,
-        },
-        NavTab {
-            key: Surface::Settings.key(),
-            label: catalog.text(Message::NavSettings),
-            selected: shell.surface == Surface::Settings,
-        },
-    ];
+    let modes = [
+        (Surface::Conversation, IconName::Message, Message::NavConversation),
+        (Surface::Models, IconName::Cpu, Message::NavModels),
+        (Surface::Settings, IconName::Settings, Message::NavSettings),
+    ]
+    .map(|(surface, icon, label)| ModeButton {
+        key: surface.key(),
+        icon,
+        label: catalog.text(label),
+        shortcut: None,
+        count: 0,
+        is_selected: shell.surface == surface,
+        is_last: false,
+    });
     let followup_pill = |delivery: PromptDelivery, key: &'static str| {
         choice_pill(
             key,
@@ -114,8 +115,17 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
             },
         )
     };
+    let status = info_banner(
+        "conversation/reconciling",
+        BannerRole::Status,
+        catalog.text(Message::ConversationReconciling),
+        catalog.text(Message::ModelsPreflightNotReady),
+        Tone::Warning,
+        &theme,
+    );
     let body = col()
         .gap(theme.space(3))
+        .child(status)
         .child(switch_control(
             "settings/auto-save",
             catalog.text(Message::SettingsAutoSaveLabel),
@@ -150,26 +160,27 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
                 s.send_presses += 1;
             },
         ));
-    let status = info_banner(
-        "conversation/reconciling",
-        BannerRole::Status,
-        catalog.text(Message::ConversationReconciling),
-        catalog.text(Message::ModelsPreflightNotReady),
-        Tone::Warning,
-        &theme,
-    );
-    app_frame(
-        catalog.text(Message::NavSettings),
-        &tabs,
-        |s: &mut Shell, key| {
-            if let Some(surface) = Surface::from_key(key) {
-                s.surface = surface;
-            }
-        },
-        body,
-        Some(status),
-        &theme,
-    )
+    let frame = WindowFrame {
+        modes_label: catalog.text(Message::NavLabel),
+        modes: &modes,
+        account: ("U", "u"),
+        controls_end: 0.0,
+        title: "",
+        tools: None,
+        rail_toggle: None,
+        sidebar: None,
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false },
+        rail: None,
+        notice: None,
+        dialog: None,
+    };
+    window_frame(frame, &theme, |s: &mut Shell, intent| {
+        if let FrameIntent::Pressed(key) = intent
+            && let Some(surface) = Surface::from_key(key)
+        {
+            s.surface = surface;
+        }
+    })
     .on_key(|s: &mut Shell, event: &KeyEvent, _tx| match s.registry.lookup(event, KeyPlatform::current()) {
         Some(command) => {
             s.run(command);
@@ -241,7 +252,7 @@ fn switch_toggles_from_a_pointer_press_and_paints_its_state() {
 fn palette_follows_the_system_appearance_and_the_theme_toggle() {
     let dark = runtime(Shell::new(), true);
     assert_eq!(element(&dark, FRAME_KEY).fill, Palette::DARK.window_background.color());
-    assert_eq!(element(&dark, BODY_KEY).fill, Palette::DARK.canvas.color());
+    assert_eq!(element(&dark, SURFACE_KEY).fill, Palette::DARK.canvas.color());
     let mut light = runtime(Shell::new(), false);
     assert_eq!(element(&light, FRAME_KEY).fill, Palette::LIGHT.window_background.color());
     // The toggle picks the opposite of what the window shows and overrides the system.
@@ -286,12 +297,12 @@ fn choice_pills_form_a_radio_group_and_disabled_buttons_ignore_presses() {
 }
 
 #[test]
-fn navigation_tabs_switch_surfaces_and_the_status_banner_is_announced() {
+fn the_modes_switch_surfaces_and_the_status_banner_is_announced() {
     let mut rt = runtime(Shell::new(), true);
-    assert_eq!(element(&rt, NAV_KEY).role, "tablist");
-    assert_eq!(element(&rt, BODY_KEY).role, "tabpanel");
-    let tab = element(&rt, "nav/models");
-    assert_eq!((tab.role, tab.label.as_deref()), ("tab", Some("模型")));
+    assert_eq!(element(&rt, NAV_KEY).role, "navigation");
+    assert_eq!(element(&rt, BODY_KEY).role, "main");
+    let mode = element(&rt, "nav/models");
+    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型与服务商")));
     press_at(&mut rt, "nav/models");
     assert_eq!(rt.state.surface, Surface::Models);
     press_at(&mut rt, "nav/settings");
@@ -316,14 +327,9 @@ fn keyboard_reaches_every_control_and_shortcuts_run_commands() {
             reached.insert(focused.key.unwrap_or_default());
         }
     }
-    for key in [
-        "nav/conversation",
-        "nav/models",
-        "nav/settings",
-        "settings/auto-save",
-        "settings/followup-steer",
-        "conversation/draft",
-    ] {
+    for key in
+        ["nav/conversation", "app/account", "settings/auto-save", "settings/followup-steer", "conversation/draft"]
+    {
         assert!(reached.contains(key), "{key} unreachable: {reached:?}");
     }
     // A focused switch toggles from the keyboard.
@@ -482,56 +488,6 @@ fn rendered_trees_follow_the_locale() {
     assert_eq!(element(&rt, "models/preflight").label.as_deref(), Some("Sign in to unlock Code Puppy models"));
 }
 
-#[test]
-fn a_page_taller_than_the_window_scrolls_between_the_tabs_and_the_status_strip() {
-    const ROWS: usize = 40;
-    fn view(selected: &&'static str, _cx: &mut Cx<&'static str>) -> El {
-        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14);
-        let tab = |key| NavTab { key, label: key, selected: *selected == key };
-        let rows = (0..ROWS).map(|row| {
-            action_button(&format!("page/row-{row}"), "row", true, false, &theme, |_: &mut &'static str| {})
-        });
-        let body = col().w_full().children(rows.collect::<Vec<_>>());
-        let status = text("status").key("page/status");
-        app_frame(
-            "tabs",
-            &[tab("nav/models"), tab("nav/settings")],
-            |selected: &mut &'static str, key| *selected = key,
-            body,
-            Some(status),
-            &theme,
-        )
-    }
-    let mut rt = Runtime::new("nav/models", view, VIEWPORT, Env::new(false, 2.0));
-    rt.frame(0.0);
-    let rect = |rt: &Runtime<&'static str>, key: &str| {
-        rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key)).unwrap().rect
-    };
-    let bottom = |[_, y, _, h]: [f32; 4]| y + h;
-    let turn = |rt: &mut Runtime<&'static str>| {
-        rt.frame(1.0 / 60.0);
-        rt.settle_all();
-        rt.frame(0.0);
-    };
-    let last = format!("page/row-{}", ROWS - 1);
-    assert!(bottom(rect(&rt, "page/status")) <= VIEWPORT.1, "the strip stays in the window");
-    let page = rect(&rt, BODY_KEY);
-    assert!(bottom(rect(&rt, &last)) > VIEWPORT.1, "the page is taller than the window");
-
-    rt.wheel(page[0] + page[2] / 2.0, page[1] + page[3] / 2.0, -10_000.0);
-    turn(&mut rt);
-    assert!(rect(&rt, &last)[1] >= page[1] && bottom(rect(&rt, &last)) <= bottom(page), "its end can be reached");
-    assert_eq!(rect(&rt, BODY_KEY), page);
-
-    // Another page starts at its own top.
-    let (x, y) = rt.find("nav/settings").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    turn(&mut rt);
-    assert_eq!(rt.state, "nav/settings");
-    assert!(rect(&rt, "page/row-0")[1] >= page[1]);
-}
-
 /// One turn of the runtime after an input: the handlers' change is on screen and at rest.
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(1.0 / 60.0);
@@ -581,28 +537,6 @@ fn lies_in(inner: &ElementInfo, outer: &ElementInfo) -> bool {
         && inner.rect[1] >= outer.rect[1] - 0.5
         && right(inner) <= right(outer) + 0.5
         && bottom(inner) <= bottom(outer) + 0.5
-}
-
-#[test]
-fn arrow_keys_move_between_the_navigation_tabs_and_only_a_press_opens_one() {
-    let mut rt = runtime(Shell::new(), false);
-    tab_to(&mut rt, "nav/conversation");
-    type_key(&mut rt, Key::Right);
-    assert_eq!(focused(&rt).as_deref(), Some("nav/models"));
-    assert_eq!(rt.state.surface, Surface::Conversation, "moving over a tab opens nothing");
-    type_key(&mut rt, Key::End);
-    assert_eq!(focused(&rt).as_deref(), Some("nav/settings"));
-    type_key(&mut rt, Key::Right);
-    assert_eq!(focused(&rt).as_deref(), Some("nav/conversation"), "the end wraps to the start");
-    type_key(&mut rt, Key::Left);
-    type_key(&mut rt, Key::Left);
-    assert_eq!(focused(&rt).as_deref(), Some("nav/models"));
-    type_key(&mut rt, Key::Text(String::from(" ")));
-    assert_eq!(rt.state.surface, Surface::Models);
-    // Shortcuts pressed on a tab stay the window's.
-    rt.key(KeyEvent { key: Key::Command(','), mods: Mods::CMD });
-    settle(&mut rt);
-    assert_eq!(rt.state.surface, Surface::Settings);
 }
 
 #[test]
@@ -751,72 +685,6 @@ fn a_long_draft_wraps_inside_its_field_with_its_caret() {
                 let part = element(&rt, &key);
                 assert!(lies_in(&part, &frame), "{font_size} {preedit:?}: {key} {:?} in {:?}", part.rect, frame.rect);
             }
-        }
-    }
-}
-
-#[test]
-fn every_navigation_tab_can_be_reached_and_leaves_the_page_its_room_at_every_font_size() {
-    const WINDOW: (f32, f32) = (960.0, 720.0);
-    const TABS: [(&str, Message); 7] = [
-        ("nav/conversation", Message::NavConversation),
-        ("nav/models", Message::NavModels),
-        ("nav/workspace", Message::NavWorkspace),
-        ("nav/customization", Message::NavCustomization),
-        ("nav/automations", Message::NavAutomations),
-        ("nav/account", Message::NavAccount),
-        ("nav/settings", Message::NavSettings),
-    ];
-    fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
-        let theme = DesktopTheme::for_env(shell.choice, cx.env(), shell.font_size);
-        let catalog = I18nCatalog::new(shell.locale);
-        let tabs = TABS.map(|(key, label)| NavTab { key, label: catalog.text(label), selected: key == "nav/settings" });
-        let body = action_button("page/control", "72", true, false, &theme, |_: &mut Shell| {});
-        app_frame("tabs", &tabs, |_: &mut Shell, _| {}, body, Some(text("status").key("page/status")), &theme)
-    }
-    for locale in Locale::ALL {
-        for font_size in [8, 14, 28, 72] {
-            let case = format!("{locale:?} at {font_size}");
-            let mut shell = Shell::new();
-            shell.locale = locale;
-            shell.font_size = font_size;
-            let mut rt = Runtime::new(shell, view, WINDOW, Env::new(false, 2.0));
-            rt.frame(0.0);
-            let nav = element(&rt, NAV_KEY);
-            let on_show = |rt: &Runtime<Shell>, key: &str| {
-                let tab = element(rt, key);
-                tab.rect[0] >= -0.5 && right(&tab) <= WINDOW.0 + 0.5
-            };
-            // The keyboard brings each tab into view, and at the usual font size all show at once.
-            for (key, _) in TABS {
-                assert!(font_size > 14 || on_show(&rt, key), "{case}: {key}");
-                type_key(&mut rt, Key::Tab);
-                assert_eq!(focused(&rt).as_deref(), Some(key), "{case}");
-                assert!(on_show(&rt, key), "{case}: {key} {:?}", element(&rt, key).rect);
-            }
-            for (key, _) in TABS.iter().rev().skip(1) {
-                type_key(&mut rt, Key::Left);
-                assert_eq!(focused(&rt).as_deref(), Some(*key), "{case}");
-                assert!(on_show(&rt, key), "{case}: {key} {:?}", element(&rt, key).rect);
-            }
-            // So do a trackpad swiped sideways and the wheel of a mouse.
-            let (x, y) = (WINDOW.0 / 2.0, nav.rect[1] + nav.rect[3] / 2.0);
-            let mut notch = rune::WheelEvent::new(0.0, -80.0).at(x, y);
-            notch.precise = false;
-            notch.notch = true;
-            for (input, turn) in [("trackpad", rune::WheelEvent::new(-80.0, 0.0).at(x, y)), ("wheel", notch)] {
-                tab_to(&mut rt, "nav/conversation");
-                rt.frame(1.0); // a pause ends the gesture before
-                for _ in 0..60 {
-                    rt.wheel_event(turn);
-                    settle(&mut rt);
-                }
-                assert!(on_show(&rt, "nav/settings"), "{case}: {input} does not reach the last tab");
-            }
-            let page = element(&rt, BODY_KEY);
-            assert!(right(&nav) <= WINDOW.0 + 0.5 && bottom(&nav) <= page.rect[1] + 0.5, "{case}: {:?}", nav.rect);
-            assert!(page.rect[3] >= WINDOW.1 / 2.0, "{case}: no room for the page: {:?}", page.rect);
-            assert!(bottom(&element(&rt, "page/status")) <= WINDOW.1 + 0.5, "{case}");
         }
     }
 }

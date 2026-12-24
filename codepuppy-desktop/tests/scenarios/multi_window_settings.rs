@@ -19,7 +19,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, ReasoningPart,
@@ -103,11 +103,9 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
         refresh(rt);
         let presented = host.presented(id).unwrap();
         assert_eq!((presented.followup, presented.font_size), (PromptDelivery::Steer, 16), "window {id:?}");
-        assert_eq!(selected_choice(&presented.page, "settings/followup"), Some(1));
+        assert_eq!(selected_choice(&presented.places[&Place::Page], "settings/followup"), Some(1));
         assert!(!host.is_stale(id));
     }
-    assert_eq!(host.status().followup, PromptDelivery::Steer);
-
     // Window 1's send binding uses the committed follow-up delivery.
     host.set_surface(id1, Surface::Models);
     refresh(&mut rt1);
@@ -186,7 +184,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let window = host.open_window(Surface::Settings);
     let id = window.window();
     let mut rt = runtime(window, false);
-    let page = host.presented(id).unwrap().page;
+    let page = host.presented(id).unwrap().places.remove(&Place::Page).unwrap();
     assert!(matches!(page.find("settings/health"), Some(Node::Alert { .. })));
     assert!(page.find("settings/followup").is_none(), "no editable values without a valid ui");
     assert!(!element(&rt, "settings/repair").unwrap().disabled);

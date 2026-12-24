@@ -87,21 +87,25 @@
     },
     {
       "id": "shell.sidebar",
-      "nativeOwnerCrate": "codepuppy-ui",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-ui/src/widgets.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs",
+        "codepuppy-desktop/apps/desktop/src/application/sidebar.rs",
+        "codepuppy-desktop/crates/codepuppy-ui/src/frame.rs",
         "codepuppy-desktop/apps/desktop/src/navigation.rs",
         "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["NavTab", "select_tab", "Surface"],
+      "requiredSymbols": ["Sidebar", "sidebar_intent", "window_frame", "frame_intent", "Surface"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
-        "codepuppy-desktop/apps/desktop/src/navigation.rs::every_surface_round_trips_through_its_tab_key"
+        "codepuppy-desktop/apps/desktop/src/navigation.rs::every_surface_round_trips_through_its_tab_key",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs::an_entry_leads_where_it_was_drawn_to",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_and_goes_back_to_one"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "只有页面标签。没有项目列表和跨项目的会话树，也不能给会话改名或删除会话。",
+      "gap": "左栏列出当前文件夹的对话和设置的各节。没有项目列表和跨项目的会话树，也不能给会话改名或删除会话。",
       "absentInNative": ["rename_session", "delete_session"]
     },
     {
@@ -2012,17 +2016,19 @@
       "nativeCommands": [],
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-ui/src/widgets.rs",
-        "codepuppy-desktop/apps/desktop/src/navigation.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/columns.rs",
+        "codepuppy-desktop/apps/desktop/src/application/window.rs"
       ],
-      "requiredSymbols": ["NavTab", "Surface"],
+      "requiredSymbols": ["Columns", "show_column"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader"
+        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
+        "codepuppy-desktop/crates/codepuppy-ui/src/columns.rs::the_sidebar_opened_by_hand_folds_the_rail_and_closing_it_brings_that_back",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_narrow_window_gives_one_column_up_for_the_other"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "原生用顶部标签切换页面，没有能收起的左栏和右栏，也没有对应命令。"
+      "gap": "右栏能用标题栏的按钮开合，宽窄放不下时两栏按现行规则让位。左栏还不能由用户收起，两栏都没有对应命令。"
     },
     {
       "id": "command.palette",

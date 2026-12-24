@@ -604,7 +604,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
         "the report is read"
     );
     // The window went to the page with the preview pane; the report is reopened from the automations.
-    assert_eq!(host_of(&rt).window(rt.state.window()).unwrap().surface, Surface::Workspace);
+    assert!(host_of(&rt).shows(rt.state.window(), Surface::Workspace));
     press(&mut rt, Surface::Automations.tab_key());
     press(&mut rt, "automation/run-0-report");
     press(&mut rt, Surface::Automations.tab_key());

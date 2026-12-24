@@ -21,6 +21,7 @@ use crate::{DocumentHealth, FONT_SIZES, ModelOption};
 /// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
 
+/// Names the sections in the intent of their entries ([`SettingsSectionTab::intent`]).
 const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
@@ -108,7 +109,13 @@ impl SettingsSectionTab {
         }
     }
 
-    /// Key of the tab in the tab list.
+    /// What a press on the entry of this section asks for. The sidebar of the window has the entries.
+    pub fn intent(self) -> UiIntent {
+        let index = Self::ALL.iter().position(|section| *section == self).unwrap_or_default();
+        UiIntent::Choose { listbox: TABS_KEY, index }
+    }
+
+    /// Key of the entry of this section.
     pub const fn tab_key(self) -> &'static str {
         match self {
             Self::General => "settings/tab-general",
@@ -1457,17 +1464,7 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
 
 /// The settings page.
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![
-        Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() },
-        Node::Tabs {
-            key: TABS_KEY,
-            label_message: Message::SettingsSectionsLabel.key(),
-            tabs: SettingsSectionTab::ALL
-                .into_iter()
-                .map(|tab| Choice::message(tab.tab_key(), tab.message().key(), tab == props.section, true))
-                .collect(),
-        },
-    ];
+    let mut children = vec![Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() }];
     children.extend(crate::health_notice(props.health));
     // Right below why the document cannot be used, whatever the section; at the end while it can.
     let repair = Node::Button {

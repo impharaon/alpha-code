@@ -503,7 +503,7 @@ impl Own<'_, WorkspaceScope> {
         outcome: SaveOutcome,
         effects: &mut Effects,
     ) -> Option<HostError> {
-        let in_view = self.surface(window)? == Surface::Workspace;
+        let in_view = self.shows(window, Surface::Workspace);
         let key = save.file().clone();
         let (scope, part) = self.both(window)?;
         let (error, done) = scope.service.with_work(window, |work| {
@@ -990,7 +990,7 @@ impl HostCore {
     /// Tells the preview pane of `window` whether the window draws the region of its native view now, not
     /// on another page nor while the file is edited in its place, and where that is.
     fn follow_region(&mut self, window: WindowId) {
-        let is_on_page = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Workspace);
+        let is_on_page = self.windows.get(&window).is_some_and(|state| state.shows(Surface::Workspace));
         let file = self.file_shown_in(window).filter(|_| is_on_page);
         let is_edited =
             file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
@@ -1106,7 +1106,7 @@ impl HostCore {
     /// one the page asks for another, and the open one stays until that is found.
     fn choose_directory(&mut self, window: WindowId) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let (has_folder, elsewhere) = (state.chat.is_some(), state.summary.surface != Surface::Workspace);
+        let (has_folder, elsewhere) = (state.chat.is_some(), !state.shows(Surface::Workspace));
         let typed = state.parts.workspace().typed.trim().to_owned();
         if elsewhere {
             self.switch_surface(window, Surface::Workspace);
@@ -1476,7 +1476,7 @@ impl HostCore {
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
-            let shown = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Workspace);
+            let shown = self.windows.get(&window).filter(|state| state.shows(Surface::Workspace));
             let Some(ChatSlot { workspace, directory, .. }) = shown.and_then(|state| state.chat.clone()) else {
                 continue;
             };
@@ -2750,7 +2750,7 @@ mod tests {
         assert_eq!((props(&host, window).typed.as_str(), folder.read("a.txt").as_str()), ("kept", "ours\n"));
     }
 
-    /// What went wrong as `window` drew it last: on its page and in its status bar.
+    /// What went wrong as `window` drew it last: on its pages and in its notice.
     fn said(host: &DesktopHost, window: WindowId) -> Vec<&'static str> {
         fn alerts(node: &Node, found: &mut Vec<&'static str>) {
             match node {
@@ -2762,7 +2762,7 @@ mod tests {
             }
         }
         let (shown, mut found) = (host.presented(window).unwrap(), Vec::new());
-        [&shown.page, &shown.status].into_iter().for_each(|node| alerts(node, &mut found));
+        shown.places.values().for_each(|node| alerts(node, &mut found));
         found
     }
 
@@ -3809,7 +3809,7 @@ mod tests {
         carrier.focus(page).unwrap();
         let on_screen = attached(region(&rt), true);
         assert_eq!((body(page).as_deref(), carrier.placement(page)), (Some(PAGE), on_screen));
-        assert!(region(&rt).width > 400 && region(&rt).height > 200, "there is room for a page: {:?}", region(&rt));
+        assert!(region(&rt).width > 360 && region(&rt).height > 200, "there is room for a page: {:?}", region(&rt));
         // The window grows, and the view goes where the page has its region then.
         rt.set_viewport((1500.0, 1800.0), 2.0);
         step(&mut rt);
@@ -3820,7 +3820,7 @@ mod tests {
         assert_eq!(carrier.placement(page), on_screen);
 
         // On another page of the same window nothing of it covers what is drawn there; it comes back as it was.
-        for elsewhere in [Surface::Conversation, Surface::Models, Surface::Settings] {
+        for elsewhere in [Surface::Automations, Surface::Models, Surface::Settings] {
             host.set_surface(window, elsewhere);
             step(&mut rt);
             assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "{elsewhere:?}");
@@ -3879,7 +3879,7 @@ mod tests {
         let app = WebSurfaceHandle(3);
         assert!(body(app).unwrap().contains(r#"<iframe src="codepuppy-mcp-app://app-a1/""#));
         assert!(matches!(carrier.placement(app), Some(SurfacePlacement::Attached { .. })));
-        host.set_surface(window, Surface::Conversation);
+        host.set_surface(window, Surface::Automations);
         step(&mut rt);
         assert_eq!(carrier.placement(app), Some(SurfacePlacement::Detached));
         host.set_surface(window, Surface::Workspace);

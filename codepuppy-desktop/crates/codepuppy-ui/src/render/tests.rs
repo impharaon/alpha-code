@@ -279,7 +279,7 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
     assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section", error: IdError::Malformed });
     let bad_tab = Node::Tabs {
         key: "settings/tabs",
-        label_message: "settings.sections.label",
+        label_message: "settings.title",
         tabs: vec![Choice::message("nodomain", "settings.tab.general", true, true)],
     };
     assert_eq!(bad_tab.validate().unwrap_err().key, "nodomain");
@@ -303,7 +303,7 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
     assert_eq!(first.fill, Palette::LIGHT.tone(Tone::Info).surface.color());
     // A section is a group named by its level-2 heading.
     let section = a11y(&rt, "settings/general");
-    assert_eq!((section.role(), section.label()), (A11yRole::Group, Some("通用")));
+    assert_eq!((section.role(), section.label()), (A11yRole::Group, Some("常规")));
     let heading = a11y(&rt, &section_title_key("settings/general"));
     // The published model stores levels 0-based: `Some(1)` is `aria-level="2"`.
     assert_eq!((heading.role(), heading.level()), (A11yRole::Heading, Some(1)));

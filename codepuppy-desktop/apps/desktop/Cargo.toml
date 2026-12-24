@@ -118,6 +118,10 @@ name = "sending"
 path = "../../tests/scenarios/sending.rs"
 
 [[test]]
+name = "shell"
+path = "../../tests/scenarios/shell.rs"
+
+[[test]]
 name = "staged_start"
 path = "../../tests/scenarios/staged_start.rs"
 

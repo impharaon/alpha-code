@@ -401,8 +401,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     assert!(element(&rt, &approval_part_key("conversation/approval", "allow-always")).is_some());
     press(&mut rt, "nav/workspace");
-    assert_eq!(host_of(&rt).window(window).unwrap().surface, Surface::Workspace);
-    press(&mut rt, "nav/conversation");
+    assert!(host_of(&rt).shows(window, Surface::Workspace), "the rail opens beside the chat");
     assert!(element(&rt, "conversation/approval").is_some(), "the request is still waiting");
     assert!(row_with(&host_of(&rt).page(window).unwrap(), "需求一：导出报表").is_some());
     press(&mut rt, COMPOSER);
@@ -818,7 +817,8 @@ fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_writte
     refresh(&mut rt);
     let host = host_of(&rt);
     let fresh = runtime(host.open_window(Surface::Conversation), false).state.window();
-    assert_eq!(host.presented(window).unwrap().status, host.presented(fresh).unwrap().status);
+    let models = |window| (host.window_models(window).selected, host.window_models(window).send_block);
+    assert_eq!(models(window), models(fresh));
 }
 
 #[test]

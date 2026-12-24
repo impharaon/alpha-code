@@ -1127,6 +1127,19 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
     world.nothing_left_this_computer();
 }
 
+/// Goes to `surface` with the keyboard alone: Tab to what leads there, and the space bar.
+fn go_by_keyboard(rt: &mut Runtime<WindowShell>, surface: Surface) {
+    let mode = match surface {
+        Surface::Workspace => Some(Surface::Conversation),
+        Surface::Account | Surface::Models => Some(Surface::Settings),
+        _ => None,
+    };
+    for way in mode.into_iter().chain([surface]) {
+        tab_to(rt, way.tab_key());
+        type_text(rt, " ");
+    }
+}
+
 /// AC-04, AC-05: every page is reached with the keyboard alone, in a light and in a dark system, and a
 /// screen reader hears a role and a name for everything it can operate.
 #[test]
@@ -1140,20 +1153,13 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         assert_eq!(host.presented(id_of(&rt)).unwrap().system_dark, dark);
         let mut pages = Vec::new();
         for surface in Surface::ALL {
-            // The arrows move among the pages and open none; the space bar does.
-            let selected = host.window(id_of(&rt)).unwrap().surface.tab_key();
-            tab_to(&mut rt, selected);
-            for _ in Surface::ALL {
-                if focused(&rt).as_deref() == Some(surface.tab_key()) {
-                    break;
-                }
-                key(&mut rt, Key::Right, Mods::NONE);
-            }
-            type_text(&mut rt, " ");
-            assert_eq!(host.window(id_of(&rt)).unwrap().surface, surface, "the arrows lead to it");
-            let tab = a11y_node(&rt, surface.tab_key()).unwrap();
-            assert_eq!((tab.role(), tab.is_selected()), (A11yRole::Tab, Some(true)), "{surface:?}");
-            assert!(tab.label().is_some_and(|label| !label.trim().is_empty()), "{surface:?} has no label");
+            go_by_keyboard(&mut rt, surface);
+            assert!(host.shows(id_of(&rt), surface), "Tab leads to it");
+            let way = a11y_node(&rt, surface.tab_key()).unwrap();
+            assert!(way.label().is_some_and(|label| !label.trim().is_empty()), "{surface:?} has no label");
+            // What leads to a page says that it is shown; the toggle of the rail, that it is open.
+            let is_shown = if surface == Surface::Workspace { way.is_expanded() } else { way.is_selected() };
+            assert_eq!((way.role(), is_shown), (A11yRole::Button, Some(true)), "{surface:?}");
             assert_accessible(&rt);
             pages.push(rendered(&rt));
         }

@@ -487,9 +487,10 @@ pub(super) mod tests {
         assert_eq!(read(&host, window, |state| state.parts.workspace().typed().to_owned()), "/项目/a演示");
         assert_eq!(read(&host, other, |state| state.parts.workspace().typed().to_owned()), "");
 
-        // The conversation page has an attachment field and no folder field.
-        host.set_surface(window, Surface::Conversation);
+        // The settings have no folder field; the chat has one for attachments beside it.
+        host.set_surface(window, Surface::Settings);
         assert!(!press(&host, window, FOLDER_INPUT_KEY, Key::Text(String::from("x"))));
+        host.set_surface(window, Surface::Conversation);
         assert!(press(&host, window, ATTACHMENT_INPUT, Key::Text(String::from("/图.png"))));
         assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "/图.png");
         assert_eq!(read(&host, window, |state| state.parts.workspace().typed().to_owned()), "/项目/a演示");
@@ -544,7 +545,7 @@ pub(super) mod tests {
             read(&host, window, |state| state.parts.conversation().chat_search().map(str::to_owned)).as_deref(),
             Some("演")
         );
-        host.set_surface(window, Surface::Workspace);
+        host.set_surface(window, Surface::Automations);
         assert!(!press(&host, window, elicitation_input(0), Key::Text(String::from("示"))), "it is on another page");
         host.set_surface(window, Surface::Conversation);
         assert!(press(&host, window, elicitation_input(0), Key::Text(String::from("示x"))));
@@ -1067,7 +1068,7 @@ pub(super) mod tests {
         let opened = |window| host.chat(window).map(|chat| chat.directory.as_str().to_owned());
         assert_eq!(host.job_error(window), None);
         assert_eq!(opened(window).as_deref(), first.0.to_str());
-        assert_eq!(host.window(window).unwrap().surface, Surface::Workspace);
+        assert!(host.shows(window, Surface::Workspace));
         let others: Vec<_> = host.open_windows().iter().map(WindowShell::window).filter(|one| *one != window).collect();
         assert_eq!(others.iter().map(|one| opened(*one)).collect::<Vec<_>>(), [second.0.to_str().map(str::to_owned)]);
 

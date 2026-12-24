@@ -3,30 +3,11 @@
 //! `rune::Runtime` tests address controls by meaning instead of pixel coordinates. Colours and
 //! sizes come only from the [`DesktopTheme`].
 
-use std::rc::Rc;
-
 use rune::rune_a11y::Action;
-use rune::{Color, El, KeyEvent, LiveRegion, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, El, LiveRegion, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
 
+use crate::Role;
 use crate::theme::{DesktopTheme, Swatch, Tone};
-use crate::{Choice, Role, TabsIntent, tabs_key};
-
-/// Key of the outer window frame built by [`app_frame`].
-pub const FRAME_KEY: &str = "app/frame";
-/// Key of the navigation tab list.
-pub const NAV_KEY: &str = "app/nav";
-/// Key of the content panel.
-pub const BODY_KEY: &str = "app/body";
-/// Key of the status strip under the content.
-pub const STATUS_KEY: &str = "app/status";
-
-/// One navigation tab of the window frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NavTab<'a> {
-    pub key: &'static str,
-    pub label: &'a str,
-    pub selected: bool,
-}
 
 /// How a banner is announced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,104 +50,6 @@ pub(crate) fn control_label(label: &str, style: TextStyle, ink: Swatch) -> El {
 /// this one instead of the control that took its place.
 pub fn press_scope(scope: String, body: El) -> El {
     col().key(scope).w_full().grow(1.0).child(body)
-}
-
-/// The window frame: a navigation tab list, the content panel and an optional status strip.
-/// Pressing a tab calls `on_select` with the tab's key. Every tab is a Tab stop, and the arrow keys,
-/// Home and End move between the tabs without opening one. The tabs and the strip stay in the
-/// window; a page taller than what is left between them scrolls there, each tab's page at its own
-/// place. Tabs wider than the window, at a large font size, stay on one line that scrolls sideways
-/// with the wheel and to the focused tab, so they never take the page's height.
-pub fn app_frame<S, F>(
-    nav_label: &str,
-    tabs: &[NavTab<'_>],
-    on_select: F,
-    body: El,
-    status: Option<El>,
-    theme: &DesktopTheme,
-) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, &'static str) + 'static,
-{
-    let palette = &theme.palette;
-    let on_select = Rc::new(on_select);
-    let shown = tabs.iter().find(|tab| tab.selected).map_or("", |tab| tab.key);
-    let stops: Vec<Choice> = tabs.iter().map(|tab| Choice::text(tab.key, tab.label, tab.selected, true)).collect();
-    let nav = row()
-        .key(NAV_KEY)
-        .role(Role::TabList.aria())
-        .label(nav_label)
-        .w_full()
-        .scroll_x()
-        .scroll_x_wheel(true)
-        .gap(theme.space(1))
-        .padding(theme.space(2))
-        .fill(paint(palette.window_background))
-        .on_key(move |_: &mut S, event: &KeyEvent, tx: &mut Tx| {
-            let current = stops.iter().position(|stop| tx.focused() == Some(stop.key));
-            match current.and_then(|current| tabs_key(event, Some(current), &stops)) {
-                Some(TabsIntent::Move(index)) => {
-                    tx.focus(stops[index].key, true);
-                    tx.scroll_into_view(stops[index].key);
-                    true
-                }
-                _ => false,
-            }
-        })
-        .children(tabs.iter().map(|tab| nav_tab(tab, Rc::clone(&on_select), theme)));
-    let panel = col()
-        .key(BODY_KEY)
-        .role(Role::TabPanel.aria())
-        .grow(1.0)
-        .min_h(0.0)
-        .w_full()
-        .fill(paint(palette.canvas))
-        .child(
-            col()
-                .key(page_viewport_key(shown))
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .child(col().w_full().padding(theme.space(4)).child(body)),
-        );
-    let frame = col().key(FRAME_KEY).w_full().h_full().fill(paint(palette.window_background)).child(nav).child(panel);
-    match status {
-        Some(status) => frame.child(row().key(STATUS_KEY).w_full().padding(theme.space(2)).child(status)),
-        None => frame,
-    }
-}
-
-/// Key of the scroll viewport the page of the tab keyed `tab` is drawn in.
-fn page_viewport_key(tab: &str) -> String {
-    format!("{BODY_KEY}/{tab}")
-}
-
-fn nav_tab<S, F>(tab: &NavTab<'_>, on_select: Rc<F>, theme: &DesktopTheme) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, &'static str) + 'static,
-{
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let key = tab.key;
-    let (fill, ink, style) = if tab.selected {
-        (palette.canvas, palette.text_primary, type_scale.strong(type_scale.label))
-    } else {
-        (palette.window_background, palette.text_secondary, type_scale.regular(type_scale.label))
-    };
-    el().key(key)
-        .role(Role::Tab.aria())
-        .label(tab.label)
-        .focusable(true)
-        .a11y_selected(tab.selected)
-        .padding(theme.space(2))
-        .radius(theme.radius())
-        .fill(paint(fill))
-        .max_w_full()
-        .child(control_label(tab.label, style, ink))
-        .on_press(move |state: &mut S| on_select(state, key))
 }
 
 /// An on/off switch (`role="switch"`): label text beside a track whose thumb sits right when on.

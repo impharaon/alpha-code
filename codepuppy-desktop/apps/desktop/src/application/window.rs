@@ -1,12 +1,22 @@
 //! Window use cases: opening and closing windows, switching pages and running closed commands.
 
+use codepuppy_ui::FrameIntent;
+use codepuppy_ui::frame::ACCOUNT_KEY;
+
 use super::*;
 
 impl HostCore {
-    /// Switches `window` to `surface`; a native preview view follows its mode.
+    /// Switches `window` to `surface`; a native preview view follows its mode. The workspace opens beside
+    /// the chat, which the window goes to for it.
     pub(super) fn switch_surface(&mut self, window: WindowId, surface: Surface) {
         let Some(state) = self.windows.get_mut(&window) else { return };
         let before = state.summary.surface;
+        let surface = if surface == Surface::Workspace {
+            state.columns.show(Column::Rail, true, true);
+            Surface::Conversation
+        } else {
+            surface
+        };
         state.summary.surface = surface;
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
@@ -16,6 +26,17 @@ impl HostCore {
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
+    }
+}
+
+impl HostCore {
+    /// `window` does not say any more why something failed.
+    fn close_notice(&mut self, window: WindowId) {
+        self.unsent_read(window);
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.job_error = None;
+            self.windows.redraw(window);
         }
     }
 }
@@ -51,7 +72,7 @@ impl DesktopHost {
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
-        let summary = WindowSummary { surface, theme, locale, picker_open: false };
+        let summary = WindowSummary { surface: Surface::Conversation, theme, locale, picker_open: false };
         // A staged start looks the folder up once the window drew its first frame.
         let (now, later) = match folder {
             Some(chosen) if core.start.is_staged() => (None, Some(chosen)),
@@ -70,7 +91,8 @@ impl DesktopHost {
         // A window's preview pane follows the workspace its chat is in; reads it was not authorised
         // for are refused by the preview domain itself.
         core.preview(codepuppy_preview::Command::WorkspaceChanged { window, workspace }).ok();
-        core.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        core.preview(codepuppy_preview::Command::SetMode { window, mode: SurfaceMode::Chat, focus: None }).ok();
+        core.switch_surface(window, surface);
         WindowShell::new(self.clone(), window)
     }
 
@@ -130,11 +152,43 @@ impl DesktopHost {
         state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
     }
 
-    /// Selects the surface whose navigation tab is `key`.
-    pub fn select_tab(&self, window: WindowId, key: &str) {
-        if let Some(surface) = Surface::from_tab_key(key) {
-            self.set_surface(window, surface);
+    /// Takes a press on the frame of `window` itself: a mode, the avatar, the toggle of the rail or the edge
+    /// of a column.
+    pub(crate) fn frame_intent(&self, window: WindowId, intent: FrameIntent) {
+        match intent {
+            FrameIntent::Pressed(ACCOUNT_KEY) => self.set_surface(window, Surface::Account),
+            FrameIntent::Pressed(key) => match Surface::from_tab_key(key) {
+                Some(Surface::Workspace) => {
+                    self.show_column(window, Column::Rail, !self.shows(window, Surface::Workspace))
+                }
+                Some(surface) => self.set_surface(window, surface),
+                None => {}
+            },
+            FrameIntent::Resized(column, width) => {
+                let mut core = self.core.borrow_mut();
+                if let Some(state) = core.windows.get_mut(&window) {
+                    state.columns.resize(column, width);
+                    core.windows.redraw(window);
+                }
+            }
+            FrameIntent::NoticeClosed => self.core.borrow_mut().close_notice(window),
+            FrameIntent::DialogLeft => {}
         }
+    }
+
+    /// Opens or closes `column` of `window`.
+    pub(crate) fn show_column(&self, window: WindowId, column: Column, shown: bool) {
+        let mut core = self.core.borrow_mut();
+        if let Some(state) = core.windows.get_mut(&window) {
+            let in_chat = state.is_in_chat();
+            state.columns.show(column, shown, in_chat);
+            core.windows.redraw(window);
+        }
+    }
+
+    /// Whether `window` shows the page `surface` now.
+    pub fn shows(&self, window: WindowId, surface: Surface) -> bool {
+        self.core.borrow().windows.get(&window).is_some_and(|state| state.shows(surface))
     }
 
     pub fn set_surface(&self, window: WindowId, surface: Surface) {

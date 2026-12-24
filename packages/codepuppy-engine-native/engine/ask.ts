@@ -1,8 +1,10 @@
 // A step of the engine in the words of the Rust AI SDK: the JSON that ../src/ask.rs reads. The two SDKs have the same model of a
 // request, so only what they write differently is translated here.
 import type { Api } from "../../ai/src/api.js"
+import { AnthropicMessages } from "../../ai/src/protocols/anthropic-messages.js"
 import { effortUpdate } from "../../ai/src/effort-updates.js"
 import { toolResultText } from "../../ai/src/protocols/shared.js"
+import { OpenResponsesOptions } from "../../ai/src/protocols/utils/open-responses-options.js"
 import type {
   CachePolicy, Capabilities, ContentPart, LLMRequest, Message, NativeOptions, ToolResultPart,
 } from "../../ai/src/schema/index.js"
@@ -14,6 +16,8 @@ export const askOf = (callId: string, request: LLMRequest, api: Api.Http) => ({
     provider: request.model.provider,
     protocol: api.protocol.id,
     api: api.name,
+    // Only Anthropic's own transport adds the headers of its beta features.
+    plain: api.transport !== AnthropicMessages.api.transport,
     baseUrl: api.baseURL,
     metadataKey: api.metadataKey ?? request.model.provider,
     query: api.query,
@@ -36,21 +40,21 @@ export const askOf = (callId: string, request: LLMRequest, api: Api.Http) => ({
     stop: request.stop,
     cache: cache(request.cache),
     affinity: request.affinity,
-    includeRaw: request.includeRaw,
-    options: options(api, request.native),
+    options: options(api, request),
     headers: request.http?.headers,
     query: request.http?.query,
   },
 })
 
-/** The options the protocol types. The others go into the body as written, which the caller does. */
-const options = (api: Api.Http, native: NativeOptions = {}) => {
-  const typed = Object.fromEntries(Object.entries(native).filter(([key]) => api.protocol.nativeKeys.includes(key)))
-  return api.protocol.id === "anthropic-messages" ? wireNames(typed) : typed
+/** The module takes the options its protocol types. The caller puts those that the official protocol does not type into the body. */
+const options = (api: Api.Http, request: LLMRequest) => {
+  if (api.name === "messages") return wireNames(request.native)
+  // The official Responses API drops an option it cannot read. The module would refuse the step.
+  return api.name === "responses" ? OpenResponsesOptions.resolve(request) : (request.native ?? {})
 }
 
 /** Anthropic's options have a second spelling. The one of the wire wins, as in the official protocol. */
-const wireNames = ({ serviceTier, inferenceGeo, cacheControl, outputConfig, thinking, ...options }: NativeOptions): NativeOptions => ({
+const wireNames = ({ serviceTier, inferenceGeo, cacheControl, outputConfig, thinking, ...options }: NativeOptions = {}): NativeOptions => ({
   ...options,
   service_tier: options.service_tier ?? serviceTier,
   inference_geo: options.inference_geo ?? inferenceGeo,

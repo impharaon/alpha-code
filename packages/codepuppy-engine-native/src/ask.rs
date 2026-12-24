@@ -2,11 +2,14 @@
 
 use std::collections::BTreeMap;
 
+use opencode_ai::providers::alibaba::AlibabaChatOptions;
 use opencode_ai::providers::anthropic::AnthropicOptions;
 use opencode_ai::providers::minimax::MiniMaxChatOptions;
 use opencode_ai::providers::moonshot::MoonshotChatOptions;
+use opencode_ai::providers::openai::OpenAiResponsesOptions;
 use opencode_ai::providers::openai_compatible::OpenAiChatOptions;
-use opencode_ai::providers::{MiniMax, Moonshot};
+use opencode_ai::providers::zai::ZaiChatOptions;
+use opencode_ai::providers::{Alibaba, Meta, MiniMax, Moonshot, OpenAi, Zai, ZaiCodingPlan};
 use opencode_ai::{
     AiError, AiErrorReason, Api, ApiOverrides, AuthSource, CachePolicy, Capabilities, Compatibility, HttpOptions,
     Message, Model, ModelDefinition, Provider, Request, SystemPart, TimeoutConfig, ToolChoice, ToolEntry, apis,
@@ -15,7 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-/// One step, as `engine/wire.ts` writes it.
+/// One step, as `engine/ask.ts` writes it.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ask {
@@ -35,6 +38,9 @@ pub struct AskedModel {
     pub protocol: String,
     /// The name of the API, for errors.
     pub api: String,
+    /// Anthropic's API as other hosts have it: the headers of the engine are all it gets.
+    #[serde(default)]
+    pub plain: bool,
     #[serde(default)]
     pub base_url: Option<String>,
     pub metadata_key: String,
@@ -63,8 +69,6 @@ pub struct AskedRequest {
     pub stop: Option<Vec<String>>,
     pub cache: Option<CachePolicy>,
     pub affinity: Option<String>,
-    #[serde(default)]
-    pub include_raw: bool,
     /// The provider options the protocol has a field for. The engine adds the others to the body.
     #[serde(default)]
     pub options: Map<String, Value>,
@@ -98,7 +102,6 @@ impl Ask {
         out.stop = request.stop;
         out.cache = request.cache;
         out.affinity = request.affinity;
-        out.include_raw = request.include_raw;
         Ok(out)
     }
 }
@@ -123,32 +126,68 @@ impl AskedModel {
 
     /// The SDK's implementation of the protocol, and the options its fields take.
     fn api(&self, options: &Map<String, Value>) -> Result<(Api, ModelDefinition), AiError> {
+        // The SDK keeps most protocols behind the provider they are for. `build` takes everything else of the provider away.
+        let of = |model: Model| model.api().clone();
+        let id = self.id.as_str();
         let none = ModelDefinition::default();
-        match self.protocol.as_str() {
-            "openai-chat" => Ok((apis::chat_completions(), chat_options(none, options))),
-            // The SDK keeps these two protocols behind the provider they are for.
-            "minimax-chat" => Ok((
-                MiniMax::from_env().no_auth().chat(self.id.as_str()).api().clone(),
+        Ok(match self.protocol.as_str() {
+            "openai-chat" => (apis::chat_completions(), chat_options(none, options)),
+            "minimax-chat" => (
+                of(MiniMax::from_env().chat(id)),
                 chat_options(none, options).provider_options(typed::<MiniMaxChatOptions>(options)?),
-            )),
-            "moonshot-chat" => Ok((
-                Moonshot::from_env().no_auth().chat(self.id.as_str()).api().clone(),
+            ),
+            "moonshot-chat" => (
+                of(Moonshot::from_env().chat(id)),
                 chat_options(none, options).provider_options(typed::<MoonshotChatOptions>(options)?),
-            )),
-            "anthropic-messages" => Ok((apis::messages(), none.provider_options(typed::<AnthropicOptions>(options)?))),
-            other => Err(AiError::new(
-                AiErrorReason::Unsupported {
-                    operation: "stream".into(),
-                    provider: Some(self.provider.as_str().into()),
-                    route: Some(self.api.clone()),
-                },
-                format!(
-                    "The Rust AI SDK of this engine does not speak {other}, which {}/{} needs",
-                    self.provider, self.api
-                ),
-            )),
-        }
+            ),
+            "alibaba-chat" => (
+                of(alibaba().chat(id)),
+                chat_options(none, options).provider_options(typed::<AlibabaChatOptions>(options)?),
+            ),
+            "zai-chat" => (
+                of(Zai::from_env().chat(id)),
+                chat_options(none, options).provider_options(typed::<ZaiChatOptions>(options)?),
+            ),
+            "anthropic-messages" => (
+                if self.plain { of(Moonshot::from_env().messages(id)) } else { apis::messages() },
+                none.provider_options(typed::<AnthropicOptions>(options)?),
+            ),
+            "alibaba-messages" => (of(alibaba().messages(id)), budgetless(options)?),
+            "zai-messages" => (of(ZaiCodingPlan::from_env().messages(id)), budgetless(options)?),
+            "meta-messages" => {
+                (of(Meta::from_env().messages(id)), none.provider_options(typed::<AnthropicOptions>(options)?))
+            }
+            "openai-responses" => {
+                (of(OpenAi::from_env().responses(id)), none.provider_options(typed::<OpenAiResponsesOptions>(options)?))
+            }
+            other => {
+                return Err(AiError::new(
+                    AiErrorReason::Unsupported {
+                        operation: "stream".into(),
+                        provider: Some(self.provider.as_str().into()),
+                        route: Some(self.api.clone()),
+                    },
+                    format!(
+                        "The Rust AI SDK of this engine does not speak {other}, which {}/{} needs",
+                        self.provider, self.api
+                    ),
+                ));
+            }
+        })
     }
+}
+
+/// Alibaba has no address of its own. `build` puts that of the engine here.
+fn alibaba() -> Alibaba {
+    Alibaba::from_base_url("http://alibaba.invalid")
+}
+
+/// Alibaba and Z.AI take a thought without the budget Anthropic asks for, so Anthropic's type cannot hold it.
+fn budgetless(options: &Map<String, Value>) -> Result<ModelDefinition, AiError> {
+    let mut options = options.clone();
+    let mut thinking = ZaiChatOptions::default();
+    thinking.thinking = options.remove("thinking");
+    Ok(ModelDefinition::default().provider_options(typed::<AnthropicOptions>(&options)?).provider_options(thinking))
 }
 
 fn typed<T: DeserializeOwned>(options: &Map<String, Value>) -> Result<T, AiError> {

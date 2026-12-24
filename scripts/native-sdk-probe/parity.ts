@@ -17,12 +17,15 @@ export interface Result { name: string; ts: Said; rust: Said }
 const repo = resolve(import.meta.dirname, "../..")
 export const NODE = process.env.NODE24 ?? join(homedir(), ".cache/cp-native-u30/node24/bin/node")
 
-const ends = (said: Said): Said => {
-  const isEnd = (event: Json) => event.type === "text-end" || event.type === "reasoning-end"
-  return { ...said, events: [...said.events.filter((event) => !isEnd(event)), ...said.events.filter(isEnd)] }
-}
 const events = (said: Said, change: (event: Json) => Json | undefined): Said => ({ ...said, events: said.events.flatMap((event) => change(event) ?? []) })
 const error = (said: Said, ...fields: string[]): Said => ({ ...said, error: said.error && Object.fromEntries(Object.entries(said.error).filter(([name]) => !fields.includes(name))) })
+
+/** The notes of an event without those that say nothing. */
+const noted = (native: unknown): unknown => {
+  if (native === null || typeof native !== "object" || Array.isArray(native)) return native ?? undefined
+  const said = Object.entries(native).map(([key, value]) => [key, noted(value)]).filter(([, value]) => value !== undefined)
+  return said.length === 0 ? undefined : Object.fromEntries(said)
+}
 
 /** What the two do differently, each with what makes them equal again. */
 export const DIFFERENCES: readonly { id: string; what: string; when?: (result: Result) => boolean; level: (said: Said) => Said }[] = [
@@ -31,20 +34,34 @@ export const DIFFERENCES: readonly { id: string; what: string; when?: (result: R
     level: (said) => events(said, ({ input, ...event }) => (event.type === "tool-input-delta" ? event : { ...event, ...(input === undefined ? {} : { input }) })),
   },
   {
-    id: "end-of-text-before-tool", what: "Text and thinking end before the call of a tool that follows them, and not after it.",
-    level: ends,
+    id: "empty-marks", what: "Where a provider said nothing, the official SDK leaves an empty mark in the notes of an event (`{}`, `serviceTier: null`). The Rust SDK leaves none.",
+    level: (said) => events(said, ({ native, ...event }) => ({ ...event, ...(noted(native) === undefined ? {} : { native: noted(native) }) })),
   },
   {
-    id: "done-frame", what: "Asked for every frame, the Rust SDK leaves out the last one of a chat, `[DONE]`. The engine does not ask for frames.",
-    when: ({ name }) => name.endsWith("every frame as it came"), level: (said) => events(said, (event) => (event.type === "raw" && event.data === "[DONE]" ? undefined : event)),
+    id: "ids-made-up", what: "Both SDKs make up an id for an item of an answer that came without one, each its own.",
+    when: ({ name }) => /^shape responses: .* item\.id is (missing|null)$/.test(name),
+    level: (said) => JSON.parse(JSON.stringify(said).replace(/\b(rs|msg|fc)_[0-9a-f]{32,40}\b/g, "$1_<made up>")),
   },
   {
-    id: "message-of-a-broken-frame", what: "The same error with other words for a frame that is no JSON.",
-    when: ({ ts, rust }) => ts.error?._tag === "InvalidOutput" && rust.error?._tag === "InvalidOutput", level: (said) => error(said, "message"),
+    id: "details-of-a-wrong-shape", what: "A detail of a thought with a field of a wrong shape. The official SDK drops the detail, the Rust SDK gives the provider back what it wrote.",
+    when: ({ name }) => /^shape platform: .*\.reasoning_details\.0\.(index|id|signature|format) is /.test(name),
+    level: (said) => events(said, ({ native, ...event }) => (event.type === "reasoning-end" ? event : { ...event, native })),
   },
   {
-    id: "chat-frame-of-another-shape", what: "A chat frame that is JSON and has another shape ends the answer at once in the official SDK (`InvalidOutput`, not sent again). The Rust SDK passes over it, and the answer fails only if it has no end (`incomplete-stream`, which the engine may send again).",
-    when: ({ name }) => /^error (platform|minimax|moonshot): a frame of another shape$/.test(name), level: (said) => ({ ...said, error: { failed: said.error !== undefined } }),
+    id: "counts-that-are-none", what: "A number of tokens below zero or with a fraction. The Rust SDK has no such count and leaves it out of the sum, the official SDK adds it up.",
+    when: ({ name }) => /^shape .*usage.*_tokens is (-1|1\.5)$/.test(name), level: (said) => events(said, ({ usage, ...event }) => ({ ...event, ...(usage ? { usage: usage.native } : {}) })),
+  },
+  {
+    id: "places-that-are-none", what: "A place in a list (`index`, `summary_index`) below zero or with a fraction. For the Rust SDK there is none, the official SDK takes it for one more.",
+    when: ({ name }) => /^shape .*index is (-1|1\.5)$/.test(name), level: ({ sends, usages }) => ({ sends, usages, events: [] }),
+  },
+  {
+    id: "empty-in-place-of-an-object", what: "An empty list or `null` where the Messages API has an object. The official SDK refuses it, the Rust SDK reads it as an object without fields.",
+    when: ({ name }) => /^shape anthropic: .*(delta|stop_details) is \[\]$|content_block\.input is null$/.test(name), level: ({ sends, usages }) => ({ sends, usages, events: [] }),
+  },
+  {
+    id: "words-for-a-malformed-option", what: "Both refuse an option of a wrong type before anything is sent, as an invalid request that is not asked again. The Rust SDK says what is wrong in its own words.",
+    when: ({ name }) => /^request .*: a malformed /.test(name), level: (said) => ({ ...said, ...(said.error?._tag === "InvalidRequest" ? { error: { ...said.error, message: "" } } : {}) }),
   },
   {
     id: "words-for-a-local-file", what: "The same refusal with other words for a picture given as a file of this machine.",
@@ -78,6 +95,15 @@ export function compare(results: readonly Result[], known = DIFFERENCES) {
   return { seen, unknown, unseen: known.filter(({ id }) => !seen.has(id)).map(({ id }) => id) }
 }
 
+/** What the two say differently, and of the events only the first ones that are not the same. */
+const firstDifference = (ts: Said, rust: Said) =>
+  (Object.keys(ts) as (keyof Said)[]).filter((key) => !isDeepStrictEqual(ts[key], rust[key])).map((key) => {
+    const [a, b] = [ts[key], rust[key]]
+    const at = key === "events" ? (a as Json[]).findIndex((event, index) => !isDeepStrictEqual(event, (b as Json[])[index])) : 0
+    const show = (value: unknown) => JSON.stringify(key === "events" ? (value as Json[]).slice(at < 0 ? -1 : at, at < 0 ? undefined : at + 3) : value)?.slice(0, 1500)
+    return `\n    ${key} ts   ${show(a)}\n    ${key} rust ${show(b)}`
+  }).join("")
+
 if (import.meta.main) {
   const [out, only = ""] = process.argv.slice(2)
   const { build } = await import(createRequire(join(repo, "packages/cli/package.json")).resolve("vite"))
@@ -91,25 +117,29 @@ if (import.meta.main) {
         resolveId(this: { resolve(id: string, from: string, options: object): unknown }, id: string, importer?: string) {
           if (importer?.startsWith(import.meta.dirname) && /^[a-z]/.test(id) && !id.startsWith("node:")) return this.resolve(id, join(repo, "packages/ai/src/ai.ts"), { skipSelf: true })
         },
+        transform: (code: string, id: string) => (id.endsWith("/packages/core/src/aisdk-native.ts") ? `${code}\nexport { HOSTS }\n` : undefined),
       }],
       ssr: { noExternal: true, target: "node" }, resolve: { conditions: ["node"] },
-      build: { ssr: join(import.meta.dirname, "parity-cases.ts"), outDir: work, emptyOutDir: false, reportCompressedSize: false, target: "node24", minify: false, rollupOptions: { output: { entryFileNames: "parity.mjs" } } },
+      build: { ssr: join(import.meta.dirname, "parity-cases.ts"), outDir: work, emptyOutDir: false, reportCompressedSize: false, target: "node24", minify: false, rollupOptions: { output: { entryFileNames: "parity.mjs", banner: "const __dirname = import.meta.dirname, __filename = import.meta.filename", chunkFileNames: "[name].mjs", manualChunks: (id: string) => (id.includes("/packages/ai/src/") ? "ai" : undefined) } } },
     })
     const run = spawnSync(NODE, [join(work, "parity.mjs"), join(repo, "packages/ai/test/fixtures/recordings"), only], { encoding: "utf8", maxBuffer: 1 << 30, timeout: 120_000 })
     if (run.status !== 0) throw new Error(run.error ? `the cases did not end: ${run.error.message}` : run.stderr.slice(-4000))
-    const { node, opened, held, results, released } = JSON.parse(run.stdout) as { node: string; opened: number; held: number; results: Result[]; released: Record<string, Json> }
+    const { spoken, refused, node, opened, held, results, released } = JSON.parse(run.stdout) as { spoken: Record<string, string>; refused: Record<string, string>; node: string; opened: number; held: number; results: Result[]; released: Record<string, Json> }
     const { seen, unknown, unseen } = compare(results)
     const problems = [
-      ...unknown.map(({ name, ts, rust }) => `${name}\n    ts   ${JSON.stringify(ts).slice(0, 1500)}\n    rust ${JSON.stringify(rust).slice(0, 1500)}`),
+      ...unknown.map(({ name, ts, rust }) => `${name}${firstDifference(ts, rust)}`),
       ...(only ? [] : unseen.map((id) => `${id} is in the list of differences and was not seen`)),
       ...results.filter(({ ts, rust }) => !ts.usages || !rust.usages || rust.sends.length > 1).map(({ name }) => `${name}: more than one request, or a usage that is none`),
       ...Object.entries(released).filter(([, { asked, cancelled }]) => asked !== 1 || !cancelled).map(([name]) => `given up ${name}: the connection stays`),
+      ...Object.entries(refused).filter(([, said]) => said !== "This is not a call of codepuppy-engine-native").map(([name, said]) => `${name} with a pointer of another module: ${said}`),
       ...(held === 0 ? [] : [`${held} of ${opened} steps were never closed`]),
     ]
     const evidence = {
       schema: 1, node, stepsAskedThroughTheModule: opened, stepsNotClosed: held, comparisons: results.length,
-      equal: results.length - new Set([...seen.values()].flat()).size,
+      equal: results.length - new Set([...seen.values()].flat()).size - unknown.length,
       differences: DIFFERENCES.filter(({ id }) => seen.has(id)).map(({ id, what }) => ({ id, what, comparisons: seen.get(id)!.length, example: seen.get(id)![0] })),
+      // What the engine made of each node and model name of the three routes: an API, or no model at all.
+      apis: Object.fromEntries(Object.entries(Object.groupBy(Object.entries(spoken), ([, api]) => api)).map(([api, nodes]) => [api, nodes!.map(([name]) => name)])),
       givenUp: released, problems,
     }
     if (out) writeFileSync(out, JSON.stringify(evidence, null, 2) + "\n")

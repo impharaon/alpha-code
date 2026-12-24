@@ -21,6 +21,16 @@ type napi_status = i32;
 type napi_callback = unsafe extern "C" fn(napi_env, napi_callback_info) -> napi_value;
 type napi_finalize = unsafe extern "C" fn(napi_env, *mut c_void, *mut c_void);
 
+/// `napi_type_tag`: a number of 128 bits that no other type has.
+#[repr(C)]
+struct TypeTag {
+    lower: u64,
+    upper: u64,
+}
+
+/// Marks the externals this module made. Every other one is another module's pointer.
+static CALL: TypeTag = TypeTag { lower: 0x3f1d_9c52_7ab8_4e06, upper: 0x8a64_e0d7_15c3_4b9f };
+
 const NAPI_OK: napi_status = 0;
 const NAPI_AUTO_LENGTH: usize = usize::MAX;
 
@@ -67,6 +77,9 @@ unsafe extern "C" {
         out: *mut napi_value,
     ) -> napi_status;
     fn napi_get_value_external(env: napi_env, value: napi_value, out: *mut *mut c_void) -> napi_status;
+    fn napi_type_tag_object(env: napi_env, value: napi_value, tag: *const TypeTag) -> napi_status;
+    fn napi_check_object_type_tag(env: napi_env, value: napi_value, tag: *const TypeTag, out: *mut bool)
+    -> napi_status;
     fn napi_throw_error(env: napi_env, code: *const c_char, message: *const c_char) -> napi_status;
 }
 
@@ -158,13 +171,19 @@ impl Arguments {
     }
 
     fn held(&self) -> Result<&Held, Misuse> {
-        let mut data = null_mut();
-        // SAFETY: `env` and the value are those of the running callback.
-        if unsafe { napi_get_value_external(self.env, self.values[0], &mut data) } != NAPI_OK || data.is_null() {
+        let (mut data, mut ours) = (null_mut(), false);
+        // SAFETY: `env` and the value are those of the running callback, and the tag lives as long as the program.
+        let status = unsafe { napi_check_object_type_tag(self.env, self.values[0], &CALL, &mut ours) };
+        // SAFETY: as above.
+        if status != NAPI_OK
+            || !ours
+            || unsafe { napi_get_value_external(self.env, self.values[0], &mut data) } != NAPI_OK
+            || data.is_null()
+        {
             return Err(NOT_A_CALL);
         }
-        // SAFETY: only `open` makes externals here, each from a boxed `Held`, and Node frees it no earlier than the last
-        // reference to the value, which the running callback has.
+        // SAFETY: only `open` gives an external this tag, each made from a boxed `Held`, and Node frees it no earlier than
+        // the last reference to the value, which the running callback has.
         Ok(unsafe { &*data.cast::<Held>() })
     }
 
@@ -198,7 +217,11 @@ fn open(arguments: &Arguments) -> Result<napi_value, Misuse> {
         drop(unsafe { Box::from_raw(data) });
         return Err(REFUSED);
     }
-    Ok(out)
+    // SAFETY: the external was made above. Without its tag nobody can use it, and Node frees it.
+    match unsafe { napi_type_tag_object(arguments.env, out, &CALL) } {
+        NAPI_OK => Ok(out),
+        _ => Err(REFUSED),
+    }
 }
 
 /// `next(call): string`, a `Step` as JSON

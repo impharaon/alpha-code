@@ -1,6 +1,7 @@
 // Both implementations of the text requests of the engine, side by side in one Node process: the official one and the one an engine
 // has that was built with the Rust AI SDK. `parity.ts` builds this file as such an engine is built, runs it and compares.
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
+import { connect, createServer, type AddressInfo } from "node:net"
 import { join } from "node:path"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import "../../packages/ai/src/ai.js"
@@ -12,8 +13,14 @@ import { model as minimax } from "../../packages/ai/src/providers/minimax/chat.j
 import { model as moonshot } from "../../packages/ai/src/providers/moonshot/chat.js"
 import { model as compatible } from "../../packages/ai/src/providers/openai-compatible.js"
 import { Media } from "../../packages/ai/src/media.js"
-import { AIError, Message, ToolResultPart, Usage, type LanguageModel, type LLMRequest, type StreamEvent } from "../../packages/ai/src/schema/index.js"
+import { internal, isCustom } from "../../packages/ai/src/api-internal.js"
+import { AIError, Message, ToolNamespace, ToolResultPart, Usage, type LanguageModel, type LLMRequest, type StreamEvent } from "../../packages/ai/src/schema/index.js"
 import { request, type LLMRequestInput } from "../../packages/ai/src/text.js"
+import { ID, Info } from "../../packages/core/src/model.js"
+import { ModelResolver } from "../../packages/core/src/model-resolver.js"
+import { Provider } from "../../packages/core/src/provider.js"
+import * as resolution from "../../packages/core/src/aisdk-native.js"
+import { BYOK_ADAPTERS } from "../../packages/ui-mac/src/main/byok-adapters"
 import { native } from "../../packages/codepuppy-engine-native/engine/native"
 import { textOperations as rust } from "../../packages/codepuppy-engine-native/engine/text-operations"
 
@@ -28,6 +35,8 @@ interface Answer {
   piece?: number
   /** Breaks the connection after the body. */
   broken?: boolean
+  /** Sends one byte that is no UTF-8 in place of U+E000. */
+  bad?: boolean
 }
 interface Case { name: string; request: LLMRequest; answer: Answer }
 
@@ -39,63 +48,99 @@ const recorded = (name: string, at = 0): { request: any; body: string } => {
 }
 
 const KEY = "k-synthetic"
-const models = {
+const models: Record<string, (settings?: any) => LanguageModel> = {
   platform: (settings = {}) => compatible("qwen3-max", { apiKey: KEY, baseURL: "http://gateway.invalid/v1", provider: "codepuppy", ...settings }),
   zai: () => compatible("glm-5.3", { apiKey: KEY, baseURL: "https://open.bigmodel.cn/api/paas/v4", provider: "zhipuai" }),
   deepseek: () => compatible("deepseek-v4", { apiKey: KEY, baseURL: "https://api.deepseek.com/v1", provider: "deepseek" }),
   minimax: (settings = {}) => minimax("MiniMax-M3", { apiKey: KEY, ...settings }),
   moonshot: (settings = {}) => moonshot("kimi-k3", { apiKey: KEY, ...settings }),
-  anthropic: (id = "claude-sonnet-5", settings = {}) => anthropic(id, { apiKey: KEY, ...settings }),
+  anthropic: (settings = {}) => anthropic("claude-sonnet-5", { apiKey: KEY, ...settings }),
+}
+
+const claudeModel = (id: string) => anthropic(id, { apiKey: KEY })
+const COMPATIBLE = "aisdk:@ai-sdk/openai-compatible", CLAUDE_COMPATIBLE = "aisdk:@ai-sdk/anthropic"
+/** A model as the engine makes it for a node the product hands it (`engineModelConfig` in `codepuppy-models.ts`). */
+const engineModel = (id: string, specifier: string, modelID: string): Promise<LanguageModel> => {
+  const info = structuredClone(Info.default(Provider.ID.make(id), ID.make(modelID))) as any
+  Object.assign(info, { package: specifier, settings: { baseURL: "http://node.invalid/v1", apiKey: KEY } })
+  resolution.AISDKNative.rewrite(info, { builtins: Provider.builtinPackages, specifier, providerID: id, modelID })
+  return Effect.runPromise(ModelResolver.fromCatalogModel(info))
+}
+/** One model for each API the engine picks by the id of a custom node. The last cases below go through all the ids. */
+for (const [name, id, specifier, modelID] of [
+  ["alibaba chat", "alibaba", COMPATIBLE, "qwen3.8-max"], ["alibaba messages", "alibaba", CLAUDE_COMPATIBLE, "qwen3.8-max"],
+  ["zai chat", "zai", COMPATIBLE, "glm-5.3"], ["zai messages", "zai-coding-plan", CLAUDE_COMPATIBLE, "glm-5.3"],
+  ["meta messages", "meta", CLAUDE_COMPATIBLE, "muse-spark-1"], ["minimax messages", "minimax-cn", CLAUDE_COMPATIBLE, "MiniMax-M3"],
+  ["moonshot messages", "moonshotai", CLAUDE_COMPATIBLE, "kimi-k3"], ["responses", "cloudflare-ai-gateway", COMPATIBLE, "openai/gpt-5.5"],
+] as const) {
+  const model = await engineModel(id, specifier, modelID)
+  models[name] = () => model
 }
 
 const bash = { name: "bash", description: "Run a shell command", inputSchema: { type: "object", properties: { command: { type: "string", description: "What to run" }, timeout: { type: ["integer", "null"], minimum: 0 } }, required: ["command"], additionalProperties: false } }
 const read = { name: "read", description: "Read a file", inputSchema: { type: "object", properties: { path: { type: "string" }, range: { anyOf: [{ type: "object", properties: { from: { type: "integer" } } }, { type: "null" }] } }, required: ["path"] } }
+const CHOICE = { name: "choice", description: "One of two", inputSchema: { anyOf: [{ type: "object", properties: { action: { type: "string", enum: ["a"] } }, required: ["action"] }, { type: "object", properties: { action: { enum: ["b", null] } } }] } }
 const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 const TEXT = recorded("deepinfra-chat/deepinfra-llama-3-3-70b-text").body
 const CLAUDE = recorded("examples/tools/bash-agent").body
+const RESPONSE = recorded("cloudflare-ai-gateway/cloudflare-ai-gateway-openai-gpt-5-nano-text").body
 const cases: Case[] = []
+const ANSWERS: Record<string, string> = { messages: CLAUDE, responses: RESPONSE, "chat-completions": TEXT }
+/** `request()` refuses two tools of one name side by side. The client takes the later one, from a caller that makes its request itself. */
+const LATER = { name: "bash-again", description: "The later one", inputSchema: { type: "object" } }
+const twice = (tools: readonly any[]): any[] => tools.map((tool) => ({ ...tool, ...(tool.name === LATER.name ? { name: "bash" } : {}), ...(tool.tools ? { tools: twice(tool.tools) } : {}) }))
+const asked = (input: LLMRequestInput): LLMRequest => {
+  const made = request(input)
+  return JSON.stringify(made.tools).includes(LATER.name) ? { ...made, tools: twice(made.tools) } : made
+}
 const add = (name: string, input: LLMRequestInput, answer: Partial<Answer> = {}) =>
-  cases.push({ name, request: request(input), answer: { body: input.model.api.name === "messages" ? CLAUDE : TEXT, ...answer } })
+  cases.push({ name, request: asked(input), answer: { body: ANSWERS[input.model.api.name]!, ...answer } })
 
 // 1. Each recorded answer of each wire format, whole and in pieces that split its frames and its characters.
-for (const { folder, model } of [
-  { folder: "deepinfra-chat", model: models.platform }, { folder: "alibaba-chat", model: models.platform }, { folder: "zai-chat", model: models.zai },
-  { folder: "openai-compatible-chat", model: models.platform }, { folder: "minimax-chat", model: models.minimax }, { folder: "moonshot-chat", model: models.moonshot },
-  { folder: "groq-chat", model: models.platform }, { folder: "cerebras-chat", model: models.platform }, { folder: "mistral-chat-glm", model: models.platform }, { folder: "digitalocean-chat", model: models.platform },
-  { folder: "anthropic-messages", model: models.anthropic }, { folder: "anthropic-messages-cache", model: models.anthropic }, { folder: "anthropic-compatible-messages", model: models.anthropic },
-  { folder: "minimax-messages", model: models.anthropic }, { folder: "bedrock-mantle-messages", model: models.anthropic }, { folder: "zai-messages", model: models.anthropic }, { folder: "moonshot-messages", model: models.anthropic }, { folder: "examples/tools", model: models.anthropic },
+const WIRES: Record<string, RegExp> = { messages: /\/messages(\?|$)/, responses: /\/responses(\?|$)/, "chat-completions": /\/chat\/completions(\?|$)/ }
+for (const [folder, name] of [
+  ["deepinfra-chat", "platform"], ["alibaba-chat", "platform"], ["zai-chat", "zai"], ["openai-compatible-chat", "platform"], ["groq-chat", "platform"],
+  ["cerebras-chat", "platform"], ["mistral-chat-glm", "platform"], ["digitalocean-chat", "platform"], ["meta-chat", "platform"], ["cloudflare-ai-gateway", "platform"],
+  ["minimax-chat", "minimax"], ["moonshot-chat", "moonshot"], ["alibaba-chat", "alibaba chat"], ["zai-chat", "zai chat"],
+  ["anthropic-messages", "anthropic"], ["anthropic-messages-cache", "anthropic"], ["anthropic-compatible-messages", "anthropic"], ["bedrock-mantle-messages", "anthropic"],
+  ["cloudflare-ai-gateway", "anthropic"], ["examples/tools", "anthropic"], ["alibaba-messages", "alibaba messages"], ["alibaba-messages", "zai messages"],
+  ["meta-messages", "meta messages"], ["minimax-messages", "minimax messages"], ["moonshot-messages", "moonshot messages"],
+  ["openai-responses", "responses"], ["openai-responses-cache", "responses"], ["cloudflare-ai-gateway", "responses"], ["openrouter-responses", "responses"], ["digitalocean-responses", "responses"],
 ] as const) {
-  let names: string[] = []
-  try { names = process.getBuiltinModule("node:fs").readdirSync(join(RECORDINGS, folder)) } catch { continue }
-  for (const file of names.sort()) {
-    const { interactions } = JSON.parse(readFileSync(join(RECORDINGS, folder, file), "utf8"))
-    interactions.forEach((exchange: any, at: number) => {
-      const wire = model === models.anthropic ? /\/messages(\?|$)/ : /\/chat\/completions(\?|$)/
-      if (!wire.test(exchange.request.url) || typeof exchange.response.body !== "string") return
-      for (const piece of [undefined, 11]) add(`answer ${folder}/${file.replace(/\.json$/, "")}#${at}${piece ? ` in pieces of ${piece}` : ""}`, { model: model(), prompt: "hi", tools: [bash] }, { status: exchange.response.status, headers: exchange.response.headers, body: exchange.response.body, piece })
+  const model = models[name]!()
+  let used = 0
+  for (const file of readdirSync(join(RECORDINGS, folder)).sort()) {
+    JSON.parse(readFileSync(join(RECORDINGS, folder, file), "utf8")).interactions.forEach((exchange: any, at: number) => {
+      if (!WIRES[model.api.name]!.test(exchange.request.url ?? "") || typeof exchange.response.body !== "string") return
+      used++
+      for (const piece of [undefined, 11]) add(`answer ${name}: ${folder}/${file.replace(/\.json$/, "")}#${at}${piece ? ` in pieces of ${piece}` : ""}`, { model, prompt: "hi", tools: [bash] }, { status: exchange.response.status, headers: exchange.response.headers, body: exchange.response.body, piece })
     })
   }
+  if (used === 0) throw new Error(`${folder} has no recorded answer of ${name}`)
 }
 
 // 2. What a request can hold.
 const image = Media.base64(PIXEL, "image/png")
+// What each API keeps with a thought, under the name of the provider that said it.
+const METADATA = Object.fromEntries(["codepuppy", "zhipuai", "deepseek", "minimax", "moonshot", "anthropic", "alibaba", "zai", "meta", "minimax-cn", "openai", "cloudflare-ai-gateway"]
+  .map((key) => [key, { reasoningField: "reasoning_content", signature: "c2lnbmF0dXJl", itemId: "rs_1", encryptedContent: "ZW5jcnlwdGVk" }]))
 const conversation = [
   Message.system("Be brief."),
   Message.user("List the files."),
-  Message.assistant([{ type: "reasoning", text: "I should look.", native: { codepuppy: { reasoningField: "reasoning_content" }, anthropic: { signature: "c2lnbmF0dXJl" }, minimax: { reasoningField: "reasoning_content" }, moonshot: { reasoningField: "reasoning_content" } } }, { type: "text", text: "Looking." }, { type: "tool-call", id: "call_1", name: "bash", input: { command: "ls" } }, { type: "tool-call", id: "call_2", name: "read", input: { path: "a" } }]),
+  Message.assistant([{ type: "reasoning", text: "I should look.", native: METADATA }, { type: "text", text: "Looking." }, { type: "tool-call", id: "call_1", name: "bash", input: { command: "ls" } }, { type: "tool-call", id: "call_2", name: "read", input: { path: "a" } }]),
   Message.tool([ToolResultPart.make({ id: "call_1", name: "bash", result: "a\nb", resultType: "text" })]),
   Message.tool([ToolResultPart.make({ id: "call_2", name: "read", result: { code: "ENOENT", path: "a" }, resultType: "error" })]),
   Message.assistant("Two files."),
   Message.user([{ type: "text", text: "And this?" }, { type: "media", media: image, filename: "a.png" }]),
 ]
-for (const [route, model] of Object.entries(models) as [keyof typeof models, () => LanguageModel][]) {
+for (const [route, model] of Object.entries(models)) {
   add(`request ${route}: a prompt`, { model: model(), prompt: "hi", maxTokens: 512 })
   add(`request ${route}: system, tools and a conversation with thinking, tools, an error and an image`, { model: model(), system: "You are a puppy.", messages: conversation, tools: [bash, read], maxTokens: 2048, temperature: 0.2, topP: 0.9, stop: ["END"] })
   add(`request ${route}: a tool must be called`, { model: model(), prompt: "hi", tools: [bash, read], toolChoice: "required" })
   add(`request ${route}: one tool must be called`, { model: model(), prompt: "hi", tools: [bash, read], toolChoice: { type: "tool", name: "read" } })
   add(`request ${route}: tools whose arguments are a choice, nothing, or a list of names`, { model: model(), prompt: "hi", tools: [
-    { name: "choice", description: "One of two", inputSchema: { anyOf: [{ type: "object", properties: { action: { type: "string", enum: ["a"] } }, required: ["action"] }, { type: "object", properties: { action: { enum: ["b", null] } } }] } },
+    CHOICE,
     { name: "nothing", description: "No arguments", inputSchema: {} },
     { name: "empty", description: "An empty struct", inputSchema: { anyOf: [{ type: "object" }, { type: "array" }] } },
     { name: "tuple", description: "A pair", inputSchema: { properties: { pair: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }], items: false } } } },
@@ -117,6 +162,11 @@ for (const [route, model] of Object.entries(models) as [keyof typeof models, () 
   add(`request ${route}: a file of this machine`, { model: model(), messages: [Message.user([{ type: "media", media: Media.url("file:///etc/hosts", { mediaType: "image/png" }) }])] })
   add(`request ${route}: a cache policy and an affinity`, { model: model(), system: "s", messages: conversation, tools: [bash, read], cache: { tools: false, messages: { tail: 2 }, ttl: "1h" }, affinity: "ses_1" })
   add(`request ${route}: no cache`, { model: model(), system: "s", messages: conversation, tools: [bash], cache: "none", affinity: "ses_1" })
+  add(`request ${route}: two tools of one name`, { model: model(), prompt: "hi", tools: [bash, read, LATER] })
+  add(`request ${route}: tools that come and go in the conversation`, { model: model(), tools: [bash], messages: [
+    Message.user("a"), Message.assistant("b"), Message.tools({ add: [read, CHOICE, { ...read, description: "The later one" }], remove: [] }), Message.user("c"), Message.assistant("d"), Message.tools({ add: [], remove: ["bash"] }), Message.user("e"),
+  ] })
+  add(`request ${route}: a group of tools`, { model: model(), prompt: "hi", tools: [ToolNamespace.make({ name: "crm", description: "Customers", tools: [bash, CHOICE, LATER] }), read] })
   add(`request ${route}: every frame as it came`, { model: model(), prompt: "hi", includeRaw: true })
 }
 for (const effort of ["none", "low", "high", "max"]) {
@@ -125,14 +175,28 @@ for (const effort of ["none", "low", "high", "max"]) {
   add(`request anthropic: effort ${effort}`, { model: models.anthropic(), prompt: "hi", native: { effort } })
 }
 add("request platform: a malformed option beside a good one", { model: models.platform(), prompt: "hi", tools: [bash], native: { reasoningEffort: "low", parallelToolCalls: "yes", metadata: 3 } })
+const FORMAT = { type: "json_object" }
+for (const [route, ...options] of [
+  ["alibaba chat", { enableThinking: true, thinkingBudget: 100, preserveThinking: true, clearThinking: false, reasoningEffort: "high", toolStream: true, repetitionPenalty: 1.1, responseFormat: FORMAT, enableSearch: true, searchOptions: { forced_search: true } }, { thinking: { type: "disabled" }, parallelToolCalls: true }, { thinkingBudget: 5000 }],
+  ["zai chat", { thinking: { type: "enabled", clear_thinking: false }, toolStream: false, doSample: true, requestID: "r", userID: "u", reasoningEffort: "low", responseFormat: FORMAT }, { thinking: { type: "disabled" }, parallelToolCalls: false }],
+  ["alibaba messages", { effort: "high", thinking: { type: "enabled", budgetTokens: 2000 } }, { thinking: { type: "enabled", budget_tokens: 9000 } }, { thinking: { type: "enabled" }, outputConfig: { effort: "low" } }, { thinking: { type: "disabled" } }],
+  ["zai messages", { effort: "high", thinking: { type: "enabled" } }, { thinking: { type: "adaptive" }, metadata: { user_id: "u" } }, { thinking: { type: "disabled" } }],
+  ["meta messages", { effort: "high", thinking: { type: "adaptive" } }, { thinking: { type: "enabled", budgetTokens: 1024 } }],
+  ["minimax messages", { thinking: { type: "adaptive" } }, { thinking: { type: "disabled" }, serviceTier: "auto" }],
+  ["moonshot messages", { effort: "max", thinking: { type: "adaptive" } }, { outputConfig: { format: { type: "json_schema", schema: { type: "object" } } } }],
+  ["responses", { reasoningEffort: "high", reasoningSummary: "auto", textVerbosity: "low", include: ["reasoning.encrypted_content"], store: false, serviceTier: "flex", parallelToolCalls: false, maxToolCalls: 3, metadata: { a: "b" }, truncation: "auto", safetyIdentifier: "s", topLogprobs: 2 }, { reasoningEffort: "none", store: true }, { allowedTools: { mode: "auto", toolNames: ["bash"] } }],
+] as const) {
+  options.forEach((native, at) => add(`request ${route}: options of its own, ${at + 1}`, { model: models[route]!(), messages: conversation, tools: [bash], maxTokens: 4096, native: native as any }))
+  Object.keys(options[0]).forEach((key) => add(`request ${route}: a malformed ${key}`, { model: models[route]!(), prompt: "hi", tools: [bash], native: { ...options[0], [key]: 3 } as any }))
+}
 add("request minimax: thinking switched off", { model: models.minimax(), prompt: "hi", native: { thinking: { type: "disabled" }, reasoningSplit: false } })
 add("request moonshot: thinking kept", { model: models.moonshot(), prompt: "hi", native: { thinking: { type: "enabled", keep: "all" } } })
-add("request anthropic: thinking with a budget, other spelling", { model: models.anthropic("claude-sonnet-4-5"), prompt: "hi", maxTokens: 4096, native: { thinking: { type: "enabled", budgetTokens: 1024 }, serviceTier: "auto", metadata: { user_id: "u" } } })
-add("request anthropic: thinking with a budget, wire spelling", { model: models.anthropic("claude-opus-4-1"), prompt: "hi", maxTokens: 4096, native: { thinking: { type: "enabled", budget_tokens: 1024, display: "summarized" }, inference_geo: "us", speed: "fast" } })
-add("request anthropic: thinking adapts", { model: models.anthropic("claude-opus-5-5"), messages: conversation, tools: [bash], native: { thinking: { type: "adaptive" }, outputConfig: { effort: "high" } } })
+add("request anthropic: thinking with a budget, other spelling", { model: claudeModel("claude-sonnet-4-5"), prompt: "hi", maxTokens: 4096, native: { thinking: { type: "enabled", budgetTokens: 1024 }, serviceTier: "auto", metadata: { user_id: "u" } } })
+add("request anthropic: thinking with a budget, wire spelling", { model: claudeModel("claude-opus-4-1"), prompt: "hi", maxTokens: 4096, native: { thinking: { type: "enabled", budget_tokens: 1024, display: "summarized" }, inference_geo: "us", speed: "fast" } })
+add("request anthropic: thinking adapts", { model: claudeModel("claude-opus-5-5"), messages: conversation, tools: [bash], native: { thinking: { type: "adaptive" }, outputConfig: { effort: "high" } } })
 add("request anthropic: betas of the caller", { model: models.anthropic(), prompt: "hi", http: { headers: { "Anthropic-Beta": "mine-2026-01-01, interleaved-thinking-2025-05-14", "anthropic-version": "2099-01-01" } } })
-add("request anthropic: another host", { model: models.anthropic("claude-sonnet-5", { baseURL: "https://proxy.invalid/anthropic/v1/", provider: "mine" }), prompt: "hi" })
-for (const id of ["claude-3-5-haiku-20241022", "claude-sonnet-4-5", "claude-opus-4-8", "claude-opus-5-0", "claude-opus-5-5", "claude-haiku-4-5"]) add(`request anthropic: ${id}`, { model: models.anthropic(id), system: "s", messages: conversation, tools: [bash, read] })
+add("request anthropic: another host", { model: models.anthropic({ baseURL: "https://proxy.invalid/anthropic/v1/", provider: "mine" }), prompt: "hi" })
+for (const id of ["claude-3-5-haiku-20241022", "claude-sonnet-4-5", "claude-opus-4-8", "claude-opus-5-0", "claude-opus-5-5", "claude-haiku-4-5"]) add(`request anthropic: ${id}`, { model: claudeModel(id), system: "s", messages: conversation, tools: [bash, read] })
 add("request platform: a base URL with a query", { model: models.platform({ baseURL: "http://gateway.invalid/openai/v1?tenant=a%20b" }), prompt: "hi", http: { query: { trace: "1" } } })
 add("request platform: no base URL", { model: { ...models.platform(), api: { ...models.platform().api.with({}) } } as LanguageModel, prompt: "hi" })
 const capable = (model: LanguageModel, capabilities: LanguageModel["capabilities"], compatibility: LanguageModel["compatibility"] = {}): LanguageModel => ({ ...model, capabilities: { ...model.capabilities, ...capabilities }, compatibility: { ...model.compatibility, ...compatibility } })
@@ -150,9 +214,22 @@ add("request platform: a model with prices", { model: { ...models.platform(), co
 const chat = (delta: unknown, finish: string | null = null) => ({ id: "c", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })
 const claude = (type: string, fields: object = {}) => ({ type, ...fields })
 const begun = [claude("message_start", { message: { id: "m", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 1, output_tokens: 1 } } }), claude("content_block_start", { index: 0, content_block: { type: "text", text: "" } }), claude("content_block_delta", { index: 0, delta: { type: "text_delta", text: "Hal" } })]
-for (const [route, model, hello] of [["platform", models.platform, [chat({ role: "assistant", content: "Hal" })]], ["minimax", models.minimax, [chat({ role: "assistant", content: "Hal" })]], ["moonshot", models.moonshot, [chat({ role: "assistant", content: "Hal" })]], ["anthropic", models.anthropic, begun]] as const) {
+const responding = [
+  { type: "response.created", response: { id: "resp_1", service_tier: null } },
+  { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [] } },
+  { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", content_index: 0, delta: "Hal" },
+]
+const HELLO: Record<string, unknown[]> = { messages: begun, responses: responding, "chat-completions": [chat({ role: "assistant", content: "Hal" })] }
+/** The rest of the answer that `HELLO` begins, whole. */
+const BYE: Record<string, unknown[]> = {
+  messages: [claude("content_block_stop", { index: 0 }), claude("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 9 } }), claude("message_stop")],
+  responses: [{ type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Hal" }] } }, { type: "response.completed", response: { id: "resp_1", output: [], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } } }],
+  "chat-completions": [chat({}, "stop"), { ...chat({}), choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } }, "[DONE]"],
+}
+for (const [route, model] of Object.entries(models)) {
+  const hello = HELLO[model().api.name]!, bye = BYE[model().api.name]!
   const json = { "content-type": "application/json" }
-  const ask = { model: model() as LanguageModel, prompt: "hi", tools: [bash] }
+  const ask = { model: model(), prompt: "hi", tools: [bash] }
   add(`error ${route}: 400`, ask, { status: 400, headers: json, body: JSON.stringify({ error: { message: "unknown parameter", type: "invalid_request_error", param: "x", code: "bad" } }) })
   add(`error ${route}: 400, too long`, ask, { status: 400, headers: json, body: JSON.stringify({ type: "error", error: { message: "prompt is too long: 250000 tokens > 200000 maximum", type: "invalid_request_error", code: "context_length_exceeded" } }) })
   add(`error ${route}: 401`, ask, { status: 401, headers: json, body: JSON.stringify({ error: { message: "invalid key", type: "authentication_error" } }) })
@@ -169,6 +246,29 @@ for (const [route, model, hello] of [["platform", models.platform, [chat({ role:
   add(`error ${route}: an empty answer`, ask, { body: "" })
   add(`error ${route}: a page instead of an answer`, ask, { headers: { "content-type": "text/html" }, body: "<html>login</html>" })
   add(`error ${route}: the connection breaks`, ask, { body: sse(...hello), broken: true })
+  // Where the answer ends. A frame counts once its blank line has come.
+  for (const piece of [undefined, 1]) {
+    const how = piece ? ", byte by byte" : ""
+    const ends = (name: string, body: string, more: Partial<Answer> = {}) => add(`end ${route}: ${name}${how}`, ask, { body, piece, ...more })
+    ends("whole", sse(...hello, ...bye))
+    bye.forEach((_, at) => {
+      ends(`up to frame ${at + 1} of the end, without its blank line`, sse(...hello, ...bye.slice(0, at + 1)).trimEnd())
+      ends(`up to half of frame ${at + 1} of the end`, sse(...hello, ...bye.slice(0, at + 1)).slice(0, -8))
+      ends(`the connection breaks after frame ${at + 1} of the end`, sse(...hello, ...bye.slice(0, at + 1)), { broken: true })
+    })
+    ends("text after it", sse(...hello, ...bye, ...hello))
+    ends("no JSON after it", sse(...hello, ...bye, "{not json"))
+    ends("usage after it, without its blank line", sse(...hello, ...bye.filter((frame) => !JSON.stringify(frame).includes('"usage"')), ...bye.filter((frame) => JSON.stringify(frame).includes('"usage"'))).trimEnd())
+    ends("lines that end in CR LF", sse(...hello, ...bye).replaceAll("\n", "\r\n"))
+    ends("lines that end in CR", sse(...hello, ...bye).replaceAll("\n", "\r"))
+    ends("a mark of the byte order, comments, keepalives, ids and names of events", "\ufeff: hi\n\n" + [...hello, ...bye].map((frame) => `: ping\nid: 1\nretry: 5\ndata:${typeof frame === "string" ? frame : JSON.stringify(frame)}\n\ndata: null\n\ndata: : keepalive\n\ndata:\n\n`).join(""))
+    ends("frames over several lines", [...hello, ...bye].map((frame) => `data: ${typeof frame === "string" ? frame : JSON.stringify(frame, null, 1).replaceAll("\n", "\ndata: ")}\n\n`).join(""))
+    ends("a letter that is no UTF-8", sse(...hello, ...bye).replace("Hal", "Ha\ue000"), { bad: true })
+  }
+  add(`answer ${route}: half a character at a time`, ask, { body: sse(...hello, ...bye).replace('"Hal"', '"Ha\\ud83d"') })
+  add(`answer ${route}: a backslash before what looks like half a character`, ask, { body: sse(...hello, ...bye).replace('"Hal"', '"Ha\\\\ud83d 😀"') })
+  add(`answer ${route}: counts with a point`, ask, { body: sse(...hello, ...bye).replace(/(_tokens":\d+)/g, "$1.0") })
+  add(`answer ${route}: a character in two frames`, ask, { body: sse(...hello.slice(0, -1), ...["\\ud83d", "\\ude00"].map((half) => JSON.parse(JSON.stringify(hello.at(-1)).replace('"Hal"', `"${half}"`)))) .replaceAll("\ud83d", "\\ud83d") + sse(...bye) })
 }
 const tool = (index: number, fields: object, args: string) => ({ tool_calls: [{ index, ...fields, function: { ...("id" in fields ? { name: "bash" } : {}), arguments: args } }] })
 for (const [name, args] of [["whole", '{"command":"ls"}'], ["empty", ""], ["broken", '{"command":'], ["no object", '"ls"']] as const) {
@@ -178,6 +278,70 @@ for (const [name, args] of [["whole", '{"command":"ls"}'], ["empty", ""], ["brok
 add("answer platform: two tools at once", { model: models.platform(), prompt: "hi", tools: [bash, read] }, { body: sse(chat({ role: "assistant", content: null, ...tool(0, { id: "a", type: "function" }, '{"command":') }), chat(tool(1, { id: "b", type: "function" }, '{"command":"pwd"}')), chat(tool(0, {}, '"ls"}')), chat({}, "tool_calls"), { ...chat({}), choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, prompt_tokens_details: { cached_tokens: 4 }, completion_tokens_details: { reasoning_tokens: 2 } } }, "[DONE]") })
 for (const reason of ["length", "content_filter", "stop", "function_call", "odd"]) add(`answer platform: it ends with ${reason}`, { model: models.platform(), prompt: "hi" }, { body: sse(chat({ content: "Ha" }), chat({}, reason), "[DONE]") })
 for (const reason of ["max_tokens", "refusal", "stop_sequence", "pause_turn", "odd"]) add(`answer anthropic: it ends with ${reason}`, { model: models.anthropic(), prompt: "hi" }, { body: sse(...begun, claude("content_block_stop", { index: 0 }), claude("message_delta", { delta: { stop_reason: reason, stop_sequence: null }, usage: { output_tokens: 9 } }), claude("message_stop")) })
+
+// 4. Each field of each frame with another shape, or without it: what the official implementation refuses, reads or passes over.
+const called: Record<string, unknown[]> = {
+  "chat-completions": [
+    chat({ role: "assistant", reasoning_content: "Hm", reasoning_details: [{ type: "reasoning.text", text: "Hm", index: 0, id: "r", signature: "s", format: "f" }] }), chat({ content: "Hal" }),
+    chat({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "bash", arguments: '{"command":' } }] }), chat({ tool_calls: [{ index: 0, function: { arguments: '"ls"}' } }] }),
+    { ...chat({}, "tool_calls"), usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, prompt_tokens_details: { cached_tokens: 1 }, completion_tokens_details: { reasoning_tokens: 1 } } }, "[DONE]",
+  ],
+  messages: [
+    claude("message_start", { message: { id: "m", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 1, cache_creation_input_tokens: 1 } } }),
+    claude("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "", signature: "" } }), claude("content_block_delta", { index: 0, delta: { type: "thinking_delta", thinking: "Hm" } }),
+    claude("content_block_delta", { index: 0, delta: { type: "signature_delta", signature: "s" } }), claude("content_block_stop", { index: 0 }),
+    claude("content_block_start", { index: 1, content_block: { type: "text", text: "" } }), claude("content_block_delta", { index: 1, delta: { type: "text_delta", text: "Hal" } }), claude("content_block_stop", { index: 1 }),
+    claude("content_block_start", { index: 2, content_block: { type: "tool_use", id: "a", name: "bash", input: {} } }), claude("content_block_delta", { index: 2, delta: { type: "input_json_delta", partial_json: '{"command":"ls"}' } }), claude("content_block_stop", { index: 2 }),
+    claude("message_delta", { delta: { stop_reason: "tool_use", stop_sequence: null, stop_details: { category: "c", explanation: "e" } }, usage: { output_tokens: 9 } }), claude("message_stop"),
+  ],
+  responses: [
+    responding[0],
+    { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "x" } }, { type: "response.reasoning_summary_part.added", output_index: 0, item_id: "rs_1", summary_index: 0, part: { type: "summary_text", text: "" } },
+    { type: "response.reasoning_summary_text.delta", output_index: 0, item_id: "rs_1", summary_index: 0, delta: "Hm" }, { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "Hm" }], encrypted_content: "xy" } },
+    { type: "response.output_item.added", output_index: 1, item: { type: "message", id: "msg_1", role: "assistant", content: [] } }, { type: "response.output_text.delta", output_index: 1, item_id: "msg_1", content_index: 0, delta: "Hal" },
+    { type: "response.output_item.done", output_index: 1, item: { type: "message", id: "msg_1", role: "assistant", phase: "final", content: [{ type: "output_text", text: "Hal", annotations: [] }] } },
+    { type: "response.output_item.added", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "a", name: "bash", arguments: "" } }, { type: "response.function_call_arguments.delta", output_index: 2, item_id: "fc_1", delta: '{"command":"ls"}' },
+    { type: "response.function_call_arguments.done", output_index: 2, item_id: "fc_1", arguments: '{"command":"ls"}' }, { type: "response.output_item.done", output_index: 2, item: { type: "function_call", id: "fc_1", call_id: "a", name: "bash", arguments: '{"command":"ls"}' } },
+    { type: "response.completed", response: { id: "resp_1", service_tier: "default", output: [], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5, input_tokens_details: { cached_tokens: 1 }, output_tokens_details: { reasoning_tokens: 1 } } } },
+  ],
+}
+const paths = (value: unknown, at: readonly (string | number)[] = []): (string | number)[][] =>
+  value === null || typeof value !== "object" ? [] : Object.keys(value).flatMap((key) => [[...at, key], ...paths((value as any)[key], [...at, key])])
+const SHAPES: [string, unknown][] = [["missing", undefined], ["null", null], ["true", true], ["-1", -1], ["1.5", 1.5], ['"x"', "x"], ['""', ""], ["[]", []], ["{}", {}], ["[1]", [1]]]
+const changed = (frame: unknown, path: readonly (string | number)[], value: unknown) => {
+  const copy = structuredClone(frame) as any
+  const holder = path.slice(0, -1).reduce((at, key) => at[key], copy)
+  if (value === undefined) delete holder[path.at(-1)!]
+  else holder[path.at(-1)!] = value
+  return copy
+}
+for (const route of ["platform", "anthropic", "responses"]) {
+  const model = models[route]!()
+  const frames = called[model.api.name]!
+  add(`answer ${route}: a thought, a text and a tool`, { model, prompt: "hi", tools: [bash] }, { body: sse(...frames) })
+  frames.forEach((frame, index) => paths(frame).forEach((path) => SHAPES.forEach(([shape, value]) =>
+    add(`shape ${route}: frame ${index + 1}, ${path.join(".")} is ${shape}`, { model, prompt: "hi", tools: [bash] }, { body: sse(...frames.with(index, changed(frame, path, value))) }))))
+  SHAPES.slice(1).forEach(([shape, value]) => add(`shape ${route}: a frame is ${shape}`, { model, prompt: "hi", tools: [bash] }, { body: sse(...frames.slice(0, 3), value, ...frames.slice(3)) }))
+}
+
+// 5. Every node the three routes can hand the engine. The engine takes an id it knows for the vendor of that name, and then speaks
+// the API of that vendor. The user names a custom node, so it can have each of these ids. `parity.ts` shows the table of the engine.
+const HOSTS = (resolution as unknown as { HOSTS: Record<string, unknown> }).HOSTS
+const nodes = [
+  ["platform", "codepuppy", COMPATIBLE] as const,
+  ...BYOK_ADAPTERS.map((adapter) => ["byok", `${adapter.id}-byok`, adapter.nativePackage ?? (adapter.compat === "anthropic" ? CLAUDE_COMPATIBLE : COMPATIBLE)] as const),
+  ...["mine", ...Object.keys(HOSTS)].flatMap((id) => [COMPATIBLE, CLAUDE_COMPATIBLE].map((specifier) => ["custom", id, specifier] as const)),
+]
+/** The protocol each node ends up with, or why the engine makes no model of it. */
+const spoken: Record<string, string> = {}
+for (const [route, id, specifier] of nodes) for (const modelID of ["m", "openai/m", "anthropic/m", "workers-ai/m"]) {
+  const name = `${route} ${id} (${specifier === COMPATIBLE ? "openai" : specifier === CLAUDE_COMPATIBLE ? "anthropic" : specifier.split("providers/")[1]}), ${modelID}`
+  const model = await engineModel(id, specifier, modelID).catch((error) => String(error))
+  if (typeof model === "string") { spoken[name] = model; continue }
+  const api = internal(model.api)
+  spoken[name] = isCustom(api) ? api.name : api.protocol.id
+  add(`node ${name}`, { model, system: "s", messages: conversation, tools: [bash, read, CHOICE], maxTokens: 64, affinity: "ses_1" }, { body: sse(...called[model.api.name]!) })
+}
 add("unsupported: an API the module does not speak", { model: gemini("gemini-3-pro", { apiKey: KEY }) as LanguageModel, prompt: "hi" })
 
 interface Said { sends: unknown[]; events: unknown[]; error?: unknown; usages: boolean }
@@ -187,13 +351,13 @@ const plain = (value: unknown) => JSON.parse(JSON.stringify(value) ?? "null")
 async function run(operations: typeof official, item: Pick<Case, "request" | "answer">): Promise<Said & { heard: StreamEvent[] }> {
   const sends: unknown[] = []
   const heard: StreamEvent[] = []
-  const { status = 200, headers = SSE, body, piece, broken } = item.answer
+  const { status = 200, headers = SSE, body, piece, broken, bad } = item.answer
   const fetch = async (url: string | URL | Request, init?: RequestInit) => {
     const sent = init?.body === undefined ? "" : await new Response(init.body).text()
     // The trace of a request is a random number of the engine.
     const sentHeaders = [...new Headers(init?.headers)].filter(([name]) => name !== "b3" && name !== "traceparent").sort()
     sends.push({ url: String(url), method: init?.method, headers: Object.fromEntries(sentHeaders), body: JSON.parse(sent) })
-    const bytes = new TextEncoder().encode(body)
+    const bytes = bad ? new Uint8Array(Buffer.from(Buffer.from(body).toString("latin1").replace("\xee\x80\x80", "\xff"), "latin1")) : new TextEncoder().encode(body)
     const pieces = [...new Array(Math.ceil(bytes.length / (piece ?? Math.max(1, bytes.length)))).keys()].map((at) => bytes.slice(at * (piece ?? bytes.length), (at + 1) * (piece ?? bytes.length)))
     return new Response(new ReadableStream({ pull(controller) {
       const next = pieces.shift()
@@ -254,4 +418,19 @@ for (const [who, operations] of [["ts", official], ["rust", rust]] as const) {
     released[`${who} ${when}`] = { asked, cancelled: cancelled > 0, seen: seen > 0 }
   }
 }
-process.stdout.write(JSON.stringify({ node: process.versions.node, opened: native.opened(), held: native.held(), results, released }))
+// The pointer of another module in place of a call: here one of Node itself, which every socket has.
+const refused = await new Promise<Record<string, string>>((done) => {
+  const server = createServer().listen(0, "127.0.0.1", () => {
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1", () => {
+      const pointer = (socket as any)._handle._externalStream
+      done(Object.fromEntries((["next", "respond", "push", "finish", "close"] as const).map((name) => {
+        const rest = { next: [], respond: [200, "{}"], push: [Buffer.from("a")], finish: [], close: [] }[name]
+        try { return [name, `taken: ${(native[name] as any)(pointer, ...rest)}`] } catch (error) { return [name, (error as Error).message] }
+      })))
+      socket.destroy()
+      server.close()
+    })
+  })
+})
+
+process.stdout.write(JSON.stringify({ spoken, refused, node: process.versions.node, opened: native.opened(), held: native.held(), results, released }))

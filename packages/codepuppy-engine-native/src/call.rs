@@ -37,11 +37,18 @@ pub enum Step {
     Failed { error: Value },
 }
 
+/// The most events of one [`Step::Part`]. The rest waits in the SDK until the engine asks again.
+const BATCH: usize = 64;
+
 pub struct Call {
     id: String,
     stage: Stage,
     wire: Wire,
     parts: u64,
+    /// Whether this is the Chat Completions API, in any dialect.
+    chat: bool,
+    /// The end of a chat answer's text, held back until the tools have ended (see [`Call::put`]).
+    text_end: Option<Value>,
 }
 
 enum Stage {
@@ -56,17 +63,21 @@ impl Call {
     /// Reads the step `engine/ask.ts` wrote. A step that cannot be asked fails at the first [`Call::step`].
     pub fn open(ask: &str) -> Self {
         let wire = Wire::default();
+        let mut chat = false;
         let (id, stage) = match serde_json::from_str::<Ask>(ask) {
             Ok(ask) if ask.call_id.is_empty() => {
                 (String::new(), Stage::Ending(Err(AiError::invalid_request("A model step needs a call id"))))
             }
-            Ok(ask) => (ask.call_id.clone(), Stage::Asking(Box::pin(asking(ask, wire.clone())))),
+            Ok(ask) => {
+                chat = ask.model.protocol.ends_with("-chat");
+                (ask.call_id.clone(), Stage::Asking(Box::pin(asking(ask, wire.clone()))))
+            }
             Err(error) => {
                 let message = format!("The Rust AI SDK of this engine does not take this model step: {error}");
                 (String::new(), Stage::Ending(Err(AiError::invalid_request(message))))
             }
         };
-        Self { id, stage, wire, parts: 0 }
+        Self { id, stage, wire, parts: 0, chat, text_end: None }
     }
 
     pub fn step(&mut self) -> Step {
@@ -93,9 +104,12 @@ impl Call {
                 Stage::Reading(mut events) => {
                     let mut batch = Vec::new();
                     let ended = loop {
+                        if batch.len() >= BATCH {
+                            break None;
+                        }
                         match poll(|cx| Pin::new(&mut events).poll_next(cx)) {
                             Poll::Ready(Some(Ok(event))) => match plain(&event) {
-                                Ok(event) => batch.push(event),
+                                Ok(plain) => self.put(&event, plain, &mut batch),
                                 Err(error) => break Some(Err(error)),
                             },
                             Poll::Ready(Some(Err(error))) => break Some(Err(error)),
@@ -124,6 +138,16 @@ impl Call {
                 Stage::Ending(Err(error)) => return Step::Failed { error: describe(&error) },
                 Stage::Over => return Step::End,
             }
+        }
+    }
+
+    /// The engine ends the text of a chat answer after its tools and right before `finish`, the SDK before the tools. The
+    /// other APIs say themselves where a text ends.
+    fn put(&mut self, event: &StreamEvent, plain: Value, batch: &mut Vec<Value>) {
+        match event {
+            StreamEvent::TextEnd(_) if self.chat => self.text_end = Some(plain),
+            StreamEvent::Finish(_) => batch.extend(self.text_end.take().into_iter().chain([plain])),
+            _ => batch.push(plain),
         }
     }
 
@@ -298,12 +322,8 @@ mod tests {
     }
 
     fn text(steps: &[Step]) -> String {
-        steps
+        events(steps)
             .iter()
-            .flat_map(|step| match step {
-                Step::Part { events, .. } => events.as_slice(),
-                _ => &[],
-            })
             .filter(|event| event["type"] == "text-delta")
             .map(|event| event["text"].as_str().unwrap())
             .collect()
@@ -333,6 +353,58 @@ mod tests {
         assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
         assert!(seqs.len() > 1, "a part leaves as soon as it is decoded");
         assert!(matches!(steps.last(), Some(Step::End)));
+    }
+
+    fn events(steps: &[Step]) -> Vec<&Value> {
+        steps
+            .iter()
+            .flat_map(|step| match step {
+                Step::Part { events, .. } => events.as_slice(),
+                _ => &[],
+            })
+            .collect()
+    }
+
+    fn chat(delta: Value, end: Value) -> String {
+        format!("data: {}\n\n", json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": end }] }))
+    }
+
+    #[test]
+    fn a_long_answer_that_is_there_at_once_leaves_in_batches() {
+        const PIECES: usize = 20_000;
+        let mut answer = chat(json!({ "content": "a" }), Value::Null).repeat(PIECES);
+        answer += &chat(json!({}), json!("stop"));
+        answer += "data: [DONE]\n\n";
+        let mut call = Call::open(&ask("openai-chat").to_string());
+        sent(&mut call);
+        call.respond(200, BTreeMap::from([("content-type".into(), "text/event-stream".into())]));
+        call.push(Bytes::from(answer));
+        call.finish();
+        let mut steps = vec![call.step()];
+        assert!(!matches!(call.stage, Stage::Ending(_)), "the rest waits until somebody asks for it");
+        while !matches!(steps.last(), Some(Step::End)) {
+            steps.push(call.step());
+            assert!(steps.len() < PIECES, "{:?}", steps.last());
+        }
+        for (at, step) in steps[..steps.len() - 1].iter().enumerate() {
+            let Step::Part { seq, events, .. } = step else { panic!("{step:?}") };
+            assert_eq!(*seq, at as u64);
+            assert!((1..=BATCH + 1).contains(&events.len()), "{} events at once", events.len());
+        }
+        assert_eq!(text(&steps).len(), PIECES);
+    }
+
+    #[test]
+    fn the_text_of_a_chat_ends_after_its_tools_and_before_the_answer() {
+        let tool =
+            json!({ "tool_calls": [{ "index": 0, "id": "a", "function": { "name": "bash", "arguments": "{}" } }] });
+        let answer =
+            chat(json!({ "content": "Hal" }), Value::Null) + &chat(tool, json!("tool_calls")) + "data: [DONE]\n\n";
+        let mut call = Call::open(&ask("openai-chat").to_string());
+        sent(&mut call);
+        let steps = answered(&mut call, &answer, answer.len());
+        let kinds: Vec<_> = events(&steps).iter().map(|event| event["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds[kinds.len() - 4..], ["tool-input-end", "tool-call", "text-end", "finish"]);
     }
 
     #[test]

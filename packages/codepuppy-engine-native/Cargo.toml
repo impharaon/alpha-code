@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # No default feature: none of them would bring the HTTP client, so this module has nothing to send a request with.
-opencode-ai = { path = "../ai-rs/crates/opencode-ai", default-features = false, features = ["anthropic", "minimax", "moonshot", "openai-compatible"] }
+opencode-ai = { path = "../ai-rs/crates/opencode-ai", default-features = false, features = ["alibaba", "anthropic", "meta", "minimax", "moonshot", "openai", "openai-compatible", "zai-coding-plan"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

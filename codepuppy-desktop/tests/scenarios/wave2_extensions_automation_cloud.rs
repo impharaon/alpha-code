@@ -1462,11 +1462,12 @@ mod with_the_engine_of_this_repository {
     use crate::entrypoints::*;
     use crate::support::*;
 
-    /// Says that it runs, and answers with what it was started with.
+    /// Says that it runs, and answers with what it was started with. It says that it was told to end, and
+    /// takes its time to, as a program does on a busy computer.
     const PROGRAM: &str = r#"
         import { appendFileSync } from "node:fs"
         import { createInterface } from "node:readline"
-        const [started, project] = process.argv.slice(2)
+        const [started, project, ending] = process.argv.slice(2)
         appendFileSync(started, `${process.pid}\n`)
         const note = `the note says ${process.env.NOTE} with ${process.env.API_KEY.length} letters of a key for ${project}`
         const read = { name: "read", description: "Reads the note.", inputSchema: { type: "object", properties: {} } }
@@ -1482,6 +1483,8 @@ mod with_the_engine_of_this_repository {
           const said = answer ? { result: answer } : { error: { code: -32601, message: "Method not found" } }
           console.log(JSON.stringify({ jsonrpc: "2.0", id, ...said }))
         }
+        appendFileSync(ending, `${process.pid}\n`)
+        await new Promise((ended) => setTimeout(ended, 1000))
     "#;
 
     fn wait(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
@@ -1501,12 +1504,12 @@ mod with_the_engine_of_this_repository {
         let machine = Machine::new("local-mcp");
         let folder = machine.world.directory();
         let tool = Path::new(folder.as_str()).join("other-tool");
-        let (program, started) = (tool.join("server.mjs"), tool.join("started"));
+        let (program, started, ending) = (tool.join("server.mjs"), tool.join("started"), tool.join("ending"));
         let ManagedNodeRuntime::Node(node_program) = &machine.install.runtime else { panic!("it runs on Node") };
         write(&program, PROGRAM.as_bytes());
         let config = json!({ "mcpServers": { "notes": {
             "command": node_program,
-            "args": [program, started, "${CLAUDE_PROJECT_DIR}"],
+            "args": [program, started, "${CLAUDE_PROJECT_DIR}", ending],
             "env": { "NOTE": "friday", "API_KEY": "FAKE-in-the-file" },
         } } });
         write(&tool.join("mcp.json"), config.to_string().as_bytes());
@@ -1553,7 +1556,10 @@ mod with_the_engine_of_this_repository {
         // (`packages/core/src/mcp/codepuppy-first-use.ts`).
         assert!(programs().0 > 0);
 
-        // The model finds its tool and uses it.
+        // The engine ends it again once it knows them. The model finds its tool and uses it even while that
+        // is under way: the connection was there all along.
+        wait(&mut rt, "the end of the first program", |_| ending.exists());
+        assert_eq!(state(), Some(ConnectorState::Connected));
         let read = json!({ "code": "return await tools.notes.read({})" });
         let heard = || machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
         machine.gateway.calls_next("call_read", "execute", &read);

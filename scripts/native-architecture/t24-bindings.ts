@@ -104,7 +104,7 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key"],
-    says: { gap: "左栏" },
+    says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {
     action: "prepare_channel_root",
@@ -464,37 +464,38 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["ComputerUse", "computer_use"],
-    says: { gap: "屏幕" },
+    says: { gap: "电脑操作驱动" },
     published: /\/cua-daemon-host\.ts$/,
   },
   "ipc.workspace": {
     action: "WorkspaceRegistry",
-    unserved: 17,
+    unserved: 14,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'press(&mut run.rt, "workspace/choose");',
+        'press(&mut run.rt, "workspace/open-folder");',
         'run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());',
       ],
     },
-    seen: ["workspace/directory", "workspace/choose", "drop_paths", "OpenDirectory", "last_active_workspace"],
-    absent: ["install_wsl", "default_workspace"],
-    says: { gap: "默认工作区" },
+    seen: ["workspace/directory", "workspace/open-project", "drop_paths", "OpenDirectory", "last_active_workspace"],
+    absent: ["install_wsl"],
+    says: { gap: "WSL" },
     published:
       /^(open-directory-picker|workspace-open-record|codepuppy-workspace-.+|codepuppy-engine-internal-directories|wsl-servers-.+)$/,
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 11,
+    unserved: 4,
     proof: {
       says: [
-        'choose(&mut rt, "workspace/file", "README.md");',
-        'assert_eq!(value(&rt, "workspace/preview-text"), "# read me\\n");',
+        'choose(&mut rt, "workspace/file", "main.rs");',
+        'assert_eq!(taken(&mut rt, "workspace/file-open-with"), [by("main.rs", EDITOR)]);',
+        "assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));",
       ],
     },
-    seen: ["FILES_KEY", "SaveFile"],
-    absent: ["NSWorkspace", "installed_editors", "reveal_file"],
-    says: { gap: "访达" },
+    seen: ["FILES_KEY", "SaveFile", "workspace/file", "link_key"],
+    absent: ["installed_editors"],
+    says: { gap: "编辑器" },
     published:
       /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,
   },
@@ -508,7 +509,7 @@ export const IPC: Record<string, Binding> = {
         '"git has it staged"',
       ],
     },
-    seen: ["porcelain"],
+    seen: ["porcelain", "workspace/turn-state"],
     says: { gap: "Git 改动" },
     published: /\/review-turn-diffs\.ts$/,
   },
@@ -516,12 +517,13 @@ export const IPC: Record<string, Binding> = {
     action: "SystemPtySupervisor",
     proof: {
       says: [
-        "let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));",
-        'assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);',
+        "rt.set_viewport((1150.0, 1800.0), 2.0);",
+        'run(&mut rt, ":wq", has_shell);',
+        'assert_eq!(written, "你好 vim\\n\\tpasted\\n  as it is\\n");',
       ],
     },
-    seen: ["WayOut", "PtySize"],
-    says: { gap: "真实 shell" },
+    seen: ["WayOut", "PtySize", "terminal(&mut rt)"],
+    says: { gap: "macOS 的规定" },
     published: /\/terminal-rail-panel\.tsx$/,
   },
   "ipc.memory": {
@@ -539,7 +541,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.preview": {
     action: "PreviewService",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -548,12 +549,12 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["preview_pane", "workspace/preview", "PreviewResourceRef"],
-    says: { gap: "运行产物", justification: "系统网页视图" },
+    says: { gap: "云端运行产物", justification: "系统网页视图" },
     published: /^rail-preview-(?!plan$|open-high-fidelity$)/,
   },
   "ipc.office": {
     action: "OfficeRendition",
-    unserved: 3,
+    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -561,13 +562,12 @@ export const IPC: Record<string, Binding> = {
         'assert!(text.contains("First bold & plain text")',
       ],
     },
-    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages"],
-    says: { gap: "PowerPoint" },
+    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout"],
+    says: { gap: "LibreOffice" },
     published: /^(rail-preview-(plan|open-high-fidelity)|ext-office-runtime)$/,
   },
   "ipc.raster": {
     action: "PictureJob",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -576,8 +576,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["RasterImage", "workspace/preview-picture"],
-    absent: ["write_clipboard", "set_clipboard"],
-    says: { gap: "WebP" },
+    says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },
   "ipc.web-surface": {
@@ -778,8 +777,9 @@ export const COMMANDS: Record<string, Binding> = {
     action: "WorkspaceChoose",
     proof: {
       says: [
-        'press(&mut rt, "workspace/choose");',
-        'assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));',
+        "key(&mut rt, Key::Command('o'), Mods::CMD);",
+        "answer(&mut rt, Some(&project));",
+        'assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Conversation, "a new chat begins in it");',
       ],
     },
     native: /^workspace\.choose$/,

@@ -401,6 +401,18 @@ messages! {
         zh: "找不到这个文件夹，请检查后重试，或选择其他文件夹",
         en: "This folder can’t be found. Check it and try again, or choose another folder."
     }
+    WorkspaceFolders = "workspace.folders" { zh: "工作区", en: "Workspace" }
+    WorkspaceDefaultFolder = "workspace.folder.default" { zh: "默认工作区", en: "Default workspace" }
+    WorkspaceDefaultFolderFailed = "workspace.folder.default-failed" {
+        zh: "没能建立默认工作区，请选择其他文件夹",
+        en: "The default workspace couldn’t be created. Choose another folder."
+    }
+    WorkspaceOpenProject = "workspace.open-project" { zh: "打开项目…", en: "Open project…" }
+    WorkspaceOpenProjectTitle = "workspace.open-project.title" { zh: "打开项目", en: "Open project" }
+    WorkspaceOpenProjectFailed = "workspace.open-project.failed" {
+        zh: "打开项目失败，请重试",
+        en: "Could not open the project. Try again."
+    }
     WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
@@ -442,7 +454,82 @@ messages! {
     WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
     WorkspaceDiffStage = "workspace.diff.stage" { zh: "暂存", en: "Stage" }
     WorkspaceDiffRevert = "workspace.diff.revert" { zh: "撤销改动", en: "Revert" }
+    WorkspacePreviewZoomFit = "workspace.preview.zoom-fit" { zh: "适合宽度", en: "Fit width" }
+    WorkspacePreviewZoomActual = "workspace.preview.zoom-actual" { zh: "原始大小", en: "Actual size" }
+    WorkspacePreviewZoomOut = "workspace.preview.zoom-out" { zh: "缩小", en: "Zoom out" }
+    WorkspacePreviewZoomIn = "workspace.preview.zoom-in" { zh: "放大", en: "Zoom in" }
+    WorkspacePreviewNotLaidOut = "workspace.preview.not-laid-out" {
+        zh: "无法还原原始版式，已改为呈现提取出的文字与表格。",
+        en: "The original layout couldn’t be shown. This is the text and tables of the document."
+    }
+    WorkspaceImageCopy = "workspace.image.copy" { zh: "复制图片", en: "Copy image" }
+    WorkspaceImageNotCopied = "workspace.image.not-copied" {
+        zh: "图片操作未完成，请重试",
+        en: "That didn’t work. Try again."
+    }
+    WorkspaceImageTooLarge = "workspace.image.too-large" {
+        zh: "图片太大，剪贴板放不下，请用“保存到…”",
+        en: "This image is too large for the clipboard. Use “Save to…” instead."
+    }
+    WorkspaceFilesShown = "workspace.files.shown" { zh: "显示哪些文件", en: "Files to show" }
+    WorkspaceFilesAll = "workspace.files.all" { zh: "全部", en: "All" }
+    WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
+    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成的文件", en: "Files written on this Mac" }
+    WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
+    WorkspaceProducedFailed = "workspace.produced.failed" {
+        zh: "读不到本次对话写成的文件",
+        en: "Couldn’t read the files this chat wrote"
+    }
+    WorkspaceProducedChecked = "workspace.produced.checked" { zh: "已检查", en: "Checked" }
+    WorkspaceProducedUnchecked = "workspace.produced.unchecked" { zh: "未经结构检查", en: "Structure not checked" }
+    WorkspaceTurnLabel = "workspace.turn.label" { zh: "本回合变更", en: "Changes this turn" }
+    WorkspaceTurnFiles = "workspace.turn.files" { zh: "{count} 个文件", en: "Files: {count}" }
+    WorkspaceTurnLayout = "workspace.turn.layout" { zh: "对照视图", en: "Diff view" }
+    WorkspaceTurnUnified = "workspace.turn.unified" { zh: "统一", en: "Unified" }
+    WorkspaceTurnSplit = "workspace.turn.split" { zh: "拆分", en: "Split" }
+    WorkspaceTurnExpandAll = "workspace.turn.expand-all" { zh: "全部展开", en: "Expand all" }
+    WorkspaceTurnCollapseAll = "workspace.turn.collapse-all" { zh: "全部收起", en: "Collapse all" }
+    WorkspaceTurnAdded = "workspace.turn.added" { zh: "新增", en: "Added" }
+    WorkspaceTurnModified = "workspace.turn.modified" { zh: "修改", en: "Modified" }
+    WorkspaceTurnDeleted = "workspace.turn.deleted" { zh: "删除", en: "Deleted" }
+    WorkspaceTurnWholeFile = "workspace.turn.whole-file" { zh: "查看整份文件", en: "View the whole file" }
+    WorkspaceTurnBlock = "workspace.turn.block" { zh: "改动块", en: "Change" }
+    WorkspaceTurnPreviousBlock = "workspace.turn.previous-block" { zh: "上一处改动块", en: "Previous change" }
+    WorkspaceTurnNextBlock = "workspace.turn.next-block" { zh: "下一处改动块", en: "Next change" }
+    WorkspaceTurnUnfold = "workspace.turn.unfold" {
+        zh: "展开未更改的 {count} 行",
+        en: "Show {count} unchanged lines"
+    }
+    WorkspaceTurnNoText = "workspace.turn.no-text" {
+        zh: "此文件没有可显示的文本对照",
+        en: "This file has no text changes to show"
+    }
+    WorkspaceTurnTooLarge = "workspace.turn.too-large" { zh: "变更过大，已折叠", en: "Too large to show" }
+    WorkspaceTurnNoRepository = "workspace.turn.no-repository" {
+        zh: "这个项目还没有版本管理",
+        en: "This project isn’t under version control yet"
+    }
+    WorkspaceTurnNoRepositoryNext = "workspace.turn.no-repository.next" {
+        zh: "把项目放进版本管理后，这里会显示每一轮对话产生的改动。",
+        en: "Once it is, the changes of every turn show up here."
+    }
+    WorkspaceTurnClean = "workspace.turn.clean" { zh: "本回合没有文件变更", en: "No files changed this turn" }
+    WorkspaceTurnCleanNext = "workspace.turn.clean.next" {
+        zh: "助手在回合中修改文件后，改动会显示在这里。",
+        en: "When the assistant edits files in a turn, the changes show up here."
+    }
+    WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
+    WorkspaceTerminalNone = "workspace.terminal.none" {
+        zh: "还没有终端。新建一个，或在输入框里让助手替你跑命令。",
+        en: "No terminals yet. Open one, or ask the assistant in the message box to run a command."
+    }
+    WorkspaceTerminalRunning = "workspace.terminal.running" { zh: "运行中", en: "Running" }
+    WorkspaceTerminalIdle = "workspace.terminal.idle" { zh: "空闲", en: "Idle" }
+    WorkspaceTerminalFenced = "workspace.terminal.fenced" {
+        zh: "沙箱开启 · 你的部分终端配置可能不生效",
+        en: "Sandbox on · Some of your terminal settings may not take effect"
+    }
     WorkspaceTerminalClose = "workspace.terminal.close" { zh: "关闭终端", en: "Close terminal" }
     WorkspaceFileDirty = "workspace.file.dirty" { zh: "未保存", en: "Unsaved" }
     WorkspaceFileProtected = "workspace.file.protected" { zh: "受保护", en: "Protected" }
@@ -477,6 +564,31 @@ messages! {
     WorkspaceFileElsewhere = "workspace.file.elsewhere" {
         zh: "修改还在，可以放弃修改或选择其他文件",
         en: "Your changes are still here. Discard them or choose another file."
+    }
+    WorkspaceFileOpenWith = "workspace.file.open-with" { zh: "用默认应用打开", en: "Open with default app" }
+    WorkspaceFileOpenFailed = "workspace.file.open-failed" {
+        zh: "没有打开这个文件，请重试",
+        en: "This file couldn’t be opened. Try again."
+    }
+    WorkspaceFileNoApplication = "workspace.file.no-application" {
+        zh: "没有应用能打开这个文件",
+        en: "No app can open this file."
+    }
+    WorkspaceFileQuickLook = "workspace.file.quick-look" { zh: "快速查看", en: "Quick Look" }
+    WorkspaceFileRevealInFinder = "workspace.file.reveal-in-finder" { zh: "在访达中显示", en: "Show in Finder" }
+    WorkspaceFileReveal = "workspace.file.reveal" { zh: "打开所在目录", en: "Open containing folder" }
+    WorkspaceFileSaveCopy = "workspace.file.save-copy" { zh: "保存到…", en: "Save to…" }
+    WorkspaceFileCopyFailed = "workspace.file.copy-failed" {
+        zh: "没有保存下来，请重试",
+        en: "The copy couldn’t be saved. Try again."
+    }
+    WorkspaceFileCopyRefused = "workspace.file.copy-refused" {
+        zh: "不能保存到这里，请换一个位置",
+        en: "It can’t be saved here. Choose another place."
+    }
+    WorkspaceLinkOutside = "workspace.link.outside" {
+        zh: "这个链接指向的文件不在当前项目里",
+        en: "This link points to a file outside the current project"
     }
     WorkspaceDiskFull = "workspace.disk.full" {
         zh: "磁盘空间不足，腾出空间后再试",
@@ -1214,10 +1326,18 @@ impl I18nCatalog {
             Node::Column { .. }
             | Node::Row { .. }
             | Node::Text { .. }
+            | Node::LinkedText { .. }
             | Node::Code { .. }
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }
             | Node::ApprovalBanner { .. } => {}
+            Node::Terminal { foot, .. } => {
+                for part in foot {
+                    if let crate::ChoiceLabel::Message(message) = part {
+                        check(message);
+                    }
+                }
+            }
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
             | Node::Alert { message, .. }
@@ -1226,6 +1346,10 @@ impl I18nCatalog {
             | Node::Textbox { message, .. } => check(message),
             Node::Section { title_message, .. } => check(title_message),
             Node::VirtualList { label_message, .. } => check(label_message),
+            Node::Diff { label_message, rows, .. } => {
+                check(label_message);
+                rows.iter().filter_map(crate::DiffRow::message_key).for_each(check);
+            }
             Node::ActionList { label_message, buttons, .. } => {
                 check(label_message);
                 buttons.iter().for_each(|button| check(button.message));

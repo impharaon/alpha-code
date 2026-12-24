@@ -47,13 +47,17 @@ pub(super) enum Wanted {
     History(SessionId),
     /// The projects and chats the engine keeps.
     Chats,
+    /// What the last turn of a session changed.
+    Changes(SessionId),
+    /// The documents a session wrote.
+    Files(SessionId),
 }
 
 impl Wanted {
     const fn history(&self) -> Option<&SessionId> {
         match self {
             Self::History(session) => Some(session),
-            Self::Chats => None,
+            Self::Chats | Self::Changes(_) | Self::Files(_) => None,
         }
     }
 }
@@ -237,6 +241,8 @@ impl HostCore {
                 match wanted {
                     Wanted::History(session) if runs => self.read_for(window, session),
                     Wanted::Chats if !runs => self.chats_unlisted(None),
+                    Wanted::Changes(session) => self.changes_engine_started(session, runs),
+                    Wanted::Files(session) => self.files_engine_started(session, runs),
                     Wanted::History(_) | Wanted::Chats => {}
                 }
                 self.kernel.redraw();
@@ -275,7 +281,7 @@ impl HostCore {
         // Only the chat that is waited for says that its history cannot be read.
         let within: &[Scope] = match &wanted {
             Wanted::History(_) => &[Scope::Account, Scope::Session],
-            Wanted::Chats => &[Scope::Account],
+            Wanted::Chats | Wanted::Changes(_) | Wanted::Files(_) => &[Scope::Account],
         };
         let (history, unheard) = (wanted.history().cloned(), wanted.clone());
         let start = move || -> Settle<ServerScope> {

@@ -34,7 +34,7 @@ impl Gallery {
         match intent {
             UiIntent::Choose { index, .. } => self.chosen = index,
             UiIntent::Command(_) => self.is_on = !self.is_on,
-            UiIntent::Placed { .. } => {}
+            UiIntent::Link { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } | UiIntent::Placed { .. } => {}
         }
     }
 

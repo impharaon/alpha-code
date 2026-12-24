@@ -24,6 +24,8 @@ pub(super) enum LaneName {
     Files,
     /// Folders are looked up here: a volume that does not answer holds up nothing else.
     Folder,
+    /// The screens of the terminals: what their programs write is drawn here, however much that is.
+    Terminal,
     Engine,
     /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
     /// may wait with it.
@@ -36,7 +38,7 @@ pub(super) enum LaneName {
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work.
-    pub(super) const ALL: [LaneName; 12] = [
+    pub(super) const ALL: [LaneName; 13] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -46,6 +48,7 @@ impl LaneName {
         Self::Cloud,
         Self::Files,
         Self::Folder,
+        Self::Terminal,
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
@@ -63,15 +66,16 @@ impl LaneName {
             Self::Cloud => "cloud",
             Self::Files => "files",
             Self::Folder => "folder",
+            Self::Terminal => "terminal",
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
         }
     }
 
-    /// Starts the lane, counted in `diagnostics` from now on.
-    fn start(self, diagnostics: &RuntimeDiagnostics) -> HostLane {
-        let lane = SerialLane::start(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY);
+    /// Starts the lane, counted in `diagnostics` from now on. What ends on it wakes `waker`.
+    fn start(self, diagnostics: &RuntimeDiagnostics, waker: &Waker) -> HostLane {
+        let lane = SerialLane::start_waking(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY, waker);
         // A turn can always be stopped, however much else is asked of the engine.
         let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
         diagnostics.watch_lane(self.name(), lane.gauge());
@@ -106,6 +110,8 @@ pub(super) struct Lanes {
     pub(super) files: HostLane,
     /// The folders windows open are looked up on this lane.
     pub(super) folder: HostLane,
+    /// What the terminals write is drawn on their screens on this lane.
+    pub(super) terminal: HostLane,
     /// The reads that follow from what the engine reports: a long history holds up no prompt and no
     /// decision.
     pub(super) engine: HostLane,
@@ -119,20 +125,21 @@ pub(super) struct Lanes {
 pub(super) type HostLane = SerialLane<Option<HostReceipt>, Ticket>;
 
 impl Lanes {
-    fn start(diagnostics: &RuntimeDiagnostics) -> Self {
+    fn start(diagnostics: &RuntimeDiagnostics, waker: &Waker) -> Self {
         Self {
-            host: LaneName::Host.start(diagnostics),
-            decision: LaneName::Decision.start(diagnostics),
-            automation: LaneName::Automation.start(diagnostics),
-            prompt: LaneName::Prompt.start(diagnostics),
-            control: LaneName::Control.start(diagnostics),
-            account: LaneName::Account.start(diagnostics),
-            cloud: LaneName::Cloud.start(diagnostics),
-            files: LaneName::Files.start(diagnostics),
-            folder: LaneName::Folder.start(diagnostics),
-            engine: LaneName::Engine.start(diagnostics),
-            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics),
-            extension_io: LaneName::ExtensionIo.start(diagnostics),
+            host: LaneName::Host.start(diagnostics, waker),
+            decision: LaneName::Decision.start(diagnostics, waker),
+            automation: LaneName::Automation.start(diagnostics, waker),
+            prompt: LaneName::Prompt.start(diagnostics, waker),
+            control: LaneName::Control.start(diagnostics, waker),
+            account: LaneName::Account.start(diagnostics, waker),
+            cloud: LaneName::Cloud.start(diagnostics, waker),
+            files: LaneName::Files.start(diagnostics, waker),
+            folder: LaneName::Folder.start(diagnostics, waker),
+            terminal: LaneName::Terminal.start(diagnostics, waker),
+            engine: LaneName::Engine.start(diagnostics, waker),
+            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, waker),
+            extension_io: LaneName::ExtensionIo.start(diagnostics, waker),
         }
     }
 }
@@ -140,6 +147,9 @@ impl Lanes {
 /// What the host has for every use case and none of them owns.
 pub(super) struct Kernel {
     pub(super) lanes: Lanes,
+    /// Has the windows look for what a lane or a terminal has for them. Without a window on a screen
+    /// nobody is woken.
+    pub(super) waker: Waker,
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     pub(super) submitted: u64,
@@ -174,8 +184,10 @@ impl Kernel {
         locale: Locale,
         timeline: StartupTimeline,
     ) -> Self {
+        let waker = Waker::default();
         Self {
-            lanes: Lanes::start(&diagnostics),
+            lanes: Lanes::start(&diagnostics, &waker),
+            waker,
             submitted: 0,
             ticker: None,
             instance: None,

@@ -6,6 +6,7 @@ use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::ports::ManualClock;
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart, TextPart,
     TimelineEvent,
@@ -18,13 +19,16 @@ use super::*;
 
 const GENERATION: EngineGeneration = EngineGeneration::new(1);
 
-/// A host without an engine, on a data root of its own.
+/// A host without an engine, on a data root of its own. Its clock stands still: the ages of the chats are drawn
+/// in every window as a minute passes.
 fn host(name: &str) -> DesktopHost {
-    let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
-    let root = std::env::temp_dir().join(format!("cp-frame-{name}-{started}"));
+    let started = codepuppy_platform::SystemClock::new().now_utc();
+    let root = std::env::temp_dir().join(format!("cp-frame-{name}-{}", started.epoch_millis()));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
     let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-    crate::desktop_host(&composition, None).unwrap()
+    let mut environment = crate::HostEnvironment::system(|_| None);
+    environment.clock = Arc::new(ManualClock::starting_at(started));
+    composition.desktop_host(crate::launch_config(None).unwrap(), environment)
 }
 
 fn session(id: &str) -> SessionId {
@@ -45,13 +49,16 @@ fn draw(host: &DesktopHost, window: WindowId) -> Node {
     frame.places[&Place::Page].clone()
 }
 
-/// Draws `windows` until none of them has anything new to show.
+/// Draws `windows` until none of them has anything new to show, nor will have by what a first frame has read.
 fn settle(host: &DesktopHost, windows: &[WindowId]) {
-    host.flush_background();
-    host.run_due_work();
-    for window in windows {
-        draw(host, *window);
+    let draw_all = || windows.iter().for_each(|window| drop(draw(host, *window)));
+    draw_all();
+    for _ in 0..2 {
+        host.run_due_work();
+        host.flush_background();
+        draw_all();
     }
+    assert_eq!(host.pending_background_jobs(), 0, "nothing is on its way");
     assert_eq!(stale(host, windows), vec![false; windows.len()], "nothing is left to draw");
 }
 
@@ -278,7 +285,7 @@ fn rows(page: &Node) -> (usize, usize, Vec<String>) {
     let said = |row: &Node| {
         let Node::Column { children, .. } = row else { panic!("{row:?}") };
         let text = children.iter().find_map(|child| match child {
-            Node::Text { text, .. } => Some(text.clone()),
+            Node::Text { text, .. } | Node::LinkedText { text, .. } => Some(text.clone()),
             Node::ActionList { entries, .. } => entries.first().cloned(),
             _ => None,
         });

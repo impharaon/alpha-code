@@ -237,7 +237,7 @@ impl DesktopHost {
     /// Keeps the composition the input method has open in the page text field or picker search keyed
     /// `field`, for that field to show, as dots when it is `secret`; a committed or abandoned one is gone.
     /// `false` for an event that says nothing about a composition.
-    fn compose_in_page(&self, window: WindowId, field: &'static str, secret: bool, event: &Ime) -> bool {
+    pub(super) fn compose_in_page(&self, window: WindowId, field: &'static str, secret: bool, event: &Ime) -> bool {
         let composition = match event {
             Ime::Preedit(text, ..) => text.as_str(),
             Ime::Commit(_) | Ime::Disabled => "",

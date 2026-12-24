@@ -63,6 +63,7 @@ impl HostCore {
             LaneName::Cloud => &mut self.kernel.lanes.cloud,
             LaneName::Files => &mut self.kernel.lanes.files,
             LaneName::Folder => &mut self.kernel.lanes.folder,
+            LaneName::Terminal => &mut self.kernel.lanes.terminal,
             LaneName::Engine => &mut self.kernel.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
@@ -177,7 +178,7 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
-        changed |= core.poll_workspaces();
+        core.poll_workspaces();
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.follow_engine();
@@ -242,6 +243,7 @@ impl DesktopHost {
             &core.kernel.lanes.cloud,
             &core.kernel.lanes.files,
             &core.kernel.lanes.folder,
+            &core.kernel.lanes.terminal,
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
         ];

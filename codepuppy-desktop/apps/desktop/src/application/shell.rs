@@ -151,7 +151,9 @@ impl HostCore {
         match effect {
             ShellEffect::Renamed { session, name } => self.chat_renamed(session, name),
             ShellEffect::Deleted(session) => self.chat_gone(session),
-            ShellEffect::Copy { window, text } => self.windows.ask_system(window, SystemAsk::CopyChat(text)),
+            ShellEffect::Copy { window, text } => {
+                self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: true })
+            }
             ShellEffect::Arranged => {
                 for state in self.windows.values_mut() {
                     arrange_columns(&self.shell.layout, &mut state.columns);

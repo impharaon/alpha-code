@@ -49,7 +49,7 @@ use codepuppy_ui::{
     Column, Command, CommandRegistry, DesktopTheme, Locale, Message, Node, StartupTimeline, ThemeChoice, UiIntent,
 };
 use codepuppy_workspace::{
-    AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
+    AppStateCommand, AppStateDocument, AppStateV1, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
     Command as WorkspaceCommand, DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, IdentityOptions,
     Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
@@ -85,7 +85,7 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError,
+    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};
@@ -156,7 +156,7 @@ pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 pub(crate) use use_cases::WindowParts;
 pub(crate) use workspace::WorkspaceWindow;
-pub use workspace::{PreviewViewsPort, WorkspaceFacts};
+pub use workspace::{PreviewViewsPort, UserFiles, WorkspaceFacts};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.
@@ -349,6 +349,7 @@ impl DesktopHost {
             engine,
             workspace_fs,
             workspace_disk,
+            user_files,
             pty,
             account_link,
             diagnostics,
@@ -436,6 +437,7 @@ impl DesktopHost {
             default_directory,
             disk: workspace_disk,
             app_state,
+            user_files,
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,

@@ -190,6 +190,7 @@ impl HostCore {
     fn return_to_data_root(&mut self) {
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
         self.conversation.returned(chats);
+        self.workspaces_returned();
         self.arrangement_returned();
         for (window, left) in windows {
             if let Some(state) = self.windows.get_mut(&window) {

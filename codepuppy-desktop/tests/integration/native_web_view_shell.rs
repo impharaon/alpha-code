@@ -1,4 +1,4 @@
-//! The wallet and an HTML preview in a real window of the application: from the button or the file to a
+//! The wallet, an HTML preview and a document in a real window of the application: from the button or the file to a
 //! page the system draws in the place the layout has for it, and back to nothing.
 //!
 //! The Production composition runs here with the servers of [`entrypoints`], and Rune runs a window that
@@ -15,6 +15,8 @@
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/office_page.rs"]
+mod office_page;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -42,13 +44,14 @@ use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::Command as PreviewCommand;
 use codepuppy_ui::host::{App, AppHandle, Env};
-use codepuppy_ui::{Message, UiIntent};
+use codepuppy_ui::{ChoiceLabel, Message, Node, UiIntent};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, OPEN_WALLET_COMMAND};
 use supervised::is_screen_locked;
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
+const DOCUMENT: &str = "a_document_is_laid_out_in_its_place_at_the_size_the_user_wants";
 const WALLET: &str = "the_wallet_is_drawn_in_its_place_and_goes_with_its_window_and_its_account";
 const QUITS: &str = "quitting_right_after_the_sign_out_leaves_nothing_of_the_wallet";
 const FAILS: &str = "a_wallet_that_does_not_load_says_so_and_loads_when_it_is_opened_again";
@@ -78,7 +81,7 @@ fn main() {
     if host_target() != HostTarget::MacOs {
         return;
     }
-    let (mut chosen, home) = supervised::begin(&[QUITS, FAILS, PREVIEW, WALLET]);
+    let (mut chosen, home) = supervised::begin(&[QUITS, FAILS, PREVIEW, DOCUMENT, WALLET]);
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
         Ok(FAILS) => return opens_a_wallet_twice(),
@@ -102,6 +105,9 @@ fn main() {
     if chosen.is_empty() {
         return;
     }
+    if chosen.contains(&DOCUMENT) {
+        package_the_office_page();
+    }
     let Started { world, app, window, other, partitions, ownership } = Started::now();
     supervised::run_beside(vec![(
         if chosen.len() == 1 { chosen[0] } else { "a_preview_and_the_wallet" },
@@ -109,6 +115,9 @@ fn main() {
             let mut looked = Vec::new();
             if chosen.contains(&PREVIEW) {
                 looked.push((PREVIEW, a_preview(&window), "nothing of it"));
+            }
+            if chosen.contains(&DOCUMENT) {
+                looked.push((DOCUMENT, a_document(&window), "nothing of it"));
             }
             if chosen.contains(&WALLET) {
                 let seen = the_wallet(&world, &window, other, &partitions, &home, &ownership);
@@ -143,6 +152,9 @@ impl Started {
         let world = World::new("web-view-shell");
         world.platform.state().wallet_page = PAGE.to_owned();
         std::fs::write(world.folder.path.join("report.html"), "<!doctype html><h1>Report</h1>").unwrap();
+        let document = include_bytes!("../../crates/codepuppy-preview/samples/python-docx-filled.docx");
+        std::fs::write(world.folder.path.join("filled.docx"), document).unwrap();
+        std::fs::write(world.folder.path.join("none.docx"), "no document").unwrap();
         let instance = world.root.claim();
         let ownership = instance.ownership().clone();
         let composed = world.compose_on(world.engine.clone(), instance);
@@ -384,6 +396,53 @@ fn a_preview(window: &Window) -> bool {
     }
     window.ask(|shell| shell.host().preview_command(PreviewCommand::Close { window: shell.window() })).unwrap();
     seen = seen && shows("closed, it is gone", || !window.draws_in(REGION));
+    window.go(Surface::Account);
+    seen
+}
+
+/// Puts the page that lays out documents where a package has it: this program is the application here.
+fn package_the_office_page() {
+    let runtimes = std::env::current_exe().unwrap().parent().unwrap().join("runtimes");
+    std::fs::create_dir_all(&runtimes).unwrap();
+    let page = runtimes.join("office-preview");
+    // The one of an earlier run leads to where the page lay then.
+    std::fs::remove_file(&page).ok();
+    std::os::unix::fs::symlink(office_page::office_page(), page).unwrap();
+}
+
+/// A Word document of one page, laid out by the view. What is no document at all is not, and is said.
+/// Returns whether all of it was looked at.
+fn a_document(window: &Window) -> bool {
+    const REGION: &str = feature_workspace::PREVIEW_SURFACE_KEY;
+    const LAYING_OUT: &str = "workspace/preview-laying-out";
+    window.go(Surface::Workspace);
+    let open = |name: &str| {
+        let action = feature_workspace::FeatureAction::OpenFile { path: name.to_owned() };
+        window.ask(move |shell| shell.host().workspace_action(shell.window(), action)).unwrap();
+    };
+    let zoom = |command| {
+        window.ask(move |shell| shell.host().workspace_intent(shell.window(), UiIntent::Command(command))).unwrap();
+    };
+    let size = || {
+        window.ask(|shell| match shell.host().page(shell.window()).unwrap().find("workspace/preview-size") {
+            Some(Node::Badge { label, .. }) => Some(label.clone()),
+            _ => None,
+        })
+    };
+    open("filled.docx");
+    let mut seen = shows("the document is laid out", || {
+        window.draws_in(REGION) && size().is_some() && !window.page_has(LAYING_OUT)
+    });
+    if seen {
+        zoom(feature_workspace::ZOOM_ACTUAL_COMMAND);
+        zoom(feature_workspace::ZOOM_IN_COMMAND);
+        until("it is larger", || size() == Some(ChoiceLabel::Text(String::from("110%"))));
+        assert!(window.draws_in(REGION) && !window.page_has(LAYING_OUT), "nothing is laid out again for that");
+        open("none.docx");
+        seen = shows("what is no document is said", || window.page_has("workspace/preview-problem"));
+        seen = seen && shows("and has no view", || !window.draws_in(REGION));
+    }
+    window.ask(|shell| shell.host().preview_command(PreviewCommand::Close { window: shell.window() })).unwrap();
     window.go(Surface::Account);
     seen
 }

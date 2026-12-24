@@ -7,7 +7,7 @@
 
 use std::any::type_name;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -18,12 +18,15 @@ use codepuppy_cloud::CloudTransportPort;
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
+use codepuppy_platform::system::SystemFailure;
+use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
 };
@@ -34,11 +37,13 @@ use codepuppy_platform::{
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
     PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, SignInClient, SystemBrowserOpener,
     SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError,
-    WebSurfaceHandle,
+    WebSurfaceHandle, own_executable, packaged_resources,
 };
-use codepuppy_preview::{PreviewReadPort, Snapshot};
+use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
-use codepuppy_storage::{CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, resolve_data_layout};
+use codepuppy_storage::{
+    CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
+};
 use codepuppy_workspace::WorkspaceFsPorts;
 
 use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
@@ -53,9 +58,9 @@ use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
     WalletPagePort, boot_id_mint, compose_with_sealer,
 };
-use crate::application::PreviewViewsPort;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
+use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
@@ -82,6 +87,8 @@ pub struct HostSeams {
     /// without a network.
     pub egress_listener: Option<Arc<dyn EgressListener>>,
     pub process_endpoints: ProcessEndpointOverrides,
+    /// The user's folders and the applications that open their files.
+    pub user_files: UserFiles,
 }
 
 impl HostSeams {
@@ -113,6 +120,7 @@ impl HostSeams {
             engine: Some(engine),
             egress_listener: Some(egress),
             process_endpoints: process_endpoints(read_variable),
+            user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
         })
     }
 
@@ -154,6 +162,28 @@ impl BrowserOpener for Watched<dyn BrowserOpener> {
     fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
         self.diagnostics.frame().note_blocking();
         self.seam.open(url)
+    }
+}
+
+impl SystemFilesPort for Watched<dyn SystemFilesPort> {
+    fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.open(handed, with)
+    }
+
+    fn look(&self, handed: Handed<'_>) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.look(handed)
+    }
+
+    fn reveal(&self, handed: Handed<'_>) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.reveal(handed)
+    }
+
+    fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.save_copy(from, to)
     }
 }
 
@@ -246,6 +276,7 @@ pub struct ProductionPorts {
     pub egress: Arc<EngineEgress>,
     /// Runs the terminals of every window.
     pub pty: Arc<dyn PtySupervisor>,
+    pub user_files: UserFiles,
     /// The published catalog, and the engine that runs connectors and signs in to them.
     pub customization: CustomizationServices,
     pub settings: SettingsFileStore,
@@ -341,9 +372,11 @@ impl HostEnvironment {
         let gateway = ports
             .account_gateway
             .ok_or(CompositionError::MissingProvider { capability: "account.sign-in", port: "AccountGateway" })?;
+        let laid_out = Arc::new(LaidOut::default());
         let previews = PaneViews {
             carrier: Arc::clone(&ports.web_surfaces),
             surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
+            laid_out: laid_out.clone(),
         };
         let website = SignInEndpoints(Arc::clone(&ports.account_link));
         let pages = Arc::new(WalletPages {
@@ -353,7 +386,8 @@ impl HostEnvironment {
             changed: false.into(),
             failed: Mutex::default(),
         });
-        ports.web_surfaces.backend().report_to(pages.clone());
+        let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone() };
+        ports.web_surfaces.backend().report_to(Arc::new(news));
         let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
             clock: ports.clock,
@@ -385,6 +419,7 @@ impl HostEnvironment {
                 Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
             }),
             workspace_disk: None,
+            user_files: ports.user_files,
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
@@ -402,11 +437,60 @@ impl HostEnvironment {
 struct PaneViews {
     carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
     surfaces: PreviewSurfaces<PlatformWebSurfaceBackend>,
+    laid_out: Arc<LaidOut>,
+}
+
+/// The views that finished a page, or gave up on its document, since the previews last asked.
+#[derive(Default)]
+struct LaidOut(Mutex<Vec<(WebSurfaceHandle, bool)>>);
+
+impl LaidOut {
+    fn note(&self, view: WebSurfaceHandle, is_drawn: bool) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((view, is_drawn));
+    }
+
+    fn take(&self) -> Vec<(WebSurfaceHandle, bool)> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// What the pages of the carrier say, for the wallet and for the previews: each knows its own.
+struct PageNews {
+    wallet: Arc<WalletPages>,
+    laid_out: Arc<LaidOut>,
+}
+
+impl PageEvents for PageNews {
+    fn loaded(&self, handle: WebSurfaceHandle) {
+        self.wallet.loaded(handle);
+        self.laid_out.note(handle, true);
+    }
+
+    fn not_laid_out(&self, handle: WebSurfaceHandle) {
+        self.laid_out.note(handle, false);
+    }
+
+    fn failed(&self, handle: WebSurfaceHandle) {
+        self.wallet.failed(handle);
+    }
+
+    fn leaves(&self, handle: WebSurfaceHandle, url: &str) {
+        self.wallet.leaves(handle, url);
+    }
 }
 
 impl PreviewViewsPort for PaneViews {
     fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>) {
         self.carrier.backend().serve_documents(source);
+    }
+
+    fn laid_out_formats(&self) -> Vec<OfficeFormat> {
+        OfficeFormat::ALL.into_iter().filter(|format| self.carrier.backend().lays_out(*format)).collect()
+    }
+
+    fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
+        let of_a_pane = |(view, is_drawn)| self.surfaces.document_in(view).map(|(window, of)| (window, of, is_drawn));
+        self.laid_out.take().into_iter().filter_map(of_a_pane).collect()
     }
 
     fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
@@ -420,6 +504,13 @@ impl PreviewViewsPort for PaneViews {
             self.carrier.host(view, container).ok();
         }
     }
+}
+
+/// The page that lays out Office documents, which is packaged with the application around `executable`. A
+/// package without it shows their text.
+fn office_page(executable: &Path) -> Option<PathBuf> {
+    let page = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)).join("office-preview");
+    page.join("host.html").is_file().then_some(page)
 }
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
@@ -643,8 +734,20 @@ pub fn production_ports(
     seams: HostSeams,
     diagnostics: Arc<RuntimeDiagnostics>,
 ) -> ProductionPorts {
-    let HostSeams { clock, ids, secrets, key_store: _, http, browser, engine, egress_listener, process_endpoints } =
-        seams;
+    let HostSeams {
+        clock,
+        ids,
+        secrets,
+        key_store: _,
+        http,
+        browser,
+        engine,
+        egress_listener,
+        process_endpoints,
+        user_files,
+    } = seams;
+    let watch = |seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn SystemFilesPort>;
+    let user_files = UserFiles { system: user_files.system.map(watch), ..user_files };
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
@@ -710,6 +813,9 @@ pub fn production_ports(
     let web_views = PlatformWebSurfaceBackend::new(partitions);
     let watched = Arc::clone(&diagnostics);
     web_views.watch_disk(move || watched.frame().note_blocking());
+    if let Some(page) = own_executable().and_then(|own| office_page(&own)) {
+        web_views.lay_out_with(page);
+    }
     let web_surfaces = ManagedWebSurfaceCarrier::new(web_views, wallet, FIRST_EPOCH);
     ProductionPorts {
         clock,
@@ -728,6 +834,7 @@ pub fn production_ports(
             Arc::clone(&egress),
         )),
         account_link: link,
+        user_files,
         egress,
         customization,
         settings: composition.settings.clone(),

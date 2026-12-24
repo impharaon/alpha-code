@@ -233,7 +233,7 @@ fn in_the_folder(machine: &Machine, rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Workspace);
     if element(rt, "workspace/folder-input").is_some() {
         fill(rt, "workspace/folder-input", machine.world.directory().as_str());
-        press(rt, "workspace/choose");
+        press(rt, "workspace/open-folder");
     }
     let open = |rt: &Runtime<WindowShell>| Some(host_of(rt).chat(id_of(rt))?.directory);
     until(rt, "the folder", |rt| open(rt) == Some(machine.world.directory()));

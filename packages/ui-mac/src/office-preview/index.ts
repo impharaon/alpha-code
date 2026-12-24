@@ -131,10 +131,22 @@ async function renderPptx(bytes: Uint8Array): Promise<Rendered> {
 
 async function renderXlsx(bytes: Uint8Array): Promise<Rendered> {
   const { renderFileViewerSpreadsheet } = await import("@file-viewer/renderer-spreadsheet")
-  await renderFileViewerSpreadsheet(bytes.buffer as ArrayBuffer, root, "xlsx")
+  // 渲染库建好空表就返回,工作簿此时还没解析;它的截图钩子等到第一屏单元格,解析失败时抛出原因。
+  let firstCells: ((signal: AbortSignal) => void | Promise<void>) | undefined
+  await renderFileViewerSpreadsheet(bytes.buffer as ArrayBuffer, root, "xlsx", {
+    registerThumbnailAdapter: (adapter) => {
+      firstCells = (signal) =>
+        adapter?.beforeCapture?.({ width: 0, height: 0, format: "png", quality: 1, fit: "contain", background: "", signal })
+    },
+  })
   for (let i = 0; i < 100 && root.querySelectorAll("canvas").length === 0; i++)
     await new Promise((r) => setTimeout(r, 100))
   if (root.querySelectorAll("canvas").length === 0) throw new Error("no sheet surface rendered")
+  // 十秒还没解析完的大表照旧先显示,由渲染库自己接着载入。
+  const limit = AbortSignal.timeout(10_000)
+  await Promise.resolve(firstCells?.(limit)).catch((error: unknown) => {
+    if (!limit.aborted) throw error
+  })
   return { detail: "workbook", missing: [], zoom: { subtype: "xlsx", root } }
 }
 

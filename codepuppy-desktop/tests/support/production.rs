@@ -26,7 +26,8 @@ use codepuppy_desktop::composition::engine::{
 };
 use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
 use codepuppy_desktop::{
-    ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, Surface, compose_for_profile,
+    ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, Surface, UserFiles,
+    compose_for_profile,
 };
 use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
@@ -508,6 +509,7 @@ impl Outside {
             engine: Some(self.engine.clone()),
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
+            user_files: UserFiles::default(),
         }
     }
 

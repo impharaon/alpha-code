@@ -637,7 +637,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             Some(if allows { FeatureAction::AllowSkill(skill) } else { FeatureAction::PutOffSkill(skill) })
         }
         UiIntent::Choose { .. } => options::intent_action(props, selected(props)?.item, intent),
-        UiIntent::Placed { .. } => None,
+        UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
         UiIntent::Command(IMPORT_COMMAND) => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import),
         UiIntent::Command(CONFIRM_INSTALL_COMMAND) => {
             props.requested.as_ref().map(|prompt| FeatureAction::ConfirmInstall(prompt.request.clone()))

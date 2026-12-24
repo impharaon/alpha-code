@@ -176,6 +176,18 @@ path = "../../tests/integration/native_app_update.rs"
 harness = false
 
 [[test]]
+name = "native_files"
+path = "../../tests/integration/native_files.rs"
+
+[[test]]
+name = "native_review"
+path = "../../tests/integration/native_review.rs"
+
+[[test]]
+name = "native_terminal"
+path = "../../tests/integration/native_terminal.rs"
+
+[[test]]
 name = "native_system"
 path = "../../tests/integration/native_system.rs"
 

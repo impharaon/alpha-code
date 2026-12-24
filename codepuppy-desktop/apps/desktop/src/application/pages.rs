@@ -89,12 +89,19 @@ impl DesktopHost {
     /// Takes a press on `place` of `window`, which showed the page `surface`. A refused one leaves the
     /// domains as they were, and the window says why.
     pub(crate) fn take(&self, window: WindowId, place: Place, surface: Surface, intent: UiIntent) {
-        // Where the layout has the view of the operating system is no press.
-        if let UiIntent::Placed { x, y, width, height, .. } = intent {
-            if place == Place::Rail {
-                self.place_preview(window, NativeBounds { x, y, width, height });
+        // Where the layout has a region, and what happens on a terminal, is no press.
+        match intent {
+            UiIntent::Placed { region: feature_workspace::TURN_KEY, width, .. } => {
+                return self.place_changes(window, width);
             }
-            return;
+            UiIntent::Placed { x, y, width, height, .. } => {
+                if place == Place::Rail {
+                    self.place_preview(window, NativeBounds { x, y, width, height });
+                }
+                return;
+            }
+            UiIntent::Terminal { .. } => return self.terminal_act(window, intent),
+            _ => {}
         }
         let taken = match place {
             Place::Page => self.take_on_page(window, surface, intent),

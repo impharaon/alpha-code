@@ -48,6 +48,7 @@ use codepuppy_session::{
     ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
     PromptReconcilePort, PromptTransportPort, ReconcileOutcome, send_prepared,
 };
+use codepuppy_workspace::{ToolWrite, TurnPatch};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
@@ -114,6 +115,14 @@ pub trait EngineLivePort: Send + Sync {
     /// thread.
     fn chats(&self) -> Result<ChatListing, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.list_chats()
+    }
+    /// What the last turn of `session` changed. Waits for the engine, so never on the UI thread.
+    fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
+    }
+    /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
+    fn tool_writes(&self, session: &SessionId) -> Result<Vec<ToolWrite>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.tool_writes(session)
     }
     /// The questions that wait for an answer in `directory`. Waits for the engine, so never on the UI thread.
     fn elicitations(&self, directory: &CanonicalDirectory) -> Result<Vec<EngineElicitation>, EngineReadError> {
@@ -1331,6 +1340,26 @@ impl LazyEngine {
     /// on the UI thread.
     pub fn chats(&self, generation: EngineGeneration) -> Option<Result<ChatListing, EngineReadError>> {
         self.on_live_of(generation, "conversation.chats", |live| live.chats())
+    }
+
+    /// What the last turn of `session` changed, as the engine of `generation` says; `None` once that engine
+    /// is gone. Never on the UI thread.
+    pub fn turn_changes(
+        &self,
+        session: &SessionId,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<TurnPatch>, EngineReadError>> {
+        self.on_live_of(generation, "conversation.changes", |live| live.turn_changes(session))
+    }
+
+    /// What the tools of `session` and its subagents wrote, as the engine of `generation` says; `None` once
+    /// that engine is gone. Never on the UI thread.
+    pub fn tool_writes(
+        &self,
+        session: &SessionId,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<ToolWrite>, EngineReadError>> {
+        self.on_live_of(generation, "conversation.files", |live| live.tool_writes(session))
     }
 
     /// The questions that wait for an answer in `directory` on the engine of `generation`; `None` once that

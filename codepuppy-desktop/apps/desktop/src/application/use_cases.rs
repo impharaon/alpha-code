@@ -4,6 +4,7 @@
 
 use super::receipts::{Effects, Settle, Standing};
 use super::*;
+use crate::shell::SystemAsk;
 
 /// What one use case keeps in a window.
 pub(super) trait WindowPart: Default + 'static {
@@ -99,6 +100,8 @@ macro_rules! use_cases {
             Tell { window: WindowId, error: HostError },
             /// Every window on the page `surface` says it.
             TellPage { surface: Surface, error: HostError },
+            /// `window` has the system do `ask`.
+            AskSystem { window: WindowId, ask: SystemAsk },
             $($(#[$doc])* $case($effect),)+
         }
 
@@ -151,6 +154,7 @@ macro_rules! use_cases {
             pub(super) fn carry(&mut self, effect: HostEffect) -> Result<(), HostError> {
                 match effect {
                     HostEffect::Tell { window, error } => self.windows.tell(window, error),
+                    HostEffect::AskSystem { window, ask } => self.windows.ask_system(window, ask),
                     HostEffect::TellPage { surface, error } => {
                         for window in self.windows.on_page(surface) {
                             self.windows.tell(window, error.clone());

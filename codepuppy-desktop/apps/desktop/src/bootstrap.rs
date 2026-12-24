@@ -350,9 +350,17 @@ pub fn production_host(
     let layout = channel_layout(data_root)?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let engine = engine_activator(&layout, &roots, instance.ownership())?;
-    let seams = HostSeams::system(&layout, engine, |_| None)?;
+    let mut seams = HostSeams::system(&layout, engine, |_| None)?;
+    seams.user_files.default_folder = user_folder(process_variable);
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
     Ok(composed.desktop_host(launch_config(workspace)?))
+}
+
+/// Where the user works while they have no project: `code-puppy` in their home folder, unless a variable
+/// names another place.
+fn user_folder(variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let named = variable("CODEPUPPY_USER_WORKSPACE_DIR").filter(|path| !path.is_empty()).map(PathBuf::from);
+    named.or_else(|| Some(codepuppy_platform::xdg_environment().ok()?.home.join("code-puppy")))
 }
 
 /// The application of a real window, for this process as the one of its data root: the host with the folder

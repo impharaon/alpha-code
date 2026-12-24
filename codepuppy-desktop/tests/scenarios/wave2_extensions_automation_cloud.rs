@@ -1541,7 +1541,7 @@ mod with_the_engine_of_this_repository {
         wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
-        press(&mut rt, "workspace/choose");
+        press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
         machine.gateway.says_next("hello");
         asks(&mut rt, "hi", "hello");

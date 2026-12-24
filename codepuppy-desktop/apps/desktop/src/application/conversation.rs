@@ -640,9 +640,23 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks for the history of `session` when this host shows nothing of it yet, could not read it before, or
-    /// heard that the chat is gone. The engine holds it: one that does not run is started for it, off the frame. `window`
-    /// is told when it cannot be read.
+    /// Another account is signed in, or none: what was read of the chats for the one before is shown no more, and
+    /// the way back and forward does not lead to where that one was. Each window stays in its chat, which is
+    /// read again.
+    pub(super) fn read_for_the_next_account(&mut self) {
+        // Forgetting cannot fail.
+        self.conversation.session.apply(codepuppy_session::Command::AccountChanged).ok();
+        self.nothing_is_awaited();
+        self.trails_begin_here();
+        for window in self.windows.ids() {
+            let Some(session) = self.chat_session(window) else { continue };
+            if let Err(error) = self.read_history(window, &session) {
+                self.windows.tell(window, error);
+            }
+        }
+    }
+
+    /// `window` goes to the chat `session`, and is told when its history cannot be read.
     pub(super) fn open_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
         if let Some(chat) = self.windows.get(&window).and_then(|state| state.chat.as_ref()) {
             let opened =
@@ -650,6 +664,12 @@ impl HostCore {
             // Opening a chat cannot fail.
             self.conversation.session.apply(opened).ok();
         }
+        self.read_history(window, session)
+    }
+
+    /// Asks for the history of `session` when this host shows nothing of it yet, could not read it before, or
+    /// heard that the chat is gone. The engine holds it: one that does not run is started for it, off the frame.
+    fn read_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
         let snapshot = self.conversation.session.snapshot();
         let shown = snapshot.timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
             && !snapshot.is_gone(session)

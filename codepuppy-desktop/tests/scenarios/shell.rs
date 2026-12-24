@@ -526,6 +526,53 @@ fn a_chat_that_begins_or_ends_is_no_step_of_the_way_back() {
     assert_eq!(session(&rt).as_ref(), Some(&plans[0]), "the deleted one is not on the way");
 }
 
+/// What was read under one account is not drawn under the next one, and the way back begins where the window is.
+/// The chats themselves are those of this computer: they stay in the list, and are read again.
+#[test]
+fn nothing_read_under_an_account_is_drawn_under_the_next() {
+    let (world, (shop, _), _roots) = world_with_projects("shell-trail-account", 2);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Conversation);
+    let is_in = |rt: &Runtime<WindowShell>, id: &str| {
+        let shown = host.chat(id_of(rt)).unwrap();
+        (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (&shop, Some(id))
+    };
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    for (id, words) in [("ses_shop0", "About Shop 0"), ("ses_shop1", "About Shop 1")] {
+        press(&mut rt, &chat(id));
+        until(&mut rt, words, |rt| shows(rt, words));
+    }
+
+    // As long as the engine reads nothing out, there is nothing to draw.
+    let said = |rt: &Runtime<WindowShell>| shows(rt, "About Shop 0") || shows(rt, "About Shop 1");
+    world.engine.state().mute = true;
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/switch", "acct_b");
+    go(&mut rt, Surface::Conversation);
+    assert!(is_in(&rt, "ses_shop1") && !said(&rt), "{:?}", drawn(&rt));
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    rt.frame(0.0);
+    assert!(is_in(&rt, "ses_shop1") && !said(&rt), "the way back is the one of the account before");
+    for id in ["ses_shop0", "ses_shop1"] {
+        press(&mut rt, &chat(id));
+        assert!(is_in(&rt, id) && !said(&rt), "{id}: {:?}", drawn(&rt));
+    }
+
+    // The chats are in the list as ever, and opening one reads it.
+    world.engine.state().mute = false;
+    for (id, words) in [("ses_shop1", "About Shop 1"), ("ses_shop0", "About Shop 0")] {
+        press(&mut rt, &chat(id));
+        until(&mut rt, words, |rt| shows(rt, words));
+    }
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    refresh(&mut rt);
+    assert!(is_in(&rt, "ses_shop1"), "a new way back began");
+    world.nothing_left_this_computer();
+}
+
 /// The size goes in steps for every window and stays over a restart; the window goes full screen and comes back.
 #[test]
 fn every_window_is_drawn_larger_and_one_goes_full_screen() {

@@ -204,3 +204,23 @@ fn a_chat_is_copied_as_what_each_side_said_with_what_still_waits() {
     (history.messages, history.inbox) = (Vec::new(), Vec::new());
     assert_eq!(history.said("用户", "助手"), None);
 }
+
+/// What was read for an account goes with it. What is this computer's stays: the chats, with the names the engine
+/// gave them, and what the user wrote.
+#[test]
+fn what_was_read_goes_with_the_account_and_nothing_else() {
+    let mut sessions = SessionService::new();
+    open(&mut sessions, "ses_a", dir(), vec![text("谈过的话")]);
+    list(&mut sessions, vec![kept("ses_a", None, 2, &dir()), kept("ses_b", Some("周报"), 1, &dir())]);
+    let draft = key(1, Some("ses_a"));
+    sessions.apply(Command::EditDraft { key: draft.clone(), text: String::from("还没发") }).unwrap();
+    assert!(sessions.snapshot().timeline(&session("ses_a")).is_some());
+
+    sessions.apply(Command::AccountChanged).unwrap();
+    let after = sessions.snapshot();
+    assert!(after.timelines.is_empty());
+    assert_eq!(after.chat_name(&session("ses_a")), None, "that name was the first thing said there");
+    assert_eq!(after.chat_name(&session("ses_b")).as_deref(), Some("周报"));
+    assert_eq!(after.chats.len(), 2);
+    assert_eq!(after.drafts[&draft].text, "还没发");
+}

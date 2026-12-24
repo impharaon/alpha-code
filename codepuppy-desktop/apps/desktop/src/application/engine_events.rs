@@ -86,8 +86,8 @@ pub(super) struct EngineNews {
     /// when something was missed after its read began.
     wanted: BTreeSet<SessionId>,
     reading: BTreeSet<SessionId>,
-    /// Sessions an engine is started for to read their history.
-    starting: BTreeSet<SessionId>,
+    /// Sessions an engine is started for to read their history, once for each start that is under way.
+    starting: Vec<SessionId>,
     /// The windows that opened a session whose history has not arrived yet, with what each was told
     /// about a read that failed.
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
@@ -179,7 +179,7 @@ impl ServerScope {
     /// Whether the history of `session` is on its way, or the engine that has it starts.
     pub(super) fn is_history_due(&self, session: &SessionId) -> bool {
         let news = &self.news;
-        [&news.starting, &news.wanted, &news.reading].into_iter().any(|due| due.contains(session))
+        news.starting.contains(session) || [&news.wanted, &news.reading].into_iter().any(|due| due.contains(session))
     }
 
     /// Whether the projects and chats are on their way.
@@ -232,7 +232,10 @@ impl HostCore {
             }
             EngineEffect::Started { window, wanted, runs } => {
                 if let Wanted::History(session) = &wanted {
-                    self.server.news.starting.remove(session);
+                    let starting = &mut self.server.news.starting;
+                    if let Some(at) = starting.iter().position(|due| due == session) {
+                        starting.swap_remove(at);
+                    }
                 }
                 match wanted {
                     Wanted::History(session) if runs => self.read_for(window, session),
@@ -678,6 +681,13 @@ impl HostCore {
         let told = self.server.news.opened.entry(session.clone()).or_default().insert(window, None);
         self.windows.take_back(window, told.flatten());
         self.server.news.wanted.insert(session);
+    }
+
+    /// No window waits any more for what it opened, nor shows that it could not be read.
+    pub(super) fn nothing_is_awaited(&mut self) {
+        for (window, told) in std::mem::take(&mut self.server.news.opened).into_values().flatten() {
+            self.windows.take_back(window, told);
+        }
     }
 
     /// The engine answered for `session`: its history is here, or there is no such chat, and then the page of

@@ -185,12 +185,17 @@ impl HostCore {
     /// The data root was emptied, and with it how the windows were arranged and the chats they were in.
     pub(super) fn arrangement_cleared(&mut self) {
         self.shell.cleared();
+        self.trails_begin_here();
+        self.shell_effect(ShellEffect::Arranged).ok();
+    }
+
+    /// No window has a way back or forward any more: it begins where each is.
+    pub(super) fn trails_begin_here(&mut self) {
         for window in self.windows.ids() {
             if let Some(part) = self.own::<ShellScope>().window(window) {
                 part.trail = Trail::default();
             }
         }
-        self.shell_effect(ShellEffect::Arranged).ok();
     }
 
     /// Nothing of the data root was removed after all: the windows are arranged as it still has it.

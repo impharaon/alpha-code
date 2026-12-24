@@ -358,6 +358,9 @@ pub enum Command {
     ChatGone {
         session: SessionId,
     },
+    /// Another account is signed in, or none. What was read of the chats was read for the one before; the chats
+    /// themselves, and what the user wrote and did not send yet, are this computer's.
+    AccountChanged,
     /// A window opened the chat `session` in `directory`.
     ChatOpened {
         session: SessionId,

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use super::loopback::LoopbackDoor;
 use super::*;
@@ -56,11 +57,20 @@ fn unanswered(claim: InstanceClaim) -> PendingLaunch {
     }
 }
 
-/// What arrives next.
+/// Acts on what has arrived.
+fn act(instance: &RunningInstance) -> Vec<HandedLaunch> {
+    let acts = |ArrivedLaunch { launch, receipt }| {
+        receipt.acted();
+        launch
+    };
+    instance.take_launches().into_iter().map(acts).collect()
+}
+
+/// Acts on what arrives next.
 fn next(instance: &RunningInstance) -> Vec<HandedLaunch> {
     let deadline = Instant::now() + LONG;
     loop {
-        let launches = instance.take_launches();
+        let launches = act(instance);
         if !launches.is_empty() {
             return launches;
         }
@@ -104,7 +114,7 @@ fn a_directory_has_one_process_however_it_is_spelled() {
 fn through<D: Door>(door: D, launch: &HandedLaunch, within: Duration) -> InstanceClaim {
     let brought = serde_json::to_vec(&Brought { id: launch_id(), launch: launch.clone() }).unwrap();
     let root = directory_identity(&std::env::temp_dir()).unwrap();
-    Bringing { door, root, brought, stream: None, pause: LOOK_AGAIN }.go_on(within).unwrap()
+    Bringing { door: Arc::new(door), root, brought, stream: None, pause: LOOK_AGAIN }.go_on(within).unwrap()
 }
 
 /// What a process answers on `stream`; an error when it hangs up.
@@ -115,24 +125,40 @@ fn answer(stream: &mut impl Read) -> io::Result<u8> {
 }
 
 /// What holds for a door of either kind. `door` opens the same one each time.
-fn holds_for<D: Door + Sync>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
+fn holds_for<D: Door>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&D)) {
     let claim = |launch: &HandedLaunch, within| through(door(), launch, within);
 
     // A process that died took its lock with it and left its door.
     left_behind(&door());
     let instance = first(claim(&HandedLaunch::default(), LONG));
 
-    // The bringer hears that its launch was taken, not that it arrived.
+    // The bringer hears that its launch was acted on, not that it arrived and not that it was taken. One that
+    // was taken for nothing is brought again.
     let (woken, wakes) = mpsc::channel();
     instance.on_launch(move || woken.send(()).unwrap());
+    let pending = unanswered(claim(&link("codepuppy://one"), SHORT));
+    wakes.recv_timeout(LONG).expect("nobody is told that a launch waits");
+    let taken = instance.take_launches();
+    assert_eq!(taken.iter().map(|taken| &taken.launch).collect::<Vec<_>>(), [&link("codepuppy://one")]);
+    let pending = unanswered(pending.go_on(SHORT).unwrap());
+    drop(taken);
     std::thread::scope(|scope| {
-        let second = scope.spawn(|| claim(&link("codepuppy://one"), LONG));
-        wakes.recv_timeout(LONG).expect("nobody is told that a launch waits");
-        std::thread::sleep(SHORT);
-        assert!(!second.is_finished(), "nobody has acted on it yet");
-        assert_eq!(instance.take_launches(), [link("codepuppy://one")]);
+        let second = scope.spawn(|| pending.go_on(LONG).unwrap());
+        assert_eq!(next(&instance), [link("codepuppy://one")]);
         assert!(matches!(second.join().unwrap(), InstanceClaim::HandedOver));
     });
+
+    // Whoever gave up on a launch takes it along.
+    let given_up = unanswered(claim(&link("codepuppy://given-up"), SHORT));
+    drop(given_up);
+    let gone = || instance.inbox.lock().waiting.iter_mut().all(|waiting| waiting.bringers[0].has_gone());
+    let deadline = Instant::now() + LONG;
+    while !gone() {
+        assert!(Instant::now() < deadline, "it is still there");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!instance.inbox.lock().waiting.is_empty() && act(&instance).is_empty(), "nobody wants it any more");
+    while wakes.try_recv().is_ok() {}
 
     // One that is busy has the launch and is told of it again when it can be. Its bringer does not count on
     // it before it acts, and hears of it whenever that is.
@@ -141,7 +167,7 @@ fn holds_for<D: Door + Sync>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&
     instance.on_launch(move || woken.send(()).unwrap());
     wakes.try_recv().expect("a launch that waited already is told as well");
     let pending = unanswered(pending.go_on(SHORT).unwrap());
-    assert_eq!(instance.take_launches(), [link("codepuppy://busy")]);
+    assert_eq!(act(&instance), [link("codepuppy://busy")]);
     assert!(matches!(pending.go_on(LONG).unwrap(), InstanceClaim::HandedOver));
 
     // The same launch on another way is the same launch, before it is taken and after.
@@ -160,7 +186,7 @@ fn holds_for<D: Door + Sync>(door: impl Fn() -> D + Sync, left_behind: impl Fn(&
         assert!(Instant::now() < deadline, "the launch did not arrive on both ways");
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(instance.take_launches(), [link("codepuppy://again")], "it acts once");
+    assert_eq!(act(&instance), [link("codepuppy://again")], "it acts once");
     for way in &mut ways {
         assert_eq!(answer(way).unwrap(), TAKEN);
     }
@@ -269,36 +295,46 @@ fn a_root_that_cannot_be_told_from_another_says_why() {
     assert!(started.elapsed() < LONG);
 }
 
-/// Where the lock cannot be kept the application still runs, as on a file system that knows none; what
-/// answers at the door is told from that.
+/// A door to a root on a file system that knows no locks.
+struct Lockless<D>(D);
+
+impl<D: Door> Door for Lockless<D> {
+    type Listener = D::Listener;
+    type Stream = D::Stream;
+
+    fn lock_target(&self) -> io::Result<Option<File>> {
+        Ok(None)
+    }
+    fn alone(&self) -> Option<File> {
+        self.0.alone()
+    }
+    fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)> {
+        self.0.open()
+    }
+    fn accept(listener: &Self::Listener) -> io::Result<Self::Stream> {
+        D::accept(listener)
+    }
+    fn knock(&self) -> io::Result<(Self::Stream, Vec<u8>)> {
+        self.0.knock()
+    }
+    fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()> {
+        D::limit(stream, within)
+    }
+    fn never_wait(stream: &Self::Stream) -> io::Result<()> {
+        D::never_wait(stream)
+    }
+    fn remove(&self) {
+        self.0.remove();
+    }
+    fn notes(&self) -> io::Result<PathBuf> {
+        self.0.notes()
+    }
+}
+
+/// Where the lock cannot be kept anywhere the application still runs; what answers at the door is told
+/// from that.
 #[test]
 fn a_system_without_locks_still_has_a_process() {
-    struct Lockless(LoopbackDoor);
-    impl Door for Lockless {
-        type Listener = std::net::TcpListener;
-        type Stream = std::net::TcpStream;
-        fn lock_target(&self) -> io::Result<Option<File>> {
-            Ok(None)
-        }
-        fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)> {
-            self.0.open()
-        }
-        fn accept(listener: &Self::Listener) -> io::Result<Self::Stream> {
-            LoopbackDoor::accept(listener)
-        }
-        fn knock(&self) -> io::Result<(Self::Stream, Vec<u8>)> {
-            self.0.knock()
-        }
-        fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()> {
-            LoopbackDoor::limit(stream, within)
-        }
-        fn remove(&self) {
-            self.0.remove();
-        }
-        fn notes(&self) -> io::Result<PathBuf> {
-            self.0.notes()
-        }
-    }
     let scratch = Scratch::new("lockless");
     let door = || Lockless(LoopbackDoor::within(&scratch.0.join("doors"), "test"));
     let instance = first(through(door(), &HandedLaunch::default(), LONG));
@@ -359,11 +395,17 @@ struct Owner {
 impl Owner {
     /// Starts this test binary for `test`, which says [`Owner::RUNS`] once it has `root`.
     fn start(test: &str, root: &Path) -> Self {
+        Self::start_in(test, root, &[])
+    }
+
+    /// The same with these variables in its environment.
+    fn start_in(test: &str, root: &Path, variables: &[(&str, PathBuf)]) -> Self {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
         let mut process = Command::new(std::env::current_exe().unwrap())
             .args([&format!("single_instance::tests::{test}"), "--exact", "--nocapture"])
             .env(PLAYS_OWNER, root)
+            .envs(variables.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -395,6 +437,98 @@ impl Drop for Owner {
     }
 }
 
+/// Where the file system of the root knows no locks it still has one process, with a window or without one,
+/// until that has given it up.
+#[cfg(unix)]
+#[test]
+fn a_root_without_locks_has_one_process_until_that_gives_it_up() {
+    let door = |root: &Path| Lockless(door_of(root).unwrap().1);
+    let held = |root: &Path| matches!(place(&Arc::new(door(root))).unwrap(), Place::Held);
+    if let Ok(root) = std::env::var(PLAYS_OWNER) {
+        // As a run without a window does: it takes no launch.
+        let root = directory_identity(Path::new(&root)).unwrap();
+        let _owned = own(&Arc::new(door(&root.canonical)), &root).unwrap().expect("another one has it");
+        println!("{}", Owner::RUNS);
+        loop {
+            std::thread::park();
+        }
+    }
+    let (scratch, other) = (Scratch::new("no-locks"), Scratch::new("no-locks-other"));
+    let root = scratch.root();
+    let owner = Owner::start("a_root_without_locks_has_one_process_until_that_gives_it_up", &root);
+    assert!(held(&root), "two processes without a window have one data root");
+    assert!(!held(&other.root()), "another root is another process's");
+    let window = unanswered(through(door(&root), &link("codepuppy://window"), SHORT));
+    drop(owner);
+    let instance = first(window.go_on(LONG).unwrap());
+    assert!(held(&root), "a window has the root as well");
+
+    // While it quits it takes no launch, and what it still runs writes there.
+    instance.close();
+    let next = unanswered(through(door(&root), &link("codepuppy://next"), SHORT));
+    let still_runs = instance.ownership().clone();
+    drop(instance);
+    assert!(held(&root), "a process that quits loses its root before it has gone");
+    let next = unanswered(next.go_on(SHORT).unwrap());
+    drop(still_runs);
+    drop(first(next.go_on(LONG).unwrap()));
+    assert!(!held(&root), "it lets go of it with its end");
+}
+
+/// Of those that start at the same moment, beside the door of one that died, one has the root.
+#[cfg(unix)]
+#[test]
+fn one_of_many_that_start_at_once_has_a_root_without_locks() {
+    let scratch = Scratch::new("at-once");
+    let root = scratch.root();
+    for round in 0..40 {
+        let door = door_of(&root).unwrap().1;
+        door.ready().unwrap();
+        drop(std::os::unix::net::UnixListener::bind(door.socket()).unwrap());
+        let at_once = std::sync::Barrier::new(8);
+        let places: Vec<_> = std::thread::scope(|scope| {
+            let start = || {
+                let door = Arc::new(Lockless(door_of(&root).unwrap().1));
+                at_once.wait();
+                place(&door).unwrap()
+            };
+            let starts: Vec<_> = (0..8).map(|_| scope.spawn(start)).collect();
+            starts.into_iter().map(|start| start.join().unwrap()).collect()
+        });
+        let free = places.iter().filter(|place| matches!(place, Place::Free(_))).count();
+        assert_eq!(free, 1, "in round {round}");
+    }
+}
+
+/// Two shells of one user may name a temporary directory each. The processes started in them find each other,
+/// and the next one finds what a process that died noted.
+#[cfg(unix)]
+#[test]
+fn a_port_is_found_from_every_shell_of_its_user() {
+    let door = |root: &str| LoopbackDoor::of(Path::new(root), "test").unwrap();
+    if let Ok(root) = std::env::var(PLAYS_OWNER) {
+        let place = place(&Arc::new(door(&root))).unwrap();
+        println!("{}", Owner::RUNS);
+        println!("has it: {}, notes {}", matches!(place, Place::Free(_)), door(&root).notes().unwrap().display());
+        loop {
+            std::thread::park();
+        }
+    }
+    let scratch = Scratch::new("shells");
+    let mut said = Vec::new();
+    let _owners = ["one", "two"].map(|shell| {
+        let temporary = scratch.0.join(shell);
+        std::fs::create_dir_all(&temporary).unwrap();
+        let mut variables = Vec::from(["TEMP", "TMP", "TMPDIR"].map(|name| (name, temporary.clone())));
+        variables.push(("LOCALAPPDATA", scratch.0.join("local")));
+        let mut owner = Owner::start_in("a_port_is_found_from_every_shell_of_its_user", &scratch.root(), &variables);
+        said.push(owner.says("has it"));
+        owner
+    });
+    let notes = scratch.0.join("local/codepuppy-instances/test.children");
+    assert_eq!(said, [true, false].map(|has_it| format!("has it: {has_it}, notes {}", notes.display())));
+}
+
 /// A process that stands still keeps the root to itself: nobody takes its place, and a launch acts there
 /// once when it goes on, though it answers long after the launch asked for the first time.
 #[cfg(unix)]
@@ -404,7 +538,7 @@ fn a_launch_acts_once_though_the_process_that_runs_answers_late() {
         let instance = first(claim(Path::new(&root), &HandedLaunch::default(), LONG));
         println!("{}", Owner::RUNS);
         loop {
-            for launch in instance.take_launches() {
+            for launch in act(&instance) {
                 println!("took {}", launch.deep_links.concat().len());
             }
             std::thread::sleep(Duration::from_millis(5));

@@ -32,7 +32,7 @@ use crate::subprocess::{ToolRun, run, windows_system_tool};
 
 mod left_behind;
 
-pub(crate) use left_behind::{StartedProcess, end_left_behind};
+pub(crate) use left_behind::{StartedProcess, end_left_behind, started_with};
 /// What the process of the desktop itself ends with, for whoever started it.
 pub use std::process::ExitCode;
 

@@ -264,7 +264,7 @@ impl PlatformWebSurfaceBackend {
     }
 
     /// Creates the directory of the partition `name`, or takes the one an earlier run left.
-    fn create_storage(&self, name: &str) -> io::Result<PathBuf> {
+    fn create_storage(&self, name: &str) -> io::Result<()> {
         let directory = self.storage_of(name)?;
         self.note_disk();
         if let Some(root) = self.partitions.parent().filter(|root| !root.exists()) {
@@ -273,8 +273,7 @@ impl PlatformWebSurfaceBackend {
         }
         own_directory(&self.partitions)?;
         own_directory(&directory)?;
-        sync_directory(&self.partitions)?;
-        Ok(directory)
+        sync_directory(&self.partitions)
     }
 
     /// Removes the directory of the partition `name` from the disk. One that is not there is wiped.
@@ -422,29 +421,35 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     }
 
     fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure> {
-        let mut open = self.open();
-        let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(&policy.partition.name);
-        if taken || !is_closed_profile(policy) {
+        let name = &policy.partition.name;
+        let persistent = policy.partition.persistent;
+        let storage = persistent.then(|| self.storage_of(name)).transpose().map_err(|_| BackendFailure)?;
+        {
+            let mut open = self.open();
+            let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(name);
+            if taken || !is_closed_profile(policy) {
+                return Err(BackendFailure);
+            }
+            let slot = policy.on_screen.then(|| {
+                open.slots += 1;
+                NativeSlotToken(open.slots)
+            });
+            let state = WebSurfaceState {
+                policy: policy.clone(),
+                slot,
+                placement: SurfacePlacement::Detached,
+                storage,
+                document: None,
+                capture: None,
+            };
+            open.surfaces.insert(handle, state);
+        }
+        // The surface has its partition by now, so no wipe takes that away; the other surfaces do not wait
+        // for the disk.
+        if persistent && self.create_storage(name).is_err() {
+            self.open().surfaces.remove(&handle);
             return Err(BackendFailure);
         }
-        let storage = if policy.partition.persistent {
-            Some(self.create_storage(&policy.partition.name).map_err(|_| BackendFailure)?)
-        } else {
-            None
-        };
-        let slot = policy.on_screen.then(|| {
-            open.slots += 1;
-            NativeSlotToken(open.slots)
-        });
-        let state = WebSurfaceState {
-            policy: policy.clone(),
-            slot,
-            placement: SurfacePlacement::Detached,
-            storage,
-            document: None,
-            capture: None,
-        };
-        open.surfaces.insert(handle, state);
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
         native::give(Order::Create { handle, policy: Box::new(policy.clone()), events });
         Ok(())

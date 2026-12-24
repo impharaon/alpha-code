@@ -808,6 +808,68 @@ fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_win
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
+/// The website answers when it does. A window that closed by then, or that closed the wallet it had, gets
+/// none, and the wallet another window shows is not taken from it.
+#[test]
+fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away() {
+    let root = TempRoot::new("g6-wallet-late", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let (kept, mut other) = open_drawn(&host, Surface::Account);
+    poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
+    let answers = |ticket: &str| {
+        let cookie = ("Set-Cookie".to_owned(), format!("alpha_session={ticket}; Path=/; HttpOnly"));
+        let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
+        let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
+        outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
+    };
+    let surfaces = || -> Vec<u64> {
+        (1..9).filter(|handle| carrier.backend().surface(WebSurfaceHandle(*handle)).is_some()).collect()
+    };
+    let rest = |rt: &mut Runtime<WindowShell>| {
+        poll_until(&host, "the answer", |host| host.pending_background_jobs() == 0);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+    };
+
+    // The only window that asked is gone before the answer.
+    rest(&mut rt);
+    answers("late");
+    let website = outside.http.hold();
+    press_only(&mut rt, "account/wallet");
+    website.wait_entered(1);
+    host.close_window(window);
+    website.open();
+    rest(&mut other);
+    assert_eq!(surfaces(), [] as [u64; 0], "a view nobody can close");
+
+    // Another window asks and gets it.
+    answers("kept");
+    press(&mut other, "account/wallet");
+    rest(&mut other);
+    let shown = surfaces();
+    assert_eq!(shown.len(), 1);
+    assert!(text_of(&other, "account/wallet-address").is_some());
+
+    // A third one asks and closes: the wallet stays where it is.
+    let (third, mut asking) = open_drawn(&host, Surface::Account);
+    rest(&mut asking);
+    answers("late again");
+    let again = outside.http.hold();
+    press_only(&mut asking, "account/wallet");
+    again.wait_entered(1);
+    host.close_window(third);
+    again.open();
+    rest(&mut other);
+    assert_eq!(surfaces(), shown);
+    assert!(text_of(&other, "account/wallet-address").is_some(), "the wallet of the other window is gone");
+    host.close_window(kept);
+    assert_eq!(surfaces(), [] as [u64; 0]);
+    assert_eq!((website.overstayed(), again.overstayed()), (0, 0));
+}
+
 /// The directories below `Partitions/` of `root`.
 fn wallet_storages(root: &TempRoot) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(root.path.join("Partitions")).into_iter().flatten();

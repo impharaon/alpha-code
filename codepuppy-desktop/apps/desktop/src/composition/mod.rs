@@ -384,7 +384,13 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
 
 /// Shows the wallet page of the signed-in account's website.
 pub trait WalletPagePort: Send + Sync {
-    /// Opens it for `window`. Never called from a frame.
+    /// `window` asks for it, and waits until it closes its wallet or itself. The website is asked first.
+    fn await_wallet_page(&self, _window: WindowId) {}
+    /// Whether `window` still waits for it. Without one that does there is nothing to open.
+    fn is_awaited_in(&self, _window: WindowId) -> bool {
+        true
+    }
+    /// Opens it for `window`, if that still waits for it. Never called from a frame.
     fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError>;
     /// Whether the open page is one `window` shows.
     fn is_shown_in(&self, _window: WindowId) -> bool {
@@ -394,6 +400,10 @@ pub trait WalletPagePort: Send + Sync {
     /// the thread that draws. Returns whether a page of it was loaded or closed since: the account may have
     /// changed there.
     fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
+        false
+    }
+    /// Whether a page of the wallet `window` shows could not be loaded. Said once.
+    fn take_failure_in(&self, _window: WindowId) -> bool {
         false
     }
     /// Closes the page of `window`, if it has one.

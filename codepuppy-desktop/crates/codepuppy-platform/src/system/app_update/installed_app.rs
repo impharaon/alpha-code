@@ -7,7 +7,7 @@
 //! team, as a check makes one, is replaced by such a copy.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::ReleaseChannel;
@@ -34,6 +34,9 @@ pub(super) struct InstalledApp {
     platform: MacPlatform,
     version: ReleaseVersion,
     name: String,
+    /// The digest of the release a helper waits with. A second one would find it gone, and open the
+    /// application once more.
+    handed_over: Mutex<Option<String>>,
 }
 
 impl InstalledApp {
@@ -56,7 +59,7 @@ impl InstalledApp {
         let store = Arc::new(MemoryUpdateStore::default());
         let hooks = Arc::new(DefaultHooks);
         let platform = MacPlatform::from_bundle(&program, config, MacUpdateConfig::default(), None, store, hooks)?;
-        Some(Self { platform, version, name })
+        Some(Self { platform, version, name, handed_over: Mutex::default() })
     }
 
     pub(super) fn version(&self) -> &ReleaseVersion {
@@ -76,17 +79,28 @@ impl InstalledApp {
 
     /// The version that is laid out and still what was checked.
     pub(super) fn laid_out(&self) -> Option<ReleaseVersion> {
+        self.ready().map(|(version, _)| version)
+    }
+
+    /// That version and the digest of its archive.
+    fn ready(&self) -> Option<(ReleaseVersion, String)> {
         let kept = read_staged_receipt(self.platform.updates_dir())?;
         let version = ReleaseVersion::parse(&kept.version).filter(|version| *version > self.version)?;
         let is_ours = self.platform.has_staged()
             || self.platform.adopt_persisted_stage(&kept.version, &kept.sha256).is_ok_and(|adopted| adopted);
-        is_ours.then_some(version)
+        is_ours.then_some((version, kept.sha256))
     }
 
-    /// Starts the helper, which waits for this process to end.
+    /// Starts the helper, which waits for this process to end; once for each release.
     pub(super) fn hand_over(&self) -> Result<(), UpdateFailure> {
-        self.laid_out().ok_or(SystemFailure::Gone)?;
-        self.platform.install().map_err(|said| failure_of(&said))
+        // Held to the end: who asks meanwhile gets the answer of the one before.
+        let mut handed_over = self.handed_over.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, digest) = self.ready().ok_or(SystemFailure::Gone)?;
+        if handed_over.as_ref() != Some(&digest) {
+            self.platform.install().map_err(|said| failure_of(&said))?;
+            *handed_over = Some(digest);
+        }
+        Ok(())
     }
 
     /// Why the helper of an earlier process did not get the new application to run. Said once.

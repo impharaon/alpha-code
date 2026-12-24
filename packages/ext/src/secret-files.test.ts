@@ -357,6 +357,35 @@ console.log(JSON.stringify({fresh:files.values().some(v=>Buffer.from(v).toString
 `)).toEqual({ fresh: true })
 })
 
+// Someone who opens HOME as a project has the folders of the web views below it: what a page keeps is no secret of theirs to look for.
+test("what the web views keep is not walked when HOME is the project", async () => {
+  const { roots } = await setup()
+  const { storesBesideMask } = await import("../host/main/codepuppy-secret-files")
+  const own = randomUUID()
+  const kept = new Map<string, string>()
+  const put = async (file: string, value: string) => {
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, await env(value))
+  }
+  await put(path.join(roots.home, "work", ".env"), own)
+  for (const [data, application] of [
+    ["com.tide.codepuppy.native", "com.tide.codepuppy"],
+    ["com.tide.codepuppy.native.beta", "com.tide.codepuppy.beta"],
+    ["com.tide.codepuppy", "com.tide.codepuppy"],
+  ]) {
+    const userData = path.join(roots.appData, data)
+    const partition = path.join(userData, "Partitions", "wallet-epoch-1", ".env")
+    const storage = path.join(roots.localAppData, "WebKit", application, "WebsiteDataStore", ".env")
+    const other = path.join(roots.localAppData, "WebKit", "com.example.other", ".env")
+    for (const file of [partition, storage, other]) await put(file, kept.get(file) ?? kept.set(file, randomUUID()).get(file)!)
+    const files = createSecretFiles({ ...roots, project: roots.home, directory: roots.home }, storesBesideMask(userData))
+    await files.refresh()
+    expect([own, kept.get(other)!].map((value) => contains(files, value))).toEqual([true, true])
+    expect([partition, storage].map((file) => contains(files, kept.get(file)!)), data).toEqual([false, false])
+    files.dispose()
+  }
+})
+
 test("encrypted stores retain only the latest bytes at each path", async () => {
   const { roots, files } = await setup()
   const keychain = path.join(roots.home, "Library", "Keychains", "login.keychain-db")

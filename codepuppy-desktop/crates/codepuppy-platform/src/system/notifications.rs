@@ -30,9 +30,8 @@ pub trait NotificationPort: Send + Sync {
     /// Asks the user, once: afterwards only the settings of the system change it. `answered` may hear it
     /// much later, or never.
     fn ask(&self, answered: Box<dyn FnOnce(NotificationPermission) + Send>) -> Result<(), SystemFailure>;
-    /// Shows `notice` in the place of the one that has its id. When the user was never asked, the system
-    /// asks first and shows it once it is permitted. `NotPermitted`: the user turned them off.
-    fn post(&self, notice: &Notice) -> Result<(), SystemFailure>;
+    /// Shows `notice` in the place of the one that has its id. `NotPermitted`: the user turned them off.
+    fn post(&self, notice: &Notice) -> Result<Posted, SystemFailure>;
     /// Takes back what is still there of `ids`.
     fn remove(&self, ids: &[&str]) -> Result<(), SystemFailure>;
     /// Opens the page of the system where the user turns them on again.
@@ -46,6 +45,15 @@ pub enum NotificationPermission {
     Quiet,
     NotAsked,
     Denied,
+}
+
+/// What became of a notification the system took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Posted {
+    /// It is shown, or listed without a banner where the user wants that.
+    Shown,
+    /// The user was never asked. The system asks now and shows it once that is permitted, or never.
+    WaitsForPermission,
 }
 
 /// One notification.
@@ -66,12 +74,38 @@ pub struct Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotificationTarget {
     Chat(SessionId),
-    Run {
-        automation: AutomationId,
-        run: AutomationRunId,
-    },
-    /// A page of the window, by the name the feature that posts it gives it.
-    Page(String),
+    Run { automation: AutomationId, run: AutomationRunId },
+    Page(NotificationPage),
+}
+
+/// The pages of the window a notification is about, none of which is a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NotificationPage {
+    Models,
+    Workspace,
+    Customization,
+    Automations,
+    Account,
+    Settings,
+}
+
+impl NotificationPage {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::Models, "models"),
+        (Self::Workspace, "workspace"),
+        (Self::Customization, "customization"),
+        (Self::Automations, "automations"),
+        (Self::Account, "account"),
+        (Self::Settings, "settings"),
+    ];
+
+    fn name(self) -> &'static str {
+        Self::ALL.into_iter().find(|(page, _)| *page == self).map_or("", |(_, name)| name)
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|(_, known)| *known == name).map(|(page, _)| page)
+    }
 }
 
 const KIND: &str = "kind";
@@ -86,7 +120,7 @@ impl NotificationTarget {
             Self::Run { automation, run } => {
                 vec![(KIND, "run"), (NAME, run.as_str()), (WITHIN, automation.as_str())]
             }
-            Self::Page(page) => vec![(KIND, "page"), (NAME, page)],
+            Self::Page(page) => vec![(KIND, "page"), (NAME, page.name())],
         }
     }
 
@@ -98,10 +132,20 @@ impl NotificationTarget {
             "run" => {
                 Self::Run { automation: AutomationId::new(value(WITHIN)?).ok()?, run: AutomationRunId::new(name).ok()? }
             }
-            "page" => Self::Page(name.to_owned()),
+            "page" => Self::Page(NotificationPage::named(name)?),
             _ => return None,
         })
     }
+}
+
+/// What becomes of one that `post` hands to the system, which says whether it took it.
+fn posted(permission: NotificationPermission, post: impl FnOnce() -> bool) -> Result<Posted, SystemFailure> {
+    let posted = match permission {
+        NotificationPermission::Denied => return Err(SystemFailure::NotPermitted),
+        NotificationPermission::NotAsked => Posted::WaitsForPermission,
+        NotificationPermission::Allowed | NotificationPermission::Quiet => Posted::Shown,
+    };
+    if post() { Ok(posted) } else { Err(SystemFailure::Unknown) }
 }
 
 /// The notification center of the system.
@@ -139,11 +183,8 @@ impl NotificationPort for SystemNotifications {
         Ok(())
     }
 
-    fn post(&self, notice: &Notice) -> Result<(), SystemFailure> {
-        if self.permission()? == NotificationPermission::Denied {
-            return Err(SystemFailure::NotPermitted);
-        }
-        if center::post(notice) { Ok(()) } else { Err(SystemFailure::Unknown) }
+    fn post(&self, notice: &Notice) -> Result<Posted, SystemFailure> {
+        posted(self.permission()?, || center::post(notice))
     }
 
     fn remove(&self, ids: &[&str]) -> Result<(), SystemFailure> {

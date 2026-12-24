@@ -285,33 +285,87 @@ impl SharedText {
     }
 }
 
-/// The user and password before the host of an address, and what its query says to sign in with.
+/// What the host of an address follows: as it is, and as the value in the query of another address.
+const BEFORE_HOST: [&str; 2] = ["://", "%3A%2F%2F"];
+
+/// Where the first of `marks` is in `text`, and how long it is.
+fn first_of(text: &str, marks: &[&str]) -> Option<(usize, usize)> {
+    text.char_indices().find_map(|(at, _)| {
+        let is_there = |mark: &&&str| {
+            let there = text.as_bytes().get(at..at + mark.len());
+            there.is_some_and(|there| there.eq_ignore_ascii_case(mark.as_bytes()))
+        };
+        marks.iter().find(is_there).map(|mark| (at, mark.len()))
+    })
+}
+
+/// How far the text goes an address may be in.
+fn address_end(text: &str) -> usize {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\');
+    text.find(ends).unwrap_or(text.len())
+}
+
+/// The user and password before the host of an address, and what its query says to sign in with. An address
+/// may follow another one or lie inside it.
 fn scrub_addresses(input: &str) -> String {
+    scrub_queries(&scrub_users(input))
+}
+
+fn scrub_users(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(at) = rest.find("://") {
-        let (before, address) = rest.split_at(at + 3);
+    while let Some((at, length)) = first_of(rest, &BEFORE_HOST) {
+        let (before, address) = rest.split_at(at + length);
         out.push_str(before);
-        let end = address.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\'));
-        let (address, after) = address.split_at(end.unwrap_or(address.len()));
-        let host = address.find(['/', '?', '#']).unwrap_or(address.len());
-        let (authority, path) = address.split_at(host);
-        match authority.rsplit_once('@') {
-            Some((_, host)) => out.extend([REDACTED, "@", host]),
-            None => out.push_str(authority),
+        let address_end = address_end(address);
+        let (ends, signs): (&[&str], &[&str]) = if before.ends_with("://") {
+            (&["/", "?", "#"], &["@"])
+        } else {
+            (&["/", "?", "#", "&", "%2F", "%3F", "%23", "%26"], &["@", "%40"])
+        };
+        let host_end = first_of(&address[..address_end], ends).map_or(address_end, |(at, _)| at);
+        let mut host = 0;
+        while let Some((at, length)) = first_of(&address[host..host_end], signs) {
+            host += at + length;
         }
-        let mut separated = path.split_inclusive(['?', '#', '&']);
-        // What comes before the first of them is the path.
-        out.push_str(separated.next().unwrap_or_default());
-        for field in separated {
-            let value = field.trim_end_matches(['?', '#', '&']);
-            match value.split_once('=') {
-                Some((name, value)) if !value.is_empty() && signs_in(name) => {
-                    out.extend([name, "=", REDACTED, &field[name.len() + 1 + value.len()..]]);
-                }
-                _ => out.push_str(field),
+        rest = address;
+        if host > 0 {
+            out.push_str(REDACTED);
+            // The sign stays.
+            let sign = if address[..host].ends_with('@') { 1 } else { 3 };
+            rest = &address[host - sign..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_queries(input: &str) -> String {
+    const SEPARATORS: [&str; 6] = ["?", "#", "&", "%3F", "%23", "%26"];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some((at, length)) = first_of(rest, &BEFORE_HOST) {
+        let (before, address) = rest.split_at(at + length);
+        out.push_str(before);
+        let (mut address, after) = address.split_at(address_end(address));
+        while let Some((at, length)) = first_of(address, &SEPARATORS) {
+            let (before, field) = address.split_at(at + length);
+            out.push_str(before);
+            address = field;
+            let named = first_of(field, &["=", "%3D"]);
+            let named = named.filter(|&(at, _)| first_of(&field[..at], &SEPARATORS).is_none());
+            let Some((name_end, length)) = named else { continue };
+            // A value goes on over what only looks like a separator in the address it belongs to.
+            let ends = if length == 1 { &SEPARATORS[..3] } else { &SEPARATORS[..] };
+            let value = &field[name_end + length..];
+            let value_end = first_of(value, ends).map_or(value.len(), |(at, _)| at);
+            if value_end > 0 && signs_in(&field[..name_end]) {
+                out.push_str(&field[..name_end + length]);
+                out.push_str(REDACTED);
+                address = &value[value_end..];
             }
         }
+        out.push_str(address);
         rest = after;
     }
     out.push_str(rest);
@@ -395,16 +449,16 @@ fn phone_number(text: &[u8]) -> Option<usize> {
     if text.first() != Some(&b'+') {
         return None;
     }
-    // With its country it is one of eight to fifteen digits.
+    // With its country it is one of eight to fifteen digits, some of which may stand in brackets.
     let (mut at, mut digits) = (1, 0);
-    while let Some(byte) = text.get(at) {
-        let is_between = matches!(byte, b' ' | b'-') && text.get(at + 1).is_some_and(u8::is_ascii_digit);
-        match byte {
-            b'0'..=b'9' if digits < 15 => digits += 1,
-            _ if is_between && digits > 0 && digits < 15 => {}
-            _ => break,
+    while digits < 15 {
+        let is_between = |byte: &&u8| matches!(byte, b' ' | b'-' | b'(' | b')');
+        let between = if digits == 0 { 0 } else { text[at..].iter().take_while(is_between).count() };
+        if between > 2 || !text.get(at + between).is_some_and(u8::is_ascii_digit) {
+            break;
         }
-        at += 1;
+        at += between + 1;
+        digits += 1;
     }
     let goes_on = text.get(at).is_some_and(u8::is_ascii_alphanumeric);
     (digits >= 8 && !goes_on).then_some(at)
@@ -438,6 +492,32 @@ mod tests {
                 "GET https://a.example/f?page=2&X-Amz-Signature=[REDACTED]#t",
             ),
             ("codepuppy://auth/callback?state=st&code=c-1", "codepuppy://auth/callback?state=st&code=[REDACTED]"),
+            (
+                "urls=https://a.example/v1,https://ann:secretpw@b.example/v1 next",
+                "urls=https://a.example/v1,https://[REDACTED]@b.example/v1 next",
+            ),
+            (
+                "url=https://auth.example/login?next=https://bob:pw2@app.example/cb&code=c-1",
+                "url=https://auth.example/login?next=https://[REDACTED]@app.example/cb&code=[REDACTED]",
+            ),
+            (
+                "https://auth.example/login?next=https%3A%2F%2Fbob%3Apw2%40app.example%2Fcb",
+                "https://auth.example/login?next=https%3A%2F%2F[REDACTED]%40app.example%2Fcb",
+            ),
+            (
+                "https://auth.example/login?next=https%3a%2f%2fapp.example%2fcb%3fcode%3Dc-1%26n%3D1&n=2",
+                "https://auth.example/login?next=https%3a%2f%2fapp.example%2fcb%3fcode%3D[REDACTED]%26n%3D1&n=2",
+            ),
+            ("https://a.example/cb?code=c%261&n=1", "https://a.example/cb?code=[REDACTED]&n=1"),
+            (
+                "https://a.example/?at=https%3A%2F%2Fb.example&by=ann%40c.example",
+                "https://a.example/?at=https%3A%2F%2Fb.example&by=ann%40c.example",
+            ),
+            ("(https://ann:pw@a.example/),https://b.example", "(https://[REDACTED]@a.example/),https://b.example"),
+            ("https://a.example/https://ann:p,w@b.example", "https://a.example/https://[REDACTED]@b.example"),
+            ("call +1 (415) 555-0132 now", "call [REDACTED] now"),
+            ("call +44(0)20 7946 0958.", "call [REDACTED]."),
+            ("sent to (+86) 138-0013-8000", "sent to ([REDACTED]"),
         ];
         for (line, expected) in cases {
             assert_eq!(scrub(line), expected, "{line}");

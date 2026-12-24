@@ -219,6 +219,20 @@ export function credentialLayout(input: { userDataPath: string; officialRuntimeP
   }
 }
 
+/**
+ * The stores the secret mask neither walks nor opens (ext policy/index.ts): those the fence closes, and the folders of the web
+ * views, which somebody who opens HOME as a project has below it. The system keeps those under the identifier of the application;
+ * the native client's data root is named after it (`codepuppy-platform` data_root.rs; there composition/local.rs closes both folders).
+ */
+export function storesBesideMask(userDataPath: string): CredentialLayout["fence"] {
+  const application = path.basename(userDataPath).replace(".native", "")
+  return [
+    ...credentialLayout({ userDataPath }).fence,
+    { path: layoutPaths(userDataPath).partitions, kind: "dir" },
+    { path: path.join(userDataPath, "../../WebKit", application), kind: "dir" },
+  ]
+}
+
 /** Collect identities without reading values or following symbolic links, including deny-only files. */
 export function credentialFileIdentities(layout: CredentialLayout, identities: Set<string>, log?: (line: string) => void): void {
   const visit = (file: string) => {

@@ -14,10 +14,13 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::SystemFailure;
+use super::new_file::put_in_place;
+use crate::crypto::sha256;
 use crate::hardening::{restrict_file_to_owner, sync_directory};
 use crate::single_instance::{HandedLaunch, InstanceClaim};
 use crate::subprocess::{RunError, ToolRun, run};
@@ -31,12 +34,18 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 /// How long a job that is replaced has to end before the new one is given up, and how often that is tried.
 const REPLACED_WITHIN: Duration = Duration::from_secs(3);
 const TRY_AGAIN: Duration = Duration::from_millis(50);
+/// What `launchctl print` ends with when it has no such job. Any other failure says nothing about the job.
+const NO_SUCH_JOB: i32 = 113;
+/// Tells the jobs the system has from those that are only written down: it says of a job what the program is
+/// started with, and this holds the digest of all the rest.
+const MARK: &str = "CODEPUPPY_WAKE_JOB";
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 
 /// Registers what is due with the system. Used on a lane.
 pub trait ScheduledWakePort: Send + Sync {
     /// Registers `job`, in the place of the one that has its name. When the system refuses it, that one
-    /// stays.
+    /// stays. One the system has just so already is left alone. So the application registers its jobs at
+    /// every start: that is what puts right one whose program moved, or whose replacement was broken off.
     fn register(&self, job: &WakeJob) -> Result<(), SystemFailure>;
     /// Removes the job `name`. One that is not there is removed.
     fn remove(&self, name: &WakeName) -> Result<(), SystemFailure>;
@@ -104,6 +113,9 @@ pub enum WakeState {
     NotLoaded,
     /// The user turned it off in the system settings.
     TurnedOff,
+    /// The system has it, and the program it starts is not there any more: the application was moved.
+    /// Registered again, it is armed.
+    ProgramGone,
 }
 
 /// What the program of a job brings to the application that runs.
@@ -129,12 +141,15 @@ pub struct LaunchdWakes {
     application: String,
     agents: PathBuf,
     launchctl: PathBuf,
+    /// Held for as long as a job is replaced or removed: one that fails puts back what was there before it.
+    changes: Arc<Mutex<()>>,
 }
 
 impl LaunchdWakes {
     /// Jobs of the application with this bundle identifier, written down in the folder `agents`.
     pub fn new(application: &str, agents: PathBuf) -> Self {
-        Self { application: application.to_owned(), agents, launchctl: PathBuf::from("/bin/launchctl") }
+        let launchctl = PathBuf::from("/bin/launchctl");
+        Self { application: application.to_owned(), agents, launchctl, changes: Arc::default() }
     }
 
     /// To be called first by a program that may have been started by a job. `true` when it was: it runs
@@ -145,7 +160,7 @@ impl LaunchdWakes {
             return Ok(false);
         }
         let mut beside = Command::new(std::env::current_exe()?);
-        beside.args(std::env::args_os().skip(1)).env_remove(JOB);
+        beside.args(std::env::args_os().skip(1)).env_remove(JOB).env_remove(MARK);
         beside.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         // The system ends the group of the job with it.
         #[cfg(unix)]
@@ -166,15 +181,19 @@ impl LaunchdWakes {
         self.agents.join(format!("{label}.plist"))
     }
 
-    /// The jobs of the user who has the folder, for as long as that user is logged in.
+    /// The jobs of the user this runs for, for as long as that user is logged in.
     fn domain(&self) -> Result<String, SystemFailure> {
         if host_target() != HostTarget::MacOs {
             return Err(SystemFailure::Unsupported);
         }
-        #[cfg(unix)]
-        return Ok(format!("gui/{}", std::os::unix::fs::MetadataExt::uid(&fs::metadata(&self.agents)?)));
-        #[cfg(not(unix))]
-        Err(SystemFailure::Unsupported)
+        let user = self.answer(["manageruid"])?;
+        let user = user.trim();
+        let is_number = !user.is_empty() && user.bytes().all(|byte| byte.is_ascii_digit());
+        if is_number { Ok(format!("gui/{user}")) } else { Err(SystemFailure::Unknown) }
+    }
+
+    fn one_at_a_time(&self) -> MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Has `launchd` drop the job `label` and start the one written down in `file` when it is due.
@@ -184,7 +203,7 @@ impl LaunchdWakes {
         let until = Instant::now() + REPLACED_WITHIN;
         loop {
             let bootstrap = [OsString::from("bootstrap"), domain.clone().into(), file.into()];
-            if self.ask(bootstrap)?.succeeded {
+            if self.ask(bootstrap)?.code == Some(0) {
                 return Ok(());
             }
             // It says "5" to everything, also while the job it had still ends.
@@ -200,19 +219,31 @@ impl LaunchdWakes {
 
     fn unload(&self, label: &str) -> Result<(), SystemFailure> {
         let service = format!("{}/{label}", self.domain()?);
-        if self.ask(["bootout", &service])?.succeeded || !self.is_loaded(label)? {
+        if self.ask(["bootout", &service])?.code == Some(0) || self.loaded(label)?.is_none() {
             Ok(())
         } else {
             Err(SystemFailure::Unknown)
         }
     }
 
-    fn is_loaded(&self, label: &str) -> Result<bool, SystemFailure> {
-        Ok(self.ask(["print", &format!("{}/{label}", self.domain()?)])?.succeeded)
+    /// What the system says of the job `label`; `None` when it does not have it.
+    fn loaded(&self, label: &str) -> Result<Option<String>, SystemFailure> {
+        let said = self.ask(["print", &format!("{}/{label}", self.domain()?)])?;
+        match said.code {
+            Some(0) => Ok(Some(said.text)),
+            Some(NO_SUCH_JOB) => Ok(None),
+            _ => Err(SystemFailure::Unknown),
+        }
     }
 
     fn is_turned_off(&self, label: &str) -> Result<bool, SystemFailure> {
-        Ok(is_disabled(&self.ask(["print-disabled", &self.domain()?])?.text, label))
+        Ok(is_disabled(&self.answer(["print-disabled", &self.domain()?])?, label))
+    }
+
+    /// What `launchctl` answers. A question it fails at has none.
+    fn answer(&self, arguments: impl IntoIterator<Item = impl Into<OsString>>) -> Result<String, SystemFailure> {
+        let said = self.ask(arguments)?;
+        if said.code == Some(0) { Ok(said.text) } else { Err(SystemFailure::Unknown) }
     }
 
     fn ask(&self, arguments: impl IntoIterator<Item = impl Into<OsString>>) -> Result<Said, SystemFailure> {
@@ -224,9 +255,9 @@ impl LaunchdWakes {
             stdout_cap: OUTPUT_CAP,
         });
         match said {
-            Ok(said) => {
-                Ok(Said { succeeded: said.status.success(), text: String::from_utf8_lossy(&said.stdout).into_owned() })
-            }
+            // Half an answer is none.
+            Ok(said) if said.truncated => Err(SystemFailure::Unknown),
+            Ok(said) => Ok(Said { code: said.status.code(), text: String::from_utf8_lossy(&said.stdout).into_owned() }),
             Err(RunError::Spawn(kind)) => Err(io::Error::from(kind).into()),
             Err(RunError::TimedOut | RunError::Wait(_)) => Err(SystemFailure::Unknown),
         }
@@ -238,15 +269,20 @@ impl ScheduledWakePort for LaunchdWakes {
         // The system would take it and fail at each of its times.
         fs::metadata(&job.program)?;
         let label = self.label(&job.name);
-        let written = plist(job, &label, &self.application)?;
+        let mark = sha256(plist(job, &label, &self.application, None)?.as_bytes()).to_hex();
+        let written = plist(job, &label, &self.application, Some(&mark))?;
+        let _held = self.one_at_a_time();
         fs::create_dir_all(&self.agents)?;
         let file = self.file(&label);
-        let before = fs::read(&file).ok();
         // The system tells the user of every job that is loaded, so one that is there stays.
-        if before.as_deref() == Some(written.as_bytes()) && self.is_loaded(&label)? {
+        let is_there = self.loaded(&label)?.is_some_and(|there| there.contains(&mark));
+        let before = fs::read(&file).ok();
+        if before.as_deref() != Some(written.as_bytes()) {
+            write_down(&file, written.as_bytes())?;
+        }
+        if is_there {
             return Ok(());
         }
-        write_down(&file, written.as_bytes())?;
         let loaded = self.load(&label, &file);
         if loaded.is_err() {
             match before {
@@ -263,10 +299,11 @@ impl ScheduledWakePort for LaunchdWakes {
 
     fn remove(&self, name: &WakeName) -> Result<(), SystemFailure> {
         let label = self.label(name);
-        // First what it would be loaded from at the next login.
+        let _held = self.one_at_a_time();
+        // First what it would be loaded from at the next login. The system keeps what it has, whatever
+        // becomes of that.
         match fs::remove_file(self.file(&label)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ if !self.agents.is_dir() => return Ok(()),
             _ => {}
         }
         self.unload(&label)
@@ -274,39 +311,46 @@ impl ScheduledWakePort for LaunchdWakes {
 
     fn registered(&self) -> Result<Vec<RegisteredWake>, SystemFailure> {
         let prefix = self.prefix();
-        let entries = match fs::read_dir(&self.agents) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            entries => entries?,
-        };
         let named = |label: &str| label.strip_prefix(&prefix).and_then(WakeName::new);
-        let written = entries.filter_map(|entry| {
-            let file = entry.ok()?.file_name().into_string().ok()?;
+        let written = match fs::read_dir(&self.agents) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            entries => entries?.collect::<io::Result<Vec<_>>>()?,
+        };
+        let written = written.into_iter().filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
             named(file.strip_suffix(".plist")?)
         });
         // A job stays loaded until the logout when only its file was removed.
-        let listed = self.ask(["list"])?.text;
-        let loaded: Vec<WakeName> =
-            listed.lines().filter_map(|line| line.rsplit('\t').next().and_then(named)).collect();
-        let mut names: Vec<WakeName> = written.chain(loaded.iter().cloned()).collect();
+        let listed = self.answer(["list"])?;
+        let loaded = listed.lines().filter_map(|line| line.rsplit('\t').next().and_then(named));
+        let mut names: Vec<WakeName> = written.chain(loaded).collect();
         names.sort();
         names.dedup();
-        let disabled = self.ask(["print-disabled", &self.domain()?])?.text;
-        let state = |name: &WakeName| {
-            if is_disabled(&disabled, &self.label(name)) {
-                WakeState::TurnedOff
-            } else if loaded.contains(name) {
-                WakeState::Armed
-            } else {
-                WakeState::NotLoaded
-            }
+        let disabled = self.answer(["print-disabled", &self.domain()?])?;
+        let state = |name: &WakeName| -> Result<WakeState, SystemFailure> {
+            let label = self.label(name);
+            let loaded = self.loaded(&label)?;
+            Ok(match loaded {
+                _ if is_disabled(&disabled, &label) => WakeState::TurnedOff,
+                None => WakeState::NotLoaded,
+                Some(job) if program_of(&job)?.is_file() => WakeState::Armed,
+                Some(_) => WakeState::ProgramGone,
+            })
         };
-        Ok(names.into_iter().map(|name| RegisteredWake { state: state(&name), name }).collect())
+        names.into_iter().map(|name| Ok(RegisteredWake { state: state(&name)?, name })).collect()
     }
 }
 
 struct Said {
-    succeeded: bool,
+    /// What it ended with, unless a signal ended it.
+    code: Option<i32>,
     text: String,
+}
+
+/// The program of the job `launchctl print` said `text` of.
+fn program_of(text: &str) -> Result<&Path, SystemFailure> {
+    let program = text.lines().find_map(|line| line.trim_start().strip_prefix("program = "));
+    program.map(Path::new).ok_or(SystemFailure::Unknown)
 }
 
 /// Whether `launchctl print-disabled` lists `label` as one that does not run: `"label" => disabled`, and
@@ -321,21 +365,16 @@ fn is_disabled(listed: &str, label: &str) -> bool {
 
 /// Puts `bytes` in the place of `file` in one step. The system refuses a job others may write.
 fn write_down(file: &Path, bytes: &[u8]) -> io::Result<()> {
-    let next = file.with_extension("next");
-    let mut written = fs::File::create(&next)?;
-    let done = restrict_file_to_owner(&next)
-        .and_then(|()| written.write_all(bytes))
-        .and_then(|()| written.sync_all())
-        .and_then(|()| fs::rename(&next, file))
-        .and_then(|()| file.parent().map_or(Ok(()), sync_directory));
-    if done.is_err() {
-        fs::remove_file(&next).ok();
-    }
-    done
+    put_in_place(file, |beside, mut written| {
+        restrict_file_to_owner(beside)?;
+        written.write_all(bytes)?;
+        written.sync_all()
+    })?;
+    file.parent().map_or(Ok(()), sync_directory)
 }
 
-/// The property list `launchd` reads `job` from (`man launchd.plist`).
-fn plist(job: &WakeJob, label: &str, application: &str) -> Result<String, SystemFailure> {
+/// The property list `launchd` reads `job` from (`man launchd.plist`), with its [`MARK`].
+fn plist(job: &WakeJob, label: &str, application: &str, mark: Option<&str>) -> Result<String, SystemFailure> {
     let program = job.program.to_str().ok_or(SystemFailure::Unsupported)?;
     let arguments = std::iter::once(program).chain(job.arguments.iter().map(String::as_str));
     let arguments: String = arguments.map(string).collect();
@@ -348,14 +387,17 @@ fn plist(job: &WakeJob, label: &str, application: &str) -> Result<String, System
             format!("<key>StartCalendarInterval</key><array>{times}</array>")
         }
     };
+    let mark =
+        mark.map(|mark| format!("<key>EnvironmentVariables</key><dict><key>{MARK}</key>{}</dict>", string(mark)));
     // The system settings show the job under the name of the application it belongs to.
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict><key>Label</key>{}<key>AssociatedBundleIdentifiers</key>{}\
-         <key>ProgramArguments</key><array>{arguments}</array>{due}</dict></plist>\n",
+         <key>ProgramArguments</key><array>{arguments}</array>{due}{}</dict></plist>\n",
         string(label),
         string(application),
+        mark.unwrap_or_default(),
     ))
 }
 

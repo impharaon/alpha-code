@@ -12,7 +12,7 @@ fn targets() -> [NotificationTarget; 3] {
             automation: AutomationId::new("daily").unwrap(),
             run: AutomationRunId::new("auto-daily-1").unwrap(),
         },
-        NotificationTarget::Page(String::from("account/wallet")),
+        NotificationTarget::Page(NotificationPage::Account),
     ]
 }
 
@@ -47,6 +47,18 @@ fn a_click_says_what_the_notification_was_about() {
     assert_eq!(click(vec![pair(KIND, "chat")]), None);
     assert_eq!(click(vec![pair(KIND, "run"), pair(NAME, "auto-daily-1")]), None, "a run of nothing");
     assert_eq!(click(vec![pair(KIND, "window"), pair(NAME, "1")]), None);
+    assert_eq!(click(vec![pair(KIND, "page"), pair(NAME, "../elsewhere")]), None, "no page of the window");
+}
+
+#[test]
+fn one_the_user_was_never_asked_about_is_not_said_to_be_shown() {
+    let asked = |permission| posted(permission, || true);
+    assert_eq!(asked(NotificationPermission::NotAsked), Ok(Posted::WaitsForPermission));
+    assert_eq!(asked(NotificationPermission::Allowed), Ok(Posted::Shown));
+    assert_eq!(asked(NotificationPermission::Quiet), Ok(Posted::Shown));
+    let denied = posted(NotificationPermission::Denied, || panic!("the system was handed one"));
+    assert_eq!(denied, Err(SystemFailure::NotPermitted));
+    assert_eq!(posted(NotificationPermission::Allowed, || false), Err(SystemFailure::Unknown));
 }
 
 #[test]

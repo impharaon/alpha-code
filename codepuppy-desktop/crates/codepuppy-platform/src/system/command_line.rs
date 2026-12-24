@@ -5,10 +5,11 @@
 //! written: one that was moved since is repaired by installing it again.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::SystemFailure;
+use super::new_file::put_in_place;
 use crate::{HostTarget, host_target};
 
 pub const COMMAND: &str = "codepuppy";
@@ -19,7 +20,8 @@ const OPENS_FOLDER: &str = "codepuppy://chat?directory=";
 
 /// The command in a terminal. Used on a lane.
 pub trait CommandLinePort: Send + Sync {
-    /// `Unsupported`: this system has no such command, or the application lies in no bundle.
+    /// `Unsupported`: this system has no such command, or the application lies in no bundle. `NotPermitted`:
+    /// there is a file nobody may read.
     fn state(&self) -> Result<CommandLineState, SystemFailure>;
     /// Installs or repairs it. `NotPermitted` also when the file belongs to somebody else.
     fn install(&self) -> Result<(), SystemFailure>;
@@ -71,7 +73,7 @@ impl CommandLineTool {
 {MARKER}
 APP='{bundle}'
 if [ "$#" -eq 0 ]; then exec /usr/bin/open -a "$APP"; fi
-DIR=$(cd -- "$1" 2>/dev/null && pwd -P) || {{ echo "codepuppy: not a directory: $1" >&2; exit 1; }}
+DIR=$(unset CDPATH; cd -- "$1" 2>/dev/null && pwd -P) || {{ echo "codepuppy: not a directory: $1" >&2; exit 1; }}
 ENCODED=$(printf '%s' "$DIR" | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \n' | /usr/bin/sed 's/../%&/g')
 exec /usr/bin/open -a "$APP" "{OPENS_FOLDER}$ENCODED"
 "#
@@ -86,6 +88,8 @@ impl CommandLinePort for CommandLineTool {
         let is_nothing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound && !file.is_symlink();
         let there = match fs::read(&file) {
             Err(error) if is_nothing(&error) => return Ok(CommandLineState::Missing),
+            // Whose it is cannot be said.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error.into()),
             there => there.ok().and_then(|bytes| String::from_utf8(bytes).ok()),
         };
         match there.filter(|text| text.lines().any(|line| line == MARKER)) {
@@ -104,13 +108,9 @@ impl CommandLinePort for CommandLineTool {
             return Err(SystemFailure::NotPermitted);
         }
         fs::create_dir_all(&self.folder)?;
-        let next = self.folder.join(format!("{COMMAND}.{}.tmp", std::process::id()));
-        let done =
-            fs::write(&next, script).and_then(|()| make_runnable(&next)).and_then(|()| fs::rename(&next, self.file()));
-        if done.is_err() {
-            fs::remove_file(&next).ok();
-        }
-        Ok(done?)
+        Ok(put_in_place(&self.file(), |beside, mut file| {
+            file.write_all(script.as_bytes()).and_then(|()| make_runnable(beside))
+        })?)
     }
 
     fn remove(&self) -> Result<(), SystemFailure> {
@@ -248,7 +248,8 @@ mod tests {
             let path = format!("{}:/usr/bin:/bin", home.folder().display());
             let mut command = Command::new("/bin/sh");
             command.args(["-c", "exec codepuppy \"$@\"", "sh"]).args(words).env("PATH", path).current_dir(&home.0);
-            command.output().unwrap()
+            // With it `cd` says where it went.
+            command.env("CDPATH", &home.0).output().unwrap()
         };
 
         assert!(run(&["项目 a&b"]).status.success());
@@ -264,5 +265,47 @@ mod tests {
         let refused = run(&["missing"]);
         assert_eq!(refused.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&refused.stderr), "codepuppy: not a directory: missing\n");
+    }
+
+    /// Two copies of the application install their command at once: one of them is there, whole.
+    #[test]
+    fn two_installations_at_once_leave_one_of_the_two_commands() {
+        let home = Home::new("at-once");
+        let tools = ["Old.app", "New.app"].map(|application| home.tool(application));
+        for _ in 0..200 {
+            std::thread::scope(|scope| {
+                let started = tools.each_ref().map(|tool| scope.spawn(|| tool.install()));
+                assert_eq!(started.map(|one| one.join().unwrap()), [Ok(()), Ok(())]);
+            });
+            let there = fs::read_to_string(home.folder().join(COMMAND)).unwrap();
+            assert!(tools.iter().any(|tool| tool.script().unwrap() == there), "{there}");
+            assert_eq!(fs::read_dir(home.folder()).unwrap().count(), 1, "nothing is left beside it");
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_be_read_is_nobody_elses() {
+        let home = Home::new("closed");
+        let (file, tool) = (home.folder().join(COMMAND), home.tool("Code Puppy.app"));
+        tool.install().unwrap();
+        home.allow(&file, 0o000);
+        assert_eq!(tool.state(), Err(SystemFailure::NotPermitted));
+        assert_eq!(tool.install(), Err(SystemFailure::NotPermitted));
+        assert_eq!(tool.remove(), Err(SystemFailure::NotPermitted), "it is still there");
+        home.allow(&file, 0o755);
+        tool.remove().unwrap();
+        assert_eq!(tool.state(), Ok(CommandLineState::Missing));
+    }
+
+    #[test]
+    fn the_command_is_written_through_no_link() {
+        let home = Home::new("link");
+        let other = home.0.join("other");
+        fs::create_dir_all(home.folder()).unwrap();
+        fs::write(&other, "kept").unwrap();
+        let known = home.folder().join(format!("{COMMAND}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&other, &known).unwrap();
+        home.tool("Code Puppy.app").install().unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "kept");
     }
 }

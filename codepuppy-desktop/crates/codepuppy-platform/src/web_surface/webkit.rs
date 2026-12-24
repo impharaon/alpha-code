@@ -5,7 +5,7 @@
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
 //!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],
-//!   [`application_runs`] and [`give`] run elsewhere, and they touch no view.
+//!   [`remove_store`] and [`give`] run elsewhere, and they touch no view.
 //! - **Messages.** Every message goes to an object of the class that documents it, with the argument and
 //!   result types of the macOS 13.3 SDK or newer. What needs a newer system is asked for in [`draws`]
 //!   first, and a missing object ends the function that needs it.
@@ -20,9 +20,11 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock, mpsc};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io, thread};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -42,6 +44,7 @@ use super::{
     CaptureFrame, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie, SurfacePlacement, SurfacePolicy,
     WebSurfaceHandle,
 };
+use crate::crypto::encode_hex;
 use crate::proxy::PROXY_USER;
 
 type Object = Retained<AnyObject>;
@@ -89,6 +92,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
     fn pthread_main_np() -> c_int;
 }
 
@@ -100,8 +105,22 @@ struct View {
     store: Object,
     placement: SurfacePlacement,
     page: Option<Rc<Page>>,
+    /// The navigation that loads `page`. WebKit names it when it tells how one ended, which may still be
+    /// that of the page before.
+    navigation: Option<Object>,
+    keyboard: Keyboard,
     /// When its page was last loaded again because its process had ended.
     revived: Option<Instant>,
+}
+
+/// Whether the user types in a view. A view that leaves its window loses the keyboard, and gets it back
+/// when it is there again.
+#[derive(Clone, Copy, Default)]
+struct Keyboard {
+    /// It had it when it was last seen in its window.
+    held: bool,
+    /// It is in its window again and does not have it yet.
+    owed: bool,
 }
 
 thread_local! {
@@ -194,11 +213,47 @@ pub(super) fn draws(profile: WebSurfaceProfile) -> bool {
     own && class_has(c"WKPreferences", sel!(_features)) && has(c"WKPreferences", sel!(_setEnabled:forFeature:))
 }
 
-/// Whether this process is an application that runs its events. In any other nothing carries out an
-/// order, and nothing was ever drawn.
-fn application_runs() -> bool {
+/// Whether this process is an application that runs its events: in any other nothing carries out an order,
+/// and nothing was ever drawn. The main thread says so; no other one asks the application.
+static APPLICATION: AtomicU8 = AtomicU8::new(NONE);
+const NONE: u8 = 0;
+const RUNS: u8 = 1;
+const ENDED: u8 = 2;
+
+fn is_main_thread() -> bool {
+    // SAFETY: only asks which thread this is.
+    unsafe { pthread_main_np() != 0 }
+}
+
+pub(super) fn application_draws() -> bool {
     // SAFETY: AppKit sets the pointer once and keeps the object; `isRunning` only reads a flag.
-    unsafe { !NSApp.is_null() && msg_send![NSApp, isRunning] }
+    let runs = is_main_thread() && unsafe { !NSApp.is_null() && msg_send![NSApp, isRunning] };
+    if runs {
+        APPLICATION.store(RUNS, Ordering::Release);
+    }
+    runs
+}
+
+pub(super) fn application_ends() {
+    APPLICATION.compare_exchange(RUNS, ENDED, Ordering::AcqRel, Ordering::Acquire).ok();
+}
+
+pub(super) fn between_events<W: FnOnce() + 'static>(delay: Duration, work: W) {
+    extern "C" fn carry_out<W: FnOnce()>(work: *mut c_void) {
+        // SAFETY: the pointer is the box made below, and the queue calls this once for it.
+        let work = unsafe { Box::from_raw(work.cast::<W>()) };
+        autoreleasepool(work);
+    }
+    const NOW: u64 = 0;
+    // Another thread may not hand its work over.
+    if !is_main_thread() {
+        return;
+    }
+    let work = Box::into_raw(Box::new(work)).cast();
+    let delay = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
+    // SAFETY: the main queue lasts as long as the process, and `carry_out` takes the box over. The work was
+    // made on the thread that carries it out.
+    unsafe { dispatch_after_f(dispatch_time(NOW, delay), &raw const _dispatch_main_q, work, carry_out::<W>) }
 }
 
 // ── the orders ───────────────────────────────────────────────────────────────────────────────
@@ -208,6 +263,7 @@ pub(super) fn give(order: Order) {
     extern "C" fn carry_out(order: *mut c_void) {
         // SAFETY: the pointer is the box made below, and the queue calls this once for it.
         let order = unsafe { Box::from_raw(order.cast::<Order>()) };
+        application_draws();
         autoreleasepool(|| execute(*order));
     }
     let order = Box::into_raw(Box::new(order)).cast();
@@ -221,7 +277,9 @@ fn execute(order: Order) {
         Order::Create { handle, policy, events } => {
             if let Some((view, store)) = create(&policy) {
                 let placement = SurfacePlacement::Detached;
-                let open = View { policy: *policy, events, view, store, placement, page: None, revived: None };
+                let (page, navigation, keyboard, revived) = (None, None, Keyboard::default(), None);
+                let open =
+                    View { policy: *policy, events, view, store, placement, page, navigation, keyboard, revived };
                 VIEWS.with_borrow_mut(|views| views.insert(handle, open));
             }
         }
@@ -238,14 +296,15 @@ fn execute(order: Order) {
 }
 
 /// Removes the storage `store`, whose last view closed at `closed` if this run had one, and waits until it
-/// is gone for good. Never from the main thread, which does it.
+/// is gone for good. Never from the main thread, which does it. Returns whether nothing is left: without an
+/// application nobody removes what another run left there.
 pub(super) fn remove_store(store: StoreId, closed: Option<Instant>) -> bool {
-    if !application_runs() {
-        return true;
-    }
-    // SAFETY: only asks which thread this is.
-    if unsafe { pthread_main_np() } != 0 {
-        return false;
+    match APPLICATION.load(Ordering::Acquire) {
+        RUNS if is_main_thread() => return false,
+        RUNS => {}
+        // Nothing this run asked for was ever drawn.
+        NONE => return !is_stored(store),
+        _ => return closed.is_none() && !is_stored(store),
     }
     let late = closed.map(|closed| (closed + WRITTEN_WITHIN).saturating_duration_since(Instant::now()));
     is_removed(store)
@@ -262,11 +321,35 @@ fn is_removed(store: StoreId) -> bool {
     loop {
         let (done, said) = mpsc::channel();
         give(Order::Remove { store, done });
-        match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let answer = loop {
+            match said.recv_timeout(RETRY_REMOVAL) {
+                // The main thread may be waiting for this one by now: it is asked no more once it ends.
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline && !has_ended() => {}
+                answer => break answer,
+            }
+        };
+        match answer {
             Ok(true) => return true,
-            Ok(false) if Instant::now() + RETRY_REMOVAL < deadline => thread::sleep(RETRY_REMOVAL),
+            Ok(false) if Instant::now() + RETRY_REMOVAL < deadline && !has_ended() => thread::sleep(RETRY_REMOVAL),
             _ => return false,
         }
+    }
+}
+
+fn has_ended() -> bool {
+    APPLICATION.load(Ordering::Acquire) == ENDED
+}
+
+/// Whether the system has something on the disk under `store`. What cannot be looked at may be there.
+fn is_stored(store: StoreId) -> bool {
+    let Some(storage) = storage() else { return true };
+    let id = encode_hex(&store);
+    match fs::read_dir(storage.join("WebsiteDataStore")) {
+        Ok(mut stores) => stores.any(|found| match found {
+            Ok(found) => found.file_name().to_string_lossy().replace('-', "").eq_ignore_ascii_case(&id),
+            Err(_) => true,
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
 }
 
@@ -356,23 +439,39 @@ fn data_store(policy: &SurfacePolicy) -> Option<Object> {
     }
     // SAFETY: returns a new storage in memory.
     let store: Object = unsafe { Retained::retain_raw(msg_send![stores, nonPersistentDataStore]) }?;
-    if let NetworkAccess::LoopbackProxy { port, token, .. } = &policy.network {
-        let [port, token] =
-            [port.to_string(), token.expose_secret().clone()].map(|text| std::ffi::CString::new(text).ok());
-        let (port, token, user) = (port?, token?, std::ffi::CString::new(PROXY_USER).ok()?);
-        // SAFETY: the functions have the signatures of their headers, the strings live through the calls,
-        // and `create` functions return owned objects. The array keeps the configuration.
-        unsafe {
-            let endpoint = Retained::from_retained(nw_endpoint_create_host(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
-            let proxy = Retained::from_retained(PROXY_FUNCTIONS.connect?(endpoint.as_ptr(), NIL))?;
-            PROXY_FUNCTIONS.credential?(proxy.as_ptr(), user.as_ptr(), token.as_ptr());
-            // A proxy that does not answer is no reason to go without it.
-            PROXY_FUNCTIONS.failover?(proxy.as_ptr(), false);
-            let proxies: *mut AnyObject = msg_send![class(c"NSArray")?, arrayWithObject: proxy.as_ptr()];
-            let (): () = msg_send![store.as_ptr(), setProxyConfigurations: proxies];
-        }
+    match &policy.network {
+        NetworkAccess::LoopbackProxy { port, token, .. } => put_behind_proxy(&store, *port, token.expose_secret())?,
+        // Nothing is behind it. A system without the functions leaves the page to its rules and switches.
+        NetworkAccess::None => put_behind_proxy(&store, NOBODY, "").unwrap_or_default(),
+        NetworkAccess::PinnedOrigin(_) => {}
     }
     Some(store)
+}
+
+/// A port of this machine nobody answers on: it is reserved, and only the system itself could take it.
+const NOBODY: u16 = 1;
+
+/// Sends everything a page asks for from `store` to the proxy on `port`, and nowhere if that does not answer.
+/// Only what is on this machine itself the system asks directly, whatever the proxy: there the rules of the
+/// page are the wall.
+fn put_behind_proxy(store: &Object, port: u16, token: &str) -> Option<()> {
+    let [port, token, user] = [&port.to_string(), token, PROXY_USER].map(|text| std::ffi::CString::new(text).ok());
+    let (port, token, user) = (port?, token?, user?);
+    // SAFETY: the functions have the signatures of their headers and are there with the one of the storage,
+    // the strings live through the calls, and `create` functions return owned objects. The array keeps the
+    // configuration.
+    unsafe {
+        let ProxyFunctions { connect, credential, failover } = &PROXY_FUNCTIONS;
+        let (connect, credential, failover) = ((*connect)?, (*credential)?, (*failover)?);
+        let endpoint = Retained::from_retained(nw_endpoint_create_host(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
+        let proxy = Retained::from_retained(connect(endpoint.as_ptr(), NIL))?;
+        credential(proxy.as_ptr(), user.as_ptr(), token.as_ptr());
+        // A proxy that does not answer is no reason to go without it.
+        failover(proxy.as_ptr(), false);
+        let proxies: *mut AnyObject = msg_send![class(c"NSArray")?, arrayWithObject: proxy.as_ptr()];
+        let (): () = msg_send![store.as_ptr(), setProxyConfigurations: proxies];
+    }
+    Some(())
 }
 
 /// What a document has the system do for a page it only announces: connect to its host, and look the host
@@ -474,27 +573,40 @@ fn load(handle: WebSurfaceHandle, page: Page) {
     let page = Rc::new(page);
     let kept = open(handle, |open| {
         open.page = Some(Rc::clone(&page));
-        (open.view.clone(), open.store.clone())
+        // Whatever ends from here on until this page is on its way is another one.
+        open.navigation = None;
+        open.store.clone()
     });
-    let Some((view, store)) = kept else { return };
-    let Some(cookie) = &page.cookie else { return visit(&view, &page.url) };
+    let Some(store) = kept else { return };
+    let Some(cookie) = &page.cookie else { return visit(handle, &page) };
     let signed_in = Rc::clone(&page);
-    sign_in(&store, cookie, move || {
-        // Another page may have been asked for since, or the wallet closed.
-        let still = |open: &mut View| open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, &signed_in));
-        if open(handle, still) == Some(true) {
-            visit(&view, &signed_in.url);
-        }
-    });
+    sign_in(&store, cookie, move || visit(handle, &signed_in));
 }
 
-fn visit(view: &Object, address: &str) {
-    if let (Some(url), Some(requests)) = (url(address), class(c"NSURLRequest")) {
-        // SAFETY: the view keeps the request it is given.
-        unsafe {
-            let request: *mut AnyObject = msg_send![requests, requestWithURL: url.as_ptr()];
-            let _: *mut AnyObject = msg_send![view.as_ptr(), loadRequest: request];
+/// Has the view `handle` go to `page`, if it is still the one it is to show.
+fn visit(handle: WebSurfaceHandle, page: &Rc<Page>) {
+    // Another page may have been asked for since, or the view closed.
+    let still = |open: &mut View| {
+        open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, page)).then(|| (open.view.clone(), open.events.clone()))
+    };
+    let Some((view, events)) = open(handle, still).flatten() else { return };
+    let navigation = go(&view, &page.url);
+    if navigation.is_none() {
+        page.capture.take();
+        if let Some(events) = events {
+            events.failed(handle);
         }
+    }
+    open(handle, |open| open.navigation = navigation);
+}
+
+/// Has `view` go to `address`. Returns the navigation, if that is an address.
+fn go(view: &Object, address: &str) -> Option<Object> {
+    let (url, requests) = (url(address)?, class(c"NSURLRequest")?);
+    // SAFETY: the view keeps the request it is given. The navigation is its own, or null.
+    unsafe {
+        let request: *mut AnyObject = msg_send![requests, requestWithURL: url.as_ptr()];
+        Retained::retain_raw(msg_send![view.as_ptr(), loadRequest: request])
     }
 }
 
@@ -534,27 +646,51 @@ fn settle(handle: WebSurfaceHandle, focus: bool) {
         match (placement, container) {
             (SurfacePlacement::Attached { focused, .. }, Some(container)) => {
                 if within != container.as_ptr() {
+                    note_keyboard(handle, &view);
                     const WIDTH_AND_HEIGHT: usize = 2 | 16;
                     let bounds: NSRect = msg_send![container.as_ptr(), bounds];
                     let (): () = msg_send![view.as_ptr(), setFrame: bounds];
                     let (): () = msg_send![view.as_ptr(), setAutoresizingMask: WIDTH_AND_HEIGHT];
                     let (): () = msg_send![container.as_ptr(), addSubview: view.as_ptr()];
+                    open(handle, |open| open.keyboard.owed = open.keyboard.held);
                 }
                 if focused && focus {
-                    let window: *mut AnyObject = msg_send![view.as_ptr(), window];
-                    let _: BOOL = msg_send![window, makeFirstResponder: view.as_ptr()];
+                    open(handle, |open| open.keyboard.owed = true);
                 }
+                note_keyboard(handle, &view);
             }
-            _ if !within.is_null() => msg_send![view.as_ptr(), removeFromSuperview],
+            _ if !within.is_null() => {
+                note_keyboard(handle, &view);
+                let (): () = msg_send![view.as_ptr(), removeFromSuperview];
+            }
             _ => {}
         }
     }
 }
 
+/// Gives the view `handle` the keyboard if it is owed it, or notes whether it has it. Only of a view the
+/// user can see: the window takes the keyboard from one it hides.
+fn note_keyboard(handle: WebSurfaceHandle, view: &Object) {
+    // SAFETY: a view has a window or null, which answers null, and the responder is asked whether it knows
+    // the message of a view before it gets that.
+    unsafe {
+        let window: *mut AnyObject = msg_send![view.as_ptr(), window];
+        if window.is_null() || msg_send![view.as_ptr(), isHiddenOrHasHiddenAncestor] {
+            return;
+        }
+        if open(handle, |open| std::mem::take(&mut open.keyboard.owed)) == Some(true) {
+            let _: BOOL = msg_send![window, makeFirstResponder: view.as_ptr()];
+        }
+        let responder: *mut AnyObject = msg_send![window, firstResponder];
+        let is_view: bool = msg_send![responder, respondsToSelector: sel!(isDescendantOf:)];
+        let held = is_view && msg_send![responder, isDescendantOf: view.as_ptr()];
+        open(handle, |open| open.keyboard.held = held);
+    }
+}
+
 /// Has the view `handle` drawn in `container`, whenever it is placed. Only the thread that draws has one.
 pub(super) fn host(handle: WebSurfaceHandle, container: &dyn HasWindowHandle) {
-    // SAFETY: only asks which thread this is.
-    if unsafe { pthread_main_np() } == 0 {
+    if !is_main_thread() {
         return;
     }
     let Ok(RawWindowHandle::AppKit(container)) = container.window_handle().map(|handle| handle.as_raw()) else {
@@ -569,6 +705,8 @@ pub(super) fn host(handle: WebSurfaceHandle, container: &dyn HasWindowHandle) {
     if !known {
         CONTAINERS.with_borrow_mut(|containers| containers.insert(handle, container));
         settle(handle, true);
+    } else if let Some(view) = open(handle, |open| open.view.clone()) {
+        note_keyboard(handle, &view);
     }
 }
 
@@ -728,7 +866,7 @@ fn follow(view: *mut AnyObject, address: &str, place: Place) -> bool {
     match verdict {
         Verdict::Allow => return true,
         Verdict::Refuse => {}
-        Verdict::LoadHere => visit(&view, address),
+        Verdict::LoadHere => drop(go(&view, address)),
         Verdict::Leave => {
             if let Some(events) = events {
                 events.leaves(handle, address);
@@ -803,11 +941,15 @@ extern "C-unwind" fn received(_: *mut AnyObject, _: Sel, _: *mut AnyObject, mess
     }
 }
 
-extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, _: *mut AnyObject) {
+/// What waits for the pixels of the page, if `navigation` is the one that loads it.
+fn capture_of(open: &View, navigation: *mut AnyObject) -> Option<(CaptureFrame, mpsc::Sender<CapturedImage>)> {
+    let own = open.navigation.as_ref().filter(|own| own.as_ptr() == navigation);
+    own.and(open.page.as_ref()).and_then(|page| page.capture.take())
+}
+
+extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, navigation: *mut AnyObject) {
     let Some(handle) = handle_of(view) else { return };
-    let loaded = open(handle, |open| {
-        (open.view.clone(), open.events.clone(), open.page.as_ref().and_then(|page| page.capture.take()))
-    });
+    let loaded = open(handle, |open| (open.view.clone(), open.events.clone(), capture_of(open, navigation)));
     let Some((view, events, capture)) = loaded else { return };
     if let Some(events) = events {
         events.loaded(handle);
@@ -817,32 +959,48 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, _
     }
 }
 
-/// The document could not be loaded, so there is nothing to capture.
+/// A page could not be loaded, so there is nothing to capture of it.
 extern "C-unwind" fn failed(
     _: *mut AnyObject,
     _: Sel,
     view: *mut AnyObject,
-    _: *mut AnyObject,
-    _error: *mut AnyObject,
+    navigation: *mut AnyObject,
+    error: *mut AnyObject,
 ) {
-    if let Some(handle) = handle_of(view) {
-        open(handle, |open| open.page.as_ref().map(|page| page.capture.take()));
+    let Some(handle) = handle_of(view) else { return };
+    let events = open(handle, |open| {
+        capture_of(open, navigation);
+        open.events.clone()
+    });
+    if let Some(events) = events.flatten().filter(|_| !is_given_up(error)) {
+        events.failed(handle);
     }
 }
 
-/// The process that drew the page ended, which leaves the view empty: the page is loaded once more.
+/// Whether the page of the `NSError` at `error` was left for another one, or was not to be shown here:
+/// nobody misses it.
+fn is_given_up(error: *mut AnyObject) -> bool {
+    const CANCELLED: isize = -999;
+    const DECIDED_AGAINST: isize = 102;
+    // SAFETY: an error has a domain, which is a string, and a code.
+    let (domain, code): (String, isize) = unsafe { (read(msg_send![error, domain]), msg_send![error, code]) };
+    matches!((domain.as_str(), code), ("NSURLErrorDomain", CANCELLED) | ("WebKitErrorDomain", DECIDED_AGAINST))
+}
+
+/// The process that drew the page ended, which leaves the view empty: the page is loaded once more. One
+/// that ends again at once is not loadable.
 extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObject) {
     let now = Instant::now();
-    let again = handle_of(view).and_then(|handle| {
-        open(handle, |open| {
-            let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
-            open.revived = Some(now);
-            due.then(|| (open.view.clone(), open.page.clone()))
-        })
-        .flatten()
+    let Some(handle) = handle_of(view) else { return };
+    let ended = open(handle, |open| {
+        let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
+        open.revived = Some(now);
+        (open.page.clone().filter(|_| due), open.events.clone())
     });
-    if let Some((view, Some(page))) = again {
-        visit(&view, &page.url);
+    match ended {
+        Some((Some(page), _)) => visit(handle, &page),
+        Some((None, Some(events))) => events.failed(handle),
+        _ => {}
     }
 }
 

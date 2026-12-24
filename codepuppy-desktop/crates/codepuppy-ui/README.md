@@ -1,0 +1,210 @@
+# codepuppy-ui
+
+The design system of the native client: the look of the released client in Rust. `packages/ui-mac/src/renderer/codepuppy-ui/tokens.css` decides every value (a test compares them one by one) and `packages/ui-mac/src/renderer/design-system` every component and state. Nothing is designed here; what differs from the released client is a defect.
+
+## A page
+
+A page is a tree of `Node`s, made anew from the state of its feature. It does no I/O, keeps nothing and names no colour.
+
+```rust
+use codepuppy_ui::components::{Button, InlineNotice, PageScaffold, SaveStatus, SettingGroup, SettingRow, Switch};
+use codepuppy_ui::{IconName, Message, Node, Tone, nodes};
+
+struct Saving {
+    is_on: bool,
+    status: SaveStatus,
+    failure: Option<String>,
+}
+
+fn page(saving: &Saving) -> Node {
+    let row = SettingRow::switch("settings/save", Message::SettingsAutoSaveLabel, saving.is_on, "settings.save-toggle");
+    let mut children = nodes![SettingGroup::new("settings/chat", None::<Message>).children(nodes![row.status(saving.status)])];
+    if let Some(why) = &saving.failure {
+        children.insert(0, InlineNotice::new("settings/failure", Tone::Danger, why.clone()).into());
+    }
+    PageScaffold::new("settings/page", Message::SettingsTabGeneral)
+        .actions(nodes![Button::new("settings/again", Message::CommonRetry).icon(IconName::Refresh).press("settings.load")])
+        .children(children)
+        .into()
+}
+
+let page = page(&Saving { is_on: true, status: SaveStatus::Idle, failure: None });
+assert_eq!(page.validate(), Ok(()));
+assert_eq!(page.component::<Switch>("settings/save").map(|switch| switch.is_on), Some(true));
+```
+
+| What | How |
+| --- | --- |
+| Key | The first argument, `area/control`, once in a window. A `&'static str`, or a `String` for one of many. A control over a choice takes a static key, or `("models/effort", row)` in a list. |
+| Words | A `Message`, or a `String` for names and numbers. Words that may be missing also take an `Option`. |
+| Press | `.press(..)`, `.close(..)`, `.submit(..)` take a `Command`, a command id, or `("list", index)`, which arrives as `UiIntent::Choose`. Without one there is nothing to press. |
+| Choice | `Select`, `Segmented`, `Tabs`, `RadioGroup`, `Slider`, `NumberStepper` send `UiIntent::Choose { listbox: key, index }`. For the last two the index is the value less the smallest one. |
+| Off | `.enabled(false)`, or `.blocked(reason)`: it cannot be used, but the keyboard and a reader get to it and learn why. |
+| Waiting, failed | `.busy(true)`, `.error(words)`, `.status(SaveStatus::..)`. |
+| Typed text | The page gives a field its text as `value`. The application edits the text of the field that has the keyboard, by its key. |
+| Popups | Menus, lists, popovers and tooltips open and close by themselves; `.on_open(intent)` tells the page. |
+| Dialogs, sheets, toasts | They are open while they are in the tree. `.close(intent)` is Escape, the cross and a press outside. |
+| Places | `.children(nodes![..])`, `.actions(..)`, `.lead(..)`, `.badge(..)`, `.meta(..)`, `.footer(..)`, `.control(..)` take nodes: components, or the plain nodes (`Node::Text { .. }`), which look like the components. |
+
+Buttons stand at the right, the main one last. A screen has at most one `Button::primary`. State is one line.
+
+A page does not do hover, pressed, the ring of the keyboard, folding, the arrow keys, the name and the role for a reader: the components do. Read `page.component::<Button>("settings/again")` in a test of a page; every field of a component is public.
+
+## Components
+
+`use codepuppy_ui::components::*;`. The name in brackets is that of the design system where it differs. All builder methods are documented where they are defined.
+
+### Words and layout
+
+| Component | Use |
+| --- | --- |
+| `Stack::row(key)`, `Stack::column(key)` | Children beside or under one another: `.children(..) .gap(8) .padding([top, right, bottom, left]) .align(..) .justify(Justify::Between) .grow() .one_line() .max_width(..) .scrolls_at(..)`. A row wraps unless it is `.one_line()`. |
+| `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .one_line() .heading(2)`. |
+| `Glyph::new(key, mark)` | An icon, or the mark of a product or a vendor, alone or in a frame: `.size(16) .ink(..) .framed(LogoSize::Medium) .quiet()`. |
+| `Divider::new(key)`, `Spacer::new(key)` | A line between two parts; the empty room between two groups of a row. |
+
+A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id)` for the vendor of a model, `Mark::Letters(name)` for what has no picture, or a `Picture`.
+
+### Buttons
+
+| Component | Use |
+| --- | --- |
+| `Button::new(key, label)` | The secondary button. `Button::primary`, `::ghost`, `::danger`; `.look(ButtonLook::DangerGhost)`. `.sm() .xs() .size(Size::Lg) .icon(..) .trailing(..) .pill() .busy(..)`. |
+| `IconButton::new(key, icon, label)` | A button that is an icon; the label is its tooltip. `.sm() .bordered() .on(..) .busy(..) .keys("Mod+B")`. |
+| `Pressable::new(key, label, children)` | Nodes of the page pressed as one: the picture and the name of an account. |
+
+### Fields
+
+| Component | Use |
+| --- | --- |
+| `TextField::new(key, label, value)` (`Input`) | One line of text, the label above it: `.placeholder(..) .hint(..) .error(..) .icon(..) .suffix(..) .required() .code() .read_only(..) .label_hidden() .label_aside()`. Return sends `.submit(..)`; Return and leaving it send `.commit(..)`. |
+| `TextArea::new(key, label, value)` (`Textarea`) | Text of several lines that grows: `.rows(4) .most(2000) .code() .commit(..)`. |
+| `SearchField::new(key, label, value)` (`SearchInput`) | Searches a list or a page: `.placeholder(..) .keys("Mod+F") .clear(..) .pill()`. |
+| `Select::new(key, label, items, chosen)` | One of many, in a list under the control: `.sm() .width(160) .label_hidden() .placeholder(..) .hint(..) .error(..)`. |
+| `InlineEdit::new(key, label, value)` | A name changed where it stands: `.editing(..) .press(..) .commit(..) .cancel(..)`. |
+| `ShortcutField::new(key, label, combo)` (`ShortcutRecorder`) | Records a shortcut: `.recording(..) .held(..) .conflict(..)`. |
+
+### Choices
+
+| Component | Use |
+| --- | --- |
+| `Switch::new(key, label, is_on)` | On or off at once. `Switch::bare(key, name, is_on)` stands at the end of a row that says its name. |
+| `Checkbox::new(key, label, is_ticked)` | One of several that can be ticked; `Checked::Mixed` for some of them. `.bare()` in a table. |
+| `RadioGroup::new(key, label, items).chosen(index)` | One of a few, all in sight: `.cards()` with a line of detail, `.horizontal()`. |
+| `Segmented::new(key, label, items, chosen)` (`SegmentedControl`) | How the same things are shown: two to four words in one frame. `.sm() .wide()`. |
+| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`. |
+| `Slider::new(key, label, value, 0..=100)`, `NumberStepper::new(..)` | A number found by trying; a number between minus and plus that can be typed. `.by(5) .unit(..)`. |
+
+`items` are words, or `Item::new(words)` with `.detail(..) .icon(..) .mark(..) .count(..) .running(..) .closes(..) .enabled(..) .blocked(..)`.
+
+### Over the page
+
+| Component | Use |
+| --- | --- |
+| `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`. |
+| `ContextMenu::new(key, label, child)` | The same on a right click on `child`. |
+| `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .place(..) .closes_on_press()`. |
+| `Tooltip::new(child, words)` | A few words about what has none. An `IconButton` and a blocked control have theirs already. |
+| `Dialog::new(key, title)` | Something to fill in or to read: `.size(DialogSize::Large) .description(..) .children(..) .footer(nodes![ghost, primary]) .close(..)`. |
+| `AlertDialog::new(key, title, description)` | Asks before what cannot be undone: `.danger() .confirm(label, intent) .cancel(intent) .busy(..) .error(..)`. |
+| `ConsentDialog::new(key, title, items)` | What someone else wants to be allowed, `ConsentItem` by `ConsentItem`: `.allow(..) .deny(..)`. |
+| `Sheet::new(key, title)` | Details from the right edge: `.children(..) .footer(..) .close(..)`. |
+| `Toasts::new(key, toasts)` | Results in the lower right corner; `Toast::new(key, ToastLook::Success, words).detail(..).action(label, intent)`. A window has one `Toasts`, last in its tree, and takes a toast out after `toast.seconds()`. |
+
+### State
+
+| Component | Use |
+| --- | --- |
+| `Badge::new(key, words)`, `Badge::count(key, 3)` | A word or a number beside a name: `.tone(Tone::Success) .look(BadgeLook::Outline) .square()`. |
+| `RiskTag::new(key, Risk::High)` | How much an action could harm; also from a `RiskClassification`. |
+| `StatusMark::new(key, Status::Running)` (`StatusIndicator`) | A dot and a word: `.label(..) .pill() .only()`. |
+| `Loader::new(key, words)` (`Spinner`) | Something is going on. |
+| `Skeleton::new(key)` | The outline of what is being loaded: `.lines(3)`. |
+| `async_boundary(key, phase, ready)` (`AsyncBoundary`) | `Phase::Loading`, `Failed(why, again)`, `Empty(EmptyState)` or `Ready`, in one place of a page. |
+| `Meter::new(key, label, used, total)` (`QuotaMeter`) | How much is used, as a bar or a `.ring()`; it warns from 80 percent and is red from 95. `.value(..) .note(..) .foot(..)`. |
+| `StackedMeter::new(key, label, total)` | What it is used for: `.part(label, value, shown) .rest(label, shown)`. |
+| `UploadRing::new(key, label, percent)` | How far a file is. |
+| `Figure::new(key, label, value)` | A number of a page: `.up(..) .down(..)`. |
+| `KeyHints::new(key, "Mod+Shift+K")` (`KbdCombo`) | The keys of a shortcut. |
+
+### Patterns
+
+| Component | Use |
+| --- | --- |
+| `PageScaffold::new(key, title)` | The title with its buttons, and the page: `.actions(..) .children(..) .breadcrumb(..) .centered() .sticky()`. |
+| `Breadcrumb::new(key)` | `.to(label, press) .here(label)`. |
+| `SettingGroup::new(key, title)` | Settings that belong together: `.children(rows) .actions(..) .padded() .bare()`. |
+| `SettingRow::new(key, title)` | One setting: `.description(..) .icon(..) .control(..) .value(..) .status(..) .error(..) .retry(..) .nested()`. `SettingRow::switch(key, title, is_on, press)` is the row of a switch. |
+| `Form::new(key, children)` | Fields and their two buttons: `.submit(..) .cancel(..) .submit_label(..) .busy(..) .error(..) .two_columns()`. |
+| `FormField::new(key, label, control)` | Label, hint and error of a control that has none of its own. `Fieldset::new(key, legend, children)` for fields that belong together. |
+| `InlineNotice::new(key, tone, words)` | Something to know, beside what it is about: `.title(..) .actions(..)`. |
+| `Banner::new(key, tone, words)` | The state of the whole page in one line at its top: `.icon(..) .actions(..)`. |
+| `EmptyState::new(key, title)` | Nothing is here yet: `.icon(..) .description(..) .actions(..)`. |
+| `FilterBar::new(key, label, children)`, `FilterChip::new(key, label, is_on)` | The conditions of a list. A chip `.value(..)` opens a `Menu` or a `Popover`; `.dashed()` adds a condition. |
+| `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`. |
+| `EntityDetailHeader::new(key, title)` | The head of the page of one thing: `.lead(..) .badge(..) .meta(..) .actions(..)`. |
+| `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`. |
+| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. |
+| `StepProcessRow::new(key, summary, steps)` | What was done, folded to one line: `ProcessStep::new(words, StepState::Done).code(..).time(..)`. |
+| `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`. |
+| `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
+
+### Keys of the parts
+
+| Key | Of |
+| --- | --- |
+| `popup_key(key)`, `menu_item_key(key, index)` | What a control opens, and an entry of its menu. |
+| `open_key(key)` | What opens a `DirectoryRow`. |
+| `fold_key(key)` | The line that folds a `CollapsibleGroup` or a `StepProcessRow`. |
+| `clear_key(key)`, `close_key(key, index)` | The cross of a `SearchField` and of a tab. |
+| `approval_part_key(key, "deny")` | `title`, `risk`, `deny`, `allow-once`, `allow-always` of an `ApprovalDockCard`. |
+| `{key}:row`, `{key}:row:retry` | The row of `SettingRow::switch` and its retry button. |
+| `{key}:cancel`, `{key}:submit`, `{key}:error` | The parts of a `Form`. |
+| `{key}:loading`, `{key}:failed`, `{key}:retry` | The phases of `async_boundary`. |
+| `{key}#{row}`, `{key}:head{column}` | A row and a head of a `DataTable`. |
+
+## Colours and sizes
+
+A page says what a thing is: `Tone`, `Ink`, `Risk`, `TextSize`. Only the frame of the window and what paints by itself take values: `theme.palette.<name>`, `theme.palette.tone(..)`, `theme.shadows`, `theme.typography` and the constants of `tokens` (`space`, `radius`, `leading`, `weight`, `motion`, `focus`, `layer`, `frame`). `src/tokens.rs` has every colour beside its name in `tokens.css`; those with another name are:
+
+| `tokens.css` | `Palette` |
+| --- | --- |
+| `bg-chrome`, `bg-canvas`, `bg-subtle`, `bg-muted`, `bg-inset` | `window_background`, `canvas`, `subtle_background`, `muted_background`, `inset_background` |
+| `surface`, `surface-raised` | `panel_background`, `raised_background` |
+| `text`, `text-tertiary` | `text_primary`, `text_muted` |
+| `primary-fg`, `ring`, `error-solid`, `error` | `on_primary`, `focus_ring`, `danger_solid`, `danger` |
+
+## The window
+
+What the application does once for each window:
+
+1. `dress_app(App::new(spec))` opens it: thin letters as in the released client, and Tab stops at every control.
+2. The view calls `theme.dress(cx)` on every run: the ring of the keyboard, the pointer, tooltips.
+3. The page is drawn with `render_node_in(&page, context, WindowParts { selected, slots: Some(&slots) }, dispatch)`. The `NativeSlots` of the window remember what is open, folded and sorted.
+4. `components::overlay_layer()` is the last child of the root. Without it no menu, dialog or toast is seen.
+5. `page.show_composition(field, text)` shows what the input method composes.
+
+The frame gives a page its width (at most 1040 points), its room at the sides and its scrolling.
+
+## Pictures
+
+```sh
+cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked --offline
+"$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
+```
+
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `nodes`.
+
+## Not here
+
+| In the design system | State |
+| --- | --- |
+| `CodeBlock`, `CodeView`, `CopyButton`, `DiffViewer`, `Prose`, `Callout` | Come with Markdown and code. |
+| `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
+| `AppShell`, `Avatar`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
+| `Tree` | Missing. The panel of files uses it. |
+| `MediaPlayer`, `Timestamp`, `DocumentPreviewFrame` | Missing. The preview of a file uses them. |
+| `Chart`, `Sparkline`, `DiagramFrame` | Missing. The account's usage page, the menu of the rail and rich blocks of the chat use them. |
+| `SchemaForm` | `Form` and the fields draw it. Reading a schema and checking what was typed belongs to the feature that asks. |
+| `Combobox`, `HoverCard`, `DropZone` | Missing. No page of the released client uses them. |
+| `DataTable`: rows that unfold, a CSV file | Missing. No page unfolds rows. The account's usage page and tables of the chat save a CSV file. |

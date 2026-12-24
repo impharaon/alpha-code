@@ -496,8 +496,7 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-models/src/catalog_wire.rs",
         "codepuppy-desktop/crates/codepuppy-models/src/resolve.rs",
-        "codepuppy-desktop/apps/desktop/src/application/models.rs",
-        "codepuppy-desktop/apps/desktop/src/application/cloud.rs"
+        "codepuppy-desktop/apps/desktop/src/application/models.rs"
       ],
       "requiredSymbols": ["models_props", "fetch_platform_catalog", "decode_model_catalog_v4", "send_verdict"],
       "verificationTests": [

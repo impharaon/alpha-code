@@ -826,7 +826,7 @@ export const COMMANDS: Record<string, Binding> = {
       says: [
         "let report = host.shutdown(Duration::from_millis(50));",
         "assert!(took < Duration::from_millis(500),",
-        "assert_eq!(report.unconfirmed_work, 3,",
+        "assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1),",
       ],
     },
     seen: [...MENUS],

@@ -666,6 +666,19 @@ test("each text that can be edited takes compositions, commits and typed charact
     [edit("features/account/src/page.rs", "        Node::Listbox {", '        Node::TextInput { key: LIST_KEY, value: String::new(), editable: props.open },\n        Node::Listbox {'), "the text box LIST_KEY of feature-account takes no typing"],
   ]
   for (const [apply, expected] of cases) expect(messagesOf(apply(complete())), expected).toContainEqual(expect.stringContaining(expected))
+  // The use case that has the draft keeps the composition in its own file.
+  const kept = chain(
+    edit(file, "        self.windows.get(window).preedit = preedit;\n", "        self.core.borrow_mut().compose_draft(window, preedit);\n"),
+    append(HOST + "/frame.rs", "\nimpl HostCore {\n    pub(super) fn compose_draft(&mut self, window: u64, composing: Option<String>) {\n        if let Some(part) = self.own(window) {\n            part.preedit = composing;\n        }\n    }\n}\n"))
+  expect(messagesOf(kept(complete()))).toEqual([])
+  const lost = "handle_ime does nothing with Ime::Preedit in the text draft_focused finds"
+  for (const apply of [
+    drop(file, "        self.core.borrow_mut().compose_draft(window, preedit);\n"),
+    edit(HOST + "/frame.rs", "part.preedit = composing;", "part.preedit = None;"),
+    edit(HOST + "/frame.rs", "part.preedit = composing;", "log(composing);"),
+    edit(file, "compose_draft(window, preedit)", "compose_draft(window, None)"),
+    append(HOST + "/frame.rs", "\nimpl Other {\n    fn compose_draft(&mut self, _window: u64, _composing: Option<String>) {}\n}\n"),
+  ]) expect(messagesOf(chain(kept, apply)(complete()))).toContainEqual(expect.stringContaining(lost))
   const read = edit("features/account/src/page.rs", "        Node::Listbox {", '        Node::TextInput { key: LIST_KEY, value: String::new(), editable: false },\n        Node::Listbox {')
   expect(messagesOf(read(complete()))).toEqual([])
 })

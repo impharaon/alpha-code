@@ -246,7 +246,7 @@ impl DesktopHost {
         let error = result.err();
         if state.job_error != error {
             state.job_error = error;
-            core.kernel.redraw();
+            core.windows.redraw(window);
         }
     }
 

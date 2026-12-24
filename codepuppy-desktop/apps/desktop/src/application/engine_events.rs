@@ -257,7 +257,7 @@ impl HostCore {
     pub(super) fn follow_engine(&mut self) -> bool {
         let Some(engine) = self.server.engine.clone() else { return false };
         engine.registry().tick();
-        let before = self.kernel.generation;
+        let before = (self.kernel.generation, self.windows.changes());
         for (milestone, at) in self.kernel.diagnostics.milestones() {
             // One the timeline has already stays as it is.
             self.kernel.timeline.mark(milestone, at, None).ok();
@@ -266,7 +266,7 @@ impl HostCore {
         self.take_over_engine();
         self.follow_events(&engine);
         self.report_viewed_folders(&engine);
-        self.kernel.generation != before
+        (self.kernel.generation, self.windows.changes()) != before
     }
 
     /// Takes over the generation of the engine that runs now, once, with what it registered.

@@ -230,7 +230,7 @@ impl DesktopHost {
             PageTextField::Import => core.type_import(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
         }
-        core.kernel.redraw();
+        core.windows.redraw(window);
     }
 
     /// Keeps the composition the input method has open in the page text field or picker search keyed
@@ -247,7 +247,7 @@ impl DesktopHost {
         if let Some(state) = core.windows.get_mut(&window) {
             state.page_composing = (!shown.is_empty()).then_some((field, shown));
         }
-        core.kernel.redraw();
+        core.windows.redraw(window);
         true
     }
 
@@ -329,7 +329,7 @@ impl DesktopHost {
         {
             let mut core = self.core.borrow_mut();
             core.compose_draft(window, preedit);
-            core.kernel.redraw();
+            core.windows.redraw(window);
         }
         if let Ime::Commit(text) = event {
             // A refused edit leaves the draft as it was; the commit is still consumed.

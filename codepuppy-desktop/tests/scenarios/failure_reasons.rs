@@ -491,3 +491,38 @@ fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
         assert_eq!(value(&rt, field), "");
     }
 }
+
+/// No terminal starts in a folder that is gone or closed. That is not one to simply try again, and a
+/// terminal starts there once the folder is as it was.
+#[test]
+fn a_terminal_without_its_folder_names_the_folder() {
+    let world = World::new("reasons-terminal");
+    let mut composed = world.compose();
+    let terminals = composed.environment.pty.take().unwrap();
+    composed.environment.pty = Some(Arc::new(PlainShells(terminals)));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Workspace);
+    until(&mut rt, "the folder", |rt| element(rt, "workspace/terminal-new").is_some());
+    let folder = &world.folder.path;
+    let away = folder.with_extension("away");
+    let gone = |is_gone| {
+        let (from, to) = if is_gone { (folder, &away) } else { (&away, folder) };
+        std::fs::rename(from, to).unwrap();
+    };
+    let closed = |is_closed| allow(folder, if is_closed { 0o000 } else { 0o700 });
+    let ways: [(Message, &dyn Fn(bool)); 2] =
+        [(Message::WorkspaceFolderMissing, &gone), (Message::WorkspaceAuthorizationRequired, &closed)];
+    for (reason, happens) in ways {
+        happens(true);
+        press(&mut rt, "workspace/terminal-new");
+        until(&mut rt, "a reason", |rt| failure(rt).is_some());
+        let said = failure(&rt);
+        happens(false);
+        assert_eq!(said, Some(reason));
+        assert!(element(&rt, "workspace/terminal-send").is_none(), "nothing runs");
+        press(&mut rt, "workspace/terminal-new");
+        until(&mut rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
+        press(&mut rt, "workspace/terminal-close");
+        until(&mut rt, "its end", |rt| element(rt, "workspace/terminal-send").is_none());
+    }
+}

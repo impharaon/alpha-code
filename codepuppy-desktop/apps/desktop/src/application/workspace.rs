@@ -5,6 +5,7 @@
 //! when the lane is drained. A window without a folder stays without one: nothing here ever names
 //! the data root, or any other folder, in its place.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -354,7 +355,7 @@ impl WorkspaceScope {
         &mut self,
         workspace: &WorkspaceId,
         lease: &ResourceLease,
-        opened: Result<PtySessionHandle, PtyError>,
+        opened: Result<PtySessionHandle, DomainError>,
     ) -> Option<HostError> {
         let open = self.service.snapshot().open;
         let held = open.iter().any(|open| open.terminals.contains(lease));
@@ -368,9 +369,9 @@ impl WorkspaceScope {
                 self.pty.as_ref().map(|pty| pty.release(session, TERMINAL_GRACE));
                 None
             }
-            (Err(_), true) => {
+            (Err(error), true) => {
                 self.release_terminal(workspace, lease).ok();
-                Some(DomainError::TerminalNotStarted.into())
+                Some(error.into())
             }
             (Err(_), false) => None,
         }
@@ -1436,7 +1437,9 @@ impl HostCore {
         let (unstarted, started) = ((chat.workspace.clone(), lease.clone()), (chat.workspace.clone(), lease.clone()));
         let open = move || -> Settle<WorkspaceScope> {
             let (workspace, lease) = started;
-            let opened = pty.open(&lease, &interactive_shell(Path::new(chat.directory.as_str()), TERMINAL_SIZE));
+            let folder = Path::new(chat.directory.as_str());
+            let opened = pty.open(&lease, &interactive_shell(folder, TERMINAL_SIZE));
+            let opened = opened.map_err(|error| terminal_not_started(folder, error));
             Box::new(move |own, _, _| own.terminal_opened(&workspace, &lease, opened))
         };
         let open = Job::on(LaneName::Folder, open).asked_in(window).if_lost(move |own, _, _| {
@@ -1614,6 +1617,20 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
                 },
             })
         })
+    }
+}
+
+/// Why no shell runs in `folder`: a folder that is gone or closed to the user has to be seen to first,
+/// anything else can be tried again. Looks at the disk.
+fn terminal_not_started(folder: &Path, error: PtyError) -> DomainError {
+    let unusable = |failure| DomainError::Identity(IdentityError::Unresolvable(failure));
+    match error {
+        PtyError::Spawn(ErrorKind::PermissionDenied) => unusable(StorageFailure::PermissionDenied),
+        // It says the same of a shell that is missing.
+        PtyError::Spawn(ErrorKind::NotFound) if directory_identity(folder).is_err() => {
+            unusable(StorageFailure::NotAFile)
+        }
+        _ => DomainError::TerminalNotStarted,
     }
 }
 

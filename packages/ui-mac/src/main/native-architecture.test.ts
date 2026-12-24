@@ -8,6 +8,7 @@ import { dirname, join } from "node:path"
 import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
 import older from "../../../../scripts/native-architecture/records-before-native.json"
 import { checkG11Native, collectG11Violations, readDecisionRegistry, readG11Files } from "../../../../scripts/native-architecture/g11"
+import { receiptOf } from "../../../../scripts/native-architecture/records"
 import { hasCommit } from "../../../../scripts/native-architecture/upstream-inventory"
 // T24 compares with the history, T08 replays the engine's reader over a folder, and a candidate is unpacked and started.
 import "../../../../scripts/native-architecture/t08-reader.cases"
@@ -80,7 +81,7 @@ test("G11: every text file of the native desktop and of its records is found in 
 test.if(hasRealWorkspace)("G11: this checkout cites only decisions in force, and its excused files are those it had before the native desktop", () => {
   const files = readG11Files(repoRoot, decisionRegistry)
   expect(checkG11Native(files, decisionRegistry).cited).toBeGreaterThan(0)
-  for (const file of ["codepuppy-desktop/Cargo.toml", "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs", "docs/verification/2026-12-23-t09-clean-root-coexistence/t09-evidence.json"])
+  for (const file of ["codepuppy-desktop/Cargo.toml", "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs", receiptOf("t09-evidence.json")])
     expect(files.has(file), file).toBe(true)
   expect(older.files.filter(file => files.has("docs/verification/" + file))).toEqual([])
   // A shallow clone does not have that commit; there the digest in g11.ts holds the list alone.

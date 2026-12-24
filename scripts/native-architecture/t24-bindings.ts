@@ -8,6 +8,8 @@
 // carries what belongs to another one disagrees with this file, or with a source, whichever field was moved.
 //
 // When the product changes, both are changed: the manifest says what is true now, and this file why that is about the same thing.
+import { dirname } from "node:path"
+import { receiptOf } from "./records"
 import type { PLAN_COMPONENTS, UPSTREAM_GROUPS } from "./verify-t24-parity"
 
 /** The texts of a row that give a reason. */
@@ -1186,7 +1188,7 @@ export const COMPONENTS: Record<(typeof PLAN_COMPONENTS)[number], { group: Group
   ai: { group: "rust-ai-sdk-candidate", file: INVENTORY, names: "packages/ai-rs/crates/opencode-ai/Cargo.toml" },
 }
 
-const PROBE_267 = "docs/verification/2026-12-22-t06-t07-opencode-267-probe/"
+const PROBE_267 = `${dirname(receiptOf("probe-manifest.json"))}/`
 /** What the probe of 2.6.7 recorded of one part of the engine. */
 const of267 = (recorded: string) => `^${PROBE_267}probe-manifest\\.json#/t06/(${recorded})$`
 const MERGE = "trialMerge/(conflictedPaths|takeoverPathsConflicting)"

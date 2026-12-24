@@ -16,7 +16,8 @@ import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
 import { type Engine, otherPackage, reportProblems, type Subject } from "../native-package/benchmarks"
-import { G10_BENCHMARKS } from "./g10"
+import { G10_BENCHMARKS, G10_EVIDENCE } from "./g10"
+import { isOfReplaced, receiptOf, RECORDS } from "./records"
 import {
   AUTHORITIES,
   type Binding,
@@ -39,10 +40,10 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const NATIVE = "codepuppy-desktop"
 const REGISTRY = "docs/architecture/codepuppy-authority-registry.json"
 const BASELINE = "scripts/native-architecture/baseline/architecture.json"
-const READINESS_FOLDER = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness"
-const READINESS = `${READINESS_FOLDER}/readiness-report.json`
+export const READINESS = receiptOf("readiness-report.json")
+const READINESS_FOLDER = dirname(READINESS)
 /** The manifest inside the candidate, as G10 keeps it beside its release: it says which engine that package has. */
-const RUNTIME = "docs/verification/2026-12-22-t09-t23-candidate-g10/release/runtime-manifest.json"
+export const RUNTIME = `${G10_EVIDENCE}/release/runtime-manifest.json`
 /** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
 const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
 const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
@@ -63,7 +64,7 @@ const CANDIDATE_RUNS: Record<
   [`${NATIVE}/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`]:
     {
       level: "⑥",
-      evidence: `${READINESS_FOLDER}/t22-evidence.json`,
+      evidence: receiptOf("t22-evidence.json"),
       of: (facts) => ({ passed: facts.status === "passed", on: facts.candidate }),
     },
   // G10 judges every run of the report.
@@ -76,7 +77,7 @@ const CANDIDATE_RUNS: Record<
   // The program asks the detached candidate for this file and is one run as a whole (`PROGRAMS`).
   "scripts/native-package/verify-candidate.ts::codepuppy-identity.md": {
     level: "⑦",
-    evidence: "docs/verification/2026-12-22-t09-t23-candidate-g10/g10-evidence.json",
+    evidence: `${G10_EVIDENCE}/g10-evidence.json`,
     of: ({ platforms }) => ({
       passed: /^verified-/.test(platforms?.["macOS-arm64"]?.status ?? ""),
       on: platforms?.["macOS-arm64"]?.candidate,
@@ -819,6 +820,11 @@ export const authorityClasses = once((_: "report") =>
       )
     : null,
 )
+/** The group of the authority `id`. One that was registered after that report was in none of its groups. */
+export const classOf = (id: string) => {
+  const classes = authorityClasses("report")
+  return classes && (classes.get(id) ?? "other")
+}
 
 // ── the checks ───────────────────────────────────────────────────────────────────────────────
 
@@ -856,6 +862,7 @@ function pointer(document: any, path: string): unknown {
 
 function checkFact(fact: Fact, report: Report): void {
   if (blank(fact.file) || !isFile(fact.file)) return report(`cites ${fact.file}, which does not exist`)
+  if (!fact.at && isOfReplaced(fact.file)) return report(`cites ${fact.file}, which another record replaced`)
   if (typeof fact.pointer !== "string") return report(`cites ${fact.file} and does not say where in it`)
   if (fact.at && !hasCommit(fact.at)) {
     if (!isShallow("clone")) report(`cites ${fact.file} at ${fact.at}, and this repository has no such commit`)
@@ -872,6 +879,7 @@ function checkFact(fact: Fact, report: Report): void {
 function checkCitation(citation: Citation, report: Report): void {
   const { file } = citation
   if (blank(file) || !isFile(file)) return report(`cites ${file}, which does not exist`)
+  if (isOfReplaced(file)) return report(`cites ${file}, which another record replaced`)
   const code = file.endsWith(".rs") ? productCode(file) : /\.tsx?$/.test(file) ? scriptCode(file) : text(file)
   for (const symbol of needed(citation, "contains", (message) => report(`cites ${file}, which ${message}`)))
     if (!names(code, symbol)) report(`does not find \`${symbol}\` in ${file}`)
@@ -1200,7 +1208,7 @@ const brings = once((change: string) =>
     )
   }),
 )
-/** The pull requests of batches 1 to 3B. */
+/** The pull requests of batches 1 to 3B: what one of them brought has to be credited to it. A later change can be credited like them. */
 const BATCHES = ["#2058", "#2060", "#2062", "#2063"]
 
 /** `corrected` are the authorities an EP-14 correction is about. */
@@ -1224,13 +1232,12 @@ function checkAuthorities(rows: Authority[], corrected: Set<string>, errors: str
     Object.values(bindings).flat(),
   ) as string[]
   checkCover("authority binding", ids, bound, errors)
-  const classes = authorityClasses("report")
   for (const row of rows) {
     const report: Report = (message) => errors.push(`authority ${row.id} ${message}`)
     const entry = active.find((entry) => entry.id === row.id)
     if (!entry) continue
-    if (classes && classes.get(row.id) !== row.class)
-      report(`is classed ${row.class} and the readiness report makes it ${classes.get(row.id)}`)
+    const left = classOf(row.id)
+    if (left && left !== row.class) report(`is classed ${row.class} and the readiness report makes it ${left}`)
     // The proof the registry itself names, on the engine's side.
     if (!isFile(entry.mechanism.file)) report(`has its mechanism in ${entry.mechanism.file}, which does not exist`)
     if (!entry.tests?.length) report("has no registered test")
@@ -1273,8 +1280,8 @@ function checkAuthorities(rows: Authority[], corrected: Set<string>, errors: str
           report(`does not credit ${change}, which added ${brought[0]}`)
       }
     for (const change of list(row.closedBy)) {
-      if (!BATCHES.includes(change)) {
-        report(`credits ${change}, which is no batch of 1 to 3B`)
+      if (!/^#[1-9]\d*$/.test(change)) {
+        report(`credits ${change}, which is no pull request`)
         continue
       }
       if (!batch(change)) {
@@ -1756,6 +1763,16 @@ export const T24_MUTATIONS: Mutation[] = [
     expects:
       "upstream group rune-ui-primitives cites scripts/native-sdk-probe/switch-axes.ts as its probe, which is about another component",
   },
+  ...filesBelow(RECORDS, ".md")
+    .filter(isOfReplaced)
+    .slice(0, 1)
+    .map((file) => ({
+      name: "a component is probed by a record that another one replaced",
+      change: (manifest: T24Manifest) => {
+        entryOf(manifest.upstreamGroups, "rust-ai-sdk-candidate").probes!.push({ file, contains: ["evidence"] })
+      },
+      expects: `upstream group rust-ai-sdk-candidate cites ${file}, which another record replaced`,
+    })),
   {
     name: "a component is used by nothing that is named",
     change: (manifest) => {

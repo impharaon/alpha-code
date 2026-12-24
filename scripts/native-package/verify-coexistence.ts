@@ -24,13 +24,14 @@ import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSyn
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { receiptOf } from "../native-architecture/records"
 import { bundleFiles } from "./build-candidate"
 import { APP_BUNDLE, BUNDLE_IDS, EXECUTABLE, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { expect, problems, watch } from "./verify-candidate"
 
-const EVIDENCE = join(repository, "docs/verification/2026-12-23-t09-clean-root-coexistence/t09-evidence.json")
+const EVIDENCE = join(repository, receiptOf("t09-evidence.json"))
 const NATIVE_TEST = "candidate_packaging_and_backup"
 const NATIVE_CASE = "an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once"
 const TRACE = "T09-TRACE "

@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { fieldOf, isNative, isReplaced, RECORDS } from "./records"
 import before from "./records-before-native.json"
 
 type Decision = {
@@ -22,8 +23,6 @@ const REGISTRY = "docs/decisions/adr-registry.json"
 const INDEX = "docs/decisions/DECISIONS.md"
 /** What belongs to the native desktop: its workspace, its gates and its scripts. Each text file there is read, of any kind. */
 const SOURCE = /^codepuppy-desktop\/|^scripts\/(?:native-[^/]+\/|[^/]*native[^/]*$)/
-/** Every file or folder in it is one verification record: its documents and the machine-readable evidence beside them. */
-const RECORDS = "docs/verification"
 /** What only a record of the native desktop speaks of: its sources, its scripts and its specification. */
 const NATIVE_MATERIAL = /\bcodepuppy-desktop\b|\bCodePuppyNative\b|\bscripts\/native-|\bcodepuppy-native-(?:architecture|integration|upgrade)\b/
 /** The files that need not say whose they are. The list was closed when the native desktop began: one more is another list. */
@@ -59,16 +58,16 @@ function textsOf(root: string) {
 
 /**
  * Whether the record `name` states what is true of the native desktop now, or `undefined` when it does not say whose it is. It says so
- * by `scope:` in the front matter of its Markdown file or README.md, in the scopes of the registry, or by what it speaks of. One that
- * another record replaced keeps the citations of its day, and is no authority for anything after it.
+ * by `scope:` in the front matter of its Markdown file or README.md, in the scopes of the registry. What it speaks of is no such mark:
+ * it only shows that one of another scope is of the native desktop as well. One that another record replaced keeps the citations of
+ * its day, and is no authority for anything after it.
  */
-function isCurrentNative(name: string, files: Map<string, string>, scopes: string[]) {
-  const header = (files.get(`${RECORDS}/${name}/README.md`) ?? files.get(`${RECORDS}/${name}`) ?? "").match(/^---\n([\s\S]*?)\n---\n/)?.[1] ?? ""
-  const field = (key: string) => header.match(new RegExp(`^${key}: *(\\S+) *$`, "m"))?.[1] ?? ""
-  const native = ["native", "shared"].includes(field("scope")) || [...files.values()].some(text => NATIVE_MATERIAL.test(text))
-  if (!native) return scopes.includes(field("scope")) ? false : undefined
-  return field("status") !== "superseded"
+function isCurrentNative(name: string, files: Map<string, string>, scopes: string[], isOlder: boolean) {
+  const page = files.get(`${RECORDS}/${name}/README.md`) ?? files.get(`${RECORDS}/${name}`) ?? ""
+  if (!isOlder && !scopes.includes(fieldOf(page, "scope"))) return undefined
+  return (isNative(page) || speaksOfNative(files)) && !isReplaced(page)
 }
+const speaksOfNative = (files: Map<string, string>) => [...files.values()].some(text => NATIVE_MATERIAL.test(text))
 
 /** The ones of `texts` that G11 reads. Throws the name of every record that does not say whose it is, and when `before` was reopened. */
 export function g11FilesOf(texts: Map<string, string>, { scopes }: Pick<DecisionRegistry, "scopes">, listed = before.files) {
@@ -88,12 +87,15 @@ export function g11FilesOf(texts: Map<string, string>, { scopes }: Pick<Decision
   const unowned: string[] = []
   for (const [name, texts] of records) {
     const record = new Map(texts)
-    const current = isCurrentNative(name, record, scopes)
-    if (current === undefined && !older.has(name)) unowned.push(`${RECORDS}/${name}`)
+    const current = isCurrentNative(name, record, scopes, older.has(name))
+    if (current === undefined) {
+      unowned.push(speaksOfNative(record)
+        ? `${RECORDS}/${name} is of the native desktop and does not say so: write \`scope: native\` in its front matter, or keep it in a record that does`
+        : `${RECORDS}/${name} does not say whose it is: write \`scope: native\`, or one of ${scopes.join(", ")}, in its front matter, or keep it in a record that does`)
+    }
     if (current) for (const [file, text] of record) files.set(file, text)
   }
-  assert(unowned.length === 0, "G11 cannot tell which record to read:\n" + unowned.map(name =>
-    `  ${name} does not say whose it is: write \`scope: native\`, or one of ${scopes.join(", ")}, in its front matter, or keep it in a record that does`).join("\n"))
+  assert(unowned.length === 0, "G11 cannot tell which record to read:\n" + unowned.map(problem => "  " + problem).join("\n"))
   return files
 }
 

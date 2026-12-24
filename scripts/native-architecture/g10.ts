@@ -18,6 +18,7 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../../packages/ui-mac/src/main/release-manifest"
+import { receiptOf } from "./records"
 import { APP_NAME, BUNDLE_IDS, ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { reportProblems } from "../native-package/benchmarks"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
@@ -40,8 +41,8 @@ export type G10Inputs = {
 }
 
 export const G10_GATE = { target: "candidate_packaging_and_backup", file: "tests/integration/candidate_packaging_and_backup.rs" }
-export const G10_EVIDENCE = "docs/verification/2026-12-22-t09-t23-candidate-g10"
-export const G10_BENCHMARKS = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness/t25-benchmarks.json"
+export const G10_EVIDENCE = dirname(receiptOf("g10-evidence.json"))
+export const G10_BENCHMARKS = receiptOf("t25-benchmarks.json")
 const SCRIPTS = "scripts/native-package"
 const APP = "apps/desktop"
 const DATA_ROOT = "crates/codepuppy-platform/src/data_root.rs"

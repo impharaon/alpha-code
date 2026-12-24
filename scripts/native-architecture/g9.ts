@@ -9,13 +9,14 @@ import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { receiptOf } from "./records"
 import { checkRepoManifestLocations, findMatchingClose, lexRust, readWorkspaceSources, stripCfgTestTokens } from "./rules"
 import type { Layer, Policy, RustToken } from "./rules"
 import { lineOf, testOnlyFiles } from "./rust-items"
 import { directory } from "./snapshot"
 import { readInventory, type RustWorkspaces, type UpstreamInventory } from "./upstream-inventory"
 
-export const T12_EVIDENCE = "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json"
+export const T12_EVIDENCE = receiptOf("t12-evidence.json")
 export const T12_HARNESS = "scripts/native-sdk-probe"
 /** The only status AC-03 may have before production is switched by a change of its own (ADR-037#switch). */
 export const AC03_PENDING = "isolated-verified-pending-adr037-production-switch"

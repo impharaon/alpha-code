@@ -264,12 +264,14 @@ export function fromPromise(plugin: Plugin) {
           (execute: Tool.Info["execute"]): Info["execute"] =>
           (input, context) => {
             const handle = (context as typeof context & { [EXECUTION_ORIGIN_KEY]?: unknown })[EXECUTION_ORIGIN_KEY]
+            const { signal, ...stop } = wrappedStop(context) // codepuppy(T06)
             return Effect.runPromiseWith(Context.add(runtime, ExecutionScope, isExecutionOrigin(handle) ? handle : undefined))(
               execute(input, {
                 ...context,
+                ...stop,
                 progress: (update) => Effect.promise(() => context.progress(update)),
               }),
-              { signal: context.signal },
+              { signal },
             )
           }
 
@@ -818,6 +820,34 @@ const callFields = (event: { tool: string; input: unknown }) => {
   return { tool, input }
 }
 
+// codepuppy(T06, 2.6.7) ── a user's stop reaches a tool through `cancel`: one that awaits it ends by itself, keeps its output and
+// says that it was interrupted (shell does). Upstream leaves `cancel` out of the promise context, so a tool that a plugin wrapped
+// was interrupted instead and its output was lost. It travels under a private symbol and spreading keeps it; a wrapped tool that
+// does not await it is interrupted as before, and so is every tool when the call itself is interrupted or its wrapper gives it up.
+const TOOL_STOP: unique symbol = Symbol("codepuppy.tool.stop")
+type ToolStop = { readonly cancel: Effect.Effect<void>; readonly interrupted: AbortSignal; readonly stopped: AbortSignal }
+const wrappedStop = (context: Parameters<Info["execute"]>[1]): { signal: AbortSignal; cancel?: Effect.Effect<void> } => {
+  const stop = (context as typeof context & { [TOOL_STOP]?: ToolStop })[TOOL_STOP]
+  const given = context.signal
+  if (!stop) return { signal: given }
+  const ends = new AbortController()
+  let awaiting = 0
+  const end = () => {
+    if (awaiting === 0 || !stop.stopped.aborted || stop.interrupted.aborted) ends.abort(given.reason)
+  }
+  if (given.aborted) end()
+  given.addEventListener("abort", end, { once: true })
+  stop.interrupted.addEventListener("abort", end, { once: true })
+  return {
+    signal: ends.signal,
+    cancel: Effect.suspend(() => {
+      awaiting++
+      return stop.cancel.pipe(Effect.onInterrupt(() => Effect.sync(() => void awaiting--)))
+    }),
+  }
+}
+// codepuppy ── end
+
 const executePromiseTool = (tool: Info, input: any, context: Tool.Context) =>
   Effect.gen(function* () {
     // codepuppy(ADR-051): the handle travels on the Promise context under a private symbol; spreading keeps its authority.
@@ -844,6 +874,7 @@ const executePromiseTool = (tool: Info, input: any, context: Tool.Context) =>
           tool.execute(input, {
             ...rest,
             ...(handle ? { [EXECUTION_ORIGIN_KEY]: handle } : {}),
+            ...(cancel ? { [TOOL_STOP]: { cancel, interrupted, stopped: stopped.signal } } : {}), // codepuppy(T06)
             get signal() {
               listen()
               return signal

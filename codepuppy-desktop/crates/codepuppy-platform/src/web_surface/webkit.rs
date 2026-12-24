@@ -450,6 +450,9 @@ fn remove(store: StoreId, done: mpsc::Sender<bool>) {
     let removed = RcBlock::<dyn Fn(*mut AnyObject)>::new(move |error: *mut AnyObject| {
         done.send(error.is_null()).ok();
     });
+    // The system crashes when it removes a storage before anything of its web view was made. This makes some of
+    // it, and it is not needed for longer.
+    drop(new(c"WKWebViewConfiguration"));
     if let (Some(stores), Some(id)) = (class(c"WKWebsiteDataStore"), uuid(store)) {
         // SAFETY: the profile that has storage needs the class method. The block lives until it was called.
         unsafe { msg_send![stores, removeDataStoreForIdentifier: id.as_ptr(), completionHandler: removed.as_ptr()] }

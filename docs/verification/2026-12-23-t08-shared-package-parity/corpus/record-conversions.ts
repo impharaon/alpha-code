@@ -4,7 +4,7 @@
 //   bun docs/verification/2026-12-23-t08-shared-package-parity/corpus/record-conversions.ts
 // Contents are base64 because foreign Markdown stays out of the tree in readable form (plugin-helper/fixture.ts).
 import { join } from "node:path"
-import { captureStandardFixture } from "../../../../packages/ui-mac/test-fixtures/plugin-helper/fixture"
+import { captureStandardFixture } from "../../../../packages/ext/test-fixtures/plugin-helper/fixture"
 import { canonicalJson, convertPluginTree, sha256Hex } from "../../../../packages/codepuppy-kernel/src/index"
 import type { Capture, Source } from "../../../../packages/codepuppy-kernel/src/index"
 

@@ -701,6 +701,19 @@ test("a text box reaches a screen reader as a text input and not as a group", ()
   for (const [name, apply, expected] of cases) expect(messagesOf(apply(complete())), name).toContainEqual(expect.stringMatching(expected as RegExp))
 })
 
+test("components that draw one another under one name are judged in time", () => {
+  // A call of `draw` may mean any of them; along every path of calls between ten that is minutes.
+  const parts = Array.from({ length: 10 }, (_, idx) => `\npub struct Part${idx};\n\nimpl Part${idx} {\n    pub fn draw() -> El {\n        col().child(Part${(idx + 1) % 10}::draw())\n    }\n}\n`).join("")
+  const drawn = (box: string) => chain(
+    append(UI + "/widgets.rs", parts),
+    edit(UI + "/render.rs", "Node::Textbox { key, value } => composer_box(key, value),", `Node::Textbox { key, value } => col().child(Part0::draw()).child(${box}),`),
+  )(complete())
+  const begun = performance.now()
+  expect(messagesOf(drawn("composer_box(key, value)"))).toEqual([])
+  expect(messagesOf(drawn("text(value)"))).toEqual([expect.stringContaining("Node::Textbox is drawn without a keyed text_input of Rune")])
+  expect(performance.now() - begun).toBeLessThan(5_000)
+})
+
 test("a use case may turn away a command that is not of its page", () => {
   const file = HOST + "/account.rs"
   const start = "        if let Some(action) = feature_account::intent_action(&self.props(window), intent) {"

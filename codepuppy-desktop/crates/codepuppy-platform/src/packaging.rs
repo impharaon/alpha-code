@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_contracts::layout::BuildChannel;
 use serde::Deserialize;
 
 /// Where the application around `executable` carries its resources; `None` for a program that is part of no
@@ -23,6 +24,17 @@ pub fn packaged_resources(executable: &Path) -> Option<PathBuf> {
     match contents {
         Some(contents) => Some(contents.join("Resources")),
         None => folder.join(WINDOWS_LAUNCHER_DESCRIPTOR).is_file().then(|| folder.to_path_buf()),
+    }
+}
+
+/// The identifier of the application of `channel`, under which macOS knows what the user granted it. The
+/// released client had the same one.
+pub const fn application_identifier(channel: BuildChannel) -> &'static str {
+    let [prod, beta, dev] = crate::data_root::ELECTRON_DATA_DIRS;
+    match channel {
+        BuildChannel::Prod => prod,
+        BuildChannel::Beta => beta,
+        BuildChannel::Dev => dev,
     }
 }
 

@@ -4,6 +4,7 @@
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
 use super::*;
+use crate::bootstrap::LaterLaunch;
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
 /// document, or moves one generation on, stays in one lane.
@@ -147,6 +148,8 @@ pub(super) struct Kernel {
     pub(super) ticker: Option<ScheduleTicker>,
     /// This process as the one of its data root: where later launches arrive.
     pub(super) instance: Option<RunningInstance>,
+    /// Later launches that arrived while there was no window to take them.
+    pub(super) kept_launches: Vec<LaterLaunch>,
     pub(super) diagnostics: Arc<RuntimeDiagnostics>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) ids: Arc<dyn IdMintPort>,
@@ -179,6 +182,7 @@ impl Kernel {
             submitted: 0,
             ticker: None,
             instance: None,
+            kept_launches: Vec::new(),
             diagnostics,
             clock,
             ids,

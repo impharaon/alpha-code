@@ -73,6 +73,8 @@ fn main() {
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
     publish_catalog(&world.platform);
     let clock = world.clock.clone();
+    // The released pictures were taken in Shanghai.
+    clock.move_to_offset(480);
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);

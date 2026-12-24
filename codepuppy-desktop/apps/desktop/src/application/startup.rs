@@ -12,12 +12,14 @@
 //! whatever asked for it first. Work that needs a part queues it ahead of itself, so nothing ever
 //! runs on state that was not read yet.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
 use codepuppy_platform::RootOwnership;
+use codepuppy_platform::system::scheduled_wake::wake_launch;
 use codepuppy_storage::CredentialFileStore;
 
 use super::*;
@@ -47,6 +49,19 @@ pub enum BackgroundResume {
     /// No automation is switched on: there is nothing to resume.
     NothingScheduled,
 }
+
+/// Why a process the system started without a window goes on or ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Woken {
+    /// Everything that was due has ended.
+    Done,
+    /// The user started the application meanwhile: this is the process that opens its window.
+    WindowAsked,
+}
+
+/// How long a wake stays for something due that does not start, as without a network. What is still due then
+/// is made up for by the next wake or the next start.
+pub(crate) const GIVES_UP_AFTER: Duration = Duration::from_secs(600);
 
 /// What a staged start still has to restore.
 pub(super) struct StagedStart {
@@ -358,9 +373,45 @@ impl DesktopHost {
         while !stop() {
             self.poll_background();
             self.poll_automation_schedule();
-            std::thread::sleep(if self.pending_background_jobs() == 0 { IDLE_TICK } else { BUSY_TICK });
+            // Whoever has something for this thread wakes it.
+            std::thread::park_timeout(if self.pending_background_jobs() == 0 { IDLE_TICK } else { BUSY_TICK });
         }
         resumed
+    }
+
+    /// Does what is due in a process the system started for that alone, without a window, and says whether a
+    /// window is asked for by then. It ends nothing: [`Self::shutdown`] does.
+    pub fn run_woken(&self) -> Woken {
+        let itself = std::thread::current();
+        self.wake_on_launch(move || itself.unpark());
+        let clock = Arc::clone(&self.core.borrow().kernel.clock);
+        // When the last run was on its way.
+        let worked = Cell::new(clock.monotonic());
+        let is_over = || {
+            if self.keep_launches() {
+                return true;
+            }
+            let core = self.core.borrow();
+            let view = core.automations();
+            if view.has_unfinished() {
+                worked.set(clock.monotonic());
+            }
+            let waited = u128::from(clock.monotonic().saturating_elapsed_since(worked.get()));
+            let rests = view.is_at_rest(clock.as_ref()) || waited >= GIVES_UP_AFTER.as_nanos();
+            drop(core);
+            rests && self.pending_background_jobs() == 0
+        };
+        let plan = BackgroundPlan { id: String::from("wake"), revision: 1 };
+        self.run_background_schedule(&plan, is_over);
+        if self.keep_launches() { Woken::WindowAsked } else { Woken::Done }
+    }
+
+    /// Keeps the launches that arrived for the window that takes them. Whether there are any.
+    fn keep_launches(&self) -> bool {
+        let arrived = self.later_launches();
+        let mut core = self.core.borrow_mut();
+        core.kernel.kept_launches.extend(arrived);
+        !core.kernel.kept_launches.is_empty()
     }
 
     /// Has this host take the launches that reach `instance`, the place of this process on its data root.
@@ -382,10 +433,23 @@ impl DesktopHost {
         }
     }
 
-    /// The later launches that arrived since the last look, in order.
+    /// The later launches that arrived since the last look, in order. A wake of the system is none: what is
+    /// due starts here, and nothing comes forward.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
-        let launches = self.core.borrow().kernel.instance.as_ref().map(RunningInstance::take_launches);
-        launches.unwrap_or_default().into_iter().map(LaterLaunch::from).collect()
+        let (mut launches, arrived) = {
+            let mut core = self.core.borrow_mut();
+            let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches);
+            (std::mem::take(&mut core.kernel.kept_launches), arrived.unwrap_or_default())
+        };
+        for arrived in arrived {
+            if arrived.launch == wake_launch() {
+                self.on_system_wake();
+                arrived.receipt.acted();
+            } else {
+                launches.push(LaterLaunch::from(arrived));
+            }
+        }
+        launches
     }
 
     /// Ends the host's background work: later launches are not taken any more, waiting requests are told,
@@ -414,6 +478,10 @@ impl DesktopHost {
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
+        // What was changed last is told to the system as well: nobody is here when it is due.
+        if core.tell_when_to_wake() {
+            core.finish_lanes(deadline);
+        }
         let unwiped = core.finish_epoch_wipe(deadline);
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.

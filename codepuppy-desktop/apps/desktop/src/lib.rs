@@ -37,15 +37,16 @@ pub mod bindings {
     pub mod workspace;
 }
 
+pub use application::automation_wakes::ScheduledWakes;
 pub use application::pages::Place;
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, Woken,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
     ArgumentError, BUILD_CHANNEL, EngineSummary, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE,
     claim_data_root, desktop_host, engine_smoke, headless_smoke, launch, launch_config, parse_arguments,
-    production_host, run, run_at,
+    production_host, run, run_at, wake,
 };
 pub use composition::account_link::CatalogFeedPort;
 pub use composition::engine::{

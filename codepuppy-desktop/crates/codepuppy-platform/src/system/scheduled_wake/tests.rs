@@ -9,15 +9,16 @@ fn name(name: &str) -> WakeName {
 }
 
 fn at(hour: u8, minute: u8) -> WakeTimes {
-    WakeTimes::At(vec![WakeTime { month: None, day: None, weekday: None, hour, minute }])
+    WakeTimes::At(vec![WakeTime { month: None, day: None, weekday: None, hour: Some(hour), minute: Some(minute) }])
 }
 
 #[test]
 fn a_job_is_written_down_as_the_system_reads_it() {
     let times = vec![
-        WakeTime { month: Some(12), day: Some(24), weekday: None, hour: 7, minute: 5 },
-        WakeTime { month: None, day: None, weekday: Some(6), hour: 0, minute: 0 },
-        WakeTime { month: None, day: None, weekday: Some(0), hour: 23, minute: 59 },
+        WakeTime { month: Some(12), day: Some(24), weekday: None, hour: Some(7), minute: Some(5) },
+        WakeTime { month: None, day: None, weekday: Some(6), hour: Some(0), minute: Some(0) },
+        WakeTime { month: None, day: None, weekday: Some(0), hour: Some(23), minute: Some(59) },
+        WakeTime { month: None, day: None, weekday: None, hour: None, minute: Some(30) },
     ];
     let mut job = WakeJob {
         name: name("daily"),
@@ -33,6 +34,7 @@ fn a_job_is_written_down_as_the_system_reads_it() {
         "<dict><key>Month</key><integer>12</integer><key>Day</key><integer>24</integer><key>Hour</key>",
         "<dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>0</integer>",
         "<dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>23</integer>",
+        "<dict><key>Minute</key><integer>30</integer></dict>",
     ] {
         assert!(written.contains(part), "{part} is not in {written}");
     }
@@ -59,7 +61,7 @@ mod launchd {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::single_instance::claim_instance;
+    use crate::single_instance::{InstanceClaim, claim_instance};
 
     /// What tells the program of a job, which is this test, the folder it notes things in.
     const FOLDER: &str = "wake-folder:";
@@ -168,15 +170,18 @@ mod launchd {
         };
         let (application, folder) = told.split_once(':').unwrap();
         let computer = std::mem::ManuallyDrop::new(Computer::at(PathBuf::from(folder), application));
-        if computer.wakes.step_out_of_job().unwrap() {
+        if step_out_of_job().unwrap() {
             std::process::exit(0);
         }
         let claim = claim_instance(&computer.folder.join("root"), &wake_launch(), Duration::from_secs(1)).unwrap();
-        if let Some(code) = wake_exit_code(&claim) {
-            computer.note("ended", &code.to_string());
-            std::process::exit(code.into());
-        }
-        let InstanceClaim::First(instance) = claim else { panic!("{claim:?}") };
+        let instance = match claim {
+            InstanceClaim::First(instance) => instance,
+            taken => {
+                let code = if matches!(taken, InstanceClaim::HandedOver) { 0 } else { 75 };
+                computer.note("ended", &code.to_string());
+                std::process::exit(code);
+            }
+        };
         computer.note("host", "");
         let until = Instant::now() + PATIENCE;
         let mut taken = 0;
@@ -399,6 +404,24 @@ mod launchd {
             assert_eq!(second.join().unwrap(), Ok(()));
         });
         assert!(is_due_at(&computer, 5, 19), "the later one was undone");
+    }
+
+    /// The checks of a package run the application in a home folder of its own. The jobs of the user are not
+    /// in it, and the system would take what such a run says for theirs.
+    #[test]
+    fn a_process_in_a_home_folder_of_its_own_leaves_the_jobs_of_the_user_alone() {
+        let computer = Computer::new("home");
+        computer.wakes.register(&computer.job(at(3, 17))).unwrap();
+        let elsewhere = LaunchdWakes::of_user(&computer.wakes.application, &computer.folder);
+        assert_eq!(elsewhere.register(&computer.job(at(4, 18))), Err(SystemFailure::Unsupported));
+        assert_eq!(elsewhere.remove(&name("due")), Err(SystemFailure::Unsupported));
+        assert_eq!(elsewhere.registered(), Err(SystemFailure::Unsupported));
+        assert!(!computer.folder.join("Library").exists(), "it wrote something down");
+        assert!(is_due_at(&computer, 3, 17));
+
+        let user = computer.wakes.ask(["manageruid"]).unwrap().text;
+        let own = LaunchdWakes::of_user("com.tide.codepuppy.adapter-check.none", &home_of(user.trim()).unwrap());
+        assert_eq!(own.registered(), Ok(Vec::new()));
     }
 
     /// Whoever may write in the folder could have a link there under a name that is known before.

@@ -355,6 +355,10 @@ impl AutomationService {
         Snapshot { tasks, runs: runs.clone(), paused: *paused, unsaved: self.unsaved }
     }
 
+    pub fn tasks(&self) -> impl Iterator<Item = &AutomationTask> {
+        self.document.tasks.iter().map(|entry| &entry.task)
+    }
+
     pub fn task(&self, id: &AutomationId) -> Option<&AutomationTask> {
         self.entry(id).map(|entry| &entry.task)
     }

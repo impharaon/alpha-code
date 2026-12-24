@@ -18,6 +18,7 @@ use codepuppy_session::timeline::PartPayload;
 use feature_automation::TaskField;
 
 use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed, TaskDraft};
+use self::automation_wakes::ScheduledWakes;
 use self::cloud::CloudDesk;
 use self::sidecar_answers::linked;
 use super::use_cases::HostEffect;
@@ -160,6 +161,8 @@ pub(super) struct AutomationScope {
     view: AutomationView,
     /// The reports of runs that were read from the engine, so opening one again asks it nothing.
     reports: Vec<(PreviewResourceRef, String)>,
+    /// What starts the application when something is due while it is closed; `None` for one nobody starts.
+    wakes: Option<ScheduledWakes>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -198,7 +201,7 @@ pub(super) enum AutomationEffect {
 impl AutomationScope {
     pub(super) fn start(host: AutomationHost, ids: Arc<dyn IdMintPort>, clock: Arc<dyn ClockPort>) -> Self {
         let view = host.view();
-        Self { host: Arc::new(Mutex::new(host)), view, reports: Vec::new(), ids, clock }
+        Self { host: Arc::new(Mutex::new(host)), view, reports: Vec::new(), wakes: None, ids, clock }
     }
 
     /// The host itself, for the threads that answer engines.
@@ -421,6 +424,11 @@ impl HostCore {
         }
     }
 
+    /// The automations as they are after their last change.
+    pub(super) const fn automations(&self) -> &AutomationView {
+        &self.automation.view
+    }
+
     /// Whether an automation that is switched on has a schedule.
     pub(super) fn has_schedule(&self) -> bool {
         self.automation.lock().has_enabled_schedule()
@@ -624,7 +632,22 @@ impl HostCore {
 
     /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
-        !self.data_clear.is_running() && (self.poll_schedule(woke) | self.follow_awaited_jobs())
+        !self.data_clear.is_running()
+            && (self.poll_schedule(woke) | self.follow_awaited_jobs() | self.tell_when_to_wake())
+    }
+
+    /// Tells the system when the application has to be there, when that changed. The jobs of the system are
+    /// those of the one process of the data root.
+    pub(super) fn tell_when_to_wake(&mut self) -> bool {
+        let Some(wakes) = self.automation.wakes.clone().filter(|_| self.kernel.instance.is_some()) else {
+            return false;
+        };
+        let Some(turn) = self.automation.view.take_wakes() else { return false };
+        let work = move || -> Settle<AutomationScope> {
+            turn.answered(wakes.register(&turn.plan));
+            Box::new(|_, _, _| None)
+        };
+        self.submit(Job::on(LaneName::Automation, work)).is_ok()
     }
 
     /// Hands the next turn of the schedule to the background, when there is something to do.
@@ -859,6 +882,11 @@ impl DesktopHost {
         self.core.borrow_mut().poll_automations(false)
     }
 
+    /// Has the system start the application when something is due while it is closed.
+    pub fn wake_by(&self, wakes: ScheduledWakes) {
+        self.core.borrow_mut().automation.wakes = Some(wakes);
+    }
+
     /// The machine woke up: [`Self::poll_automation_schedule`], without the pause it otherwise makes
     /// between two looks at a run or after an engine that did not start.
     pub fn on_system_wake(&self) -> bool {
@@ -913,14 +941,14 @@ impl DesktopHost {
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::path::Path;
-    use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Instant;
 
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EngineRefusal, OverlapPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec, StageRequest, StagedProbe,
-        TurnOutcome,
+        EngineRefusal, LocalZone, OverlapPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec, StageRequest,
+        StagedProbe, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -938,16 +966,20 @@ mod tests {
         ElicitationResolution, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
     };
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+    use codepuppy_contracts::system::SystemFailure;
     use codepuppy_engine::sidecar_wire::UnattendedSession;
     use codepuppy_engine::{
         EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, UnattendedDelivery,
     };
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
+    use codepuppy_platform::system::scheduled_wake::{WakeTime, WakeTimes};
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
+    use super::automation_wakes::tests::Jobs;
+    use super::startup::GIVES_UP_AFTER;
     use super::*;
     use crate::HostEnvironment;
     use crate::composition::StartOrder;
@@ -1336,6 +1368,8 @@ mod tests {
         stops: usize,
         held: bool,
         fails: bool,
+        /// No engine starts at all.
+        offline: bool,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
@@ -1355,6 +1389,10 @@ mod tests {
         /// The next start fails.
         fn fail_next(&self) {
             self.state.lock().unwrap().fails = true;
+        }
+
+        fn go_offline(&self, offline: bool) {
+            self.state.lock().unwrap().offline = offline;
         }
 
         fn starts(&self) -> Vec<EnginePurpose> {
@@ -1377,7 +1415,7 @@ mod tests {
             let instance = EngineInstanceId(state.starts.len() as u64);
             let (mut state, waited) = self.changed.wait_timeout_while(state, PATIENCE, |state| state.held).unwrap();
             assert!(!waited.timed_out(), "the test never let the engine start");
-            if std::mem::take(&mut state.fails) {
+            if std::mem::take(&mut state.fails) || state.offline {
                 return Err(StartFailure::clean("engine-exited"));
             }
             let watcher = state.watcher.clone().unwrap();
@@ -2013,6 +2051,217 @@ mod tests {
         assert_eq!(runs(&host).len(), 1, "no slot of the pause is made up for");
         world.clock.advance_millis(HOUR);
         drive(&host, "the next slot", |host| runs(host).len() == 2);
+    }
+
+    // ── a start by the system ───────────────────────────────────────────────────────────────
+
+    /// The times the system starts the application at for the hourly task, which was made 40 seconds after
+    /// 13:46.
+    fn each_hour() -> Vec<WakeTimes> {
+        vec![WakeTimes::At(vec![WakeTime { month: None, day: None, weekday: None, hour: None, minute: Some(47) }])]
+    }
+
+    #[test]
+    fn the_system_hears_when_the_application_has_to_be_there_once_for_every_change() {
+        let world = World::new("jobs").with_hourly();
+        let jobs = Jobs::left_for(world.hourly(), &LocalZone::fixed(480));
+        assert_eq!(jobs.times(), each_hour());
+        let host = world.start();
+        host.wake_by(jobs.wakes());
+        // Before the ledger was read nobody knows what is due, and the jobs of the last run stay.
+        host.on_system_wake();
+        rest(&host);
+        assert_eq!((jobs.times(), jobs.asked()), (each_hour(), 0));
+        let (_, mut rt) = open(&host);
+        rest(&host);
+        assert_eq!((jobs.times(), jobs.asked()), (each_hour(), 1));
+        // A run changes nothing of it.
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        assert_eq!(jobs.asked(), 1);
+
+        press(&mut rt, "automation/pause-all");
+        rest(&host);
+        assert_eq!(jobs.times(), []);
+        jobs.refuse(Some(SystemFailure::NotPermitted));
+        press(&mut rt, "automation/pause-all");
+        rest(&host);
+        assert_eq!((jobs.times(), jobs.asked()), (Vec::new(), 2), "whoever turned it off is not asked again");
+        jobs.refuse(None);
+        press(&mut rt, "automation/enabled");
+        rest(&host);
+        press(&mut rt, "automation/enabled");
+        // What was changed last is told although the application quits at once.
+        host.shutdown(PATIENCE);
+        assert_eq!(jobs.times(), each_hour());
+    }
+
+    #[test]
+    fn a_ledger_nobody_can_read_and_a_process_beside_the_one_of_the_data_root_leave_the_jobs_alone() {
+        let world = World::new("jobs-unread").with_hourly();
+        let jobs = Jobs::left_for(world.hourly(), &LocalZone::fixed(480));
+        let beside = world.assembled();
+        beside.wake_by(jobs.wakes());
+        beside.resume_background_schedule(&BackgroundPlan { id: String::from("beside"), revision: 1 });
+        (0..20).for_each(|_| turn(&beside));
+        beside.shutdown(PATIENCE);
+        *world.disk.automations.lock().unwrap() = Some(b"{ torn".to_vec());
+        let host = world.start();
+        host.wake_by(jobs.wakes());
+        let (_, _rt) = open(&host);
+        rest(&host);
+        host.shutdown(PATIENCE);
+        assert_eq!((jobs.asked(), jobs.times()), (0, each_hour()));
+    }
+
+    /// Beside a process that waits for a run: the engine ends every turn that runs.
+    fn ends_every_turn(world: &World) -> impl Drop + use<> {
+        struct Ends(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                self.1.take().unwrap().join().unwrap();
+            }
+        }
+        let over = Arc::new(AtomicBool::new(false));
+        let (engines, clock, stop) = (world.engines.clone(), world.clock.clone(), over.clone());
+        let ends = move || {
+            while !stop.load(Ordering::SeqCst) {
+                let mut items = engines.inbox.items.lock().unwrap();
+                for item in items.values_mut().filter(|item| matches!(item, Item::Running)) {
+                    *item = Item::Finished(completed());
+                }
+                drop(items);
+                clock.advance_millis(200);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        Ends(over, Some(std::thread::spawn(ends)))
+    }
+
+    #[test]
+    fn a_process_the_system_starts_does_what_is_due_without_a_window_and_ends() {
+        let world = World::new("woken").with_hourly();
+        let jobs = Arc::new(Jobs::default());
+        world.clock.advance_millis(HOUR);
+        let host = world.start();
+        host.wake_by(jobs.wakes());
+        let ends = ends_every_turn(&world);
+        assert_eq!(host.run_woken(), Woken::Done);
+        drop(ends);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+        assert!(host.core.borrow().windows.ids().is_empty());
+        host.shutdown(PATIENCE);
+        assert_eq!(jobs.times(), each_hour(), "the next time is told as well");
+        drop(host);
+
+        // The next one comes when nothing is due.
+        let host = world.start();
+        let since = Instant::now();
+        assert_eq!(host.run_woken(), Woken::Done);
+        assert!(since.elapsed() < Duration::from_secs(3), "it stays {:?}", since.elapsed());
+        assert_eq!((runs(&host).len(), world.engines.starts().len()), (1, 1));
+        // And one without anything to do at all.
+        assert_eq!(World::new("woken-for-nothing").start().run_woken(), Woken::Done);
+    }
+
+    #[test]
+    fn a_wake_gives_up_when_nothing_starts_and_the_next_one_makes_up_for_it() {
+        let world = World::new("woken-offline");
+        let made_up_for = AutomationTask { catch_up: CatchUpPolicy::RunOnceOnWake, ..world.hourly() };
+        world.start().upsert_automation(made_up_for).unwrap();
+        world.clock.advance_millis(HOUR);
+        let host = world.start();
+        world.engines.go_offline(true);
+        let ends = ends_every_turn(&world);
+        let began = world.clock.now_utc().epoch_millis();
+        assert_eq!(host.run_woken(), Woken::Done);
+        let stayed = Duration::from_millis((world.clock.now_utc().epoch_millis() - began).unsigned_abs());
+        assert!(stayed >= GIVES_UP_AFTER && stayed < 2 * GIVES_UP_AFTER, "it stayed {stayed:?}");
+        assert!(world.engines.starts().len() > 1, "it tried once only");
+        assert_eq!(runs(&host), [], "nothing is recorded, so the slot is still due");
+        world.engines.go_offline(false);
+        host.shutdown(PATIENCE);
+        drop(host);
+        let host = world.start();
+        assert_eq!(host.run_woken(), Woken::Done);
+        drop(ends);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+    }
+
+    /// Another process of the application starts for `mode` on the data root of `world`, and what became of
+    /// it.
+    fn starts_again(world: &World, mode: crate::LaunchMode) -> std::thread::JoinHandle<bool> {
+        let data_root = Some(std::env::temp_dir().join(&world.name));
+        let options = crate::LaunchOptions { mode, data_root, workspace: None, deep_links: Vec::new() };
+        std::thread::spawn(move || {
+            matches!(crate::claim_data_root(&options), Ok(codepuppy_platform::InstanceClaim::HandedOver))
+        })
+    }
+
+    #[test]
+    fn whoever_opens_the_application_during_a_wake_gets_the_window_of_that_process() {
+        let world = World::new("woken-opened").with_hourly();
+        world.clock.advance_millis(HOUR);
+        let host = world.start();
+        world.engines.hold(true);
+        let (wake, opened) = (starts_again(&world, crate::LaunchMode::Wake), Arc::new(AtomicBool::new(false)));
+        let user = std::thread::spawn({
+            let name = world.name.clone();
+            let opened = opened.clone();
+            move || {
+                assert!(wake.join().unwrap(), "another wake of the system goes to the process that runs");
+                opened.store(true, Ordering::SeqCst);
+                let options = crate::LaunchOptions {
+                    mode: crate::LaunchMode::Window,
+                    data_root: Some(std::env::temp_dir().join(name)),
+                    workspace: None,
+                    deep_links: vec![String::from("codepuppy://settings?section=memory")],
+                };
+                matches!(crate::claim_data_root(&options), Ok(codepuppy_platform::InstanceClaim::HandedOver))
+            }
+        });
+        assert_eq!(host.run_woken(), Woken::WindowAsked);
+        assert!(opened.load(Ordering::SeqCst), "a wake asks for no window");
+        assert!(host.core.borrow().windows.ids().is_empty());
+        world.engines.hold(false);
+
+        let mut rt = host.open_window(Surface::Automations).headless((960.0, 900.0), Env::new(false, 2.0));
+        let window = host.open_windows()[0].window();
+        let deadline = Instant::now() + PATIENCE;
+        while host.window(window).unwrap().surface != Surface::Settings || !runs_now(&host) {
+            assert!(Instant::now() < deadline, "the link or the run was lost: {:?}", runs(&host));
+            rt.frame(1.0 / 60.0);
+            host.schedule_l2_restore();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(user.join().unwrap(), "whoever started it hears that it was taken");
+        assert_eq!(world.inbox().counts(), (1, 1, 1), "one host, one run");
+    }
+
+    #[test]
+    fn a_wake_that_reaches_an_open_window_runs_what_is_due_and_brings_nothing_forward() {
+        let world = World::new("woken-running").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        rest(&host);
+        // The computer slept; nobody looked since.
+        world.clock.sleep_millis(HOUR);
+        let wake = starts_again(&world, crate::LaunchMode::Wake);
+        let deadline = Instant::now() + PATIENCE;
+        while !wake.is_finished() || !runs_now(&host) {
+            assert!(Instant::now() < deadline, "the wake got lost");
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(wake.join().unwrap());
+        assert_eq!((host.open_windows().len(), host.window(window).unwrap().surface), (1, Surface::Automations));
+        assert_eq!(host.job_error(window), None);
     }
 
     fn has(rt: &mut Runtime<crate::WindowShell>, key: &str) -> bool {

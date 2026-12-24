@@ -31,11 +31,13 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_engine::UnattendedDelivery;
 use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::{RootOwnership, WakeDetector};
 use feature_automation::TaskField;
 
+use super::automation_wakes::WakePlan;
 use crate::composition::engine::{DirectoryOpened, EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
 use crate::composition::local::FENCE_REVISION;
 use crate::runtime::{IdleBlocker, ResourceKey};
@@ -349,6 +351,10 @@ struct Watched {
     asked: Option<MonotonicInstant>,
     /// When the time zone was last read.
     zone_read: Option<MonotonicInstant>,
+    /// The system is being asked to start the application when something is due.
+    registering: bool,
+    /// What it was last asked for, and what it said.
+    registered: Option<(Arc<WakePlan>, Result<(), SystemFailure>)>,
 }
 
 impl ScheduleWatch {
@@ -398,6 +404,26 @@ impl Drop for CloudTurn {
     }
 }
 
+/// The system on its way to be told when to start the application. The next plan waits until this is dropped.
+pub(crate) struct WakeTurn {
+    pub(crate) plan: Arc<WakePlan>,
+    watch: Arc<ScheduleWatch>,
+}
+
+impl WakeTurn {
+    /// The system answered. A refusal stands until there is another plan or another start: whoever turned
+    /// the jobs off in the settings of the system is not asked again and again.
+    pub(crate) fn answered(&self, said: Result<(), SystemFailure>) {
+        self.watch.watched().registered = Some((Arc::clone(&self.plan), said));
+    }
+}
+
+impl Drop for WakeTurn {
+    fn drop(&mut self) {
+        self.watch.watched().registering = false;
+    }
+}
+
 /// Whether `pause` is over since then.
 fn rested(now: MonotonicInstant, since: Option<MonotonicInstant>, pause: Duration) -> bool {
     since.is_none_or(|since| u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos())
@@ -415,6 +441,9 @@ pub struct AutomationHost {
     recovered: Vec<RecoveredRun>,
     /// The clock on the wall, as it was read last.
     zone: LocalZone,
+    /// When the application has to be there; `None` while the ledger was not read or cannot be: nobody knows
+    /// then what is due.
+    wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
     writing: WindowsWriting,
 }
@@ -442,6 +471,7 @@ pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
     recovered: Vec<RecoveredRun>,
     zone: LocalZone,
+    wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
     writing: WindowsWriting,
 }
@@ -475,6 +505,7 @@ impl AutomationHost {
             told: ToldLast::default(),
             recovered: Vec::new(),
             zone: LocalZone::default(),
+            wakes: None,
             watch: Arc::default(),
             writing: Arc::default(),
         }
@@ -490,6 +521,13 @@ impl AutomationHost {
             Ok(if recovers { service.recover_on_startup(ctx) } else { Vec::new() })
         });
         self.recovered = recovered.unwrap_or_default();
+        self.plan_wakes();
+    }
+
+    /// Works out when the application has to be there, after the automations or the clock on the wall
+    /// changed.
+    fn plan_wakes(&mut self) {
+        self.wakes = self.service.as_ref().ok().map(|service| Arc::new(WakePlan::of(service.tasks(), &self.zone)));
     }
 
     /// Reads the time zone of the computer. In another one, what has a time of the day moves with it.
@@ -508,6 +546,7 @@ impl AutomationHost {
         self.service = AutomationService::load(self.storage.as_ref());
         self.writing.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.recovered.clear();
+        self.plan_wakes();
     }
 
     /// A copy of the current state for readers.
@@ -516,6 +555,7 @@ impl AutomationHost {
             service: self.service.clone(),
             recovered: self.recovered.clone(),
             zone: self.zone.clone(),
+            wakes: self.wakes.clone(),
             watch: Arc::clone(&self.watch),
             writing: Arc::clone(&self.writing),
         }
@@ -558,6 +598,10 @@ impl AutomationHost {
         }
         let done = act(service, &ctx);
         self.zone = zone;
+        // One that is not read yet goes on to be read.
+        if self.wakes.is_some() {
+            self.plan_wakes();
+        }
         Ok(done?)
     }
 
@@ -853,6 +897,28 @@ impl AutomationView {
         };
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))
+    }
+
+    /// The system to be told when to start the application, when that is something else than it was told last.
+    pub(crate) fn take_wakes(&self) -> Option<WakeTurn> {
+        let plan = self.wakes.as_ref()?;
+        let mut watched = self.watch.watched();
+        if watched.registering || watched.registered.as_ref().is_some_and(|(told, _)| told == plan) {
+            return None;
+        }
+        watched.registering = true;
+        Some(WakeTurn { plan: Arc::clone(plan), watch: Arc::clone(&self.watch) })
+    }
+
+    /// Whether nothing is left to do now: no run is on its way and nothing is due.
+    pub(crate) fn is_at_rest(&self, clock: &dyn ClockPort) -> bool {
+        let Ok(service) = &self.service else { return true };
+        !service.has_unfinished() && service.due_at(clock.now_utc(), &self.zone) == DueWork::Nothing
+    }
+
+    /// Whether a run has not ended.
+    pub(crate) fn has_unfinished(&self) -> bool {
+        self.service.as_ref().is_ok_and(AutomationService::has_unfinished)
     }
 
     /// The clock on the wall, as it was read last.

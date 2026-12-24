@@ -7,14 +7,14 @@
 //! A job is no second host. What it starts brings [`WAKE_LINK`] to the process that runs on the data root,
 //! or is that process when there is none. `launchd` ends the process of a job whenever the job is replaced
 //! or removed, which would be the application itself once a wake became it. So the program of a job first
-//! starts itself beside it ([`LaunchdWakes::step_out_of_job`]).
+//! starts itself beside it ([`step_out_of_job`]).
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use super::SystemFailure;
 use super::new_file::put_in_place;
 use crate::crypto::sha256;
 use crate::hardening::{restrict_file_to_owner, sync_directory};
-use crate::single_instance::{HandedLaunch, InstanceClaim};
+use crate::single_instance::HandedLaunch;
 use crate::subprocess::{RunError, ToolRun, run};
 use crate::{HostTarget, host_target};
 
@@ -37,7 +37,7 @@ const TRY_AGAIN: Duration = Duration::from_millis(50);
 /// What `launchctl print` ends with when it has no such job. Any other failure says nothing about the job.
 const NO_SUCH_JOB: i32 = 113;
 /// Tells the jobs the system has from those that are only written down: it says of a job what the program is
-/// started with, and this holds the digest of all the rest.
+/// started with, and this holds the digest of all the rest. The program of a job knows by it that it is one.
 const MARK: &str = "CODEPUPPY_WAKE_JOB";
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 
@@ -87,7 +87,7 @@ pub enum WakeTimes {
 }
 
 /// A time of the clock on the wall. A part that is `None` may be anything.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WakeTime {
     /// 1 to 12.
     pub month: Option<u8>,
@@ -95,8 +95,8 @@ pub struct WakeTime {
     pub day: Option<u8>,
     /// 0 is Monday and 6 is Sunday.
     pub weekday: Option<u8>,
-    pub hour: u8,
-    pub minute: u8,
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,16 +123,20 @@ pub fn wake_launch() -> HandedLaunch {
     HandedLaunch { workspace: None, deep_links: vec![WAKE_LINK.to_owned()] }
 }
 
-/// What the program of a job ends with after [`wake_launch`] was brought. `None`: nobody runs, and it is the
-/// one process of the data root now.
-pub const fn wake_exit_code(claim: &InstanceClaim) -> Option<u8> {
-    /// `EX_TEMPFAIL`: the data root is in use by a process that does not answer.
-    const IN_USE: u8 = 75;
-    match claim {
-        InstanceClaim::First(_) => None,
-        InstanceClaim::HandedOver => Some(0),
-        _ => Some(IN_USE),
+/// To be called first by a program that a job may have started. `true` when one has: the program runs once
+/// more beside the job now, and this process has nothing left to do.
+pub fn step_out_of_job() -> io::Result<bool> {
+    if std::env::var_os(MARK).is_none() {
+        return Ok(false);
     }
+    let mut beside = Command::new(std::env::current_exe()?);
+    beside.args(std::env::args_os().skip(1)).env_remove("XPC_SERVICE_NAME").env_remove(MARK);
+    beside.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // The system ends the group of the job with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut beside, 0);
+    beside.spawn()?;
+    Ok(true)
 }
 
 /// The jobs of one application in `~/Library/LaunchAgents`.
@@ -141,6 +145,11 @@ pub struct LaunchdWakes {
     application: String,
     agents: PathBuf,
     launchctl: PathBuf,
+    /// The home folder these jobs are for. The system has one set of jobs for each user, wherever a process
+    /// was told that the home folder is: one in a home of its own must not change those of the user.
+    home: Option<PathBuf>,
+    /// Where the system has the jobs of this user, once it was asked.
+    domain: Arc<OnceLock<String>>,
     /// Held for as long as a job is replaced or removed: one that fails puts back what was there before it.
     changes: Arc<Mutex<()>>,
 }
@@ -148,25 +157,20 @@ pub struct LaunchdWakes {
 impl LaunchdWakes {
     /// Jobs of the application with this bundle identifier, written down in the folder `agents`.
     pub fn new(application: &str, agents: PathBuf) -> Self {
-        let launchctl = PathBuf::from("/bin/launchctl");
-        Self { application: application.to_owned(), agents, launchctl, changes: Arc::default() }
+        Self {
+            application: application.to_owned(),
+            agents,
+            launchctl: PathBuf::from("/bin/launchctl"),
+            home: None,
+            domain: Arc::default(),
+            changes: Arc::default(),
+        }
     }
 
-    /// To be called first by a program that may have been started by a job. `true` when it was: it runs
-    /// once more beside the job now, and this process has nothing left to do.
-    pub fn step_out_of_job(&self) -> io::Result<bool> {
-        const JOB: &str = "XPC_SERVICE_NAME";
-        if !std::env::var(JOB).is_ok_and(|job| job.starts_with(&self.prefix())) {
-            return Ok(false);
-        }
-        let mut beside = Command::new(std::env::current_exe()?);
-        beside.args(std::env::args_os().skip(1)).env_remove(JOB).env_remove(MARK);
-        beside.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        // The system ends the group of the job with it.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut beside, 0);
-        beside.spawn()?;
-        Ok(true)
+    /// The jobs of the application for the user whose home folder is `home`. While the system says that it
+    /// is another one, this is `Unsupported`.
+    pub fn of_user(application: &str, home: &Path) -> Self {
+        Self { home: Some(home.to_path_buf()), ..Self::new(application, home.join("Library/LaunchAgents")) }
     }
 
     fn prefix(&self) -> String {
@@ -183,13 +187,23 @@ impl LaunchdWakes {
 
     /// The jobs of the user this runs for, for as long as that user is logged in.
     fn domain(&self) -> Result<String, SystemFailure> {
+        if let Some(known) = self.domain.get() {
+            return Ok(known.clone());
+        }
         if host_target() != HostTarget::MacOs {
             return Err(SystemFailure::Unsupported);
         }
         let user = self.answer(["manageruid"])?;
         let user = user.trim();
-        let is_number = !user.is_empty() && user.bytes().all(|byte| byte.is_ascii_digit());
-        if is_number { Ok(format!("gui/{user}")) } else { Err(SystemFailure::Unknown) }
+        if user.is_empty() || !user.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(SystemFailure::Unknown);
+        }
+        if let Some(home) = &self.home
+            && fs::canonicalize(home)? != fs::canonicalize(home_of(user)?)?
+        {
+            return Err(SystemFailure::Unsupported);
+        }
+        Ok(self.domain.get_or_init(|| format!("gui/{user}")).clone())
     }
 
     fn one_at_a_time(&self) -> MutexGuard<'_, ()> {
@@ -247,21 +261,33 @@ impl LaunchdWakes {
     }
 
     fn ask(&self, arguments: impl IntoIterator<Item = impl Into<OsString>>) -> Result<Said, SystemFailure> {
-        let said = run(ToolRun {
-            program: &self.launchctl,
-            args: arguments.into_iter().map(Into::into).collect(),
-            stdin: Vec::new(),
-            timeout: ANSWERS_WITHIN,
-            stdout_cap: OUTPUT_CAP,
-        });
-        match said {
-            // Half an answer is none.
-            Ok(said) if said.truncated => Err(SystemFailure::Unknown),
-            Ok(said) => Ok(Said { code: said.status.code(), text: String::from_utf8_lossy(&said.stdout).into_owned() }),
-            Err(RunError::Spawn(kind)) => Err(io::Error::from(kind).into()),
-            Err(RunError::TimedOut | RunError::Wait(_)) => Err(SystemFailure::Unknown),
-        }
+        ask(&self.launchctl, arguments)
     }
+}
+
+/// What `program` of the system answers to `arguments`.
+fn ask(program: &Path, arguments: impl IntoIterator<Item = impl Into<OsString>>) -> Result<Said, SystemFailure> {
+    let said = run(ToolRun {
+        program,
+        args: arguments.into_iter().map(Into::into).collect(),
+        stdin: Vec::new(),
+        timeout: ANSWERS_WITHIN,
+        stdout_cap: OUTPUT_CAP,
+    });
+    match said {
+        // Half an answer is none.
+        Ok(said) if said.truncated => Err(SystemFailure::Unknown),
+        Ok(said) => Ok(Said { code: said.status.code(), text: String::from_utf8_lossy(&said.stdout).into_owned() }),
+        Err(RunError::Spawn(kind)) => Err(io::Error::from(kind).into()),
+        Err(RunError::TimedOut | RunError::Wait(_)) => Err(SystemFailure::Unknown),
+    }
+}
+
+/// The home folder the system has on record for the user with this number.
+fn home_of(user: &str) -> Result<PathBuf, SystemFailure> {
+    let said = ask(Path::new("/usr/bin/dscacheutil"), ["-q", "user", "-a", "uid", user])?;
+    let home = said.text.lines().find_map(|line| line.strip_prefix("dir: "));
+    home.map(PathBuf::from).ok_or(SystemFailure::Unknown)
 }
 
 impl ScheduledWakePort for LaunchdWakes {
@@ -272,6 +298,8 @@ impl ScheduledWakePort for LaunchdWakes {
         let mark = sha256(plist(job, &label, &self.application, None)?.as_bytes()).to_hex();
         let written = plist(job, &label, &self.application, Some(&mark))?;
         let _held = self.one_at_a_time();
+        // Nothing is written down for a user whose jobs these are not.
+        self.domain()?;
         fs::create_dir_all(&self.agents)?;
         let file = self.file(&label);
         // The system tells the user of every job that is loaded, so one that is there stays.
@@ -300,6 +328,7 @@ impl ScheduledWakePort for LaunchdWakes {
     fn remove(&self, name: &WakeName) -> Result<(), SystemFailure> {
         let label = self.label(name);
         let _held = self.one_at_a_time();
+        self.domain()?;
         // First what it would be loaded from at the next login. The system keeps what it has, whatever
         // becomes of that.
         match fs::remove_file(self.file(&label)) {
@@ -404,13 +433,8 @@ fn plist(job: &WakeJob, label: &str, application: &str, mark: Option<&str>) -> R
 fn calendar(time: &WakeTime) -> String {
     // It counts the days of the week from Sunday.
     let weekday = time.weekday.map(|day| (day + 1) % 7);
-    let parts = [
-        ("Month", time.month),
-        ("Day", time.day),
-        ("Weekday", weekday),
-        ("Hour", Some(time.hour)),
-        ("Minute", Some(time.minute)),
-    ];
+    let parts =
+        [("Month", time.month), ("Day", time.day), ("Weekday", weekday), ("Hour", time.hour), ("Minute", time.minute)];
     let parts = parts.into_iter().filter_map(|(key, value)| Some((key, value?)));
     let parts: String = parts.map(|(key, value)| format!("<key>{key}</key><integer>{value}</integer>")).collect();
     format!("<dict>{parts}</dict>")

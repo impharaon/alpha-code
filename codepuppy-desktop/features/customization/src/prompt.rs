@@ -65,6 +65,9 @@ pub(crate) fn dialog(props: &ViewProps) -> Option<Node> {
     asked.or_else(|| match props.dialog? {
         PageDialog::Options => options::dialog(&props.package()?.1.about.name, &props.options),
         PageDialog::Import => Some(import(&props.import_path)),
+        PageDialog::Rewrite(at) => builtin::rewrite(props, at),
+        PageDialog::DisableDefault => Some(builtin::ask_ban()),
+        PageDialog::Defaults => Some(builtin::ask_defaults()),
     })
 }
 

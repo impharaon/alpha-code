@@ -20,8 +20,8 @@ use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{Toast, ToastLook};
 use feature_customization::{
-    CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, PageDialog, Reading, Shown, SkillRef,
-    option_field,
+    BuiltinChange, CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, PageDialog, Reading, Shown,
+    SkillRef, option_field,
 };
 
 use super::extensions_host::{
@@ -127,6 +127,8 @@ pub struct CustomizationWindow {
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
     import_input: String,
+    /// What the window has in the field for the words of an ability of the engine.
+    builtin_text: String,
     /// The presses of the window that are not answered yet, by their number.
     waiting: BTreeMap<u64, Awaited>,
     /// What the last of the others ended in.
@@ -145,6 +147,7 @@ impl WindowPart for CustomizationWindow {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
             (self.dialog, self.option_drafts) = (left.dialog, left.option_drafts);
+            self.builtin_text = left.builtin_text;
         }
     }
 }
@@ -194,6 +197,10 @@ impl CustomizationWindow {
 
     pub fn import_input(&self) -> &str {
         &self.import_input
+    }
+
+    pub fn builtin_text(&self) -> &str {
+        &self.builtin_text
     }
 
     /// What the page says of the presses of the window: that one is on its way which has no place of its own to
@@ -697,6 +704,13 @@ impl HostCore {
         }
     }
 
+    /// `window` typed `text` to take the place of the words of an ability of the engine.
+    pub(super) fn type_builtin(&mut self, window: WindowId, text: String) {
+        if let Some(page) = self.own::<ExtensionsScope>().window(window) {
+            page.builtin_text = text;
+        }
+    }
+
     /// `window` typed `text` as what it searches for, which is found in the list.
     pub(super) fn type_package_search(&mut self, window: WindowId, text: String) {
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
@@ -1197,6 +1211,24 @@ impl HostCore {
         }))
     }
 
+    /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
+    /// has it.
+    fn change_builtin(&mut self, press: Press, change: BuiltinChange) -> Job<ExtensionsScope> {
+        let said = match change {
+            BuiltinChange::Defaults => Message::CustomizationBuiltinRestored,
+            _ => Message::CustomizationBuiltinSaved,
+        };
+        let edit = customization_binding::builtin_edit(change);
+        let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.edit_builtin(&edit, clock.now_utc());
+        let asked = |dialog: &PageDialog| !matches!(dialog, PageDialog::Options | PageDialog::Import);
+        self.extensions.step(press, save, move |own, (), _| {
+            if let Some(page) = own.window(press.window) {
+                page.dialog = page.dialog.filter(|open| !asked(open));
+            }
+            Step::Ends(Some(Said::new(ToastLook::Success, said)))
+        })
+    }
+
     /// Reads the file whose path the window of `press` typed and asks there for consent to what it becomes,
     /// for all projects. The path stays in its field until the file was read.
     fn import_file(&mut self, press: Press) -> Result<Job<ExtensionsScope>, HostError> {
@@ -1292,6 +1324,7 @@ impl DesktopHost {
                 props = feature_customization::ViewProps {
                     import_path: typed.import_path,
                     search: typed.search,
+                    builtin_text: typed.builtin_text,
                     ..drawn.clone()
                 };
             }
@@ -1327,7 +1360,18 @@ impl DesktopHost {
             CustomizationAction::Show(shown) => page.show(shown),
             CustomizationAction::ShowTab(tab) => page.tab = tab,
             CustomizationAction::ClearSearch => page.search.clear(),
-            CustomizationAction::Open(dialog) => page.dialog = Some(dialog),
+            CustomizationAction::Open(dialog) => {
+                page.dialog = Some(dialog);
+                if let PageDialog::Rewrite(at) = dialog {
+                    let own = customization_binding::builtin(&core.extensions.view.builtin).into_iter().nth(at);
+                    core.type_builtin(window, own.and_then(|own| own.text).unwrap_or_default());
+                }
+            }
+            CustomizationAction::ChangeBuiltin(change) => {
+                let press = core.press_in(window)?;
+                let change = core.change_builtin(press, change);
+                core.begin_press(press, Awaited::Other, change)?;
+            }
             CustomizationAction::OpenOptions(item) => {
                 if page.selected() != Some(&item) {
                     page.show(Shown::Package(item));
@@ -1614,12 +1658,13 @@ mod tests {
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextField, Toasts, menu_item_key,
-        open_key,
+        ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
+        menu_item_key, open_key,
     };
-    use codepuppy_ui::host::{Env, Runtime};
+    use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
     use feature_customization::{
-        ADD_KEY, CONSENT_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
+        ADD_KEY, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CONSENT_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE,
+        option_input, option_switch,
     };
     use serde_json::{Value, json};
 
@@ -3941,6 +3986,60 @@ mod tests {
         let rt = desk.start();
         let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
         assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
+    }
+
+    /// What the user changes about the abilities of the engine is on record, on the page and with the engine.
+    #[test]
+    fn the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so() {
+        let desk = Desk::new("builtin");
+        let mut rt = desk.start();
+        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        let review = "customization/builtin/command:review:menu";
+        let text = |rt: &Runtime<WindowShell>| page(rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
+        let says = |rt: &Runtime<WindowShell>, name: &str| {
+            page(rt).component::<DirectoryRow>(&format!("customization/builtin/{name}")).unwrap().description.clone()
+        };
+        press(&mut rt, "customization/tab-skills");
+        choose_in(&mut rt, review, Message::CustomizationRewrite);
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "只看安全问题\n不改文件");
+        let enter = KeyEvent { key: Key::Enter, mods: Mods::NONE };
+        assert!(host(&rt).handle_key(rt.state.window(), &enter, Some(BUILTIN_TEXT_KEY)));
+        settle(&mut rt);
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "完");
+        assert_eq!(text(&rt), "只看安全问题\n不改文件\n完");
+
+        // Another list in between does not lose it; to leave the dialog does.
+        press(&mut rt, "customization/builtin-cancel");
+        choose_in(&mut rt, review, Message::CustomizationRewrite);
+        assert_eq!(text(&rt), "");
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "只看安全问题");
+        press(&mut rt, BUILTIN_SAVE_KEY);
+        assert_eq!((error(&rt), page(&rt).find("customization/builtin").is_none()), (None, true));
+        assert_eq!(says(&rt, "command:review"), Some(String::from("已自定义").into()));
+
+        press(&mut rt, "customization/tab-agents");
+        choose_in(&mut rt, "customization/builtin/agent:plan:menu", Message::CustomizationHide);
+        choose_in(&mut rt, "customization/builtin/agent:build:menu", Message::CustomizationBan);
+        assert_eq!(desk.launcher.loads.lock().unwrap().len(), 2, "nothing is switched off before the answer");
+        press(&mut rt, "customization/builtin-disable-default:confirm");
+        let changed = json!({
+            "agents": { "build": { "disabled": true }, "plan": { "hidden": true } },
+            "commands": { "review": { "template": "只看安全问题" } },
+        });
+        assert_eq!(desk.launcher.loads.lock().unwrap().last(), Some(&changed));
+
+        // After a start it is as it was, and all of it goes at once.
+        drop(rt);
+        let mut rt = desk.start();
+        press(&mut rt, "customization/tab-skills");
+        choose_in(&mut rt, review, Message::CustomizationRewriteAgain);
+        assert_eq!(text(&rt), "只看安全问题");
+        press(&mut rt, "customization/builtin-cancel");
+        press(&mut rt, "customization/tab-agents");
+        choose_in(&mut rt, "customization/builtin/agent:plan:menu", Message::CustomizationDefaults);
+        press(&mut rt, "customization/builtin-defaults:confirm");
+        assert_eq!(says(&rt, "agent:plan"), Some(Message::CustomizationAgentPlan.into()));
+        assert_eq!(desk.launcher.loads.lock().unwrap().last(), Some(&json!({})));
     }
 
     #[test]

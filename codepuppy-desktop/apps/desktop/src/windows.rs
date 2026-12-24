@@ -148,7 +148,7 @@ pub(crate) fn dots(typed: &str) -> String {
     "•".repeat(typed.chars().count())
 }
 
-/// A single-line text field of a page whose text is the window's own draft.
+/// A text field of a page whose text is the window's own draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
@@ -170,6 +170,8 @@ pub(crate) enum PageTextField {
         field: usize,
         secret: bool,
     },
+    /// The words the user puts in place of those of an ability of the engine.
+    Builtin,
     /// What the chat is to be called that the dialog asks about.
     ChatName,
 }
@@ -187,8 +189,14 @@ impl PageTextField {
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
         }
+    }
+
+    /// Whether Return begins another line in it.
+    pub(crate) const fn is_multiline(self) -> bool {
+        matches!(self, Self::Builtin)
     }
 
     /// Whether what is typed into the field is shown as dots and never kept beside it.
@@ -304,6 +312,9 @@ impl WindowState {
                 }
                 feature_customization::SEARCH_KEY => {
                     Some((PageTextField::PackageSearch, self.parts.extensions().search()))
+                }
+                feature_customization::BUILTIN_TEXT_KEY => {
+                    Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
                 }
                 _ => None,
             },

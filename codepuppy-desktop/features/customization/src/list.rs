@@ -27,6 +27,7 @@ enum Card {
     Part(usize, usize),
     Offer(usize),
     Cloud(usize, usize),
+    Builtin(usize),
 }
 
 impl Card {
@@ -36,6 +37,7 @@ impl Card {
             Self::Part(package, part) => card::part(props, package, part),
             Self::Offer(at) => card::offer(props, at),
             Self::Cloud(offer, part) => card::cloud(props, offer, part),
+            Self::Builtin(at) => builtin::card(props, at),
         }
     }
 
@@ -54,6 +56,7 @@ impl Card {
             Self::Offer(at) => props.offers.get(at).map(|offer| about(&offer.package, &offer.about)),
             Self::Part(at, of) => props.installed.get(at).map(|row| part(&row.about.parts, of)),
             Self::Cloud(at, of) => props.offers.get(at).map(|offer| part(&offer.about.parts, of)),
+            Self::Builtin(at) => builtin::words(props, at),
         }
         .unwrap_or_default()
     }
@@ -160,7 +163,10 @@ fn connectors(props: &ViewProps) -> Vec<Group> {
 /// The groups of the channel, in their order. Empty ones are not drawn.
 fn groups(props: &ViewProps) -> Vec<Group> {
     let parts = |kind, title| {
-        let installed = installed_parts(props, kind);
+        let mut installed = installed_parts(props, kind);
+        let own = props.builtin.iter().enumerate();
+        let own = own.filter(|(_, own)| matches!(own.ability, Builtin::Agent(_)) == (kind == PartKind::Agent));
+        installed.extend(own.map(|(at, _)| Card::Builtin(at)));
         vec![
             Group::new("installed", Message::CustomizationInstalled, installed),
             Group::new("recommended", title, recommended(props)),

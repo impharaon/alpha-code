@@ -10,12 +10,14 @@ use codepuppy_ui::components::{Stack, Status, Toast, ToastLook, Toasts};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{Choice, ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes};
 
+mod builtin;
 mod card;
 mod detail;
 mod list;
 mod options;
 mod prompt;
 
+pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
 pub use card::{installed_key, offer_key, part_key};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
@@ -353,6 +355,12 @@ pub enum PageDialog {
     /// The options of the package that is shown.
     Options,
     Import,
+    /// The words the user puts in place of those of the ability of the engine at this index.
+    Rewrite(usize),
+    /// Whether the engine shall do without the agent it works with.
+    DisableDefault,
+    /// Whether all abilities of the engine shall be as they came.
+    Defaults,
 }
 
 /// What a skill or an agent says about a tool.
@@ -453,6 +461,10 @@ pub struct ViewProps {
     /// The packages installed for every project and for the one that is open, by name.
     pub installed: Vec<InstalledPackage>,
     pub ledger: Reading,
+    /// The abilities the engine brings itself, once it is known what the user changed about them.
+    pub builtin: Vec<BuiltinView>,
+    /// What stands in the field of [`PageDialog::Rewrite`].
+    pub builtin_text: String,
     /// What the catalog has beyond them, in its order.
     pub offers: Vec<Offer>,
     pub catalog: Reading,
@@ -543,6 +555,7 @@ pub enum FeatureAction {
         key: String,
         on: bool,
     },
+    ChangeBuiltin(BuiltinChange),
     /// Saves what was changed about the options of the entry.
     SaveOptions(ItemRef),
     /// Agrees to install exactly what the prompt for this entry shows.
@@ -588,13 +601,12 @@ pub fn view(props: &ViewProps) -> Node {
 /// The page action a rendered control asks for, or `None` when the intent is not this page's or does
 /// not apply to what is shown.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
-    match intent {
-        UiIntent::Choose { listbox, index } => {
-            chosen(props, listbox, index).or_else(|| options::intent_action(props, intent))
-        }
+    let own = match intent {
+        UiIntent::Choose { listbox, index } => chosen(props, listbox, index),
+        UiIntent::Command(id) => pressed(props, id),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
-        UiIntent::Command(id) => pressed(props, id).or_else(|| options::intent_action(props, intent)),
-    }
+    };
+    own.or_else(|| options::intent_action(props, intent)).or_else(|| builtin::intent_action(props, intent))
 }
 
 fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {

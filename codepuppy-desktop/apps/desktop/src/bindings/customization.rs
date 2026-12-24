@@ -6,6 +6,7 @@
 use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_extensions::admission::LedgerEntryKind;
+use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
 use codepuppy_extensions::governance::PackageRuntimeState;
@@ -14,9 +15,9 @@ use codepuppy_storage::packages_db::LedgerPackage;
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, ConnectorTransport, ConsentPrompt, InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer,
-    PartKind, PartText, PartView, Reach, Reading, RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support,
-    ToolRule, ViewProps,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorTransport, ConsentPrompt, InstallPrompt,
+    InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading, RuleView,
+    RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
 };
 
 use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
@@ -202,6 +203,34 @@ fn part_text(package: &LedgerPackage, part: &str) -> PartText {
     }
 }
 
+/// The abilities the engine brings itself in the order of the page, with what the user changed about them.
+pub fn builtin(policy: &BuiltinPolicy) -> Vec<BuiltinView> {
+    let agents = AGENTS.into_iter().map(|name| BuiltinView {
+        ability: Builtin::Agent(name.to_owned()),
+        is_hidden: policy.hidden.contains(name),
+        is_disabled: policy.disabled.contains(name),
+        text: policy.instructions.get(name).cloned(),
+    });
+    let commands = COMMANDS.into_iter().map(|name| BuiltinView {
+        ability: Builtin::Command(name.to_owned()),
+        is_hidden: false,
+        is_disabled: false,
+        text: policy.templates.get(name).cloned(),
+    });
+    agents.chain(commands).collect()
+}
+
+/// The change of the page as the extensions domain takes it.
+pub fn builtin_edit(change: BuiltinChange) -> BuiltinEdit {
+    match change {
+        BuiltinChange::Hide { agent, is_hidden } => BuiltinEdit::Hide { agent, is_hidden },
+        BuiltinChange::Disable { agent, is_disabled } => BuiltinEdit::Disable { agent, is_disabled },
+        BuiltinChange::Rewrite { ability: Builtin::Agent(agent), text } => BuiltinEdit::Instruct { agent, text },
+        BuiltinChange::Rewrite { ability: Builtin::Command(command), text } => BuiltinEdit::Template { command, text },
+        BuiltinChange::Defaults => BuiltinEdit::Reset,
+    }
+}
+
 /// The Customization Center of `window`.
 pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let Known { view, locale, .. } = known;
@@ -287,6 +316,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         search: window.search().to_owned(),
         installed: packages,
         ledger: known.ledger,
+        builtin: if known.ledger == Reading::Known { builtin(&view.builtin) } else { Vec::new() },
+        builtin_text: window.builtin_text().to_owned(),
         offers: offers.collect(),
         catalog: known.catalog,
         project: known

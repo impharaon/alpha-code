@@ -77,6 +77,7 @@ pub struct DirectoryRow {
     pub name: ChoiceLabel,
     pub description: Option<ChoiceLabel>,
     pub open: Option<UiIntent>,
+    pub is_dimmed: bool,
     pub places: Places<4>,
 }
 
@@ -84,7 +85,7 @@ impl DirectoryRow {
     pub fn new(key: impl Into<NodeKey>, name: impl Into<ChoiceLabel>) -> DirectoryRow {
         let key = key.into();
         let places = Places::new(&key);
-        DirectoryRow { key, name: name.into(), description: None, open: None, places }
+        DirectoryRow { key, name: name.into(), description: None, open: None, is_dimmed: false, places }
     }
 
     with! {
@@ -92,6 +93,8 @@ impl DirectoryRow {
         fn description(words: impl Into<OptionalLabel>) => description = words.into().0;
         /// What a press on the row sends.
         fn open(intent: impl Into<UiIntent>) => open = Some(intent.into());
+        /// It is out of use: its name steps back.
+        fn dimmed(is_dimmed: bool) => is_dimmed = is_dimmed;
     }
     places! {
         /// The picture before the name, mostly a framed [`Glyph`](super::Glyph).
@@ -131,7 +134,8 @@ impl Part for DirectoryRow {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
         let name = draw.say(&self.name);
-        let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, palette.text_primary);
+        let color = if self.is_dimmed { palette.text_muted } else { palette.text_primary };
+        let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, color);
         let title = row().items_center().gap(6.0).child(title).children(draw.nodes(self.places.at(1)));
         let description = self.description.as_ref().map(|words| draw.say(words));
         let line = description.clone().map(|words| {

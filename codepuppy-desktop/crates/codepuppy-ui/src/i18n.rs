@@ -976,6 +976,69 @@ messages! {
         zh: "它会在这台电脑上运行自己的代码",
         en: "It runs its own code on this computer"
     }
+    CustomizationBuiltin = "customization.builtin" { zh: "系统内置", en: "Built in" }
+    CustomizationCommandKind = "customization.builtin.command" { zh: "命令", en: "Command" }
+    CustomizationAgentBuild = "customization.builtin.agent.build" {
+        zh: "默认助手，按你选的权限使用工具",
+        en: "The default agent. It uses tools within the permissions you choose"
+    }
+    CustomizationAgentExplore = "customization.builtin.agent.explore" {
+        zh: "快速查找文件、搜索代码并回答相关问题",
+        en: "Finds files, searches the code and answers questions about it"
+    }
+    CustomizationAgentGeneral = "customization.builtin.agent.general" {
+        zh: "研究复杂问题，完成有多个步骤的任务",
+        en: "Researches complex questions and carries out tasks of several steps"
+    }
+    CustomizationAgentPlan = "customization.builtin.agent.plan" {
+        zh: "先看代码、定计划，不改文件",
+        en: "Reads the code and plans the work. It changes no files"
+    }
+    CustomizationHide = "customization.builtin.hide" { zh: "隐藏", en: "Hide" }
+    CustomizationUnhide = "customization.builtin.unhide" { zh: "取消隐藏", en: "Unhide" }
+    CustomizationBan = "customization.builtin.disable" { zh: "禁用", en: "Disable" }
+    CustomizationRewrite = "customization.builtin.rewrite" { zh: "自定义", en: "Customize" }
+    CustomizationRewriteAgain = "customization.builtin.rewrite.again" { zh: "编辑自定义内容", en: "Edit custom content" }
+    CustomizationRewriteNamed = "customization.builtin.rewrite.named" { zh: "自定义 {}", en: "Customize {}" }
+    CustomizationDefaults = "customization.builtin.defaults" { zh: "恢复默认设置", en: "Restore default settings" }
+    CustomizationIsHidden = "customization.builtin.is-hidden" { zh: "已隐藏", en: "Hidden" }
+    CustomizationIsBanned = "customization.builtin.is-disabled" { zh: "已禁用", en: "Disabled" }
+    CustomizationIsRewritten = "customization.builtin.is-rewritten" { zh: "已自定义", en: "Customized" }
+    CustomizationTemplate = "customization.builtin.template" {
+        zh: "命令模板（留空恢复默认）",
+        en: "Command template (leave empty to restore the default)"
+    }
+    CustomizationTemplateHint = "customization.builtin.template.hint" {
+        zh: "输入你的模板，将完整替换此斜杠命令的行为…",
+        en: "Enter your template to fully replace this slash command’s behavior…"
+    }
+    CustomizationAgentText = "customization.builtin.agent-text" {
+        zh: "助手指令（留空恢复默认）",
+        en: "Agent instructions (leave empty to restore the default)"
+    }
+    CustomizationAgentTextHint = "customization.builtin.agent-text.hint" {
+        zh: "输入新的助手指令，仅替换指令，其它设置不变…",
+        en: "Enter new agent instructions. Only the instructions change; other settings stay the same…"
+    }
+    CustomizationRewriteSave = "customization.builtin.save" { zh: "保存并生效", en: "Save & apply" }
+    CustomizationBanDefault = "customization.builtin.disable-default" { zh: "禁用 build？", en: "Disable build?" }
+    CustomizationBanDefaultDetail = "customization.builtin.disable-default.detail" {
+        zh: "build 是默认助手。禁用后会改用 plan，或导致报错。",
+        en: "build is the default agent. Without it the app falls back to plan or reports an error."
+    }
+    CustomizationDefaultsAsk = "customization.builtin.defaults.ask" {
+        zh: "恢复全部内置功能的默认设置？",
+        en: "Restore the default settings for all built-in features?"
+    }
+    CustomizationDefaultsDetail = "customization.builtin.defaults.detail" {
+        zh: "Code Puppy 保存的自定义设置会被清除，你自己创建的内容不会受影响。",
+        en: "Custom settings saved by Code Puppy will be cleared. Content you created will not be affected."
+    }
+    CustomizationBuiltinSaved = "customization.builtin.saved" {
+        zh: "设置已保存，当前会话的下一条消息起生效。",
+        en: "Settings saved. They take effect from the next message in this conversation."
+    }
+    CustomizationBuiltinRestored = "customization.builtin.restored" { zh: "已恢复默认设置", en: "Default settings restored" }
     CustomizationWordReady = "customization.word.ready" { zh: "已就绪", en: "Ready" }
     CustomizationFromFolder = "customization.from-folder" { zh: "本地文件夹", en: "A folder on this computer" }
     CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }

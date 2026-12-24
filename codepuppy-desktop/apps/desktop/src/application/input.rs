@@ -19,6 +19,11 @@ fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
 }
 
+/// `current` with what was typed or pasted into `field`.
+fn typed_in(field: PageTextField, current: String, typed: &str) -> String {
+    current + &if field.is_multiline() { typed.to_owned() } else { single_line(typed) }
+}
+
 impl DesktopHost {
     /// The text field that has the focus in `window`, with its text.
     fn edited_field(&self, window: WindowId, focused: Option<&str>) -> Option<(String, EditedField, String)> {
@@ -337,6 +342,7 @@ impl DesktopHost {
                 core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
             }
             PageTextField::Import => core.type_import(window, text),
+            PageTextField::Builtin => core.type_builtin(window, text),
             PageTextField::PackageSearch => core.type_package_search(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
@@ -429,7 +435,7 @@ impl DesktopHost {
         if let Some((field, current)) = self.focused_page_text(window, focused) {
             let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
-                self.edit_page_text(window, field, current + &single_line(text));
+                self.edit_page_text(window, field, typed_in(field, current, text));
             }
             return taken;
         }
@@ -507,7 +513,8 @@ impl DesktopHost {
                 return true;
             }
             let edited = match &event.key {
-                Key::Text(typed) => Some(current + &single_line(typed)),
+                Key::Text(typed) => Some(typed_in(field, current, typed)),
+                Key::Enter if field.is_multiline() => Some(current + "\n"),
                 Key::Backspace => {
                     let mut text = current;
                     text.pop();

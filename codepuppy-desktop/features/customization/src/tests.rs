@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, KeyValueList, Text, clear_key, menu_item_key, open_key,
+    Button, CollapsibleGroup, ConsentDialog, DirectoryRow, KeyValueList, Text, clear_key, menu_item_key, open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
@@ -85,6 +85,14 @@ fn kit() -> InstalledPackage {
     installed("package:kit", "工具箱", parts)
 }
 
+/// The abilities of the engine as they come, in their order.
+fn builtin() -> Vec<BuiltinView> {
+    let agents = ["build", "explore", "general", "plan"].map(|name| Builtin::Agent(name.to_owned()));
+    let commands = ["init", "review"].map(|name| Builtin::Command(name.to_owned()));
+    let own = |ability| BuiltinView { ability, is_hidden: false, is_disabled: false, text: None };
+    agents.into_iter().chain(commands).map(own).collect()
+}
+
 /// Everything the page has a place for: installed for every project and for one, and a catalog.
 fn full() -> ViewProps {
     let git = InstalledPackage { place: Some(1), ..connector("mcp:git", "Git", RuntimeStatus::Enabled) };
@@ -106,6 +114,7 @@ fn full() -> ViewProps {
         ],
         project: Some(String::from("shop")),
         is_signed_in: true,
+        builtin: builtin(),
         ..ViewProps::default()
     }
 }
@@ -301,7 +310,9 @@ fn every_state_validates_and_resolves_in_both_locales() {
         let notice = Some(NoticeView { look, words: Message::CommonLoading.into() });
         cases.push(ViewProps { notice, consent: Some(prompt()), ..full() });
     }
-    cases.push(ViewProps { dialog: Some(PageDialog::Import), ..full() });
+    let own = [PageDialog::Import, PageDialog::DisableDefault, PageDialog::Defaults];
+    let own = own.into_iter().chain((0..6).map(PageDialog::Rewrite));
+    cases.extend(own.map(|dialog| ViewProps { dialog: Some(dialog), ..on(CustomizationChannel::Agents) }));
     for props in cases {
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()), "{props:?}");
@@ -352,13 +363,33 @@ fn each_channel_lists_what_is_installed_and_what_the_catalog_has_in_its_groups()
     assert_eq!(
         groups(&on(CustomizationChannel::Skills)),
         [
-            group("已安装", &["installed/all/package:kit/skill:提交", "installed/project/package:own/skill:规范"]),
+            group(
+                "已安装",
+                &[
+                    "installed/all/package:kit/skill:提交",
+                    "installed/project/package:own/skill:规范",
+                    "builtin/command:init",
+                    "builtin/command:review",
+                ]
+            ),
             group("推荐技能", &["offer/skill:build"]),
         ]
     );
     assert_eq!(
         groups(&on(CustomizationChannel::Agents)),
-        [group("已安装", &["installed/all/package:kit/agent:审查员"]), group("推荐助手", &["offer/agent:bugs"]),]
+        [
+            group(
+                "已安装",
+                &[
+                    "installed/all/package:kit/agent:审查员",
+                    "builtin/agent:build",
+                    "builtin/agent:explore",
+                    "builtin/agent:general",
+                    "builtin/agent:plan",
+                ]
+            ),
+            group("推荐助手", &["offer/agent:bugs"]),
+        ]
     );
     let offers = ["mcp:files", "mcp:web", "mcp:odd", "skill:build", "agent:bugs", "package:base"];
     let offers = offers.map(|id| format!("offer/{id}"));
@@ -478,6 +509,74 @@ fn a_newer_version_is_named_and_brought_and_a_withdrawn_package_is_told() {
     assert_eq!(intent_action(&current, UiIntent::Choose { listbox: INSTALLED_UPDATE, index: 0 }), None);
 }
 
+/// The agents of the engine are hidden, switched off, given other words and brought back from their cards.
+#[test]
+fn the_agents_of_the_engine_are_changed_from_their_cards() {
+    let key = |name: &str| builtin_key(&Builtin::Agent(name.to_owned()));
+    let mut rt = runtime(on(CustomizationChannel::Agents));
+    let menu = format!("{}:menu", key("plan"));
+    assert_eq!(says(&rt, &menu), (A11yRole::Button, String::from("管理 plan")));
+    assert_eq!(says(&rt, &format!("{}:from", key("plan"))).1, "系统内置");
+    assert_eq!(opened_menu(&mut rt, &menu), ["隐藏", "禁用", "自定义", "恢复默认设置"]);
+    let changed = |change| Some(FeatureAction::ChangeBuiltin(change));
+    let hide = |is_hidden| changed(BuiltinChange::Hide { agent: String::from("plan"), is_hidden });
+    assert_eq!(press(&mut rt, &menu_item_key(&menu, 0)), hide(true));
+    let open = |dialog| Some(FeatureAction::Open(dialog));
+    let plan = BuiltinChange::Disable { agent: String::from("plan"), is_disabled: true };
+    for (at, action) in [(1, changed(plan)), (2, open(PageDialog::Rewrite(3))), (4, open(PageDialog::Defaults))] {
+        tap(&mut rt, &menu);
+        rt.frame(1.0);
+        assert_eq!(press(&mut rt, &menu_item_key(&menu, at)), action);
+    }
+
+    // The one the engine works with is not switched off without a word.
+    let menu = format!("{}:menu", key("build"));
+    opened_menu(&mut rt, &menu);
+    assert_eq!(press(&mut rt, &menu_item_key(&menu, 1)), open(PageDialog::DisableDefault));
+    let mut rt = runtime(ViewProps { dialog: Some(PageDialog::DisableDefault), ..full() });
+    assert_eq!(says(&rt, "customization/builtin-disable-default").1, "禁用 build？");
+    let build = BuiltinChange::Disable { agent: String::from("build"), is_disabled: true };
+    assert_eq!(press(&mut rt, "customization/builtin-disable-default:confirm"), changed(build));
+    let mut rt = runtime(ViewProps { dialog: Some(PageDialog::Defaults), ..full() });
+    assert_eq!(press(&mut rt, "customization/builtin-defaults:confirm"), changed(BuiltinChange::Defaults));
+
+    // What was changed stands in the place of what it does, and the same press takes it back.
+    let mut props = on(CustomizationChannel::Agents);
+    let own = &mut props.builtin[3];
+    (own.is_hidden, own.is_disabled, own.text) = (true, true, Some(String::from("先问")));
+    let page = view(&props);
+    let row = page.component::<DirectoryRow>(&key("plan")).unwrap();
+    assert_eq!(
+        (row.description.clone(), row.is_dimmed),
+        (Some(String::from("已隐藏 · 已禁用 · 已自定义").into()), true)
+    );
+    let mut rt = runtime(props);
+    let menu = format!("{}:menu", key("plan"));
+    assert_eq!(opened_menu(&mut rt, &menu), ["取消隐藏", "启用", "自定义", "恢复默认设置"]);
+    assert_eq!(press(&mut rt, &menu_item_key(&menu, 0)), hide(false));
+}
+
+#[test]
+fn a_command_of_the_engine_gets_the_words_of_the_user() {
+    let review = Builtin::Command(String::from("review"));
+    let menu = format!("{}:menu", builtin_key(&review));
+    let mut rt = runtime(on(CustomizationChannel::Skills));
+    assert_eq!(opened_menu(&mut rt, &menu), ["自定义"]);
+    assert_eq!(press(&mut rt, &menu_item_key(&menu, 0)), Some(FeatureAction::Open(PageDialog::Rewrite(5))));
+
+    let dialog = Some(PageDialog::Rewrite(5));
+    let mut props =
+        ViewProps { dialog, builtin_text: String::from("只看安全问题"), ..on(CustomizationChannel::Skills) };
+    props.builtin[5].text = Some(String::from("旧的"));
+    let mut rt = runtime(props.clone());
+    assert_eq!(says(&rt, "customization/builtin").1, "自定义 /review");
+    assert_eq!(a11y(&rt, BUILTIN_TEXT_KEY).label(), Some("命令模板（留空恢复默认）"));
+    let saved = BuiltinChange::Rewrite { ability: review, text: String::from("只看安全问题") };
+    assert_eq!(press(&mut rt, BUILTIN_SAVE_KEY), Some(FeatureAction::ChangeBuiltin(saved)));
+    let mut rt = runtime(ViewProps { dialog: None, ..props });
+    assert_eq!(opened_menu(&mut rt, &menu), ["编辑自定义内容"]);
+}
+
 #[test]
 fn the_catalog_is_asked_again_from_the_head_of_the_list() {
     let mut rt = runtime(full());
@@ -516,6 +615,10 @@ fn a_search_finds_names_and_descriptions_wherever_the_package_is_listed() {
     assert_eq!(found("网页 的说明"), ["customization/offer/mcp:web"]);
     // The page of the connectors does not list it, and it is installed all the same.
     assert_eq!(found("项目规范"), ["customization/installed/project/package:own"]);
+    let skills = ViewProps { search: String::from("/REV"), ..on(CustomizationChannel::Skills) };
+    let page = view(&skills);
+    let review = page.find("customization/found").unwrap().children();
+    assert_eq!(review.iter().map(Node::key).collect::<Vec<_>>(), ["customization/builtin/command:review"]);
     let mut rt = runtime(search("没有的东西"));
     assert_eq!(says(&rt, "customization/no-match").1, "没有找到匹配的扩展，请换个关键词试试。");
     assert_eq!(press(&mut rt, &clear_key(SEARCH_KEY)), Some(FeatureAction::ClearSearch));

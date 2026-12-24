@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { bundleFiles, infoPlist, runtimeManifest } from "./build-candidate"
 import { BUILDS, ENGINE_VERSION, type BuildId } from "./builds"
-import { APP_IDS, BILL_NAME, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, CHANNELS, appBundle, bundleDigest, engineDirectory, executable, identityProblems, releaseFile } from "./candidate"
+import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, releaseFile } from "./candidate"
 import { openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { MANIFEST_FILE, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
@@ -155,7 +155,10 @@ test("a package of every channel has the names of the released one, and of no ot
     for (const other of CHANNELS.filter((other) => other !== channel)) expect(identityProblems(other, `/Applications/${appBundle(channel)}`, plist)).not.toEqual([])
   }
   expect(identityProblems("prod", "/Applications/CodePuppyNative.app", infoPlist("prod", VERSION))).toEqual(["the application folder is CodePuppyNative.app, and the released client has Code Puppy.app"])
-  expect(identityProblems("prod", "/Applications/Code Puppy.app", "")).toHaveLength(4)
+  // The updater would name the installed application after its program (`verify-upgrade.ts` saw it move to `codepuppy-desktop.app`).
+  const named = infoPlist("prod", VERSION).replace("<key>CFBundleExecutable</key><string>Code Puppy<", "<key>CFBundleExecutable</key><string>codepuppy-desktop<")
+  expect(identityProblems("prod", "/Applications/Code Puppy.app", named)).toEqual(["CFBundleExecutable is codepuppy-desktop, and the released client has Code Puppy"])
+  expect(identityProblems("prod", "/Applications/Code Puppy.app", "")).toHaveLength(5)
 })
 
 onMac("two candidates whose engines were swapped are both refused", () => {

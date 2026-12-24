@@ -20,7 +20,7 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../native-package/release-manifest"
-import { APP_IDS, BILL_NAME, DATA_ROOTS, ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, PRODUCT_NAMES, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
+import { APP_IDS, BILL_NAME, DATA_ROOTS, ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { reportProblems } from "../native-package/benchmarks"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
@@ -88,14 +88,14 @@ const REFUSED: { subject: string; path: string; text: string }[] = [
   { subject: "TypeScript host", path: "Contents/Resources/out/main/index.js", text: "" },
   { subject: "renderer", path: "Contents/Resources/out/renderer/index.html", text: "" },
   { subject: "stray file", path: "Contents/Resources/notes.txt", text: "" },
-  { subject: "linked Electron", path: `Contents/MacOS/${EXECUTABLE}`, text: "\u0000@rpath/Electron Framework.framework/Electron Framework\u0000" },
+  { subject: "linked Electron", path: `Contents/MacOS/${PRODUCT_NAMES.prod}`, text: "\u0000@rpath/Electron Framework.framework/Electron Framework\u0000" },
   { subject: "Electron as Node", path: engine(ENGINE_FILES.entry), text: `spawn(process.execPath, { env: { ELECTRON_RUN_AS_NODE: "1" } })` },
   { subject: "Electron import", path: engine(ENGINE_FILES.entry), text: `import { app } from "electron"` },
   { subject: "Electron require", path: engine(ENGINE_FILES.engine), text: `const { app } = require("electron/main")` },
   { subject: "checkout", path: engine(ENGINE_FILES.engine), text: `const root = "/work/checkout/packages/opencode"` },
   { subject: "checkout in a published file", path: engine(ENGINE_FILES.node), text: "/work/checkout/node" },
   { subject: "macOS home", path: engine(ENGINE_FILES.ext), text: `const root = "/Users/somebody/project"` },
-  { subject: "Windows home", path: `Contents/MacOS/${EXECUTABLE}`, text: "C:\\Users\\somebody\\project" },
+  { subject: "Windows home", path: `Contents/MacOS/${PRODUCT_NAMES.prod}`, text: "C:\\Users\\somebody\\project" },
 ]
 
 export type PlatformStatus = "unverified" | "contracts-verified" | "verified-detached-candidate" | "verified-installed-candidate"
@@ -163,7 +163,7 @@ function checkBundleRules(report: Report) {
     if (forbiddenContents([{ path, bytes: Buffer.from(text) }], machine).length === 0) report("bundle-rule", subject, location, `a candidate with ${path} (${subject}) is not refused`)
   }
   const names = [
-    "Contents/Info.plist", "Contents/_CodeSignature/CodeResources", `Contents/MacOS/${EXECUTABLE}`, `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns",
+    "Contents/Info.plist", "Contents/_CodeSignature/CodeResources", `Contents/MacOS/${PRODUCT_NAMES.prod}`, `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns",
     ...[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "assets/web-tree-sitter/tree-sitter.wasm"].map(engine),
   ]
   // The engine takes the variable out of what its children inherit; that is no use of Electron.
@@ -215,17 +215,20 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack("],
     "run-benchmarks.ts": ["openCandidate(", "unpack("],
+    // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
+    "verify-upgrade.ts": ["unpack(values.bundle", "= identityProblems(", `"a keychain is in reach"`, "= await offer(native, true)", "request.targetBundleURL", "!request.launchAfterInstallation"],
   }
   for (const [name, calls] of Object.entries(uses)) {
     const text = scripts.get(name) ?? ""
     for (const call of calls) if (!text.includes(call)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} no longer uses ${call}`)
   }
   for (const [name, text] of scripts) {
-    if (name !== "detached.ts" && !name.endsWith(".cases.ts") && /"ditto",\s*\["-x"/.test(text)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} unpacks a candidate past the check in front of it`)
+    // The upgrade check also unpacks a release of the older client.
+    if (!["detached.ts", "verify-upgrade.ts"].includes(name) && !name.endsWith(".cases.ts") && /"ditto",\s*\["-x"/.test(text)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} unpacks a candidate past the check in front of it`)
     // `candidate.ts` names what it refuses.
     const electron = name === "candidate.ts" ? undefined : text.match(/electron-builder|electron-vite|@electron\/|\bout\/(main|preload|renderer)\b|node_modules\/electron\/|process\.versions\.electron/)?.[0]
     if (electron) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${electron} from an Electron build`)
-    // Only the coexistence run starts the older client; a candidate has no input there, whatever its comments speak of.
+    // Only the coexistence run builds the older client; a candidate has no input there, whatever its comments speak of.
     const older = electron || name === "verify-coexistence.ts" ? undefined : text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, "").match(/packages\/ui-mac[^"`]*/)?.[0]
     if (older) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${older} from the older client`)
     const makes = ["build-candidate.ts", "builds.ts", "engine-runtime.ts", "node-runtime.ts"].includes(name)

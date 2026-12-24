@@ -79,7 +79,7 @@ review_after: 2027-06-22
 | `nix` | Nix 构建定义 | 见入口 | 见架构约束 | [入口](../../nix/) |
 | `perf` | 性能测量 | 见入口 | 见架构约束 | `git show 77264eb66ea85bc34cd0dae1f916b59cd0a5bb44:perf` |
 | `script` | 上游工作区脚本 | 见入口 | 见架构约束 | [入口](../../script/) |
-| `scripts` | Code Puppy 检查、构建和发布辅助（含 `native-architecture/` `G1–G11` 门禁与影响查询、`native-sdk-probe/` `T12` 隔离三路线探针、`native-package/` 原生候选包构建、脱离源码树校验与 `T25` 基准运行器） | 见入口 | 见架构约束 | [入口](../../scripts/)、[原生架构检查](../../scripts/native-architecture/README.md) |
+| `scripts` | Code Puppy 检查、构建和发布辅助（含 `native-architecture/` `G1–G11` 门禁与影响查询、`native-sdk-probe/` `T12` 隔离三路线探针、`native-package/` 原生候选包构建、两端共用的发布身份 `identity.ts`、脱离源码树校验、已发布旧端自更新到原生端的原地替换校验与 `T25` 基准运行器） | 见入口 | 见架构约束 | [入口](../../scripts/)、[原生架构检查](../../scripts/native-architecture/README.md) |
 | `sdks` | SDK 源与分发辅助 | 见入口 | 见架构约束 | [入口](../../sdks/) |
 
 ## 依赖方向

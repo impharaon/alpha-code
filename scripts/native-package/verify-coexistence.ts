@@ -25,7 +25,7 @@ import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { bundleFiles } from "./build-candidate"
-import { APP_IDS, DATA_ROOTS, EXECUTABLE, appBundle, engineDirectory, executable } from "./candidate"
+import { APP_IDS, DATA_ROOTS, DESKTOP_CRATE, appBundle, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { expect, problems, watch } from "./verify-candidate"
@@ -208,7 +208,7 @@ function stagedClient(packages: string) {
 /** The compiled desktop and the test program over the same library. */
 async function nativePrograms() {
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
-  const command = ["cargo", "test", "--no-run", "--locked", "--offline", "--manifest-path", join(repository, "codepuppy-desktop/Cargo.toml"), "-p", EXECUTABLE, "--test", NATIVE_TEST]
+  const command = ["cargo", "test", "--no-run", "--locked", "--offline", "--manifest-path", join(repository, "codepuppy-desktop/Cargo.toml"), "-p", DESKTOP_CRATE, "--test", NATIVE_TEST]
   const child = Bun.spawn([...gate, ...command, "--message-format=json"], { cwd: repository, stdout: "pipe", stderr: "ignore" })
   const [printed, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
   if (code !== 0) throw new Error(`cargo did not build the desktop:\n${command.join(" ")}`)
@@ -218,7 +218,7 @@ async function nativePrograms() {
     if (!made) throw new Error(`cargo built no ${name}`)
     return made.executable as string
   }
-  return { desktop: program(EXECUTABLE), worker: program(NATIVE_TEST) }
+  return { desktop: program(DESKTOP_CRATE), worker: program(NATIVE_TEST) }
 }
 
 /** What of the owner's a run could touch by mistake: the state of the installed client, and new names of ours in their library. */

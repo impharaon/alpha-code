@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test"
 import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
-import { ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, forbiddenContents, missingContents } from "../native-package/candidate"
+import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, forbiddenContents, missingContents } from "../native-package/candidate"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
@@ -91,8 +91,9 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     ["a build of the Electron desktop", "Contents/Resources/out/main/index.js"],
     ["a source map", engine("sidecar.js.map")],
     ["has no place", "Contents/Resources/readme.md"],
+    ["has no place", "Contents/MacOS/codepuppy-desktop"],
     ["has no place", engine("../other/index.js")],
-    ["a link to Electron", `Contents/MacOS/${EXECUTABLE}`, "@rpath/Electron Framework.framework/Electron Framework"],
+    ["a link to Electron", `Contents/MacOS/${PRODUCT_NAMES.prod}`, "@rpath/Electron Framework.framework/Electron Framework"],
     ["Electron run as Node", engine(ENGINE_FILES.entry), `env.ELECTRON_RUN_AS_NODE = "1"`],
     ["Electron run as Node", "Contents/Info.plist", "<key>ELECTRON_RUN_AS_NODE</key><string>1</string>"],
     ["an import of Electron", engine(ENGINE_FILES.engine), `await import("electron")`],
@@ -138,6 +139,9 @@ test("the packaging scripts keep their checks and take nothing from an Electron 
       expect(found(script(name, at, `const taken = ${line}\n${at}`)), `${name} ${line}`).toEqual([`packaging-script: ${name}`])
   }
   for (const call of ["driveEngine(", "lsof", `"--engine-smoke"`]) expect(found(script("verify-candidate.ts", call, "skip")), call).toEqual(["packaging-script: verify-candidate.ts"])
+  // A released client is started only where it reaches no keychain and no server, and installs only what was looked at.
+  for (const [call, instead] of [[`"a keychain is in reach"`, `""`], ["request.targetBundleURL", "installed"], ["= await offer(native, true)", "= await offer(native, false)"], ["!request.launchAfterInstallation", "true"]] as const)
+    expect(found(script("verify-upgrade.ts", call, instead)), call).toEqual(["packaging-script: verify-upgrade.ts"])
   for (const line of ["packages/ui-mac/out/main/index.js", "../../packages/ui-mac/src/main/sidecar.ts", "electron-builder", "/Users/somebody/checkout/"]) {
     expect(found(script("build-candidate.ts", "async function main() {", `const taken = "${line}"\nasync function main() {`)), line).toEqual([builder])
   }

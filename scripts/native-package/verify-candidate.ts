@@ -22,7 +22,6 @@ import {
   DATA_ROOTS,
   ENGINE_DIRECTORY,
   ENGINE_FILES,
-  EXECUTABLE,
   RUNTIME_MANIFEST,
   appBundle,
   engineDirectory,
@@ -64,7 +63,6 @@ function inspect(bundle: string, files: readonly BundleFile[]) {
   const plist = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", join(bundle, "Contents/Info.plist")]))
   const channel = (Object.keys(APP_IDS) as Channel[]).find((name) => APP_IDS[name] === plist.CFBundleIdentifier)
   if (!channel) throw new Error(`${plist.CFBundleIdentifier} is the identifier of no channel`)
-  expect(plist.CFBundleExecutable === EXECUTABLE, "Info.plist names another program")
   run("codesign", ["--verify", "--deep", "--strict", bundle])
   return channel
 }

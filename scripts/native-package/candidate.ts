@@ -12,7 +12,8 @@ export const appBundle = (channel: Channel) => `${PRODUCT_NAMES[channel]}.app`
 export const releaseFile = (extension: "zip" | "dmg") => `${RELEASE_FILE}-mac-arm64.${extension}`
 /** What a bill calls the client. The product has one name; a bill tells which of the two clients it is of. */
 export const BILL_NAME = "CodePuppyNative"
-export const EXECUTABLE = "codepuppy-desktop"
+/** The crate of the desktop, and what cargo calls the program it makes of it. */
+export const DESKTOP_CRATE = "codepuppy-desktop"
 export const ENGINE_DIRECTORY = "Contents/Resources/runtimes/engine"
 export const SBOM_FILE = "sbom.cdx.json"
 /** Names every file of the packaged engine by its digest. */
@@ -41,7 +42,11 @@ export const ENGINE_FILES = {
 } as const
 
 export const engineDirectory = (bundle: string) => join(bundle, ENGINE_DIRECTORY)
-export const executable = (bundle: string) => join(bundle, "Contents/MacOS", EXECUTABLE)
+/**
+ * The program of an application, which has the name of the application. When the two of an installed one are alike, as they are in the
+ * released client, its updater names the application after the program of the update: another name would move it to another place.
+ */
+export const executable = (bundle: string) => join(bundle, "Contents/MacOS", basename(bundle, ".app"))
 
 export interface BundleFile {
   /** Relative to the bundle, with `/`. */
@@ -55,11 +60,13 @@ export function bundleDigest(files: readonly BundleFile[]) {
   return digest(files.map((file) => `${file.path}\0${digest(file.bytes)}\n`).sort().join(""))
 }
 
+const PROGRAM = new RegExp(`^Contents/MacOS/(${Object.values(PRODUCT_NAMES).join("|")})$`)
+
 /** Everything a candidate may contain. A file outside of these places is refused, whatever it is. */
 const PLACES: readonly RegExp[] = [
   /^Contents\/(Info\.plist|PkgInfo)$/,
   /^Contents\/_CodeSignature\/CodeResources$/,
-  new RegExp(`^Contents/MacOS/${EXECUTABLE}$`),
+  PROGRAM,
   /^Contents\/Resources\/(sbom\.cdx\.json|[\w-]+\.icns)$/,
   new RegExp(`^${ENGINE_DIRECTORY}/(${[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].join("|").replaceAll(".", "\\.")})$`),
   new RegExp(`^${ENGINE_DIRECTORY}/node/LICENSE$`),
@@ -123,6 +130,7 @@ export function identityProblems(channel: Channel, bundle: string, plist: string
   const said: [string, string, string][] = [
     ["the application folder", basename(bundle), appBundle(channel)],
     ["CFBundleIdentifier", inPlist(plist, "CFBundleIdentifier").join(), APP_IDS[channel]],
+    ["CFBundleExecutable", inPlist(plist, "CFBundleExecutable").join(), PRODUCT_NAMES[channel]],
     ["CFBundleName", inPlist(plist, "CFBundleName").join(), PRODUCT_NAMES[channel]],
     ["CFBundleDisplayName", inPlist(plist, "CFBundleDisplayName").join(), PRODUCT_NAMES[channel]],
     ["CFBundleURLSchemes", inPlist(plist, "CFBundleURLSchemes").join(), Object.values(URL_SCHEMES).join()],
@@ -160,7 +168,7 @@ export function versionProblems(version: string, said: SaidVersions): string[] {
 /** What a macOS candidate must contain. */
 export function missingContents(paths: ReadonlySet<string>): string[] {
   const engine = [...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].map((file) => `${ENGINE_DIRECTORY}/${file}`)
-  return ["Contents/Info.plist", `Contents/MacOS/${EXECUTABLE}`, `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns", ...engine]
-    .filter((path) => !paths.has(path))
-    .map((path) => `${path}: missing`)
+  const missing = ["Contents/Info.plist", `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns", ...engine].filter((path) => !paths.has(path))
+  if (![...paths].some((path) => PROGRAM.test(path))) missing.push("Contents/MacOS")
+  return missing.map((path) => `${path}: missing`)
 }

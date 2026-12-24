@@ -16,7 +16,7 @@
 //
 // A broken invariant, a failed run or a missing sample fails this script. No time does: the targets are not calibrated.
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
@@ -77,9 +77,9 @@ async function main() {
     for (let run = 0; run < runs; run++) {
       const copies = join(folder, `${run}-copies`)
       mkdirSync(copies, { recursive: true })
-      cpSync(unpacked, join(copies, "CodePuppyNative.app"), { recursive: true })
+      cpSync(unpacked, join(copies, basename(unpacked)), { recursive: true })
       const nothing = {
-        candidate: [executable(join(copies, "CodePuppyNative.app")), "--headless-smoke", "--data-root", join(copies, "data")],
+        candidate: [executable(join(copies, basename(unpacked))), "--headless-smoke", "--data-root", join(copies, "data")],
         testProgram: [place(built, join(copies, "driver")).path, "--list"],
       }
       for (const [name, command] of Object.entries(nothing))
@@ -97,16 +97,16 @@ async function main() {
         const filler = place(built, join(here, "fill", "driver"))
         driver = filler.sha256
         const order = (step: string, starts: number) => (spawnedAtMs: number) => ({
-          CODEPUPPY_CANDIDATE_APP: join(here, "app/CodePuppyNative.app"),
+          CODEPUPPY_CANDIDATE_APP: join(here, "app", basename(unpacked)),
           CODEPUPPY_BENCHMARK_RUN: JSON.stringify({ step, folder: here, ...population, starts, spawnedAtMs }),
         })
         mkdirSync(join(here, "app"), { recursive: true })
-        cpSync(unpacked, join(here, "app/CodePuppyNative.app"), { recursive: true })
+        cpSync(unpacked, join(here, "app", basename(unpacked)), { recursive: true })
         const filled = await start([filler.path, "--exact", RUN_TEST], here, order("fill", 0))
         if (filled.code !== 0 || !filled.out.includes(" 1 passed;")) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)
 
         // The candidate's own program, on a copy of that data root.
-        const program = [executable(join(here, "app/CodePuppyNative.app")), "--headless-smoke", "--data-root", join(here, "program-data")]
+        const program = [executable(join(here, "app", basename(unpacked))), "--headless-smoke", "--data-root", join(here, "program-data")]
         cpSync(join(here, "data"), join(here, "program-data"), { recursive: true })
         evicted.push(dropFromMemory(here))
         for (const begins of contract.startup as Start[]) {

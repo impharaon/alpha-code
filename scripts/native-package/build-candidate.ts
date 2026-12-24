@@ -21,7 +21,7 @@ import {
   CHANNELS,
   ENGINE_DIRECTORY,
   ENGINE_FILES,
-  EXECUTABLE,
+  DESKTOP_CRATE,
   PRODUCT_NAMES,
   RUNTIME_MANIFEST,
   SBOM_FILE,
@@ -82,7 +82,7 @@ export const infoPlist = (channel: Channel, version: string) => `<?xml version="
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleDisplayName</key><string>${PRODUCT_NAMES[channel]}</string>
-  <key>CFBundleExecutable</key><string>${EXECUTABLE}</string>
+  <key>CFBundleExecutable</key><string>${PRODUCT_NAMES[channel]}</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundleIdentifier</key><string>${APP_IDS[channel]}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -126,20 +126,35 @@ async function cargoRelease(command: string[], channel: Channel, target: string)
   }
   // One machine-wide build at a time, where the machine has a gate for that.
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
-  const build = ["cargo", ...command, "--release", "--locked", "--manifest-path", join(workspace, "Cargo.toml"), "-p", EXECUTABLE]
+  const build = ["cargo", ...command, "--release", "--locked", "--manifest-path", join(workspace, "Cargo.toml"), "-p", DESKTOP_CRATE]
   const child = Bun.spawn([...gate, ...build], { cwd: repository, env, stdout: "pipe", stderr: "inherit" })
   const [printed, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
   if (code !== 0) throw new Error(`cargo ${command[0]} did not build the desktop`)
   return printed
 }
 
-async function buildDesktop(channel: Channel, target: string) {
+export async function buildDesktop(channel: Channel, target: string) {
   await cargoRelease(["build"], channel, target)
-  return join(target, "release", EXECUTABLE)
+  return join(target, "release", DESKTOP_CRATE)
 }
 
+/** Makes the application folder `bundle` of `channel` around the built `desktop`. It holds no engine yet and is not signed. */
+export function assembleApplication(bundle: string, desktop: string, channel: Channel, version: string) {
+  mkdirSync(join(bundle, "Contents/MacOS"), { recursive: true })
+  mkdirSync(join(bundle, "Contents/Resources"), { recursive: true })
+  cpSync(desktop, executable(bundle))
+  run("strip", ["-S", "-x", executable(bundle)])
+  chmodSync(executable(bundle), 0o755)
+  writeFileSync(join(bundle, "Contents/Info.plist"), infoPlist(channel, version))
+  writeFileSync(join(bundle, "Contents/PkgInfo"), "APPL????")
+  cpSync(join(workspace, "apps/desktop/icons", channel, "icon.icns"), join(bundle, "Contents/Resources/icon.icns"))
+}
+
+/** Packs an application as the updater of an installed one unpacks it. */
+export const archiveApplication = (bundle: string, zip: string) => Bun.$`ditto -c -k --sequesterRsrc --keepParent ${bundle} ${zip}`.quiet()
+
 /** Where cargo keeps what it makes for `buildId`: a folder of its own below the one it was told of. */
-const cargoTarget = (buildId: BuildId, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId)
+export const cargoTarget = (buildId: BuildId, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId)
 
 /** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. */
 export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267") {
@@ -182,7 +197,6 @@ async function main() {
 
   const staging = join(out, `.staging-${process.pid}`)
   const bundle = join(staging, appBundle(channel))
-  mkdirSync(join(bundle, "Contents/MacOS"), { recursive: true })
   mkdirSync(engineDirectory(bundle), { recursive: true })
   try {
     const target = cargoTarget(buildId, join(resolve(values.out), ".cargo-target"))
@@ -190,12 +204,7 @@ async function main() {
       buildDesktop(channel, target),
       buildEngineRuntime({ out: engineDirectory(bundle), buildId, marker: `candidate-${sourceCommit.slice(0, 12)}` }),
     ])
-    cpSync(desktop, executable(bundle))
-    run("strip", ["-S", "-x", executable(bundle)])
-    chmodSync(executable(bundle), 0o755)
-    writeFileSync(join(bundle, "Contents/Info.plist"), infoPlist(channel, version))
-    writeFileSync(join(bundle, "Contents/PkgInfo"), "APPL????")
-    cpSync(join(workspace, "apps/desktop/icons", channel, "icon.icns"), join(bundle, "Contents/Resources/icon.icns"))
+    assembleApplication(bundle, desktop, channel, version)
 
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
@@ -222,7 +231,7 @@ async function main() {
     mkdirSync(image)
     run("cp", ["-Rc", bundle, image])
     await Promise.all([
-      Bun.$`ditto -c -k --sequesterRsrc --keepParent ${bundle} ${zip}`.quiet(),
+      archiveApplication(bundle, zip),
       Bun.$`hdiutil create -quiet -volname ${PRODUCT_NAMES[channel]} -srcfolder ${image} -fs HFS+ -format ULFO ${dmg}`.quiet(),
     ])
     const privateKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }) as string

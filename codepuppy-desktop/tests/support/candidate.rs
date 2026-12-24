@@ -35,8 +35,6 @@ use crate::support::write;
 
 /// Names the application whose packaged engine a run uses.
 pub const CANDIDATE_APP: &str = "CODEPUPPY_CANDIDATE_APP";
-/// The program of that application (`scripts/native-package/candidate.ts`).
-const EXECUTABLE: &str = "Contents/MacOS/codepuppy-desktop";
 /// Longer than an engine needs to start from its sources on a busy computer.
 pub const ENGINE_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -655,7 +653,9 @@ pub fn connector_package(layout: &ResolvedDataLayout, runtime: &Path, name: &str
 pub fn engine_of(folder: &Path) -> (EngineInstall, &'static str) {
     let (install, source) = match std::env::var_os(CANDIDATE_APP) {
         Some(app) => {
-            let install = EngineInstall::packaged(&Path::new(&app).join(EXECUTABLE));
+            // Its program has the name of the application (`scripts/native-package/candidate.ts`).
+            let app = Path::new(&app);
+            let install = EngineInstall::packaged(&app.join("Contents/MacOS").join(app.file_stem().unwrap()));
             (install.expect("the application has a program"), "candidate")
         }
         None => (from_sources(&folder.join("app")), "repository"),

@@ -859,6 +859,19 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     on.lock().unwrap().remove(0);
     assert_eq!(prompt("/work/site"), ["disconnect notes in /work/site", "DELETE notes in /work/site", "prompt"]);
 
+    // Switched off and on again. Whoever has the engine connect one waits for its service, which may never
+    // answer: the engine is to start it by itself while the prompt goes on.
+    let (service, _) = launch_of(&desk);
+    engine.said.lock().unwrap().runs.as_mut().unwrap().held.clear();
+    *on.lock().unwrap() = vec![service.clone()];
+    assert_eq!(prompt("/work/site"), told("/work/site"));
+    on.lock().unwrap().clear();
+    assert_eq!(prompt("/work/site"), ["disconnect notes in /work/site", "prompt"]);
+    on.lock().unwrap().push(service);
+    let anew = ["DELETE notes in /work/site", "PUT notes in /work/site", "prompt"];
+    assert_eq!(prompt("/work/site"), anew);
+    assert_eq!(prompt("/work/site"), ["prompt"], "it has it");
+
     // An engine that cannot say what a folder has gets the prompt all the same.
     let other = Runs { opening: BTreeMap::from([("/other", usize::MAX)]), fails: true, ..Runs::default() };
     engine.said.lock().unwrap().runs = Some(Runs { folders: vec!["/work/site", "/other"], ..other });

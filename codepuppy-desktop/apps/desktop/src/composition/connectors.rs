@@ -487,6 +487,15 @@ impl EngineConnectors {
             // An engine that opened the folder anew has forgotten what it was told.
             as_set && !is_free(listed.get(name))
         };
+        for name in here.iter().filter(|launch| !is_told(launch)).filter_map(|launch| name_of(launch)) {
+            // The engine leaves one that was ended or broke as it is when it is told the same again, and whoever
+            // has it connect waits for the service. Set up anew it starts while the prompt goes on; what the user
+            // signed in with stays.
+            let is_over = |one: &&EngineConnector| is_free(Some(*one)) || one.state == ConnectorState::Failed;
+            if let Some(over) = listed.get(name).filter(is_over).filter(|_| held.contains_key(name)) {
+                engine.remove_connector(over).ok();
+            }
+        }
         self.run(engine, std::slice::from_ref(folder), on, |launch, _| !is_told(launch));
     }
 

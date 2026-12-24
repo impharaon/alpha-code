@@ -80,6 +80,8 @@ export function openCandidate(path: string) {
     ...versionProblems(version, said),
     ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
       ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),
+    ...(candidate.node === runtime.node && candidate.engine === runtime.engine
+      ? [] : [`candidate.json speaks of Node ${candidate.node} and OpenCode ${candidate.engine}, and the engine is of Node ${runtime.node} and OpenCode ${runtime.engine}`]),
     ...(candidate.channel === manifest.channel && candidate.sourceCommit === runtime.sourceCommit
       ? [] : ["candidate.json speaks of another channel or commit than the release"]),
   ])

@@ -210,7 +210,7 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
     "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "await holding(out,", "exchange(made, out)"],
     "engine-runtime.ts": ["placeNode(", "askNode("],
-    "engine-drive.ts": ["= runningProblems("],
+    "engine-drive.ts": ["= runningProblems(", "= turnProblems("],
     "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],
     // What has to hold before anything of a candidate is unpacked or started.
     "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems("],

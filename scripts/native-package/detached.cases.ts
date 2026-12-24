@@ -8,9 +8,10 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { bundleFiles, infoPlist, runtimeManifest } from "./build-candidate"
 import { BUILDS, ENGINE_VERSION, type BuildId } from "./builds"
-import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, releaseFile } from "./candidate"
+import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, releaseFile } from "./candidate"
 import { openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
+import { NODE_VERSION } from "./node-runtime"
 import { MANIFEST_FILE, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
 import { buildSbom, type RuntimeManifest } from "./sbom"
 
@@ -41,6 +42,8 @@ interface Other {
   runtime?: string
   bill?: string
   written?: string
+  /** What `candidate.json` says beside the rest, whatever is true. */
+  noted?: object
   /** Changes the manifest of the engine before anything is made of it. */
   manifest?: (manifest: RuntimeManifest) => object
 }
@@ -54,9 +57,9 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(join(bundle, "Contents/Info.plist"), (other.identity ?? ((plist: string) => plist))(infoPlist(CHANNEL, other.plist ?? VERSION)))
   // The engines of two builds are not the same files.
   for (const file of Object.values(ENGINE_FILES)) write(join(engineDirectory(bundle), file), `${program}# ${buildId}\n`, 0o755)
-  if (BUILDS[buildId] === "rust") write(join(engineDirectory(bundle), "codepuppy-engine-native/codepuppy_engine_native.node"), program)
+  if (BUILDS[buildId] === "rust") write(join(engineDirectory(bundle), RUST_SDK_MODULE), program)
   const sourceCommit = git("rev-parse", "HEAD").trim()
-  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: "24.24.0", engine: ENGINE_VERSION })
+  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION })
   const runtime = (other.manifest?.(made) ?? made) as RuntimeManifest
   write(join(engineDirectory(bundle), RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()
@@ -76,7 +79,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   const macSigning = { signed: false, identity: null, teamId: null, notarized: false, stapled: false }
   writeRelease({ out: release, channel: CHANNEL, version: VERSION, publishedAt: timestamp, artifacts: [artifact(image, "darwin", "arm64", "installer"), artifact(archive, "darwin", "arm64", "updater-archive")], sbom, macSigning, privateKey })
   write(join(release, TRUST_FILE), JSON.stringify(testTrust(privateKey, timestamp)))
-  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], bundleSha256: bundleDigest(bundleFiles(bundle)) }))
+  write(join(out, "candidate.json"), JSON.stringify({ platform: "macOS-arm64", channel: CHANNEL, version: other.written ?? VERSION, buildId: other.asked ?? buildId, sdkMode: BUILDS[other.asked ?? buildId], sourceCommit, modified: [], node: runtime.node, engine: runtime.engine, bundleSha256: bundleDigest(bundleFiles(bundle)), ...other.noted }))
   return bundle
 }
 
@@ -134,6 +137,9 @@ onMac("a candidate whose parts say another build or another version is refused, 
     ["the other mode", "native267", { manifest: (manifest) => ({ ...manifest, sdkMode: "rust" }) }, ["the runtime manifest says that native267 asks models through rust"]],
     ["an older manifest", "native267", { manifest: (manifest) => ({ ...manifest, schemaVersion: 1 }) }, ["the runtime manifest has the version 1, and only version 2 names its build"]],
     ["an older engine", "native267", { manifest: (manifest) => ({ ...manifest, engine: "2.2.5" }) }, ["the runtime manifest says that native267 is made of OpenCode 2.2.5"]],
+    ["an older Node", "native267", { manifest: (manifest) => ({ ...manifest, node: "22.22.3" }) }, [`the runtime manifest says that native267 runs on Node 22.22.3, and Node ${NODE_VERSION} is the one of the product`]],
+    ["a note of another Node", "native267", { noted: { node: "22.22.3" } }, [`candidate.json speaks of Node 22.22.3 and OpenCode ${ENGINE_VERSION}, and the engine is of Node ${NODE_VERSION} and OpenCode ${ENGINE_VERSION}`]],
+    ["a note without an engine", "native267", { noted: { engine: undefined } }, [`candidate.json speaks of Node ${NODE_VERSION} and OpenCode undefined, and the engine is of Node ${NODE_VERSION} and OpenCode ${ENGINE_VERSION}`]],
     ["another application", "native267", { plist: "1.2.2" }, ["CFBundleShortVersionString says version 1.2.2, and the client is 1.2.3", "CFBundleVersion says version 1.2.2, and the client is 1.2.3"]],
     ["another manifest", "native267", { runtime: "1.2.2" }, ["runtimeManifest says version 1.2.2, and the client is 1.2.3"]],
     // Its own identifier, as it was before it took the place of the released client: no updater puts it there.

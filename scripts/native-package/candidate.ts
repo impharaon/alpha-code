@@ -2,6 +2,7 @@
 // G10 gate read this one description (ADR-059#runtime, ADR-060#boundaries).
 import { createHash } from "node:crypto"
 import { basename, join } from "node:path"
+import { classes } from "../native-architecture/baseline/rust-workspaces.json"
 import { APP_IDS, PRODUCT_NAMES, RELEASE_FILE, URL_SCHEMES, type Channel } from "./identity"
 
 export { APP_IDS, CHANNELS, PRODUCT_NAMES, URL_SCHEMES, type Channel } from "./identity"
@@ -40,6 +41,11 @@ export const ENGINE_FILES = {
   extManifest: "codepuppy-ext/bundled-tools.json",
   office: "office-mcp/tools.json",
 } as const
+
+/** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */
+export const RUST_SDK_MODULE = `assets/${classes.engineNative.candidatePackage}.node`
+/** Any file that calls itself so, wherever it lies and however cargo or npm spelled it. */
+export const RUST_SDK = new RegExp(`(^|/)${classes.engineNative.candidatePackage.replaceAll("-", "[-_]")}[^/]*\\.node$`)
 
 export const engineDirectory = (bundle: string) => join(bundle, ENGINE_DIRECTORY)
 /**
@@ -104,6 +110,7 @@ export function forbiddenContents(files: Iterable<BundleFile>, machine: readonly
   for (const file of files) {
     const named = FORBIDDEN_NAMES.find((rule) => rule.name.test(file.path))
     if (named) problems.push(`${file.path}: ${named.why}`)
+    else if (RUST_SDK.test(file.path) && file.path !== `${ENGINE_DIRECTORY}/${RUST_SDK_MODULE}`) problems.push(`${file.path}: the Rust AI SDK has its place at ${RUST_SDK_MODULE}`)
     else if (!PLACES.some((place) => place.test(file.path))) problems.push(`${file.path}: has no place in a candidate`)
     const text = file.bytes.toString("latin1")
     const own = machine.find((folder) => text.includes(folder)) ?? (PUBLISHED.test(file.path) ? undefined : text.match(ANY_HOME)?.[0])

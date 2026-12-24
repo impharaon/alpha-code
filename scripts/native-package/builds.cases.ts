@@ -1,11 +1,12 @@
 // Which build a candidate is: chosen once, and then said alike by its manifest, by the engine that runs and by what the model gets.
 // The one place that runs it is `scripts/native-architecture/gates.fast.test.ts`.
 import { expect, test } from "bun:test"
-import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, smokeProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
-import { versionProblems } from "./candidate"
+import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, smokeProblems, turnProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
+import { ENGINE_DIRECTORY, RUST_SDK_MODULE, forbiddenContents, versionProblems } from "./candidate"
+import { NODE_VERSION } from "./node-runtime"
 import type { RuntimeManifest } from "./sbom"
 
-const NATIVE = "codepuppy-engine-native/codepuppy_engine_native.node"
+const NATIVE = RUST_SDK_MODULE
 const SYSTEM = "/usr/lib/libSystem.B.dylib"
 
 /** A build that holds, in the form of what `driveEngine` saw of one: its manifest, its process and its requests. */
@@ -13,11 +14,11 @@ function built(buildId: BuildId) {
   const rust = BUILDS[buildId] === "rust"
   const files = ["node/bin/node", "sidecar.js", "engine.mjs", "codepuppy-fence/codepuppy_fence.node", ...(rust ? [NATIVE] : [])]
   const manifest: RuntimeManifest = {
-    schemaVersion: 2, version: "0.4.0", buildId, sdkMode: BUILDS[buildId], sourceCommit: "0".repeat(40), node: "24.24.0", engine: ENGINE_VERSION,
+    schemaVersion: 2, version: "0.4.0", buildId, sdkMode: BUILDS[buildId], sourceCommit: "0".repeat(40), node: NODE_VERSION, engine: ENGINE_VERSION,
     files: files.map((path) => ({ path, bytes: 1, sha256: "0".repeat(64) })),
   }
   const running: RunningEngine = {
-    program: "node/bin/node", node: "24.24.0", electron: null, entry: "sidecar.js",
+    program: "node/bin/node", node: NODE_VERSION, electron: null, entry: "sidecar.js",
     mark: { buildId, sdkMode: BUILDS[buildId], engine: ENGINE_VERSION, module: "engine.mjs" },
     libraries: [SYSTEM, "codepuppy-fence/codepuppy_fence.node", ...(rust ? [NATIVE] : [])],
   }
@@ -54,9 +55,12 @@ test("a manifest names its build, and one that does not is refused", () => {
     ["the other mode", { ...ts.manifest, sdkMode: "rust" }, "asks models through rust"],
     ["the other mode of the other build", { ...rust.manifest, sdkMode: "ts" }, "asks models through ts"],
     ["another engine", { ...ts.manifest, engine: "2.2.5" }, "made of OpenCode 2.2.5"],
+    ["another Node", { ...ts.manifest, node: "22.22.3" }, `runs on Node 22.22.3, and Node ${NODE_VERSION} is the one`],
+    ["no Node", { ...ts.manifest, node: undefined }, "runs on Node undefined"],
     ["no version", { ...ts.manifest, version: "" }, "names no version"],
     ["a Rust build without its module", { ...rust.manifest, files: ts.manifest.files }, "the files of native267RustAi lack the module"],
     ["the module in the other build", { ...ts.manifest, files: rust.manifest.files }, "the files of native267 hold the module"],
+    ["the module at another place", { ...rust.manifest, files: [...ts.manifest.files, { path: "codepuppy-engine-native/codepuppy_engine_native.node", bytes: 1, sha256: "0".repeat(64) }] }, "the files of native267RustAi lack the module"],
   ]
   for (const [name, manifest, said] of refused) expect(manifestProblems(manifest as Partial<RuntimeManifest>), name).toEqual([expect.stringContaining(said)])
 })
@@ -105,6 +109,39 @@ test("the program of an application runs the Node and the engine of that applica
   ]
   for (const [name, said, wrong] of refused) expect(smokeProblems(ts.manifest, folder, said).map((problem) => problem.match(/with the (\w+)/)?.[1]), name).toEqual(wrong)
   for (const said of ["", printed.replace("stopped=true", "stopped=false"), "engine-smoke version=2.6.7 pid=1 stopped=true entry=/a/sidecar.js"]) expect(smokeProblems(ts.manifest, folder, said)).toEqual([expect.stringContaining("did not start")])
+})
+
+test("a manifest and a process that agree on another Node than the pinned one are both wrong", () => {
+  const older = { ...ts.manifest, node: "22.22.3" }
+  expect(runningProblems(older, { ...ts.running, node: "22.22.3" }, ts.requests)).toEqual([`the runtime manifest says that native267 runs on Node 22.22.3, and Node ${NODE_VERSION} is the one of the product`])
+})
+
+test("the module of the Rust AI SDK has one place, and the manifest and the contents know the same one", () => {
+  const at = (path: string) => forbiddenContents([{ path: `${ENGINE_DIRECTORY}/${path}`, bytes: Buffer.from("") }], [])
+  expect(at(NATIVE)).toEqual([])
+  for (const path of ["codepuppy-engine-native/codepuppy_engine_native.node", "assets/other/codepuppy-engine-native.darwin-arm64.node", "codepuppy-engine-native.node"]) expect(at(path), path).toEqual([expect.stringContaining(`has its place at ${NATIVE}`)])
+})
+
+test("the model is asked once for each step, in their order", () => {
+  const told = { plain: "hello", read: "read the note", note: "a file of the project" }
+  const body = (...messages: [string, unknown][]) => JSON.stringify({ messages: messages.map(([role, content]) => ({ role, content })) })
+  const [plain, asked, brought] = [
+    body(["system", "…"], ["user", "hello"]),
+    body(["system", "…"], ["user", [{ type: "text", text: "read the note" }]]),
+    body(["system", "…"], ["user", "read the note"], ["assistant", null], ["tool", "1: a file of the project"]),
+  ] as const
+  expect(turnProblems([plain, asked, brought], told)).toEqual([])
+  const wrong: [string, string[], string][] = [
+    ["a plain question sent twice", [plain, plain, asked, brought], "with the plain question, the plain question, the question that needs a file, the file"],
+    ["a question sent twice", [plain, asked, asked, brought], "the question that needs a file, the question that needs a file, the file"],
+    ["a file brought twice", [plain, asked, brought, brought], "the file, the file"],
+    ["no file", [plain, asked], "with the plain question, the question that needs a file, and not"],
+    ["the file of somebody else", [plain, asked, body(["tool", "no such file"])], "another result"],
+    ["another order", [plain, brought, asked], "the file, the question that needs a file"],
+    ["a question of nobody", [plain, body(["user", "Generate a title"]), asked, brought], "the plain question, another question"],
+    ["none", [], "with nothing"],
+  ]
+  for (const [name, bodies, said] of wrong) expect(turnProblems(bodies, told), name).toEqual([expect.stringContaining(said)])
 })
 
 test("two builds with their engines swapped are both refused", () => {

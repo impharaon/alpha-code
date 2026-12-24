@@ -86,12 +86,12 @@ export function spellings(folder: string) {
 
 /** Folders everybody has: a file that names one says nothing of this machine. */
 const COMMON = ["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
+/** The folders of whoever works here: the sources, the home and the tools. */
+export const ownFolders = () =>
+  [repository, homedir(), process.env.CARGO_HOME, process.env.RUSTUP_HOME, process.env.CARGO_TARGET_DIR].filter((folder): folder is string => !!folder)
 /** The folders of this machine that a candidate must not name, and `more` of them, in every spelling. */
-export const machineFolders = (...more: string[]) => {
-  const cargo = [process.env.CARGO_HOME, process.env.RUSTUP_HOME, process.env.CARGO_TARGET_DIR]
-  const folders = [repository, homedir(), tmpdir(), ...cargo, ...more].filter((folder): folder is string => !!folder)
-  return [...new Set(folders.flatMap(spellings))].filter((folder) => !COMMON.includes(folder))
-}
+export const machineFolders = (...more: string[]) =>
+  [...new Set([...ownFolders(), tmpdir(), ...more].flatMap(spellings))].filter((folder) => !COMMON.includes(folder))
 
 /** What differed from the commit: its own files by name. Of the others only how many: what else lies around is nobody's business. */
 export function changedFiles(status: string) {

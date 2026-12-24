@@ -5,9 +5,9 @@ import { dlopen, FFIType, ptr, suffix } from "bun:ffi"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs"
-import { cpus, homedir, loadavg, release, tmpdir, totalmem } from "node:os"
+import { cpus, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { bundleFiles, machineFolders, runtimeManifest } from "./build-candidate"
+import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
 import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
@@ -131,7 +131,7 @@ export const productTrees = (commit: string) =>
 
 /** The folders of whoever built this, as the file system names them. */
 export const developerFolders = () =>
-  [...new Set([repository, homedir(), ...machineFolders()].map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)))]
+  [...new Set(ownFolders().map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)))]
 
 /** An empty folder outside of every developer's folder. */
 export function detachedFolder(name: string) {

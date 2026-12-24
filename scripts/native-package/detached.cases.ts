@@ -10,7 +10,7 @@ import { buildFenceAddon } from "../../packages/ext/scripts/build-fence-addon"
 import { bundleFiles, changedFiles, filesBelow, infoPlist, machineFolders, runtimeManifest, spellings } from "./build-candidate"
 import { BUILDS, ENGINE_VERSION, type BuildId } from "./builds"
 import { APP_IDS, BILL_NAME, CHANNELS, ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK_MODULE, SBOM_FILE, appBundle, bundleDigest, engineDirectory, executable, identityProblems, processors, releaseFile, tellingProblems } from "./candidate"
-import { openCandidate, unpack as unpackOpened } from "./detached"
+import { detachedFolder, developerFolders, openCandidate, unpack as unpackOpened } from "./detached"
 import { repository } from "./engine-runtime"
 import { NODE_VERSION } from "./node-runtime"
 import { MANIFEST_FILE, RELEASED_VERSION, TRUST_FILE, artifact, testTrust, writeRelease } from "./release"
@@ -290,6 +290,17 @@ test("a folder is looked for in every way it is written, and one that everybody 
   for (const common of ["/", "/tmp", "/private/tmp"]) expect(folders).not.toContain(common)
   expect(folders).toEqual(expect.arrayContaining([repository, realpathSync(tmpdir())]))
   expect(process.env.TMPDIR).toBe(before)
+})
+
+onMac("a run has a folder of its own that is none of a developer's, though no candidate may name where that is", () => {
+  const own = detachedFolder("a-case")
+  try {
+    expect(developerFolders().filter((path) => own.startsWith(path))).toEqual([])
+    expect(developerFolders()).toContain(realpathSync(repository))
+    expect(machineFolders().some((path) => own.startsWith(path))).toBe(true)
+  } finally {
+    rmSync(own, { recursive: true, force: true })
+  }
 })
 
 test("what is said of uncommitted changes names no file that is in no commit", () => {

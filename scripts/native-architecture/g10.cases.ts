@@ -232,6 +232,11 @@ test("the bill names every crate and file, and depends on them alone", () => {
   const { bomFormat, specVersion, components } = JSON.parse(bill)
   expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.length + 2])
   expect(checkSbom(bill.replace(`"1.6"`, `"1.5"`), input)).toHaveLength(2)
+  // Where a crate comes from is written into the bill: an address with an account or a folder of the builder's is not.
+  for (const source of [["git+https://robot:", "hunter2", "@example.org/repo#abc"].join(""), "git+https://token@example.org/repo?branch=main#abc", "git+file:///srv/repo#abc", "registry+file:///srv/index"]) {
+    const cargoLock = `${input.cargoLock}\n[[package]]\nname = "one-more"\nversion = "1.0.0"\nsource = "${source}"\n`
+    expect(checkSbom(buildSbom({ ...input, cargoLock }), { ...input, cargoLock }), source).toEqual(["one-more comes from an address that is for the builder only"])
+  }
   expect(checkSbom(bill, { ...input, runtime: { ...runtime, files: [...runtime.files, { path: "more.js", bytes: 1, sha256: "0".repeat(64) }] } })).toEqual([expect.stringContaining("more.js")])
   expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "[0-9a-f]{4}/, `checksum = "zzzz`) })).toHaveLength(1)
 })

@@ -344,6 +344,20 @@ impl Gateway {
         self.reach.ask("answer", json!({ "events": events }));
     }
 
+    /// The model says `text`, and that what it was asked with came to `tokens`.
+    pub fn says_next_of(&self, text: &str, tokens: u64) {
+        let usage = json!({ "prompt_tokens": tokens, "completion_tokens": 1, "total_tokens": tokens + 1 });
+        let counted = |event: String| match serde_json::from_str::<Value>(&event) {
+            Ok(mut chunk) => {
+                chunk["usage"] = usage.clone();
+                chunk.to_string()
+            }
+            Err(_) => event,
+        };
+        let events: Vec<_> = [says(text)].into_iter().chain(ends("stop")).map(counted).collect();
+        self.reach.ask("answer", json!({ "events": events }));
+    }
+
     /// The model asks for `tool` under the call id `id`.
     pub fn calls_next(&self, id: &str, tool: &str, input: &Value) {
         let function = json!({ "name": tool, "arguments": input.to_string() });

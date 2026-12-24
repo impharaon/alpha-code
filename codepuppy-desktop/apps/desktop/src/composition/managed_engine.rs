@@ -65,7 +65,7 @@ use codepuppy_platform::{
     prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -1522,12 +1522,27 @@ struct WatchedPrompts {
     known: Arc<KnownEngine>,
 }
 
-impl PromptTransportPort for WatchedPrompts {
-    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+impl WatchedPrompts {
+    fn prompted(&self, submission: &PromptSubmissionSnapshot) {
         if let Some(session) = &submission.session_id {
             lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
         }
+    }
+}
+
+impl PromptTransportPort for WatchedPrompts {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.prompted(submission);
         self.connection.submit(submission)
+    }
+
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+        self.connection.called(directory, name)
+    }
+
+    fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        self.prompted(submission);
+        self.connection.call(submission, call)
     }
 }
 

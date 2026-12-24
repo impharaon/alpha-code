@@ -828,9 +828,14 @@ fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() 
     ask(&host, "apr_meanwhile", &session, &host.chat(w2).unwrap().directory);
     assert_eq!(pending(&host), [request("apr_meanwhile")]);
     assert!(admitted(&host).is_empty(), "an engine event does not wait for the prompt either");
-    // Pressing send again sends nothing again: this very prompt is already on its way.
+    // Pressing send again sends nothing again: this very prompt is already on its way, and is all that is left
+    // once what window two typed is kept on the disk.
     press_only(&mut rt1, "models/send");
-    assert_eq!((host.pending_background_jobs(), host.job_error(w1)), (1, None));
+    wait_until("the end of everything but the prompt", || {
+        host.poll_background();
+        host.pending_background_jobs() == 1
+    });
+    assert_eq!(host.job_error(w1), None);
 
     gate.open();
     host.flush_background();

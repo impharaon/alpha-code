@@ -882,10 +882,135 @@ messages! {
         en: "Queued. It sends when the current answer finishes."
     }
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
+    ConversationEditResend = "conversation.edit" { zh: "编辑重发", en: "Edit and resend" }
+    ConversationEditFailed = "conversation.edit.failed" {
+        zh: "无法载入这条消息进行编辑",
+        en: "Couldn’t prepare this message for editing"
+    }
+    ComposerOffers = "composer.offers" { zh: "可以选用的内容", en: "What you can pick" }
+    ComposerPick = "composer.offers.pick" { zh: "选用", en: "Pick" }
+    ComposerNoMatches = "composer.offers.none" { zh: "无匹配", en: "No matches" }
+    ComposerChooseFiles = "composer.files.choose" { zh: "选择文件…", en: "Choose files…" }
+    ComposerCopyImage = "composer.image.pasted" { zh: "粘贴的图片.png", en: "pasted image.png" }
+    ComposerDialogFailed = "composer.files.dialog-failed" {
+        zh: "无法打开文件选择窗口，请把文件拖进来",
+        en: "The file dialog couldn’t be opened. Drop the files here instead."
+    }
+    ComposerCommandsBuiltin = "composer.group.builtin" { zh: "内置命令", en: "Built-in commands" }
+    ComposerCommandsSkills = "composer.group.skills" { zh: "技能", en: "Skills" }
+    ComposerCommandsProject = "composer.group.project" { zh: "项目", en: "Project" }
+    ComposerCommandsConnectors = "composer.group.connectors" { zh: "MCP", en: "MCP" }
+    ComposerGroupAdd = "composer.group.add" { zh: "添加", en: "Add" }
+    ComposerGroupAgents = "composer.group.agents" { zh: "助手", en: "Assistants" }
+    ComposerGroupFiles = "composer.group.files" { zh: "文件", en: "Files" }
+    ComposerGroupResources = "composer.group.resources" { zh: "MCP 资源", en: "MCP resources" }
+    ComposerGroupExtensions = "composer.group.extensions" { zh: "扩展", en: "Extensions" }
+    ComposerChangedFiles = "composer.files.changed" {
+        zh: "Git 变更文件 · 输入 @关键词搜索全部项目文件",
+        en: "Git changes · type @ and a query to search all project files"
+    }
+    ComposerSearchFiles = "composer.files.search" {
+        zh: "输入 @关键词搜索项目文件…",
+        en: "Type @ and a query to search project files…"
+    }
+    ComposerInit = "composer.command.init" {
+        zh: "初始化项目说明（生成 AGENTS.md 引导）",
+        en: "Initialize project guidance (generates AGENTS.md)"
+    }
+    ComposerReview = "composer.command.review" {
+        zh: "审查代码改动（未提交 / 分支 / PR）",
+        en: "Review code changes (uncommitted / branch / PR)"
+    }
+    ComposerAgents = "composer.command.agents" {
+        zh: "打开 Agent 管理（消息内用 @ 指派）",
+        en: "Open Agent management (assign with @ in messages)"
+    }
+    ComposerSkillCreator = "composer.command.skill-creator" { zh: "创建自定义技能", en: "Create a custom skill" }
+    ComposerAgentCreator = "composer.command.agent-creator" { zh: "创建自定义 Agent", en: "Create a custom Agent" }
+    ComposerCustomize = "composer.command.customize" {
+        zh: "配置与定制 Code Puppy（连接器 / 技能 / 治理）",
+        en: "Configure Code Puppy (connectors / skills / governance)"
+    }
+    ComposerIntegrate = "composer.command.integrate" {
+        zh: "导入外部生态内容（.claude / .agents）",
+        en: "Import external ecosystem content (.claude / .agents)"
+    }
+    ComposerWorkspace = "composer.command.workspace" {
+        zh: "总结与记忆写入默认工作区「Code Puppy」",
+        en: "Summarize and write memories to the default workspace “Code Puppy”"
+    }
+    ComposerAttachDetail = "composer.add.attach" {
+        zh: "选择图片 / PDF 作为附件",
+        en: "Choose an image or PDF attachment"
+    }
+    ComposerTerminal = "composer.add.terminal" { zh: "打开终端", en: "Open terminal" }
+    ComposerTerminalDetail = "composer.add.terminal.detail" {
+        zh: "打开终端面板（输出不会自动进入上下文）",
+        en: "Open the terminal panel (output is not added to context automatically)"
+    }
+    ComposerPlan = "composer.add.plan" { zh: "计划模式", en: "Plan mode" }
+    ComposerPlanDetail = "composer.add.plan.detail" {
+        zh: "先出方案再动手",
+        en: "Make a plan before editing (plan agent)"
+    }
+    ComposerPlanOff = "composer.add.plan-off" { zh: "关闭计划模式", en: "Turn off plan mode" }
+    ComposerPlanOffDetail = "composer.add.plan-off.detail" {
+        zh: "回到默认（build）",
+        en: "Return to the default build agent"
+    }
+    ComposerModeDetail = "composer.add.mode" { zh: "切换本会话的主档", en: "Switch the primary agent for this session" }
+    ComposerModeOn = "composer.add.mode-on" { zh: "已开启", en: "Enabled" }
+    ComposerAgentGeneral = "composer.agent.general" {
+        zh: "通用子任务：调研与多步骤执行",
+        en: "General subtask research and multi-step execution"
+    }
+    ComposerAgentExplore = "composer.agent.explore" {
+        zh: "快速探索代码库、按模式找文件",
+        en: "Quickly explore the codebase and find files by pattern"
+    }
+    ComposerExtensions = "composer.extensions" { zh: "扩展市场…", en: "Extension marketplace…" }
+    ComposerExtensionsDetail = "composer.extensions.detail" {
+        zh: "浏览连接器 / 技能 / 插件",
+        en: "Browse connectors, skills, and plugins"
+    }
+    ContextUsed = "context.used" { zh: "上下文", en: "Context" }
+    ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }
+    ContextRules = "context.rules" { zh: "规则与记忆", en: "Rules and memory" }
+    ContextSkills = "context.skills" { zh: "技能", en: "Skills" }
+    ContextConversation = "context.conversation" { zh: "对话", en: "Conversation" }
+    ContextFiles = "context.files" { zh: "文件与工具结果", en: "Files and tool results" }
+    ContextLeft = "context.left" { zh: "剩余", en: "Left" }
+    ContextRule = "context.kind.rule" { zh: "规则", en: "Rule" }
+    ContextSkill = "context.kind.skill" { zh: "技能", en: "Skill" }
+    ContextConnector = "context.kind.connector" { zh: "连接器", en: "Connector" }
+    ContextMemory = "context.kind.memory" { zh: "长期记忆", en: "Long-term memory" }
+    ContextRuleIdentity = "context.rule.identity" { zh: "Code Puppy 身份", en: "Code Puppy identity" }
+    ContextRuleBehavior = "context.rule.behavior" { zh: "Code Puppy 行为规则", en: "Code Puppy response rules" }
+    ContextCompact = "context.compact" { zh: "压缩对话", en: "Compact conversation" }
+    ContextCompactFailed = "context.compact.failed" {
+        zh: "没能压缩对话，可以再试一次",
+        en: "The conversation couldn’t be compacted. You can try again."
+    }
+    ChatInfo = "chat.info" { zh: "会话信息", en: "Chat info" }
+    ChatInfoMessages = "chat.info.messages" { zh: "消息", en: "Messages" }
+    ChatInfoQuestions = "chat.info.questions" { zh: "你的提问", en: "Your questions" }
+    ChatInfoToolCalls = "chat.info.tool-calls" { zh: "工具调用", en: "Tool calls" }
+    ChatInfoInput = "chat.info.input" { zh: "输入用量", en: "Input usage" }
+    ChatInfoOutput = "chat.info.output" { zh: "输出用量", en: "Output usage" }
+    ChatInfoStarted = "chat.info.started" { zh: "开始", en: "Started" }
+    ChatInfoUpdated = "chat.info.updated" { zh: "最近更新", en: "Last updated" }
+    ChatInfoGone = "chat.info.gone" { zh: "找不到这个会话", en: "This chat can’t be found" }
+    ChatInfoUnread = "chat.info.unread" { zh: "暂时读不到会话信息", en: "The chat info can’t be read right now" }
+    ChatExport = "chat.export" { zh: "导出会话", en: "Export chat" }
+    ChatExportMarkdown = "chat.export.markdown" { zh: "导出 Markdown", en: "Export Markdown" }
+    ChatExportJson = "chat.export.json" { zh: "导出 JSON", en: "Export JSON" }
+    ChatExportFailed = "chat.export.failed" { zh: "没能导出", en: "The export failed" }
+    ConversationReverted = "conversation.reverted" { zh: "已回退到检查点", en: "Reverted to a checkpoint" }
+    ConversationRevertedUndo = "conversation.reverted.undo" { zh: "撤销回退", en: "Undo" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
     ConversationEngineStuck = "conversation.engine-stuck" {
-        zh: "上一个引擎还没有退出，没有发送，请复制草稿后重新打开应用",
-        en: "The previous engine hasn’t quit, so nothing was sent. Copy your draft, then reopen the app."
+        zh: "上一个引擎还没有退出，没有发送，请重新打开应用，文字会保留",
+        en: "The previous engine hasn’t quit, so nothing was sent. Reopen the app; your text is kept."
     }
     ConversationAttachmentUnusable = "conversation.attachment.unusable" {
         zh: "这不是可以添加的文件，请选择其他文件",
@@ -951,6 +1076,7 @@ messages! {
     ShellBack = "shell.back" { zh: "返回", en: "Back" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
+    ElicitationOpenPage = "conversation.elicitation.open-page" { zh: "打开网页", en: "Open page" }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
     ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
     ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
@@ -1275,6 +1401,77 @@ impl I18nCatalog {
         }
     }
 
+    /// What the next prompt of a chat that was taken back does to the `count` messages after that point.
+    pub fn discarded_messages(&self, count: usize) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("发送后将丢弃此后 {count} 条消息。"),
+            Locale::EnUs => format!("{count} later message(s) will be discarded when you send."),
+        }
+    }
+
+    /// Why a chat cannot plan while its `tier` works as an agent of its own.
+    pub fn tier_has_its_agent(&self, tier: PermissionTier) -> String {
+        let tier = self.text(Message::permission_tier(tier));
+        match self.locale {
+            Locale::ZhCn => format!("「{tier}」权限档固定使用它自己的 Agent"),
+            Locale::EnUs => format!("The “{tier}” permission profile uses its own agent"),
+        }
+    }
+
+    /// An amount of what goes to a model or comes from it, short enough to compare.
+    pub fn amount(&self, amount: u64) -> String {
+        let grouped = || {
+            let digits = amount.to_string();
+            let groups: Vec<&str> =
+                digits.as_bytes().rchunks(3).rev().filter_map(|of| std::str::from_utf8(of).ok()).collect();
+            groups.join(",")
+        };
+        let (unit, name) = match self.locale {
+            Locale::ZhCn => (10_000, " 万"),
+            Locale::EnUs => (1_000, "k"),
+        };
+        match amount {
+            0..10_000 => grouped(),
+            _ if amount >= 100 * unit => format!("{}{name}", (amount + unit / 2) / unit),
+            _ => format!("{:.1}{name}", amount as f64 / unit as f64),
+        }
+    }
+
+    /// How much of `window` is `used`; `None` when it is not known how much there is.
+    pub fn used_of(&self, used: u64, window: Option<u64>) -> String {
+        let (used, window) = (self.amount(used), window.map(|window| self.amount(window)));
+        match (self.locale, window) {
+            (Locale::ZhCn, Some(window)) => format!("已用 {used} / 共 {window}"),
+            (Locale::ZhCn, None) => format!("已用 {used}"),
+            (Locale::EnUs, Some(window)) => format!("{used} of {window} used"),
+            (Locale::EnUs, None) => format!("{used} used"),
+        }
+    }
+
+    /// Where an export is now.
+    pub fn exported_to(&self, path: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("已导出 {path}"),
+            Locale::EnUs => format!("Exported {path}"),
+        }
+    }
+
+    /// The chat works as the user's agent `name`.
+    pub fn agent_mode(&self, name: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("{name} 模式"),
+            Locale::EnUs => format!("{name} mode"),
+        }
+    }
+
+    /// What is still to do with a resource of the connector `server` whose address has gaps.
+    pub fn resource_template(&self, server: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("{server} · 模板，发送前先填好花括号里的值"),
+            Locale::EnUs => format!("{server} · template, fill in the braces before sending"),
+        }
+    }
+
     /// The new-chat default model: empty means automatic, otherwise its `provider/model` name.
     pub fn new_chat_default(&self, configured: &str) -> String {
         let configured = configured.trim();
@@ -1398,6 +1595,18 @@ mod tests {
             }
             assert_eq!(Message::from_key(message.key()), Some(message));
         }
+    }
+
+    #[test]
+    fn an_amount_is_short_and_grouped_as_the_language_does() {
+        let of = |locale| move |amount| I18nCatalog::new(locale).amount(amount);
+        let (zh, en) = (of(Locale::ZhCn), of(Locale::EnUs));
+        assert_eq!([zh(0), zh(950), zh(9_999)], ["0", "950", "9,999"]);
+        assert_eq!([zh(10_000), zh(128_400), zh(1_234_567)], ["1.0 万", "12.8 万", "123 万"]);
+        assert_eq!([en(9_999), en(12_345), en(200_000)], ["9,999", "12.3k", "200k"]);
+        let used = |locale, window| I18nCatalog::new(locale).used_of(12_000, window);
+        assert_eq!(used(Locale::ZhCn, Some(200_000)), "已用 1.2 万 / 共 20.0 万");
+        assert_eq!([used(Locale::ZhCn, None), used(Locale::EnUs, None)], ["已用 1.2 万", "12.0k used"]);
     }
 
     #[test]

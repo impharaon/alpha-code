@@ -2805,7 +2805,7 @@ mod tests {
         let after = prompts[index].parts.iter().skip_while(|part| !files(part));
         let texts = after.clone().filter_map(|part| match part {
             PromptPartSnapshotV1::Text { text } => Some(text.clone()),
-            PromptPartSnapshotV1::File { .. } => None,
+            PromptPartSnapshotV1::File { .. } | PromptPartSnapshotV1::Agent { .. } => None,
         });
         (after.filter(files).count(), texts.collect())
     }
@@ -3222,6 +3222,7 @@ mod tests {
             messages: vec![message("msg_1", MessageRole::User), message("msg_2", MessageRole::Assistant)],
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
+            checkpoint: None,
             last_agent: None,
             last_model: None,
         };

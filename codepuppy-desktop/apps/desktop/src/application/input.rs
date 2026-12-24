@@ -3,10 +3,13 @@
 
 use std::path::PathBuf;
 
-use codepuppy_ui::EditChord;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_ui::host::{ClipboardContent, Mods};
+use codepuppy_ui::{EditChord, Message};
 
+use super::conversation::Export;
 use super::*;
-use crate::shell::{DropInbox, DroppedPaths, EditOrigin, EditedField, TextEditing};
+use crate::shell::{DropInbox, DropTarget, DroppedPaths, EditOrigin, EditedField, TextEditing};
 use codepuppy_session::ElicitationEdit;
 
 use crate::windows::{PageTextField, dots};
@@ -128,6 +131,108 @@ impl DesktopHost {
         let taken = self.handle_ime(window, &pasted, focused);
         self.edit_done(window, focused, EditOrigin::Pasted, editing);
         taken
+    }
+
+    /// A key the composer of the chat answers itself: one for the list it has open, Enter to send and to begin
+    /// a line, and the way into the plan mode and back.
+    pub(crate) fn composer_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
+        let plain = Mods { shift: event.mods.shift, ..Mods::NONE } == event.mods;
+        if !plain || focused != Some(feature_conversation::COMPOSER) || !self.draft_focused(window, focused) {
+            return false;
+        }
+        let taken = match &event.key {
+            Key::Tab if event.mods.shift => self.core.borrow_mut().turn_plan(window),
+            _ if self.offers_key(window, &event.key) => return true,
+            Key::Enter if event.mods.shift => {
+                self.models_action(window, ModelsAction::AppendDraft(String::from("\n"))).map(drop)
+            }
+            Key::Enter if !self.core.borrow().has_a_draft(window) => return true,
+            Key::Enter => self.run_command(window, Command::ConversationSend),
+            _ => return false,
+        };
+        self.record_intent_result(window, taken);
+        true
+    }
+
+    /// Takes what the clipboard has besides text into the composer: files that were copied, or a picture.
+    /// Whether there was any; no text goes along with it.
+    pub(crate) fn paste_files(
+        &self,
+        window: WindowId,
+        content: &ClipboardContent,
+        focused: Option<&str>,
+        inbox: &DropInbox,
+    ) -> bool {
+        if focused != Some(feature_conversation::COMPOSER) || !self.draft_focused(window, focused) {
+            return false;
+        }
+        let files = content.files();
+        if !files.is_empty() {
+            self.drop_paths(window, files, inbox);
+            return true;
+        }
+        let Some(picture) = content.image() else { return false };
+        let attached = self.core.borrow_mut().attach_picture(window, picture.png());
+        self.record_intent_result(window, attached);
+        true
+    }
+
+    /// The chat of `window` files are to be chosen for.
+    pub(crate) fn take_choosing(&self, window: WindowId) -> Option<DropTarget> {
+        self.core.borrow_mut().take_choosing(window)
+    }
+
+    /// The words of the file dialog of `window`.
+    pub(crate) fn choosing_title(&self) -> &'static str {
+        codepuppy_ui::I18nCatalog::new(self.core.borrow().kernel.locale).text(Message::ConversationAttach)
+    }
+
+    /// The dialog of `window` closed on `chosen`, for the chat it was opened from.
+    pub(crate) fn files_chosen(
+        &self,
+        window: WindowId,
+        target: DropTarget,
+        chosen: Result<Vec<PathBuf>, SystemFailure>,
+        inbox: &DropInbox,
+    ) {
+        match chosen {
+            Ok(files) => {
+                let chosen = DroppedPaths { target, folders: Vec::new(), files };
+                inbox.lock().unwrap_or_else(PoisonError::into_inner).push(chosen);
+            }
+            Err(_) => {
+                let refused = Err(HostError::OperationRefused(Message::ComposerDialogFailed));
+                self.record_intent_result(window, refused);
+            }
+        }
+    }
+
+    /// What `window` writes out and wants to know a place for, with the words of the dialog that asks.
+    pub(crate) fn take_export(&self, window: WindowId) -> Option<(Export, &'static str)> {
+        let mut core = self.core.borrow_mut();
+        let title = codepuppy_ui::I18nCatalog::new(core.kernel.locale).text(Message::ChatExport);
+        Some((core.take_export(window)?, title))
+    }
+
+    /// The dialog of `window` that asked where `export` goes closed on `place`.
+    pub(crate) fn export_placed(
+        &self,
+        window: WindowId,
+        export: Export,
+        place: Result<Option<PathBuf>, SystemFailure>,
+    ) {
+        let placed = self.core.borrow_mut().export_placed(window, export, place);
+        self.record_intent_result(window, placed);
+    }
+
+    /// The address of the page `window` wants to show the user.
+    pub(crate) fn take_page(&self, window: WindowId) -> Option<String> {
+        self.core.borrow_mut().take_page(window)
+    }
+
+    /// `window` wanted to show a page and no browser came up.
+    pub(crate) fn page_not_opened(&self, window: WindowId) {
+        self.record_intent_result(window, Err(HostError::OperationRefused(Message::AccountBrowserFailed)));
     }
 
     /// Paths were dropped on `window`. Which of them are folders is looked up off the frame, and left in
@@ -433,6 +538,7 @@ impl DesktopHost {
             }
         }
         match registry.lookup(event, KeyPlatform::current()) {
+            Some(Command::ConversationStop) if !self.core.borrow().has_to_stop(window) => false,
             Some(command) => {
                 // A bound command is a press: a refused one leaves every domain as it was and the
                 // window says why.
@@ -692,7 +798,8 @@ pub(super) mod tests {
         meanwhile: impl FnOnce(&DesktopHost, WindowId),
     ) {
         // What the host changed since the last frame is drawn before anything is dropped on it, with the entry
-        // of the chat brought into view, and what the frames began is done.
+        // of the chat brought into view, and what the frames began is done: what was typed is written, so the
+        // paths are all that waits.
         for _ in 0..2 {
             rt.frame(0.0);
             host.flush_background();

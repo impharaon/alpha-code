@@ -30,6 +30,9 @@ struct FieldKeys {
     options: &'static str,
     option: &'static str,
     input: &'static str,
+    /// The button that opens the page of the field, and what a press on it says.
+    open: &'static str,
+    opens: &'static str,
 }
 
 macro_rules! field_keys {
@@ -40,6 +43,8 @@ macro_rules! field_keys {
             options: concat!("conversation/elicitation-", $field, ":options"),
             option: concat!("conversation/elicitation-", $field, ":option"),
             input: concat!("conversation/elicitation-", $field, ":input"),
+            open: concat!("conversation/elicitation-", $field, ":open"),
+            opens: concat!("conversation.elicitation-", $field, ".open"),
         },)+]
     };
 }
@@ -52,6 +57,11 @@ const KEYS: [FieldKeys; FIELDS] = field_keys!(
 /// The key of the text field of the field at `index` of a question.
 pub const fn elicitation_input(index: usize) -> &'static str {
     KEYS[index % FIELDS].input
+}
+
+/// The key of the button that opens the page the field at `index` of a question points to.
+pub const fn elicitation_page(index: usize) -> &'static str {
+    KEYS[index % FIELDS].open
 }
 
 /// The key of the options of the field at `index` of a question.
@@ -160,7 +170,12 @@ fn field_nodes(field: &ElicitationFieldView, open: bool) -> Vec<Node> {
             nodes.extend(own.as_deref().map(input));
         }
         ElicitationControl::Switch { on } => nodes.push(listbox(vec![Choice::text(keys.option, title, *on, open)])),
-        ElicitationControl::Page { .. } => {}
+        ElicitationControl::Page { .. } => nodes.push(Node::Button {
+            key: keys.open,
+            message: Message::ElicitationOpenPage.key(),
+            command: keys.opens,
+            enabled: open,
+        }),
     }
     nodes
 }
@@ -196,11 +211,15 @@ pub(crate) fn intent_action(asked: &ElicitationView, intent: UiIntent) -> Option
     match intent {
         UiIntent::Command(SUBMIT_COMMAND) => asked.can_submit().then_some(FeatureAction::SubmitElicitation),
         UiIntent::Command(CANCEL_COMMAND) => asked.is_open().then_some(FeatureAction::CancelElicitation),
-        UiIntent::Command(_)
-        | UiIntent::Link { .. }
-        | UiIntent::Placed { .. }
-        | UiIntent::Terminal { .. }
-        | UiIntent::Diff { .. } => None,
+        UiIntent::Command(command) => {
+            let pressed = |field: &&ElicitationFieldView| {
+                matches!(field.control, ElicitationControl::Page { .. })
+                    && KEYS.get(field.index).is_some_and(|keys| keys.opens == command)
+            };
+            let field = asked.fields.iter().find(pressed).filter(|_| asked.is_open())?;
+            Some(FeatureAction::OpenElicitationPage { field: field.index })
+        }
+        UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
         UiIntent::Choose { listbox, index } => {
             let pressed =
                 |field: &&ElicitationFieldView| KEYS.get(field.index).is_some_and(|keys| keys.options == listbox);

@@ -136,6 +136,7 @@ impl DesktopHost {
             .map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
+        let offers = core.open_offers(window).map(|open| open.lines());
         let (Some(state), Some(places)) = (core.windows.get_mut(&window), places) else {
             let look = DesktopTheme::for_env(ui.appearance.color_scheme, env, ui.appearance.font_size);
             return Frame::Closed { locale: core.kernel.locale, theme: look.with_fonts(&ui.appearance) };
@@ -157,6 +158,7 @@ impl DesktopHost {
             elicitation,
             chats,
             sidebar: places.sidebar,
+            offers,
             workspace: places.workspace.map(Arc::new),
         });
         state.rendered_generation = generation;

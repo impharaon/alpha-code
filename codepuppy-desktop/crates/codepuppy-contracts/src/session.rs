@@ -65,6 +65,14 @@ pub enum PromptPartSnapshotV1 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
     },
+    /// The subagent the user asked for in the message. Its text shows it as `text`, from `start` to `end`
+    /// in the units JavaScript counts in.
+    Agent {
+        name: String,
+        start: usize,
+        end: usize,
+        text: String,
+    },
 }
 
 /// Content and destination of a submission. Unchanged content reuses the same message id.

@@ -235,6 +235,7 @@ dependencies = [
  "codepuppy-contracts",
  "codepuppy-extensions",
  "codepuppy-permissions",
+ "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-workspace",
  "rusqlite",

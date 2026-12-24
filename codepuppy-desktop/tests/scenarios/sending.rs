@@ -413,7 +413,7 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     assert_eq!(sent.agent.as_deref(), PermissionTier::ReadOnly.agent_name());
     let names = sent.parts.iter().filter_map(|part| match part {
         PromptPartSnapshotV1::File { filename, .. } => filename.as_deref(),
-        PromptPartSnapshotV1::Text { .. } => None,
+        PromptPartSnapshotV1::Text { .. } | PromptPartSnapshotV1::Agent { .. } => None,
     });
     assert_eq!(names.collect::<Vec<_>>(), ["before.md"]);
     assert_eq!(run.draft(), "as it was pressed, and more", "what was typed since is still there");
@@ -438,6 +438,7 @@ fn a_message_into_a_chat_whose_history_is_on_its_way_is_judged_by_the_model_of_t
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: model.map(|model| LastModel { message_id: MessageId::new("msg_1").unwrap(), model, variant: None }),
     };

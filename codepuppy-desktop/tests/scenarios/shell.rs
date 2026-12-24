@@ -370,6 +370,26 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     assert!(element(&rt, &chat("ses_shop1")).is_some());
 }
 
+/// The window whose chat is deleted goes on in a new one, with what was typed in one and not sent.
+#[test]
+fn the_window_of_a_deleted_chat_has_the_text_of_the_new_one() {
+    let (world, _, _roots) = world_with_projects("shell-chat-left", 1);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_notes")).is_some());
+    press(&mut rt, &chat("ses_notes"));
+    until(&mut rt, "the chat of the other project", |rt| shows(rt, "About Minutes of Monday"));
+    let mut other = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    fill(&mut other, COMPOSER, "a new idea");
+    host.close_window(id_of(&other));
+    assert_eq!(value(&rt, COMPOSER), "", "that is of the new chat");
+
+    press(&mut rt, &part("ses_notes", "delete"));
+    press(&mut rt, CONFIRM_KEY);
+    assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
+    assert_eq!(value(&rt, COMPOSER), "a new idea");
+}
+
 /// What was said in a chat goes on the clipboard without opening it.
 #[test]
 fn a_chat_is_copied_from_the_sidebar() {

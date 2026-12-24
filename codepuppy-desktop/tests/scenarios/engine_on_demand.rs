@@ -769,6 +769,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };
@@ -859,6 +860,7 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
         messages: Vec::new(),
         execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };

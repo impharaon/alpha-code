@@ -23,6 +23,8 @@ use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::attached;
+
 mod writes;
 pub(crate) use writes::writes_of;
 
@@ -33,6 +35,12 @@ const MAX_REMEMBERED_TOOLS: usize = 4096;
 
 pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
+}
+
+/// The message a session was taken back to, as `value` names it: what the engine says of a session, or that it
+/// was taken back.
+pub(crate) fn checkpoint(value: &Value) -> Option<MessageId> {
+    MessageId::new(text(value.get("revert")?, "messageID")?).ok()
 }
 
 pub(crate) fn delivery_of(value: &Value) -> Option<PromptDelivery> {
@@ -106,6 +114,11 @@ pub(crate) fn error_part_id(message: &str) -> String {
 fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
     let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let attachment = |(index, file): (usize, &Value)| {
+        let recorded =
+            text(file, "name").zip(text(file, "data")).and_then(|(name, data)| attached::recorded(name, data));
+        if let Some(recorded) = recorded {
+            return part(format!("{message_id}:file:{index}"), PartPayload::Attachment(recorded));
+        }
         let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
         let url = match file.get("source").and_then(|source| text(source, "uri")) {
             Some(uri) => uri.to_owned(),

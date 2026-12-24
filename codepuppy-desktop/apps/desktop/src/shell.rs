@@ -21,10 +21,10 @@ use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
-    Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
+    KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
-use codepuppy_ui::system::{FailureKind, copy_png};
+use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
     NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, dress_app, name_menus,
@@ -695,8 +695,13 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 shell.host.frame_intent(shell.window, intent);
             })
             .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
-            .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
-                if shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
+                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+                    return;
+                }
+                // Everything else hears of text only.
+                let text = content.text();
+                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
                     return;
                 }
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
@@ -754,6 +759,35 @@ impl WindowShell {
             }
         }
     }
+
+    /// Shows the dialogs and the page the chat of the window wants. While a dialog is open, whichever page asked
+    /// for it, another one is not asked for, as in [`Self::have_done`].
+    fn show_for_chat(&mut self, tx: &mut Tx) {
+        if let Some(target) = self.host.take_choosing(self.window).filter(|_| !self.has_dialog) {
+            self.has_dialog = true;
+            let title = self.host.choosing_title().to_owned();
+            choose_files(tx, title, move |shell: &mut Self, chosen, _| {
+                shell.has_dialog = false;
+                shell.host.files_chosen(shell.window, target, chosen, &shell.dropped);
+            });
+        }
+        match self.host.take_export(self.window) {
+            // It goes nowhere, as when its dialog is closed without a place.
+            Some((export, _)) if self.has_dialog => self.host.export_placed(self.window, export, Ok(None)),
+            Some((export, title)) => {
+                self.has_dialog = true;
+                let (directory, name) = (export.directory.clone(), export.name.clone());
+                choose_place(tx, title.to_owned(), directory, name, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.export_placed(shell.window, export, place);
+                });
+            }
+            None => {}
+        }
+        if self.host.take_page(self.window).is_some_and(|address| !open_page(tx, &address)) {
+            self.host.page_not_opened(self.window);
+        }
+    }
 }
 
 /// Redraws a window when another window, a background write or a memory read changed what it
@@ -771,6 +805,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for ask in shell.host.take_asks(shell.window) {
         shell.have_done(ask, tx);
     }
+    shell.show_for_chat(tx);
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
@@ -797,6 +832,11 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     // A terminal hears every key that is not the window's own, Escape too.
     if shell.host.key_in_terminal(shell.window, event, tx.focused()) {
+        return true;
+    }
+    // The list over the composer is on top of everything else a key could be for.
+    if shell.host.composer_key(shell.window, event, tx.focused()) {
+        shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
         return true;
     }
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card.

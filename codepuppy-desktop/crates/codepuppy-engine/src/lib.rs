@@ -2,6 +2,7 @@
 //! raw engine facts and derives per-purpose engine inputs; it decides no product rule.
 #![forbid(unsafe_code)]
 
+mod attached;
 pub mod catalog;
 pub mod client;
 pub mod connection;

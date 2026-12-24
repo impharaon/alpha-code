@@ -211,6 +211,40 @@ fn a_new_session_is_created_and_configured_before_its_one_prompt() {
     );
 }
 
+/// A document or a clip the user attached goes as the record of it. One the message mentions is the engine's to
+/// read, and one that is not there any more sends nothing.
+#[test]
+fn an_attached_document_goes_as_the_record_of_its_copy() {
+    let server = prompting(admitted);
+    let engine = external(&server);
+    let folder = std::env::temp_dir().canonicalize().unwrap().join(format!("cp-prompt-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let report = folder.join("report.pdf");
+    std::fs::write(&report, b"%PDF").unwrap();
+    let file = |mime: &str, path: &std::path::Path| PromptPartSnapshotV1::File {
+        mime: mime.to_owned(),
+        url: format!("file://{}", path.display()),
+        filename: Some(String::from("report.pdf")),
+    };
+    let sent = |part| PromptSubmissionSnapshot {
+        directory: CanonicalDirectory::new(folder.to_str().unwrap()).unwrap(),
+        parts: vec![part],
+        ..submission()
+    };
+    let admission = engine.submit(&sent(file("", &report)));
+    let mentioned = engine.submit(&sent(file("text/plain", &report)));
+    let gone = engine.submit(&sent(file("", &folder.join("gone.pdf"))));
+    std::fs::remove_dir_all(&folder).ok();
+    assert_eq!([admission, mentioned], [PromptAdmission::Admitted, PromptAdmission::Admitted]);
+    assert_eq!(gone, definite(DefiniteSendError::InvalidRequest));
+    let requests = server.requests();
+    let prompts = requests.iter().filter(|request| request.line().ends_with("/prompt"));
+    let files: Vec<Value> = prompts.map(|request| request.json()["files"].clone()).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files[0][0]["name"], "codepuppy-attachment.json");
+    assert_eq!(files[1], json!([{ "uri": format!("file://{}", report.display()), "name": "report.pdf" }]));
+}
+
 #[test]
 fn a_selection_already_in_force_is_not_repeated_and_a_failed_one_sends_no_prompt() {
     let selected = PromptSubmissionSnapshot {
@@ -519,6 +553,48 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
     assert_eq!(outcome(&interrupt(), gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, || Reply::Drop), Err(ControlFailure::Unconfirmed));
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
+}
+
+/// The statuses are those of `packages/server/src/handlers/session.ts`.
+#[test]
+fn a_chat_is_taken_back_once_its_turn_has_ended_and_forward_again() {
+    let session = SessionId::new("ses_1").unwrap();
+    let revert = EngineControl::Revert { session: session.clone(), message: MessageId::new("msg_1").unwrap() };
+    let unrevert = EngineControl::Unrevert { session };
+    let (stage, interrupt) = ("POST /api/session/ses_1/revert/stage", "POST /api/session/ses_1/interrupt");
+    let staged = || ok(json!({ "messageID": "msg_1", "files": [] }));
+
+    let server = LoopbackServer::start(move |request| match request.line().as_str() {
+        "DELETE /api/session/ses_1/revert" => no_content(),
+        _ => staged(),
+    });
+    let engine = external(&server);
+    assert_eq!((engine.control(&revert), engine.control(&unrevert)), (Ok(()), Ok(())));
+    assert_eq!(server.lines(), [stage, "DELETE /api/session/ses_1/revert"], "one that rests is not stopped");
+    assert_eq!(server.requests()[0].json(), json!({ "messageID": "msg_1" }));
+
+    // It works, and goes on for a while after it was told to stop.
+    let busy = Mutex::new(3);
+    let server = LoopbackServer::start(move |request| {
+        let mut busy = busy.lock().unwrap();
+        match request.line().as_str() {
+            line if line.ends_with("/interrupt") => no_content(),
+            _ if *busy > 0 => {
+                *busy -= 1;
+                error(409, "SessionBusyError")
+            }
+            _ => staged(),
+        }
+    });
+    assert_eq!(external(&server).control(&revert), Ok(()));
+    assert_eq!(server.lines(), [stage, interrupt, stage, stage, stage], "stopped once");
+
+    let outcome = |reply: fn() -> Reply| {
+        let server = LoopbackServer::start(move |_| reply());
+        (external(&server).control(&revert), server.lines().len())
+    };
+    assert_eq!(outcome(|| error(404, "MessageNotFoundError")), (Err(ControlFailure::Refused), 1));
+    assert_eq!(outcome(|| Reply::Drop), (Err(ControlFailure::Unconfirmed), 1), "asked once");
 }
 
 #[test]
@@ -1048,4 +1124,207 @@ fn cancelling_withdraws_a_waiting_run_and_interrupts_a_running_one() {
     assert_eq!(cancel(None, running), (Ok(()), BTreeSet::from([withdraw.clone(), interrupt])));
     let still_there = (Err(MutationFailure::definite(EngineRefusal::Conflict)), BTreeSet::from([withdraw]));
     assert_eq!(cancel(Some("queue"), Vec::new()), still_there, "an accepted request is not proof");
+}
+
+// ── what a folder has for a message to name ─────────────────────────────────────────────────
+
+/// A folder as the engine of this repository describes it (`packages/protocol/src/groups`).
+fn folder(request: &Request) -> Reply {
+    let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+    assert!(query.contains("directory") || path.starts_with("/api/session"), "{}", request.target);
+    match path {
+        "/api/plugin" => ok(json!([{ "id": "codepuppy.ext" }])),
+        "/api/mcp" => ok(json!([
+            { "name": "my docs", "status": { "status": "connected" } },
+            { "name": "off", "status": { "status": "disabled" } },
+        ])),
+        "/api/command" => ok(json!([
+            { "name": "review", "template": "", "description": "Review" },
+            { "name": "my_docs:ask", "template": "" },
+            { "name": "off:ask", "template": "" },
+        ])),
+        "/api/skill" => ok(json!([
+            { "id": "pdf", "name": "PDF", "description": "Reads", "content": "" },
+            { "id": "old-notes", "name": "Old notes", "content": "" },
+        ])),
+        "/api/agent" => ok(json!([
+            { "id": "build", "mode": "primary", "hidden": false, "permissions": [
+                { "action": "*", "resource": "*", "effect": "allow" },
+                { "action": "skill", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "pdf", "effect": "ask" },
+                { "action": "read", "resource": "pdf", "effect": "deny" },
+                { "action": "skill", "resource": "review", "effect": "allow" },
+                { "action": "skill", "resource": "*:ask", "effect": "allow" },
+            ] },
+            { "id": "plan", "mode": "primary", "hidden": false },
+            { "id": "title", "mode": "primary", "hidden": true },
+            { "id": "general", "mode": "subagent", "hidden": false, "description": "Research" },
+            { "id": "helper", "mode": "all", "hidden": false },
+        ])),
+        "/api/mcp/resource" => ok(json!({
+            "resources": [{ "server": "my docs", "name": "Guide", "uri": "docs://guide" }],
+            "templates": [{ "server": "my docs", "name": "Issue", "uriTemplate": "docs://issue/{id}" }],
+        })),
+        "/api/vcs/status" => ok(json!([{ "file": "src/a.rs", "additions": 1, "deletions": 0, "status": "modified" }])),
+        "/api/fs/find" => {
+            assert!(query.contains("query=a%20b") && query.contains("limit=20"), "{query}");
+            ok(json!([{ "path": "src/a b.rs", "type": "file" }, { "path": "/", "type": "directory" }]))
+        }
+        "/api/session/ses_1" => ok(json!({ "id": "ses_1" })),
+        "/api/session/ses_1/prompt" => admitted(request),
+        "/api/session/ses_1/command" => no_content(),
+        _ => error(404, "RouteNotFound"),
+    }
+}
+
+#[test]
+fn a_folder_says_what_a_message_can_name() {
+    use codepuppy_session::composer::{AgentRole, CommandOrigin};
+
+    let server = LoopbackServer::start(folder);
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let offers = engine.folder_offers(&directory).unwrap();
+    let commands: Vec<_> = offers.commands.iter().map(|command| (command.name.as_str(), command.origin)).collect();
+    let expected = [
+        ("review", CommandOrigin::Builtin),
+        ("my_docs:ask", CommandOrigin::Connector),
+        ("off:ask", CommandOrigin::Project),
+        ("pdf", CommandOrigin::Skill),
+    ];
+    assert_eq!(commands, expected, "a skill the user switched off is not offered");
+    let agents: Vec<_> = offers.agents.iter().map(|agent| (agent.name.as_str(), agent.role)).collect();
+    let primary = |name| (name, AgentRole::Primary);
+    let expected = [primary("build"), primary("plan"), ("general", AgentRole::Subagent), ("helper", AgentRole::Both)];
+    assert_eq!(agents, expected, "a hidden one is the engine's own business");
+    let resources: Vec<_> = offers.resources.iter().map(|resource| resource.uri.as_str()).collect();
+    assert_eq!((resources, offers.changed_files), (vec!["docs://guide", "docs://issue/{id}"], vec!["src/a.rs".into()]));
+    assert_eq!(engine.found_files(&directory, "a b").unwrap(), ["src/a b.rs"]);
+
+    // A folder without connectors or a repository has all the rest.
+    let plain = LoopbackServer::start(|request| match request.target.split('?').next().unwrap() {
+        "/api/mcp" | "/api/mcp/resource" | "/api/vcs/status" => error(500, "UnknownError"),
+        _ => folder(request),
+    });
+    let offers = external(&plain).folder_offers(&directory).unwrap();
+    assert_eq!((offers.commands.len(), offers.agents.len()), (4, 4));
+    assert!(offers.resources.is_empty() && offers.changed_files.is_empty());
+}
+
+/// What is called goes out as what it is: a skill with the message that calls it, a command by its name.
+#[test]
+fn a_call_tells_the_engine_the_name_and_what_was_said() {
+    let server = LoopbackServer::start(folder);
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let called: Vec<_> = ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name)).collect();
+    assert_eq!(called, [Some(CallKind::Skill), Some(CallKind::Command), None]);
+
+    let mentioned = PromptPartSnapshotV1::Agent {
+        name: String::from("general"),
+        start: 9,
+        end: 17,
+        text: String::from("@general"),
+    };
+    let sent = PromptSubmissionSnapshot {
+        text: String::from("/review @general now"),
+        parts: vec![mentioned],
+        delivery: PromptDelivery::Steer,
+        ..submission()
+    };
+    let bodies = |server: &LoopbackServer, line: &str| -> Vec<Value> {
+        server.requests().iter().filter(|request| request.line() == line).map(Request::json).collect()
+    };
+    let call = |kind, name| SlashCall { kind, name, said: "@general now" };
+    assert_eq!(engine.call(&sent, &call(CallKind::Command, "review")), PromptAdmission::Admitted);
+    let agents = json!([{ "name": "general" }]);
+    let expected = json!({ "name": "review", "text": "@general now", "delivery": "queue", "agents": agents });
+    assert_eq!(bodies(&server, "POST /api/session/ses_1/command"), [expected]);
+    assert_eq!(engine.call(&sent, &call(CallKind::Skill, "pdf")), PromptAdmission::Admitted);
+    assert_eq!(engine.submit(&sent), PromptAdmission::Admitted);
+    let mention = json!({ "start": 9, "end": 17, "text": "@general" });
+    let expected = [
+        json!({ "id": "msg_1", "text": "@general now", "delivery": "queue", "skills": [{ "id": "pdf" }],
+            "agents": agents }),
+        json!({ "id": "msg_1", "text": "/review @general now", "delivery": "steer",
+            "agents": [{ "name": "general", "mention": mention }] }),
+    ];
+    assert_eq!(bodies(&server, "POST /api/session/ses_1/prompt"), expected);
+}
+
+/// Nothing can be looked up of a command, so one without an answer is a refused one, and it is sent once.
+#[test]
+fn a_command_without_an_answer_did_not_run() {
+    let answers: [fn() -> Reply; 4] = [
+        || Reply::Drop,
+        || error(500, "UnknownError"),
+        || error(400, "InvalidRequestError"),
+        || error(404, "CommandNotFoundError"),
+    ];
+    for answer in answers {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "POST /api/session/ses_1/command" => answer(),
+            _ => folder(request),
+        });
+        let call = SlashCall { kind: CallKind::Command, name: "review", said: "" };
+        assert_eq!(external(&server).call(&submission(), &call), definite(DefiniteSendError::InvalidRequest));
+        assert_eq!(count(&server, "POST /api/session/ses_1/command"), 1);
+    }
+}
+
+// ── a chat as a whole ───────────────────────────────────────────────────────────────────────
+
+/// Bodies as the engine of this repository answers them (`packages/schema/src/session-context-usage.ts` and
+/// `packages/protocol/src/groups/session.ts`).
+#[test]
+fn a_chat_says_how_full_it_is_and_gives_all_of_it_out() {
+    use codepuppy_session::record::{ContextGroups, ContextUsage, RecordEntry, RecordPart, SourceKind};
+
+    let info = json!({ "id": "ses_1", "title": "Plans", "time": { "created": 1_000, "updated": 9_000 } });
+    let messages = json!([
+        { "id": "msg_1", "type": "user", "text": "read it", "time": { "created": 1_000 } },
+        { "id": "msg_2", "type": "assistant", "tokens": { "input": 90, "output": 7, "reasoning": 0,
+            "cache": { "read": 3, "write": 0 } }, "content": [
+            { "type": "reasoning", "text": "hm" },
+            { "type": "tool", "id": "call_1", "name": "read", "state": { "status": "completed" } },
+            { "type": "text", "text": "done" },
+        ] },
+        { "id": "msg_3", "type": "idle", "outcome": "success" },
+    ]);
+    let export = json!({ "info": info, "messages": messages });
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/experimental/session/ses_1/context/usage" => ok(json!({
+            "window": { "measured": 1_000, "limit": 8_000, "lastOutput": 7, "lastReasoning": 0 },
+            "buckets": [
+                { "id": "baseline", "tokens": 400, "count": 1, "items": [] },
+                { "id": "skills", "tokens": 50, "count": 1, "items": [{ "id": "a", "label": "pdf", "tokens": 50 }] },
+                { "id": "files", "tokens": 100, "count": 1, "items": [] },
+            ],
+        })),
+        "/api/mcp" => ok(json!([
+            { "name": "docs", "status": { "status": "connected" } },
+            { "name": "off", "status": { "status": "disabled" } },
+            { "name": "codepuppy-video", "status": { "status": "connected" } },
+        ])),
+        "/api/experimental/session/ses_1/export" => ok(export.clone()),
+        _ => error(404, "SessionNotFoundError"),
+    });
+    let engine = external(&server);
+    let (chat, directory) = (SessionId::new("ses_1").unwrap(), CanonicalDirectory::new("/work/repo").unwrap());
+    let usage = ContextUsage::of(engine.context_of(&chat, &directory).unwrap(), "");
+    let groups = ContextGroups { rules: 400, skills: 50, conversation: 450, files: 100 };
+    assert_eq!((usage.used, usage.window, usage.groups), (1_000, Some(8_000), groups));
+    let sources: Vec<_> = usage.sources.iter().map(|source| (source.kind, source.name.as_str())).collect();
+    assert_eq!(sources, [(SourceKind::Skill, "pdf"), (SourceKind::Connector, "docs")]);
+
+    let (record, document) = engine.chat_record(&chat).unwrap();
+    let answer = vec![RecordPart::Tool(String::from("read")), RecordPart::Text(String::from("done"))];
+    let entries =
+        [RecordEntry::User(String::from("read it")), RecordEntry::Answer { parts: answer, input: 90, output: 7 }];
+    assert_eq!((record.title.as_str(), record.entries.as_slice()), ("Plans", entries.as_slice()));
+    assert_eq!((record.started_at.epoch_millis(), record.updated_at.epoch_millis()), (1_000, 9_000));
+    let document: Value = serde_json::from_str(&document).unwrap();
+    assert_eq!((&document["session"], &document["messages"]), (&info, &messages));
+    let gone = SessionId::new("ses_2").unwrap();
+    assert_eq!(engine.chat_record(&gone), Err(EngineReadError::SessionNotFound));
 }

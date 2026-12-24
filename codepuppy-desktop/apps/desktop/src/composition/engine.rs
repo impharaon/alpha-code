@@ -45,8 +45,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
-    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, send_prepared,
+    CallKind, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall, send_prepared,
 };
 use codepuppy_workspace::{ToolWrite, TurnPatch};
 
@@ -1133,6 +1133,16 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
+    /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of
+    /// the engine, which may be reclaimed meanwhile. `None` once it is gone.
+    pub fn glance<T>(
+        &self,
+        generation: EngineGeneration,
+        call: impl FnOnce(&EngineConnectionHandle) -> T,
+    ) -> Option<T> {
+        self.live_of(generation)?.connection().map(call)
+    }
+
     /// Sends `submission` once on the engine `held` holds. The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
     /// the current one, and the receipt then says that no answer came.
@@ -1619,6 +1629,17 @@ impl PromptTransportPort for LazyEngine {
         self.with_engine(demand, |engine| engine.prompts.submit(submission))
             .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
+
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine(demand, |engine| engine.prompts.called(directory, name)).ok().flatten()
+    }
+
+    fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine(demand, |engine| engine.prompts.call(submission, call))
+            .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
+    }
 }
 
 impl PromptReconcilePort for LazyEngine {
@@ -1633,9 +1654,9 @@ impl PromptReconcilePort for LazyEngine {
 }
 
 impl EngineControlPort for LazyEngine {
-    /// A transcript of an attached file starts the engine, and so does a change of a chat it keeps.
-    /// Everything else addresses work of an engine that already runs: with none running there is nothing
-    /// to stop or steer, and none is started for it.
+    /// A transcript of an attached file starts the engine, and so does a change of a chat it keeps: of its name, of
+    /// what was said in it, or its end. Everything else addresses work of an engine that already runs: with none
+    /// running there is nothing to stop or steer, and none is started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
         let answer = match request {
@@ -1650,6 +1671,11 @@ impl EngineControlPort for LazyEngine {
             EngineControl::Rename { .. } | EngineControl::Delete { .. } => {
                 self.with_engine(EngineDemand::user("conversation.chats"), ask).ok()
             }
+            // The chat is on screen whether or not its engine still runs.
+            EngineControl::Revert { .. } | EngineControl::Unrevert { .. } => {
+                self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
+            }
+            EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::SetDelivery { .. }
             | EngineControl::CancelQueued { .. }

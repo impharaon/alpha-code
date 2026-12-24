@@ -12,6 +12,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
+use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
@@ -70,6 +71,8 @@ pub struct Presented {
     pub chats: Option<Vec<feature_conversation::ChatView>>,
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
+    /// The lines of the list the composer had open: a press finds its line by position.
+    pub offers: Option<Vec<Offer>>,
     /// What the rail beside the chat was drawn from while it was open.
     pub workspace: Option<Arc<PresentedWorkspace>>,
 }

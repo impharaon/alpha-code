@@ -327,7 +327,8 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     assert_eq!(asked.iter().filter(|(control, _)| of_film(control)).count(), 1, "{asked:?}");
     let session = send(&world, &mut rt, "整理会议记录");
     let files = world.engine.state().posted[0]["files"].clone();
-    assert_eq!(files[0]["name"], "会议.mp4", "{files}");
+    // Its bytes stay here (`packages/ext/src/staged-attachment-part.ts`).
+    assert_eq!(files[0]["name"], "codepuppy-media.json", "{files}");
     world.engine.say(&session, "第一条需求");
     until(&mut rt, "the answer", |rt| shows(rt, "第一条需求"));
 

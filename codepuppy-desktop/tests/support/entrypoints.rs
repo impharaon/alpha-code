@@ -95,6 +95,8 @@ pub fn sample(fixture: &str) -> Value {
 pub struct Asked {
     /// `POST /v1/cloud/jobs`, without the query.
     pub line: String,
+    /// What stood behind the `?`, as it came.
+    pub query: String,
     /// By their names in lower case.
     pub headers: BTreeMap<String, String>,
     pub bearer: Option<String>,
@@ -148,9 +150,9 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     let mut bytes = vec![0; headers.get("content-length").and_then(|length| length.parse().ok()).unwrap_or(0)];
     reader.read_exact(&mut bytes)?;
     let line = line.trim_end().trim_end_matches(" HTTP/1.1");
-    let line = line.split('?').next().unwrap();
+    let (line, query) = line.split_once('?').unwrap_or((line, ""));
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let asked = Asked { line: line.to_owned(), headers, bearer, body, bytes };
+    let asked = Asked { line: line.to_owned(), query: query.to_owned(), headers, bearer, body, bytes };
     let mut stream = stream;
     let (status, headers, body) = match answer(&asked) {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
@@ -185,6 +187,8 @@ pub struct PlatformState {
     pub uploaded: Vec<Vec<u8>>,
     /// The finished turns the website keeps, in order.
     pub archived: Vec<Value>,
+    /// The forms they came in, with their files.
+    pub archive_forms: Vec<Vec<u8>>,
     /// Who the browser signs in next. Empty: whoever the code it brings back names.
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
@@ -353,6 +357,7 @@ impl Platform {
                 let form = String::from_utf8_lossy(&asked.bytes);
                 let turn = form.split("name=\"turn\"\r\n\r\n").nth(1).unwrap().split("\r\n--").next().unwrap();
                 state.archived.push(serde_json::from_str(turn).unwrap());
+                state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -476,6 +481,10 @@ pub struct Chat {
     pub updated: Option<u64>,
     /// The files its last turn changed so far, each as `GET /api/session/{id}/diff` says it.
     pub changed: Vec<Value>,
+    /// Where it was taken back to, as the engine says it.
+    pub revert: Value,
+    /// Who its turns go to, as the engine was told last.
+    pub agent: Value,
 }
 
 #[derive(Default)]
@@ -489,6 +498,19 @@ pub struct EngineState {
     pub prompts: Vec<(String, String, String)>,
     /// The bodies of the prompts, as they came.
     pub posted: Vec<Value>,
+    /// The bodies of the commands, as they came.
+    pub commanded: Vec<Value>,
+    /// What every folder has, by where it is asked for: `command`, `skill`, `agent`, `mcp/resource` and
+    /// `vcs/status`.
+    pub has: BTreeMap<&'static str, Value>,
+    /// How full every chat is, as `context/usage` says it. `Null`: it cannot say, and sums up none.
+    pub context: Value,
+    /// The chats it was asked to sum up.
+    pub compacted: Vec<String>,
+    /// The files of every folder, by their paths in it.
+    pub files: Vec<String>,
+    /// This command is gone the next time it is called.
+    pub vanishing: Option<&'static str>,
     pub chats: BTreeMap<String, Chat>,
     /// Permission requests that wait for an answer.
     pub asking: Vec<Value>,
@@ -536,10 +558,21 @@ pub struct Engine {
     pub watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
 }
 
+/// An attached file as the engine keeps it: one that came with its bytes is there as those
+/// (`packages/core/src/session/prompt.ts`).
+fn taken_in(file: &Value) -> Value {
+    let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
+    inline.map_or_else(
+        || file.clone(),
+        |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
+    )
+}
+
 impl EngineState {
+    /// Ids that sort in the order they were given out, as those of the engine do.
     pub fn mint(&mut self, prefix: &str) -> String {
         self.minted += 1;
-        format!("{prefix}_{}", self.minted)
+        format!("{prefix}_{:06}", self.minted)
     }
 
     pub fn publish(&mut self, kind: &str, data: &Value, session: &str) {
@@ -609,6 +642,14 @@ impl Engine {
                 data(state.models.iter().map(row).collect())
             }
             ("GET", ["experimental", "job"]) => data(json!([])),
+            ("GET", ["command" | "skill" | "agent"] | ["mcp", "resource"] | ["vcs", "status"]) => {
+                data(state.has.get(path.join("/").as_str()).cloned().unwrap_or_else(|| json!([])))
+            }
+            ("GET", ["fs", "find"]) => {
+                let wanted = asked.query.split('&').find_map(|part| part.strip_prefix("query=")).unwrap();
+                let found = state.files.iter().filter(|path| path.contains(wanted));
+                data(found.map(|path| json!({ "path": path, "type": "file" })).collect())
+            }
             ("GET", ["session", "active"]) => {
                 let running = state.chats.iter().filter(|(_, chat)| chat.running);
                 data(running.map(|(id, _)| (id.clone(), json!({}))).collect::<Map<_, _>>().into())
@@ -666,7 +707,7 @@ impl Engine {
                 state.connectors.insert((*id).to_owned(), "disabled");
                 data(json!({ "status": "complete" }))
             }
-            (_, ["session", id, rest @ ..]) => {
+            (_, ["session", id, rest @ ..]) | (_, ["experimental", "session", id, rest @ ..]) => {
                 if !state.chats.contains_key(*id) {
                     return refused(404, "SessionNotFoundError");
                 }
@@ -714,6 +755,9 @@ impl Engine {
                 if !chat.model.is_null() {
                     info["model"] = chat.model.clone();
                 }
+                if !chat.revert.is_null() {
+                    info["revert"] = chat.revert.clone();
+                }
                 data(info)
             }
             ("PATCH" | "DELETE", []) if state.obstinate => refused(500, "UnknownError"),
@@ -725,20 +769,86 @@ impl Engine {
                 state.chats.remove(id);
                 done()
             }
+            // As `packages/server/src/handlers/session.ts` answers them.
+            ("GET", ["context", "usage"]) => match &state.context {
+                Value::Null => refused(500, "UnknownError"),
+                context => data(context.clone()),
+            },
+            ("GET", ["export"]) if state.mute => refused(500, "UnknownError"),
+            ("GET", ["export"]) => {
+                let mut info =
+                    json!({ "id": id, "location": chat.location, "time": { "created": NOW, "updated": NOW } });
+                if let Some(title) = &chat.title {
+                    info["title"] = json!(title);
+                }
+                data(json!({ "info": info, "messages": chat.messages }))
+            }
+            ("POST", ["compact"]) if state.context.is_null() => refused(409, "ConflictError"),
+            ("POST", ["compact"]) => {
+                state.compacted.push(id.to_owned());
+                data(json!({ "id": state.mint("msg"), "sessionID": id, "type": "compaction" }))
+            }
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()
             }
-            ("POST", ["agent"]) => done(),
+            ("POST", ["agent"]) => {
+                chat.agent = asked.body["agent"].clone();
+                done()
+            }
+            ("POST", ["command"]) => {
+                state.commanded.push(asked.body.clone());
+                let known = state.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
+                let is_there = state.vanishing.take().is_none_or(|gone| asked.body["name"] != gone);
+                let Some(command) = known.iter().find(|known| is_there && known["name"] == asked.body["name"]) else {
+                    return refused(404, "CommandNotFoundError");
+                };
+                let said = asked.body["text"].as_str().unwrap();
+                let text = format!("{} {said}", command["template"].as_str().unwrap());
+                let item = json!({
+                    "id": state.mint("msg"), "sessionID": id, "time": { "created": NOW }, "type": "user",
+                    "payload": { "text": text }, "delivery": asked.body["delivery"],
+                });
+                let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
+                state.chats.get_mut(id).unwrap().inbox.push(item.clone());
+                state.publish("session.inbox.enqueued", &queued, id);
+                state.deliver(id, &item);
+                done()
+            }
+            (_, ["revert", ..]) if chat.running => refused(409, "SessionBusyError"),
+            ("POST", ["revert", "stage"]) => {
+                let to = asked.body["messageID"].clone();
+                if !chat.messages.iter().any(|known| known["id"] == to) {
+                    return refused(404, "MessageNotFoundError");
+                }
+                chat.revert = json!({ "messageID": to, "files": [] });
+                let staged = chat.revert.clone();
+                state.publish("session.revert.staged", &json!({ "sessionID": id, "revert": staged }), id);
+                data(staged)
+            }
+            ("DELETE", ["revert"]) => {
+                chat.revert = Value::Null;
+                state.publish("session.revert.cleared", &json!({ "sessionID": id }), id);
+                done()
+            }
             ("POST", ["prompt"]) => {
+                if let Some(to) = chat.revert.take().get("messageID") {
+                    let from = chat.messages.iter().position(|known| known["id"] == *to).unwrap();
+                    chat.messages.truncate(from);
+                    state.publish("session.revert.committed", &json!({ "sessionID": id, "to": to }), id);
+                }
+                let chat = state.chats.get_mut(id).unwrap();
                 let (message, text) = (asked.body["id"].as_str().unwrap(), asked.body["text"].as_str().unwrap());
                 state.prompts.push((id.to_owned(), message.to_owned(), text.to_owned()));
                 state.posted.push(asked.body.clone());
                 let mut payload = json!({ "text": text });
-                for field in ["metadata", "files"] {
+                for field in ["metadata", "files", "agents", "skills"] {
                     if !asked.body[field].is_null() {
                         payload[field] = asked.body[field].clone();
                     }
+                }
+                for file in payload["files"].as_array_mut().into_iter().flatten() {
+                    *file = taken_in(file);
                 }
                 let item = json!({
                     "id": message, "sessionID": id, "time": { "created": NOW }, "type": "user",

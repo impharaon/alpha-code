@@ -15,7 +15,7 @@ last_reviewed: 2026-12-24
 
 机器可读：[readiness-report.json](readiness-report.json)（22 项 AC、10 项能力、88 项决定）、[t22-evidence.json](t22-evidence.json)、[t25-benchmarks.json](t25-benchmarks.json)、[t24-parity-manifest.json](../../../scripts/native-architecture/t24-parity-manifest.json)（旧端入口逐项对照）。候选包本身的记录见 [T09 / T23](../2026-12-22-t09-t23-candidate-g10/README.md)，与真实旧端并行的记录见 [T09](../2026-12-23-t09-clean-root-coexistence/README.md)。
 
-之前两版针对引擎 2.2.5 的 0.1.0 候选包（`6692a3b5fa`、`a0cf8108e1`），已被本文取代。能力缺口和 88 项决定的逐项对照沿用 2026-12-23 的核对，之后只改了与候选包、引擎版本和升级有关的条目。
+之前两版针对引擎 2.2.5 的 0.1.0 候选包（`6692a3b5fa`、`a0cf8108e1`），已被本文取代。能力缺口与 22 项 AC 的判断沿用 2026-12-23 的核对，之后只改了与候选包、引擎版本和升级有关的条目；表格和数字由生成记录的命令写入。
 
 ## 结论
 
@@ -75,7 +75,13 @@ last_reviewed: 2026-12-24
 
 ## T22：两个桌面进程走完的旅程
 
-用例 [`candidate_core_journey.rs`](../../../codepuppy-desktop/tests/scenarios/candidate_core_journey.rs)。`t22-evidence.json`：`status` 为 `passed`，桌面进程（`desktopProcesses`）2 个，引擎进程（`engineProcesses`）2 个，退出后残留子进程 0，用时见 `journey.seconds`。
+用例 [`candidate_core_journey.rs`](../../../codepuppy-desktop/tests/scenarios/candidate_core_journey.rs)。
+
+<!-- journey: prove-candidates.ts --records -->
+
+`t22-evidence.json`：`status` 为 `passed`，桌面进程（`desktopProcesses`）2 个，引擎进程（`engineProcesses`）2 个，退出后残留子进程 0，用时 31.5 秒，其中 7 步有审批。
+
+<!-- /journey -->
 
 桌面先后是两个操作系统进程，进程号不同，第二个只知道第一个留在磁盘上的东西。操作都是无界面 Rune 窗口里的点按、键入和浏览器带回的链接。
 
@@ -97,7 +103,7 @@ last_reviewed: 2026-12-24
 | 退出 | 引擎进程组消失，残留子进程 0 |
 | 第二个进程 | 不启动引擎就恢复字号、账户、所选模型、模型列表和文件夹。搜到并重开原对话，档位仍是询问。已允许的命令不再问，新命令要问。写进引擎库的配置来源没有启动连接器 |
 
-每一步的窗口动作、提示编号、引擎历史、审批请求与模型请求的对应关系在 `t22-evidence.json` 的 `trace` 里，其中 7 步有审批。
+每一步的窗口动作、提示编号、引擎历史、审批请求与模型请求的对应关系在 `t22-evidence.json` 的 `trace` 里。
 
 没有证明的，原文见 `notShown`：屏幕上的真实窗口；包里的可执行文件走这段旅程；真实的钥匙串、账号、目录和模型服务；引擎自带的 plan 代理（桌面没有页面能选）。
 
@@ -161,17 +167,23 @@ last_reviewed: 2026-12-24
 
 ## T24：能力与决定权对照
 
-[`verify-t24-parity.ts`](../../../scripts/native-architecture/verify-t24-parity.ts) 从旧端源码取出全部入口，再逐项核对清单里的原生文件、符号和用例。它随 `check.ts` 和 `gates.fast.test.ts` 一起运行，退出 0，错误 0 项；95 条删项或改坏的反例全部被查出。
+[`verify-t24-parity.ts`](../../../scripts/native-architecture/verify-t24-parity.ts) 从旧端源码取出全部入口，再逐项核对清单里的原生文件、符号和用例。它随 `check.ts` 运行，反例另在 ui-mac 的 `native-architecture.test.ts` 里运行。
 
 级别不能超过所引用例能证明的级别，上限由校验器沿着用例真正调用的测试代码判定，不看用例放在哪个目录：
 
 - 既用正式装配（`CompositionProfile::Production` 或 `production_host`）又打开窗口，才到④；引擎再由仓库源码启动，才到⑤。
 - 只有替身装配、文件、进程、线程或本机连接的到③，只在内存里核对规则的到②。
-- ⑥和⑦必须引用在本报告这份候选包上通过的那一条用例，同一文件里的其他用例不算。
+- ⑥和⑦必须引用在候选包上运行的那一条用例，同一文件里的其他用例不算。
 
 一个条目的级别是最强那条用例的级别，只到更低级别的部分写在 `gap` 里。校验器还要和旧提交比较：浅克隆没有历史，只按文件核对；完整克隆取不到基线或 #2058 时报错。
 
-候选包的产品源码由 `candidate.productTrees` 里两个目录（`codepuppy-desktop`、`packages`）的 git 树标识指明。PR 是压缩合并，合并后候选包提交不在主线上，但树标识不变，所以完整克隆和浅克隆都能判断候选包是否与当前源码一致，不需要另外取回提交。提交号或树标识缺失、格式不对时报错；取得到该提交时，还会核对树标识确实是它的。
+一条用例能证明什么是一回事，有没有跑过是另一回事，后者只看候选包的记录：T22、T25、G10 的记录，以及其余被引用的原生用例和 88 项决定的证明用例的 `t24-cases.json`。条目所引的用例，记录里都有且通过，条目才计入。改过名、被跳过或没有跑过的用例会让校验失败并点名。
+
+记录只对它自己的候选包有效。候选包由哪些内容构建，用 `candidate.productTrees` 里的 git 内容标识说明：桌面代码和它的测试、`packages`、补丁、锁文件，以及构建和校验脚本（`inputs.ts`）。当前源码与它有一处不同，包括还没有提交的改动，或者记录属于 `native267RustAi`，条目就都读作 `not proven on this candidate`，汇总和 `check.ts` 也这样计数。产品在候选包之后继续前进不算错误，只是要在新的候选包上重做。PR 压缩合并后提交号会变，内容标识不变，所以不影响判断。
+
+<!-- parity: prove-candidates.ts --records -->
+
+95 条删项或改坏的反例全部被查出。
 
 | 旧端清单 | 条目 | 已核对 | 有缺口 | 说明了不需要 | 其中到⑥或⑦ |
 | --- | --- | --- | --- | --- | --- |
@@ -183,7 +195,11 @@ last_reviewed: 2026-12-24
 
 在原生完全没有对应的条目：`ipc.feedback`、`ipc.cli`、`logs.export`、`cli-installer`、`feedback-report`。
 
+<!-- /parity -->
+
 ### 22 项 AC
+
+<!-- criteria: prove-candidates.ts --records -->
 
 「满足」只指 macOS：满足 6 项（AC-04、07、15、16、17、20），部分 15 项，未通过 1 项（AC-03）。Windows 全部没有验证，所以没有一项 AC 完整通过。每项的用例见 JSON。
 
@@ -212,7 +228,11 @@ last_reviewed: 2026-12-24
 | AC-21 | 部分 | ⑦ | 发布清单用一次性的 ed25519 测试密钥签名，应用没有 Developer ID 签名和公证；从 0.3.10 升级是在临时目录的副本上做的，两端都换成测试标识和临时签名；Windows 没有候选包 |
 | AC-22 | 部分 | ② | Token 没有计量；没有同类任务的基线，不能说明是否提速 |
 
+<!-- /criteria -->
+
 ### 10 项能力
+
+<!-- capabilities: prove-candidates.ts --records -->
 
 | 能力 | 级别 | 缺口 |
 | --- | --- | --- |
@@ -227,7 +247,11 @@ last_reviewed: 2026-12-24
 | `automation.cloud`（AC-11、AC-13） | ④ | 没有真实云端，没有产生过真实扣费；视频提问已接到云域，只在宿主替身上走过（③）。超长片段不会自动减半 |
 | `settings.save`（AC-04、AC-05） | ⑥ | 能力配置的改动在下一次启动引擎时才生效；通知、声音和「用什么打开文件」只保存，没有功能读取 |
 
+<!-- /capabilities -->
+
 ### 88 项决定
+
+<!-- decisions: prove-candidates.ts --records -->
 
 登记的 88 项决定共 107 个证明文件，上次全部核对是在引擎 2.2.5 的候选包上：`6692a3b5fa` 全部通过，`a0cf8108e1` 重跑了受影响的 21 个。本候选包没有重跑这一组，换到 2.6.7 时各包跑过的用例见 [T06](../2026-12-23-t06-opencode-267-port/README.md)。
 
@@ -261,6 +285,8 @@ last_reviewed: 2026-12-24
 | `plan-directory-in-engine-data` | `codepuppy-session` | ⑥ | 计划由自动档的对话写出。桌面没有页面能选引擎自带的 plan 代理。 |
 | `project-file-change-events` | `codepuppy-engine` | ③ | 事件由测试引擎发出，没有在真实引擎上走过。 |
 | `location-viewed-not-idle` | `codepuppy-engine` | ③ | 引擎由测试提供。没有核对真实引擎因此不回收该目录。 |
+
+<!-- /decisions -->
 
 ## AC-22：开发效率
 
@@ -323,7 +349,8 @@ last_reviewed: 2026-12-24
 export CARGO_TARGET_DIR=<工作树以外的目录>   # bun 须在 PATH，工作树须干净
 bun scripts/native-package/run-benchmarks.ts --bundle "<候选包>/Code Puppy.app" --evidence <目录>     # 期间不要做别的事
 bun scripts/native-package/verify-t22-t25.ts --bundle "<候选包>/Code Puppy.app" --benchmarks <目录>/t25-benchmarks.json
+bun scripts/native-package/verify-cases.ts --bundle "<候选包>/Code Puppy.app" --evidence <目录>          # 被引用的原生用例与 88 项决定的证明用例
 bun scripts/native-architecture/verify-t24-parity.ts
 ```
 
-候选包的产品代码与工作树不同时，前两个脚本会拒绝运行。
+候选包的产品代码与工作树不同时，前三个脚本会拒绝运行。

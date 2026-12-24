@@ -10,28 +10,31 @@
 // time counts. With `--slot` each step waits for that file, so that other work of this computer gets in between.
 //
 // What the steps found lies in `<out>/evidence/<build>/`, what they printed in `<out>/logs/<build>/`. With `--records`, and only when
-// everything held, the findings of the build that is shipped take the place of the ones in `docs/verification`, and the readiness
-// report and the pages there name that candidate and its numbers. What the pages conclude from them stays with whoever wrote it.
+// everything held, the findings of the build that is shipped take the place of the ones in `docs/verification`. That takes two steps
+// more for this build, its numbers and the cases the T24 list rests on, and T24 has to count every entry on what was found. The readiness
+// report and the pages there are written from it as well: `readiness.ts` says what. What the report concludes stays with whoever wrote
+// it. The sources stay as they are until the command is done, for a record of a run on others proves nothing.
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { receiptOf } from "../native-architecture/records"
-import { READINESS, numbersOf } from "../native-architecture/verify-t24-parity"
+import { CASES, READINESS, T24_MANIFEST, T24_MUTATIONS, numbersOf, verifyT24Parity } from "../native-architecture/verify-t24-parity"
 import { cellName } from "./benchmarks"
-import { BUILDS, type BuildId } from "./builds"
+import { BUILDS, SHIPPED, type BuildId } from "./builds"
 import { appBundle, releaseFile, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
+import { DECISIONS_NOTE, capabilitiesText, criteriaText, decisionsOf, decisionsText, journeyText, parityText, table } from "./readiness"
 import { EVIDENCE_FILE, SAMPLES, UPGRADE_FILE } from "./release"
 import { REPORT_FILE } from "./run-benchmarks"
+import { CASES_FILE } from "./verify-cases"
 import { EVIDENCE_FILE as JOURNEY_FILE } from "./verify-t22-t25"
 
-/** The build that is shipped (ADR-061#rust). */
-const SHIPPED: BuildId = "native267"
 /** Where each finding is kept in this repository. */
 const placeOf = (receipt: string) => join(repository, dirname(receiptOf(receipt)))
 const RECORDS = {
   ...Object.fromEntries([EVIDENCE_FILE, SAMPLES, UPGRADE_FILE].map((name) => [name, placeOf(EVIDENCE_FILE)])),
   ...Object.fromEntries([JOURNEY_FILE, REPORT_FILE].map((name) => [name, placeOf(name)])),
+  [CASES_FILE]: join(repository, dirname(CASES)),
 }
 
 /** The candidates of one commit and what became of each step, as the record keeps them. */
@@ -41,7 +44,6 @@ interface Summary {
   steps: { build: string; step: string; held: boolean; seconds: number }[]
 }
 
-const table = (head: string[], rows: (string | number)[][]) => [head, head.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n")
 const megabytes = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`
 /** The candidates side by side: how large they are, and how long each step took. */
 export function candidatesTable({ candidates, steps }: Summary) {
@@ -85,24 +87,48 @@ export function filled(page: string, block: string, text: string) {
   return `${before}${from}\n\n${text}\n\n${to}${after}`
 }
 
-/** Puts what was found in the place of the records, and what the readiness report and the two pages repeat of it into those. */
+/**
+ * Puts what was found in the place of the records, and what the readiness report and the two pages repeat of it into those. Nothing is
+ * replaced before T24 counts every entry on what was found: a record it does not count is none to keep.
+ */
 export function keepRecords(evidence: string, summary: Summary) {
+  const found = (name: string) => JSON.parse(readFileSync(join(evidence, name), "utf8"))
+  const [matrix, journey, { cases }] = [found(REPORT_FILE), found(JOURNEY_FILE), found(CASES_FILE)]
+  const readiness = join(repository, READINESS)
+  const report = JSON.parse(readFileSync(readiness, "utf8"))
+  const { sourceCommit, productTrees, changedInputs, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node } = matrix.candidate
+  report.candidate = { sourceCommit, productTrees, changedInputs, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node }
+  const { timingGate, candidateTargetsMs, spans } = matrix
+  const numbers = numbersOf(matrix)
+  report.benchmarks = { ...report.benchmarks, timingGate, candidateTargetsMs, spans, ...numbers }
+
+  /** A record as it is found, everything else as it lies here. */
+  const read = (file: string) => {
+    if (file === READINESS) return report
+    const path = join(repository, file)
+    const own = Object.entries(RECORDS).map(([name, folder]) => ({ name, at: relative(folder, path) })).find(({ name, at }) => at === name || at.startsWith(`${name}/`))
+    return own ? found(own.at) : JSON.parse(readFileSync(path, "utf8"))
+  }
+  const { errors, summary: counted } = verifyT24Parity(undefined, report.candidate, { read, here: productTrees })
+  if (errors.length > 0 || counted.candidate.unproven > 0)
+    throw new Error(`the records are left as they were, for T24 does not count ${counted.candidate.unproven} of ${counted.candidate.entries} entries on what was found:\n${errors.join("\n")}`)
+
   for (const [name, folder] of Object.entries(RECORDS)) cpSync(join(evidence, name), join(folder, name), { recursive: true })
   writeFileSync(join(placeOf(EVIDENCE_FILE), SUMMARY_FILE), `${JSON.stringify(summary, null, 2)}\n`)
   const page = join(placeOf(EVIDENCE_FILE), "README.md")
   writeFileSync(page, filled(readFileSync(page, "utf8"), "candidates", candidatesTable(summary)))
-  const matrix = JSON.parse(readFileSync(join(evidence, REPORT_FILE), "utf8"))
-  const readiness = join(repository, READINESS)
-  const report = JSON.parse(readFileSync(readiness, "utf8"))
-  const { sourceCommit, productTrees, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node } = matrix.candidate
-  report.candidate = { sourceCommit, productTrees, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node }
-  const { timingGate, candidateTargetsMs, spans } = matrix
-  const numbers = numbersOf(matrix)
-  report.benchmarks = { ...report.benchmarks, timingGate, candidateTargetsMs, spans, ...numbers }
+  report.date = new Date(journey.checkedAt).toLocaleDateString("sv")
+  report.platforms[platform].journeyReopen = journey.reopen
+  report.authorities = decisionsOf(T24_MANIFEST, cases)
+  report.authorityLevelsNote = DECISIONS_NOTE
   writeFileSync(readiness, `${JSON.stringify(report, null, 1)}\n`)
   const [milestones, observed] = numbersTables(numbers.cells)
+  const blocks = {
+    journey: journeyText(journey), milestones: milestones!, observed: observed!, parity: parityText(T24_MANIFEST, T24_MUTATIONS.length),
+    criteria: criteriaText(report.acceptance), capabilities: capabilitiesText(report.capabilities), decisions: decisionsText(report.authorities, cases),
+  }
   const measured = join(dirname(readiness), "README.md")
-  writeFileSync(measured, filled(filled(readFileSync(measured, "utf8"), "milestones", milestones!), "observed", observed!))
+  writeFileSync(measured, Object.entries(blocks).reduce((text, [block, inside]) => filled(text, block, inside), readFileSync(measured, "utf8")))
 }
 
 interface Step {
@@ -154,6 +180,7 @@ async function main() {
     const bundle = join(out, build, appBundle(values.channel as Channel))
     await step("verify", "verify-candidate.ts", "--bundle", bundle, "--evidence", evidence)
     await step("upgrade", "verify-upgrade.ts", "--released", released, "--bundle", bundle, "--evidence", join(evidence, UPGRADE_FILE))
+    if (values.records && build === SHIPPED) await step("cases", "verify-cases.ts", "--bundle", bundle, "--evidence", evidence)
     const numbers = measured(build) && (await step("benchmarks", "run-benchmarks.ts", "--bundle", bundle, "--evidence", evidence)) ? ["--benchmarks", join(evidence, REPORT_FILE)] : []
     for (let journey = 1; journey <= journeys; journey++) await step(`journey-${journey}`, "verify-t22-t25.ts", "--bundle", bundle, "--evidence", evidence, ...numbers)
   }

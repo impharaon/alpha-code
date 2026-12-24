@@ -15,7 +15,7 @@ import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
-import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
 import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
@@ -98,7 +98,7 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to check")
   const opened = openCandidate(values.bundle)
   const { candidate, runtime } = opened
-  const subject = subjectOf(candidate, runtime, productTrees(candidate.sourceCommit))
+  const subject = subjectOf(candidate, runtime, madeFrom(candidate))
   // Numbers of another package are none of this one, whatever its journey shows.
   const foreignNumbers = values.benchmarks ? carriedProblems(JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report, subject) : []
   if (foreignNumbers.length > 0) throw new Error(foreignNumbers.join("\n"))
@@ -142,6 +142,8 @@ async function main() {
       checkedAt: new Date().toISOString(),
       machine: machineFacts(),
       candidate: subject,
+      /** What became of the case that is the journey, by its name: no other test of that file walked it. */
+      cases: { [`${played.test}::${WALK}`]: played.exit === 0 ? "ok" : "FAILED" },
       journey: played,
       firstScenes: firstScenes.facts,
       /** What "the next start" of the journey is, and what it is not. */

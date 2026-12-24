@@ -33,7 +33,7 @@ import { archiveApplication, assembleApplication, buildDesktop, cargoTarget, cli
 import { APP_IDS, DATA_ROOTS, RUNTIME_MANIFEST, appBundle, engineDirectory, executable, identityProblems, releaseFile, type Channel } from "./candidate"
 import { subjectOf } from "./benchmarks"
 import { smokeProblems } from "./builds"
-import { detachedFolder, developerFolders, openCandidate, productTrees, unpack } from "./detached"
+import { detachedFolder, developerFolders, madeFrom, openCandidate, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { artifact, feedBridgeProblems, feedName, updaterFeed } from "./release"
 import { DEFAULT_RELEASE_REPO } from "./release-manifest"
@@ -250,7 +250,7 @@ async function main() {
     if (values.bundle) {
       const opened = openCandidate(values.bundle)
       channel = opened.candidate.channel
-      candidate = subjectOf(opened.candidate, opened.runtime, productTrees(opened.candidate.sourceCommit))
+      candidate = subjectOf(opened.candidate, opened.runtime, madeFrom(opened.candidate))
       unpack(opened, dirname(native))
     } else {
       holds = "the program of this tree, without an engine"

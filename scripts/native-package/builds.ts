@@ -10,6 +10,8 @@ import type { RuntimeManifest } from "./sbom"
 export const BUILDS = { native267: "ts", native267RustAi: "rust" } as const
 export type BuildId = keyof typeof BUILDS
 export type SdkMode = (typeof BUILDS)[BuildId]
+/** The build that is shipped (ADR-061#rust). What another one shows is no proof of it. */
+export const SHIPPED: BuildId = "native267"
 /** The official OpenCode both are made of. */
 export const ENGINE_VERSION = "2.6.7"
 /** Where the engine says which build it is, for whoever asks the process that runs it. */
@@ -24,7 +26,7 @@ export interface SourceTree {
 
 /** The build of `tree` that `asked` names; without a name it is the one that asks models through TypeScript. */
 export function chooseBuild(asked: string | undefined, tree: SourceTree): BuildId {
-  const buildId = (Object.keys(BUILDS) as BuildId[]).find((name) => name === (asked ?? "native267"))
+  const buildId = (Object.keys(BUILDS) as BuildId[]).find((name) => name === (asked ?? SHIPPED))
   if (!buildId) throw new Error(`--build is one of ${Object.keys(BUILDS).join(", ")}`)
   if (tree.engine !== ENGINE_VERSION) throw new Error(`${buildId} is made of OpenCode ${ENGINE_VERSION}, and this tree has ${tree.engine}`)
   if (BUILDS[buildId] === "rust" && !tree.rustSdk) throw new Error(`${buildId} needs the Rust AI SDK, and none is registered in this tree`)

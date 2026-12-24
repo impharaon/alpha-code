@@ -31,14 +31,14 @@ macOS 的结果不能代替 Windows。G10 会拒绝没有本平台主机事实�
 
 ## 命令
 
-一条命令构建两个候选包，依次做完校验、升级、性能和旅程，全部通过才更新本目录和 [T22 / T25](../2026-12-22-c6-t24-t25-t26-readiness/README.md) 的记录：
+一条命令构建两个候选包，依次做完校验、升级、性能和旅程，并跑完 T24 引用的用例和 88 项决定的证明用例。全部通过，而且 T24 认可每一项之后，才更新本目录和 [T22 / T25](../2026-12-22-c6-t24-t25-t26-readiness/README.md) 的记录与页面，不需要再手工改。期间不要改动源码：
 
 ```sh
 export CARGO_TARGET_DIR=<工作树以外的目录>   # bun 须在 PATH，工作树须干净；Node 由脚本按固定版本和摘要取得
 bun scripts/native-package/prove-candidates.ts --out <工作树以外的目录> --released <0.3.10 的 codepuppy-mac-arm64.zip> --journeys 10 --records
 ```
 
-一步失败不会重试，也不挡住后面的步骤，最后列出每一步的结果。每一步也可以单独运行：`build-candidate.ts`、`verify-candidate.ts`、`verify-upgrade.ts`、`run-benchmarks.ts`、`verify-t22-t25.ts`。
+一步失败不会重试，也不挡住后面的步骤，最后列出每一步的结果。每一步也可以单独运行：`build-candidate.ts`、`verify-candidate.ts`、`verify-upgrade.ts`、`verify-cases.ts`、`run-benchmarks.ts`、`verify-t22-t25.ts`。
 
 用例从这里运行：
 

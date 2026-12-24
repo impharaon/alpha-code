@@ -1,4 +1,5 @@
-import { join } from "node:path"
+import { statSync } from "node:fs"
+import { join, resolve } from "node:path"
 // `#1667`(#1662 L5,基线 §2.4 H1 / 裁决书 R13、N1):嵌进 sidecar 的 OpenCode 2 引擎入口。
 //
 // 为什么不在 `src/` 下:它 import 上游引擎源码,放进 ui-mac 的类型检查程序会把整个引擎(含只在 bun 下成立的分支)拉进来。
@@ -21,10 +22,11 @@ import { NodeServices } from "@effect/platform-node"
 import { start, type Transform } from "@opencode/server/process"
 import { codepuppyBootstrap, tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { CodePuppyProjectGate } from "@opencode/core/config/codepuppy-project-gate"
+import { Database } from "@opencode/core/database/database"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { AppProcess } from "@opencode/util/process"
-import { Effect, Exit, Scope } from "effect"
+import { Effect, Exit, Layer, Scope } from "effect"
 import type { NativeSourceSync } from "@opencode/schema/codepuppy-project-config"
 import { HttpEffect, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { isClosedRoute } from "../host/shared/upstream-routes"
@@ -77,6 +79,22 @@ const layers = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
   ) as Effect.Effect<A, E, Scope.Scope>
 }
 
+/** 第一次启动断在建表之前,留下的库文件最多这么大(只有打开 WAL 时写的那一页)。 */
+const DATABASE_PAGE = 4096
+
+/**
+ * 新的库先在这里建好,再交给 `start()`(BR-04:独立 OpenCode 的 `auth.json` 不被导入)。OpenCode 2.6.7 起,引擎**新建**库文件时会把
+ * 数据目录下的 `auth.json` 整份导进凭证表(`packages/core/src/database/migration.ts` 的 `apply`),没有开关;库里表已经在,就不再导入。
+ * 建库时给引擎的数据目录是库文件自己:文件下面不会有别的文件,没有 `auth.json` 可读。已有的库不动,照旧由 `start()` 补迁移。
+ */
+const createDatabase = (name: string | undefined) =>
+  Effect.gen(function* () {
+    if (name === undefined || name === ":memory:") return
+    const file = resolve((yield* Global.Service).data, name)
+    if ((statSync(file, { throwIfNoEntry: false })?.size ?? 0) > DATABASE_PAGE) return
+    yield* Layer.build(Database.layer({ path: file })).pipe(Effect.scoped, Effect.provideService(Global.Service, Global.make({ data: file })))
+  })
+
 /**
  * `onDispatch` 在 `Transform` 回调里**同步**调用(接口文档 I1 第 3 条):那一刻早于任何 Location 启动,也早于 ext 的 `setup`,
  * 调用方在这里发布进程内 fetch,ext 在 `setup` 里一定取得到。
@@ -108,12 +126,16 @@ export async function startEngine(
   try {
     const server = await Effect.runPromise(
       layers(
-        start(options, undefined, (served) => {
-          const app = withoutClosedRoutes(served)
-          dispatch = HttpEffect.toWebHandler(app)
-          hooks.onDispatch?.(dispatch)
-          return app
-        }),
+        createDatabase(options.database?.path).pipe(
+          Effect.andThen(
+            start(options, undefined, (served) => {
+              const app = withoutClosedRoutes(served)
+              dispatch = HttpEffect.toWebHandler(app)
+              hooks.onDispatch?.(dispatch)
+              return app
+            }),
+          ),
+        ),
       ).pipe(Scope.provide(scope)),
     )
     if (!dispatch) throw new Error("OpenCode 2 start() never called the Transform hook — no in-process app")

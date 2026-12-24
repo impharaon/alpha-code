@@ -416,6 +416,10 @@ test("pinning reads the manifest digest through the admitted hosts only, and nam
 // BR-05 at the real entry: the realm a registry names is dialed through the dedicated policy-proxy listener, which connects
 // only to public addresses; a realm on this Mac or the LAN is refused, and pinning reports the registry unreachable.
 test("a token realm on a private address is refused by the dedicated policy-proxy listener", async () => {
+  // Bun's fetch goes past the proxy it is handed for a host in NO_PROXY, which many shells set for 127.0.0.1. Production dials through
+  // an Electron session (electronPinFetch), which does not read it.
+  const shell = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy }
+  for (const name of Object.keys(shell)) delete process.env[name]
   const realmServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ token: "t" }) })
   const records: { event: string; host?: string; reason?: string; detail?: string }[] = []
   try {
@@ -436,6 +440,7 @@ test("a token realm on a private address is refused by the dedicated policy-prox
     expect(records.filter((record) => record.event === "egress.connect")).toEqual([expect.objectContaining({ host: "127.0.0.1", reason: "unregistered", detail: "non-public" })])
   } finally {
     realmServer.stop(true)
+    for (const [name, value] of Object.entries(shell)) if (value !== undefined) process.env[name] = value
   }
 })
 

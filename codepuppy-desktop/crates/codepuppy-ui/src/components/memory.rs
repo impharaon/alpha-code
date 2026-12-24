@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -119,11 +120,18 @@ impl Memory {
         };
     }
 
-    /// The buttons in `key` that copied something a moment ago.
-    pub fn copied_in(&self, key: &str) -> Vec<(String, u64)> {
+    /// A digest of what things in `key` are drawn by besides what the page gave: which button says that it
+    /// copied, how a table is sorted and how wide its cells are.
+    pub fn digest_in(&self, key: &str) -> u64 {
+        fn within<'a, T>(all: &'a BTreeMap<String, T>, key: &'a str) -> impl Iterator<Item = (&'a String, &'a T)> {
+            all.range(key.to_owned()..).take_while(move |(name, _)| name.starts_with(key))
+        }
         let held = self.0.borrow();
-        let copied = held.copied.iter().filter(|(button, _)| button.starts_with(key));
-        copied.map(|(button, digest)| (button.clone(), *digest)).collect()
+        let mut digest = DefaultHasher::new();
+        within(&held.copied, key).for_each(|copied| copied.hash(&mut digest));
+        within(&held.sorted, key).for_each(|sorted| sorted.hash(&mut digest));
+        within(&held.widths, key).for_each(|(name, width)| (name, width.to_bits()).hash(&mut digest));
+        digest.finish()
     }
 
     /// The file `key` shows, made ready once for as long as it is the same.

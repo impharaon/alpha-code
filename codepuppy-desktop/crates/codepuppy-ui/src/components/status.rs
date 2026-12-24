@@ -358,9 +358,8 @@ impl Meter {
     }
 }
 
-/// `number` with a comma between thousands.
-fn grouped(number: u64) -> String {
-    let digits = number.to_string();
+/// The `digits` of a number with a comma between thousands.
+pub(super) fn grouped(digits: &str) -> String {
     let mut shown = String::with_capacity(digits.len() + digits.len() / 3);
     for (at, digit) in digits.chars().enumerate() {
         if at > 0 && (digits.len() - at).is_multiple_of(3) {
@@ -419,7 +418,7 @@ impl Part for Meter {
         let value = self.value.as_ref().map(|words| draw.say(words));
         let note = self.note.as_ref().map(|words| draw.say(words));
         let (value, note) = match (value, note) {
-            (None, None) => (grouped(self.used), format!("/ {}", grouped(self.total))),
+            (None, None) => (grouped(&self.used.to_string()), format!("/ {}", grouped(&self.total.to_string()))),
             (value, note) => (value.unwrap_or_else(|| percent.clone()), note.unwrap_or_default()),
         };
         // Beside a track the numbers stand already.

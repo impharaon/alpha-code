@@ -1188,6 +1188,8 @@ messages! {
     CommonCancel = "common.cancel" { zh: "取消", en: "Cancel" }
     CommonClose = "common.close" { zh: "关闭", en: "Close" }
     CommonClear = "common.clear" { zh: "清除", en: "Clear" }
+    CommonYes = "common.yes" { zh: "是", en: "Yes" }
+    CommonNo = "common.no" { zh: "否", en: "No" }
     CommonExpand = "common.expand" { zh: "展开", en: "Expand" }
     CommonRetry = "common.retry" { zh: "重试", en: "Try again" }
     CommonSubmit = "common.submit" { zh: "提交", en: "Submit" }
@@ -1205,6 +1207,44 @@ messages! {
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
+    AnswerPictureSave = "answer.picture.save" { zh: "保存到…", en: "Save Image As…" }
+    AnswerPictureCopy = "answer.picture.copy" { zh: "复制图片", en: "Copy Image" }
+    AnswerTable = "answer.table" { zh: "数据表", en: "Table" }
+    AnswerTableExport = "answer.table.export" { zh: "导出 CSV", en: "Export CSV" }
+    AnswerTableBroken = "answer.table.broken" { zh: "数据表无法显示", en: "The table cannot be shown" }
+    AnswerTableNotJson = "answer.table.not-json" {
+        zh: "不是合法的 JSON:第 {index} 行第 {name} 个字读不下去",
+        en: "Not valid JSON: line {index}, character {name}"
+    }
+    AnswerTableNotMap = "answer.table.not-map" { zh: "表格定义必须是对象", en: "The table must be an object" }
+    AnswerTableField = "answer.table.field" { zh: "未知字段「{name}」", en: "Unknown field “{name}”" }
+    AnswerTableColumns = "answer.table.columns" { zh: "columns 至少要有一列", en: "columns needs a column at least" }
+    AnswerTableColumnNeeds = "answer.table.column-needs" {
+        zh: "columns[{index}] 需要 key 与 label",
+        en: "columns[{index}] needs a key and a label"
+    }
+    AnswerTableColumnTwice = "answer.table.column-twice" {
+        zh: "列 key「{name}」重复",
+        en: "Two columns have the key “{name}”"
+    }
+    AnswerTableAlign = "answer.table.align" {
+        zh: "columns[{index}].align 必须是 left / center / right",
+        en: "columns[{index}].align must be left / center / right"
+    }
+    AnswerTableSortable = "answer.table.sortable" {
+        zh: "columns[{index}].sortable 必须是布尔值",
+        en: "columns[{index}].sortable must be true or false"
+    }
+    AnswerTableRows = "answer.table.rows" { zh: "rows 必须是列表", en: "rows must be a list" }
+    AnswerTableRow = "answer.table.row" { zh: "rows[{index}] 必须是对象", en: "rows[{index}] must be an object" }
+    AnswerTableCell = "answer.table.cell" {
+        zh: "rows[{index}] 里的「{name}」不是已声明的列",
+        en: "“{name}” in rows[{index}] is none of the columns"
+    }
+    AnswerTableValue = "answer.table.value" {
+        zh: "rows[{index}].{name} 只能是文字、数字、布尔或 null",
+        en: "rows[{index}].{name} must be words, a number, true, false or null"
+    }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }

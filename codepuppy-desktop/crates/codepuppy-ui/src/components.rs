@@ -119,7 +119,7 @@ pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
 pub use keys::{KeyHints, ShortcutField};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
-pub use markdown::{Markdown, markdown_link};
+pub use markdown::{Markdown, markdown_link, markdown_pictures, markdown_table};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};
@@ -134,7 +134,7 @@ pub use settings::{SaveStatus, SettingGroup, SettingGroupBody, SettingRow};
 pub use status::{
     Figure, Loader, Meter, MeterLook, MeterPart, Skeleton, StackedMeter, Status, StatusLook, StatusMark, UploadRing,
 };
-pub use table::{DataCell, DataColumn, DataTable, SortBy};
+pub use table::{CsvCell, DataCell, DataColumn, DataTable, SortBy, csv_file};
 pub use tabs::{Segmented, Tabs, close_key};
 pub use toast::{Toast, ToastLook, Toasts};
 pub use toggle::{Checkbox, Checked, RadioGroup, RadioLook, Switch};

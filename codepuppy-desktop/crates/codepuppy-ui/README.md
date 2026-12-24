@@ -144,14 +144,15 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`. |
 | `EntityDetailHeader::new(key, title)` | The head of the page of one thing: `.lead(..) .badge(..) .meta(..) .actions(..)`. |
 | `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`. |
-| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. |
+| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. Words are sorted as they are read, Chinese by pinyin; numbers among words are words. |
+| `csv_file([[CsvCell::from("说明"), CsvCell::from("金额")], ..])` | The content of a CSV file, the heads first: a spreadsheet knows its letters and takes nothing in it for a formula. |
 | `StepProcessRow::new(key, summary, steps)` | What was done, folded to one line: `ProcessStep::new(words, StepState::Done).code(..).time(..)`. |
 | `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`. |
 | `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
 
 ### Answers
 
-`Markdown::new(key, text)` draws what a model wrote: paragraphs, headings, lists, quotes, tables, links, and code in colours with a button that copies it. A selection goes over all of it and is copied as text, with the marks of lists and tabs between cells.
+`Markdown::new(key, text)` draws what a model wrote: paragraphs, headings, lists, quotes, tables, links, pictures, and code in colours with a button that copies it. A selection goes over all of it and is copied as text, with the marks of lists and tabs between cells, and as HTML. A spreadsheet takes a copied table as cells, the empty ones too.
 
 ```rust
 use codepuppy_ui::components::{Markdown, markdown_link};
@@ -180,8 +181,12 @@ assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
 - While `.streaming(true)` the page hands over the longer text and only the last block is made again; the blocks before it keep their place. An answer that did not change is not made again, so a page may hand over all it shows on every run. It is still laid out with the page: a page of many long answers hands over those in sight.
 - The page decides where a link leads: an address of the web, a `mailto:`, a file of the project (`docs/plan.md`, `src/main.rs:12`) or a place in the answer (`#..`).
 - It is at most 760 points wide, brings its room above and below, and is cut at 60 000 letters.
+- A block of code in the language `datatable` is a table written as data, in the form of the released client (`packages/ui-mac/src/shared/rich-block-manifest.ts`). It is a `DataTable` as soon as its end is there. One with a mistake stays as it was written, and under it stands what is wrong.
+- `.export(TABLES)` gives each of these tables a button that saves it. A press arrives as `UiIntent::Choose { listbox: TABLES, index }`, and `markdown_table(text, index)` is the content of the file, its rows as they are sorted on the screen. The released client asks where to save it and proposes `数据表.csv` (`Message::AnswerTable`). Without `.export(..)` there is no button.
+- Pictures are loaded by the page, as soon as they are written and without asking, as the released client does: `markdown_pictures(text)` tells their addresses, each once. `https:` is loaded from the web, and every step of a redirect has to be `https:` too; `data:` is the picture itself. `.pictures(SAVED, known)` hands over what came: `(address, Some(Picture))`, or `(address, None)` for one that cannot be shown. Nothing stands in the place of one that is on its way. One that cannot be shown is a mark and its words, and so is one with any other address (`http:`, the path of a file), which is never loaded.
+- A picture stands in its line, a point for each pixel or as large as `<img width height>` says. In a link it is pressed as the link. A right click copies it, or saves its file: that arrives as `UiIntent::Choose { listbox: SAVED, index }`, and `markdown_pictures(text)[index]` is the address. The released client asks where to save it and proposes the name of the file.
 
-Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. Missing: see the end.
+Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. A picture wider than the answer is made as wide as the answer, where the released client cuts it at the edge of the window; what `align="center"` says of one is not followed. Tab goes to the links among the words of a paragraph before the pictures in it that are links. A table written as data looks as `DataTable` does; there it stands in the frame of a plain table as well, and does not fill its card. A copied row that begins with an empty cell keeps it; there it moves to the left. Missing: see the end.
 
 ### Files
 
@@ -212,7 +217,7 @@ The preview has no bar for its size, its pages or a search, as in the released c
 | `{key}:cancel`, `{key}:submit`, `{key}:error` | The parts of a `Form`. |
 | `{key}:loading`, `{key}:failed`, `{key}:retry` | The phases of `async_boundary`. |
 | `{key}#{row}`, `{key}:head{column}` | A row and a head of a `DataTable`. |
-| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}` | A block of a `Markdown`, the button that copies its code, and a link by its number. |
+| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}`, `{key}:image{n}` | A block of a `Markdown`, the button that copies its code, a link and a picture by their numbers. A picture that is all there is of a link has the key of the link. A table written as data has the key of its block; `{key}:block{n}:export` saves it. |
 | `tree_row_key(key, "src/lib.rs")` | A row of a `Tree`. |
 | `{key}#{row}`, `diff_part_key(key, row, press)` | A row of a `Node::Diff`, and what is pressed on it. |
 | `all_files_key(key)`, `cancel_key(key)`, `{key}:copy` | The button for all files of a `ChangesHead`, the one that gives up a `PreviewLoading`, the one that copies a `CodeView`. |
@@ -247,7 +252,7 @@ cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked -
 "$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
 ```
 
-No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`.
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `data`, `pictures`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`.
 
 ## Not here
 
@@ -255,7 +260,9 @@ No window opens. Build it anew after `cargo test`, which leaves one without the 
 | --- | --- |
 | `CodeBlock` with a head, `Prose`, `Callout` | Missing. The preview of a Markdown file uses them, a page for reading 720 points wide. |
 | Comments on the lines of a change | Missing in `Node::Diff`: the released client writes them beside a line and sends them with the next message. |
-| Of an answer: drawn formulas, diagrams, charts, tables of data, callouts, pictures, places in a recording | Missing. A formula and a block of `mermaid`, `chart`, `datatable` or `callout` is shown as it was written, a picture is a link to it. |
+| Of an answer: drawn formulas, diagrams, charts, callouts, places in a recording | Missing. A formula and a block of `mermaid`, `chart` or `callout` is shown as it was written. |
+| Of pictures in an answer: moving ones, dragging one out of the window | Missing. A `Picture` is one frame. |
+| Of a table written as data: the button that opens it in the preview | Missing. |
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
 | `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
@@ -264,4 +271,4 @@ No window opens. Build it anew after `cargo test`, which leaves one without the 
 | `Chart`, `Sparkline`, `DiagramFrame` | Missing. The account's usage page, the menu of the rail and rich blocks of the chat use them. |
 | `SchemaForm` | `Form` and the fields draw it. Reading a schema and checking what was typed belongs to the feature that asks. |
 | `Combobox`, `HoverCard`, `DropZone`, `DiffViewer`, `Timestamp` | Missing. No page of the released client uses them; what a turn changed is `Node::Diff`. |
-| `DataTable`: rows that unfold, a CSV file | Missing. No page unfolds rows. The account's usage page and tables of the chat save a CSV file. |
+| `DataTable`: rows that unfold | Missing. No page unfolds rows. |

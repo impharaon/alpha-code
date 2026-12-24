@@ -302,41 +302,59 @@ const TURNS: [(ThemeChoice, u32, Locale); 4] = [
 
 fn changing(window: &Changing, cx: &mut Cx<Changing>) -> El {
     let turn = window.turn;
-    let (choice, size, locale) = TURNS[turn];
+    let (choice, size, locale) = TURNS[turn.min(TURNS.len() - 1)];
     let theme = DesktopTheme::for_env(choice, cx.env(), size);
     let catalog = I18nCatalog::new(locale);
     let parts = WindowParts { selected: None, slots: Some(&window.slots) };
     let context = RenderContext { catalog: &catalog, theme: &theme };
-    let page = Stack::column("test/page").children(answer("[链接](a.md)\n\n```\nlet a\n```")).into();
+    // Wider than the answer, so that each column is as wide as its words and no wider.
+    let columns = (0..12).map(|at| format!("{{\"key\":\"{at}\",\"label\":\"第 {at} 列的名字\"}}")).collect::<Vec<_>>();
+    let table = format!("```datatable\n{{\"columns\":[{}],\"rows\":[]}}\n```", columns.join(","));
+    let answer = Markdown::new(ANSWER, format!("[链接](a.md)\n\n```\nlet a\n```\n\n{table}")).export("test/tables");
+    let page = Stack::column("test/page").child(answer).into();
     let shown = render_node_in(&page, context, parts, move |window: &mut Changing, _| window.sent.push(turn));
     theme.dress(cx);
     rune::el().w_full().h_full().child(shown).child(overlay_layer())
 }
 
+/// A window that has the look of `turn` from its start.
+fn in_turn(turn: usize) -> Runtime<Changing> {
+    let window = Changing { turn, sent: Vec::new(), slots: NativeSlots::default() };
+    Runtime::new(window, changing, WINDOW, Env::new(false, 2.0))
+}
+
+/// Where the parts of the answer are, once they stand still.
+fn parts(rt: &mut Runtime<Changing>) -> Vec<(String, [f32; 4])> {
+    // Not so soon after a press that two make a double one.
+    rt.frame(1.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let parts = rt.elements().into_iter().filter_map(|info| Some((info.key?, info.rect)));
+    parts.filter(|(key, _)| key.starts_with(ANSWER)).collect()
+}
+
 #[test]
 fn an_answer_follows_the_look_and_the_page_it_is_on() {
-    let window = Changing { turn: 0, sent: Vec::new(), slots: NativeSlots::default() };
-    let mut rt = Runtime::new(window, changing, WINDOW, Env::new(false, 2.0));
+    let mut rt = in_turn(0);
     let mut seen = Vec::new();
-    for turn in 0..TURNS.len() {
+    // In the last turn it looks as before, and only the way a press leaves the page is another.
+    for turn in 0..=TURNS.len() {
         rt.update(|window: &mut Changing, _| window.turn = turn);
-        // Not so soon after the last press that two make a double one.
-        rt.frame(1.0);
-        rt.settle_all();
-        rt.frame(0.0);
+        assert_eq!(parts(&mut rt), parts(&mut in_turn(turn)), "turn {turn}");
         let all = rt.elements();
         let code = all.iter().find(|info| info.text.as_deref() == Some("let a")).expect("the code");
         let button = all.iter().find(|info| info.role == "button").expect("the button");
         let look = (code.text_color.map(|color| format!("{color:?}")), code.rect[3], button.label.clone());
-        assert!(!seen.contains(&look), "turn {turn} looks like one before: {look:?}");
+        assert_eq!(seen.contains(&look), turn == TURNS.len(), "turn {turn} looks like one before: {look:?}");
         seen.push(look);
-        // The words are the same, so what was made for the first turn may still be there: a press on it goes
-        // where the page sends it now.
-        let (x, y) = rt.find(&link(0)).expect("the link");
-        rt.pointer_move(x, y);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
+        // What was made for an earlier turn may still be there: a press on it goes where the page sends it now.
+        for pressed in [link(0), format!("{}:export", block(2))] {
+            let (x, y) = rt.find(&pressed).expect("the link and the button");
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
     }
-    assert_eq!(rt.state.sent, [0, 1, 2, 3]);
+    assert_eq!(rt.state.sent, [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
 }

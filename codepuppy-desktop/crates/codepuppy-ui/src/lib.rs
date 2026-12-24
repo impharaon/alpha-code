@@ -8,6 +8,7 @@
 //!
 //! - [`tokens`]: the design tokens of the released client, held to its file by a test.
 //! - [`theme`]: the CodePuppy [`DesktopTheme`]: the tokens of one look and the type scale.
+//! - [`icons`]: the line icons and the marks of other products and of vendors.
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
@@ -17,6 +18,7 @@
 
 pub mod commands;
 pub mod i18n;
+pub mod icons;
 pub mod native_slot;
 pub mod render;
 pub mod theme;
@@ -42,6 +44,7 @@ pub use commands::{
     name_menus,
 };
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,

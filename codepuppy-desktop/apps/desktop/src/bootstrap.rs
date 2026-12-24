@@ -376,11 +376,12 @@ pub(crate) fn application(
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
+    let mut window = host.open_window(Surface::Models);
     // Nobody waits for it: a start of an engine tries again.
-    let ends_what_is_left = move || {
+    window.once_drawn(move || {
         end_engines_left_behind(&ownership);
-    };
-    Ok(host.open_window(Surface::Models).once_drawn(ends_what_is_left).app(WINDOW_TITLE))
+    });
+    Ok(window.app(WINDOW_TITLE))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the

@@ -335,8 +335,8 @@ impl WindowShell {
 
     /// Has `work` run once, on a thread of its own, when this window has drawn its first frame. One nobody
     /// sees is not drawn, and then it runs after [`DRAWN_WITHIN`].
-    pub(crate) fn once_drawn(self, work: impl Fn() + Send + Sync + 'static) -> Self {
-        Self { once_drawn: Some((Instant::now(), Arc::new(work))), ..self }
+    pub(crate) fn once_drawn(&mut self, work: impl Fn() + Send + Sync + 'static) {
+        self.once_drawn = Some((Instant::now(), Arc::new(work)));
     }
 
     /// Waits for this host's queued settings writes; off the frame path only.
@@ -790,9 +790,9 @@ mod tests {
         let root = std::env::temp_dir().join("cp-shell-once-drawn");
         let host = desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap();
         let (runs, ran) = std::sync::mpsc::channel();
-        let work = move || runs.send(std::thread::current().id()).unwrap();
-        let app = host.open_window(Surface::Models).once_drawn(work).app("Code Puppy (test)");
-        let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+        let mut window = host.open_window(Surface::Models);
+        window.once_drawn(move || runs.send(std::thread::current().id()).unwrap());
+        let mut rt = window.app("Code Puppy (test)").headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
         assert!(ran.try_recv().is_err(), "before the first frame");
         for _ in 0..3 {
             rt.frame(0.1);

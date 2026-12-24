@@ -320,7 +320,7 @@ export const HostLayer = AppNodeBuilder.build(
     aiHttpClient,
   ]),
   [
-    // The channel Code Puppy's engine is built with (ui-mac/scripts/build-engine.ts). A source run is `local`, where OpenCode
+    // The channel Code Puppy's engine is built with (packages/ext/scripts/build-engine.ts). A source run is `local`, where OpenCode
     // turns its experimental flags on; one of them moves shell and the file tools into Code Mode.
     nodes.App.node.replace(nodes.App.layer({ channel: "latest" })),
     Location.node.replace(tempLocationLayer),

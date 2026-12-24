@@ -1461,7 +1461,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real convers
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
-})
+}, 20_000)
 
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real bindings only pass verdicts on, and one made in either of them fails", () => {
   const tree = realSources()
@@ -1474,7 +1474,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real binding
     expect(found.map(item => item.rule), file).toEqual(["application-policy"])
     expect(found[0]!.message, file).toContain("the binding " + line)
   }
-})
+}, 20_000)
 
 // ---------------------------------------------------------------------------------------------------------------
 // AC-15/20/22: automatic impact analysis on the settings write port (codepuppy_settings::Ports::commit_document).

@@ -113,7 +113,8 @@ function oldClientReads(ext: string) {
   const outside = realpathSync(resolve(ext, "..")) + sep
   return [
     ...filesRead(ext).map((file) => realpathSync(file)).filter((file) => file.startsWith(outside + "ui-mac" + sep)).map((file) => `读到 ${file.slice(outside.length)}`),
-    ...own.filter((file) => file !== import.meta.path).flatMap((file) => oldClientPaths(file).map((text) => `${file.slice(ext.length + 1)}: ${text}`)),
+    // 声明文件(`.d.ts`)里没有会运行的代码,它读到什么由类型检查器列出。
+    ...own.filter((file) => file !== import.meta.path && !file.endsWith(".d.ts")).flatMap((file) => oldClientPaths(file).map((text) => `${file.slice(ext.length + 1)}: ${text}`)),
   ]
 }
 
@@ -149,6 +150,7 @@ test("探针:直接、类型、动态、经第三个文件转手、经包名、�
     expect(read("host/a.ts", `import { hub } from "../../ui-mac/src/hub"\nexport const a = hub\n`)).toEqual([hub, "host/a.ts: ../../ui-mac/src/hub"])
     expect(read("src/a.test.ts", `import type { Hub } from "../../ui-mac/src/hub"\nexport const a: Hub = 1\n`)).toEqual([hub])
     expect(read("src/a.cases.ts", `export const a = () => import("../../ui-mac/src/hub")\n`)).toEqual([hub, "src/a.cases.ts: ../../ui-mac/src/hub"])
+    expect(read("engine/a.d.ts", `import type { Hub } from "../../ui-mac/src/hub"\nexport const a: Hub\n`)).toEqual([hub])
     expect(read("src/b.ts", `export { hub } from "../../kernel/index"\n`)).toEqual([hub])
     expect(read("src/c.ts", `import { hub } from "ui-mac/hub"\nexport const c = hub\n`)).toEqual([hub, "src/c.ts: ui-mac/hub"])
     expect(read("scripts/d.ts", `export const d = join(root, "packages", "ui-mac", "resources")\ndeclare const root: string, join: (...parts: string[]) => string\n`)).toEqual(["scripts/d.ts: ui-mac"])

@@ -297,12 +297,7 @@ impl DataTable {
 
 /// `inner` in its column, as wide as the cells above and under it. How wide it is by itself is remembered.
 fn placed(draw: &Draw<'_>, key: &str, inner: El, column: usize, facts: &DataColumn, widths: &[f32]) -> El {
-    let (memory, key) = (draw.memory.clone(), key.to_owned());
-    let inner = inner.on_layout_any(move |[_, _, width, _], tx| {
-        if !memory.measure(&key, width) {
-            tx.live_only();
-        }
-    });
+    let inner = draw.measured(key, inner);
     let width = widths[column];
     let cell = row().column_index(column + 1).flex_basis(width + 2.0 * SIDE).grow(width).px(SIDE).py(3.0);
     let cell = cell.items_center().child(inner);

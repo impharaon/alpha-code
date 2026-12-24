@@ -5,13 +5,17 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use rune::text::{RichLayoutOptions, advance, content_widths_styled};
-use rune::{El, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich, row, text};
+use rune::{
+    El, InlineBox, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich, row,
+    text,
+};
 
 use super::data::Data;
-use super::link_key;
-use super::parse::{Block, Look, Words};
+use super::parse::{Block, Link, Look, Words};
+use super::pictures::{Drawn, Pictures};
+use super::{WIDEST, link_key};
 use crate::components::code::code_block;
-use crate::components::draw::{Draw, empty_cell, outlined};
+use crate::components::draw::{Draw, empty_cell, outlined, ringed};
 use crate::components::{InlineNotice, Part};
 use crate::i18n::Message;
 use crate::render::UiIntent;
@@ -47,9 +51,11 @@ const CODE_SIDE: f32 = 5.0;
 
 /// What the blocks of one text are drawn with.
 pub(super) struct Page<'a> {
-    draw: &'a Draw<'a>,
+    pub draw: &'a Draw<'a>,
     /// The key of the text.
-    key: &'a str,
+    pub key: &'static str,
+    /// The pictures, if the page loads any.
+    pub pictures: Option<Pictures<'a>>,
     /// Sends the number of a pressed link.
     press: LinkHandler,
     /// What copying puts before the next words: the mark of the item they begin.
@@ -66,8 +72,8 @@ fn size_of(level: u8) -> (f32, f32) {
 }
 
 impl<'a> Page<'a> {
-    pub fn new(draw: &'a Draw<'a>, key: &'a str, press: LinkHandler) -> Page<'a> {
-        Page { draw, key, press, mark: RefCell::default() }
+    pub fn new(draw: &'a Draw<'a>, key: &'static str, press: LinkHandler, pictures: Option<Pictures<'a>>) -> Page<'a> {
+        Page { draw, key, pictures, press, mark: RefCell::default() }
     }
 
     fn em(&self) -> f32 {
@@ -124,8 +130,8 @@ impl<'a> Page<'a> {
         let scale = &self.draw.theme.typography;
         let prose = scale.regular(self.em()).lh(self.line()).features(LETTERS);
         match block {
-            Block::Line(words) => self.words(words, prose).copy_breaks(1, 1),
-            Block::Paragraph(words) => self.words(words, prose).copy_breaks(2, 2),
+            Block::Line(words) => self.words(Some(key), words, prose).copy_breaks(1, 1),
+            Block::Paragraph(words) => self.words(Some(key), words, prose).copy_breaks(2, 2),
             Block::Heading(level, words) => {
                 let size = self.em() * size_of(*level).0;
                 let style = if *level < 5 {
@@ -133,7 +139,7 @@ impl<'a> Page<'a> {
                 } else {
                     TextStyle::new(size, BOLD).family(scale.sans).lh(size * LINE)
                 };
-                let words = self.words(words, style.features(LETTERS)).copy_breaks(2, 2);
+                let words = self.words(Some(key), words, style.features(LETTERS)).copy_breaks(2, 2);
                 words.role("heading").level(u32::from(*level))
             }
             Block::Quote(blocks) => self.column(key, blocks, depth).px(INDENT).role("blockquote"),
@@ -160,7 +166,7 @@ impl<'a> Page<'a> {
     // ── words ───────────────────────────────────────────────────────────────────────────
 
     /// The looks of `words` that change how wide they are.
-    fn looks(&self, words: &Words) -> (Vec<Span>, Vec<SpanStyle>) {
+    pub(super) fn looks(&self, words: &Words) -> (Vec<Span>, Vec<SpanStyle>) {
         let scale = &self.draw.theme.typography;
         let mut spans = Vec::new();
         let mut families = Vec::new();
@@ -179,8 +185,10 @@ impl<'a> Page<'a> {
         (spans, families)
     }
 
-    /// `words` in `style`, with their links. A selection goes over them and the blocks around.
-    fn words(&self, words: &Words, style: TextStyle) -> El {
+    /// `words` in `style`, with their links and pictures. A selection goes over them and the blocks around. A
+    /// picture is no wider than what `key` was laid out as; without a key they are in a cell, which is as wide
+    /// as they are.
+    fn words(&self, key: Option<&str>, words: &Words, style: TextStyle) -> El {
         let palette = self.draw.palette();
         let accent = palette.accent.color();
         let (mut spans, families) = self.looks(words);
@@ -196,14 +204,50 @@ impl<'a> Page<'a> {
         if !words.links.is_empty() {
             let ring = LinkPaint::new().ring(palette.focus_ring.color(), focus::WIDTH);
             drawn = drawn.on_link_handler(self.press.clone());
-            for link in &words.links {
+            for link in words.links.iter().filter(|link| !link.place.is_empty()) {
                 let line = TextDecoration::underline(link.place.clone()).color(accent);
                 let key = link_key(self.key, link.number);
                 let link = rune::Link::new(link.place.clone(), key).href(&*link.address).focused(ring);
                 drawn = drawn.text_decoration(line).link(link);
             }
         }
+        if !words.images.is_empty() {
+            drawn = self.with_images(key, words, style, drawn);
+        }
         drawn
+    }
+
+    /// `drawn`, the letters of `words`, with the pictures between them.
+    fn with_images(&self, key: Option<&str>, words: &Words, style: TextStyle, mut drawn: El) -> El {
+        let known = key.map(|key| self.draw.memory.width_of(key));
+        let room = known.map(|width| if width > 0.0 { width } else { WIDEST });
+        let mut last = None;
+        for image in &words.images {
+            let Some(Drawn { size: [width, height], align, el }) = self.picture(image, style, room) else { continue };
+            let link = words.links.iter().find(|link| Some(link.number) == image.link);
+            let el = match link {
+                Some(Link { number, .. }) => {
+                    el.on_press(self.draw.press(UiIntent::Choose { listbox: self.key, index: *number }))
+                }
+                None => el,
+            };
+            // Where a link has no words, its first picture stands for it.
+            let link = link.filter(|link| link.place.is_empty() && last.replace(link.number) != Some(link.number));
+            let el = match link {
+                Some(Link { number, address, .. }) => {
+                    let name = if image.words.is_empty() { address } else { &image.words };
+                    let el = el.key(link_key(self.key, *number)).role("link").label(&**name).focusable(true);
+                    ringed(el, self.draw.palette()).press_on_return()
+                }
+                None if image.words.is_empty() => el.a11y_hidden(),
+                None => el.role("img").label(&*image.words),
+            };
+            drawn = drawn.inline(image.at, InlineBox::new(width, height).align(align), el);
+        }
+        match key {
+            Some(key) => self.draw.measured(key, drawn.w_full()),
+            None => drawn,
+        }
     }
 
     // ── lists ───────────────────────────────────────────────────────────────────────────
@@ -225,7 +269,8 @@ impl<'a> Page<'a> {
                 None => self.bullet(depth, room),
             };
             let words = self.column(&format!("{key}.{index}"), item, depth + 1).grow(1.0).shrink();
-            let line = row().w_full().min_h(self.line()).items_start().mt(gap).role("listitem");
+            // The mark stands at the first line of what it is before, also where that is a picture or code.
+            let line = row().w_full().min_h(self.line()).items_baseline().mt(gap).role("listitem");
             line.position_in_set(index + 1, count).child(marker).child(words)
         });
         col().w_full().role("list").children(items)
@@ -254,7 +299,9 @@ impl<'a> Page<'a> {
             1 => mark.radius(size / 2.0).border(1.0, ink),
             _ => mark.fill(ink),
         };
-        el().w(room).h(self.line()).shrink_by(0.0).a11y_hidden().child(mark)
+        // A space has the line of letters.
+        let line = text(" ").font(self.number_style());
+        row().w(room).h(self.line()).shrink_by(0.0).a11y_hidden().child(mark).child(line)
     }
 
     // ── tables ──────────────────────────────────────────────────────────────────────────
@@ -273,9 +320,14 @@ impl<'a> Page<'a> {
             content_widths_styled(&words.text, &spans, &families, style, RichLayoutOptions::default())
         };
         let (mut least, mut most) = widths(words);
+        let pictures = words.images.iter().filter_map(|image| self.picture(image, self.cell_style(is_head), None));
+        for [width, _] in pictures.map(|picture| picture.size) {
+            least = least.max(width);
+            most += width;
+        }
         for (place, _) in words.looks.iter().filter(|(_, look)| *look == Look::Code) {
             let looks = vec![(0..place.len(), Look::Code)];
-            let code = Words { text: words.text[place.clone()].to_owned(), looks, links: Vec::new() };
+            let code = Words { text: words.text[place.clone()].to_owned(), looks, ..Words::default() };
             let (narrow, wide) = widths(&code);
             // Where code goes on in the next line it has room at one side only.
             let sides = if narrow < wide { 1.0 } else { 2.0 };
@@ -303,7 +355,7 @@ impl<'a> Page<'a> {
             let cells = widths.iter().enumerate().map(|(column, [least, most])| {
                 let style = self.cell_style(is_head);
                 let words = cells.get(column).filter(|words| !words.is_empty());
-                let words = words.map_or_else(|| empty_cell(style), |words| self.words(words, style));
+                let words = words.map_or_else(|| empty_cell(style), |words| self.words(None, words, style));
                 let cell = col().role(if is_head { "columnheader" } else { "cell" }).column_index(column + 1);
                 // A cell shrinks by this share of its words. In a browser it does by what it can give way.
                 let share = (most - least) / (most - 2.0 * CELL[0]).max(1.0);

@@ -1,4 +1,4 @@
-//! The blocks of a Markdown text, and the looks and links of the words in them.
+//! The blocks of a Markdown text, and the looks, links and pictures of the words in them.
 
 use std::ops::Range;
 
@@ -70,23 +70,65 @@ pub(super) struct Link {
     pub address: String,
 }
 
-/// Words with their looks and links, by their places in the text.
+/// How wide or high a picture was written to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Length {
+    Points(u16),
+    /// So much of what it stands in.
+    Percent(u16),
+}
+
+/// A picture between the words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Image {
+    /// Where in the text it stands.
+    pub at: usize,
+    /// Which picture of the whole text it is.
+    pub number: usize,
+    pub address: String,
+    /// What it shows, for who does not see it, and the looks these words have.
+    pub words: String,
+    pub looks: Vec<Look>,
+    /// What is said of it under the pointer.
+    pub title: String,
+    pub width: Option<Length>,
+    pub height: Option<Length>,
+    /// The number of the link it is in.
+    pub link: Option<usize>,
+}
+
+/// Words with their looks, links and pictures, by their places in the text.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Words {
     pub text: String,
     pub looks: Vec<(Range<usize>, Look)>,
+    /// One around pictures alone is at an empty place.
     pub links: Vec<Link>,
+    pub images: Vec<Image>,
 }
 
 impl Words {
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.text.is_empty() && self.images.is_empty()
     }
 
-    fn look(&mut self, start: usize, look: Look) {
-        if start < self.text.len() {
-            self.looks.push((start..self.text.len(), look));
+    /// Where the last picture stands: the text up to there stays as it is.
+    fn last_image(&self) -> Option<usize> {
+        self.images.last().map(|image| image.at)
+    }
+
+    /// Where the next words and the next picture will stand.
+    fn end(&self) -> (usize, usize) {
+        (self.text.len(), self.images.len())
+    }
+
+    /// All after `start`, an [`end`](Self::end) of before, has this look.
+    fn look(&mut self, start: (usize, usize), look: Look) {
+        let (text, image) = start;
+        if text < self.text.len() {
+            self.looks.push((text..self.text.len(), look));
         }
+        self.images[image..].iter_mut().for_each(|image| image.looks.push(look));
     }
 }
 
@@ -96,7 +138,7 @@ pub(super) fn blocks(text: &str) -> Vec<Block> {
 }
 
 /// The words of `blocks` and of all blocks in them, in order.
-pub(super) fn each_words(blocks: &[Block], tell: &mut dyn FnMut(&Words)) {
+pub(super) fn each_words<'a>(blocks: &'a [Block], tell: &mut dyn FnMut(&'a Words)) {
     for block in blocks {
         match block {
             Block::Line(words) | Block::Paragraph(words) | Block::Heading(_, words) => tell(words),
@@ -111,11 +153,11 @@ pub(super) fn each_words(blocks: &[Block], tell: &mut dyn FnMut(&Words)) {
 struct Reader<'a> {
     source: &'a str,
     events: OffsetIter<'a>,
-    /// How many links there were.
+    /// How many links and pictures there were.
     links: usize,
+    images: usize,
     /// The mark of a footnote, before the first words of what it says.
     footnote: Option<String>,
-    is_in_link: bool,
 }
 
 /// The words of one line or paragraph while they are read.
@@ -123,13 +165,13 @@ struct Reader<'a> {
 struct Line {
     words: Words,
     /// The looks a tag of HTML began, and where.
-    begun: Vec<(Look, usize)>,
+    begun: Vec<(Look, (usize, usize))>,
 }
 
 impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Reader<'a> {
         let events = Parser::new_ext(source, DIALECT).into_offset_iter();
-        Reader { source, events, links: 0, footnote: None, is_in_link: false }
+        Reader { source, events, links: 0, images: 0, footnote: None }
     }
 
     /// The blocks up to the end of what holds them.
@@ -220,7 +262,7 @@ impl<'a> Reader<'a> {
         let mut line = Line::default();
         line.html(&self.raw(), true);
         let mut words = self.finish(line);
-        let length = words.text.trim_end().len();
+        let length = words.text.trim_end().len().max(words.last_image().unwrap_or_default());
         words.text.truncate(length);
         words.looks.iter_mut().for_each(|(place, _)| place.end = place.end.min(length));
         words.looks.retain(|(place, _)| !place.is_empty());
@@ -248,7 +290,7 @@ impl<'a> Reader<'a> {
         if let Some(mark) = self.footnote.take() {
             line.words.text.push_str(&mark);
         }
-        let start = line.words.text.len();
+        let start = line.words.end();
         match event {
             // White space at the start of a line is not drawn.
             Event::Text(text) if line.words.text.ends_with('\n') => line.words.text.push_str(text.trim_start()),
@@ -279,32 +321,29 @@ impl<'a> Reader<'a> {
     }
 
     fn read_tag(&mut self, tag: &Tag<'a>, line: &mut Line) {
-        let start = line.words.text.len();
-        let (address, is_picture) = match tag {
-            Tag::Link { link_type: LinkType::Email, dest_url, .. } => (format!("mailto:{dest_url}"), false),
-            Tag::Link { dest_url, .. } => (dest_url.to_string(), false),
-            Tag::Image { dest_url, .. } => (dest_url.to_string(), true),
-            _ => {
-                self.read_all(line);
-                match tag {
-                    Tag::Strong => line.words.look(start, Look::Strong),
-                    Tag::Emphasis => line.words.look(start, Look::Slanted),
-                    Tag::Strikethrough => line.words.look(start, Look::Struck),
-                    _ => {}
-                }
-                return;
-            }
-        };
-        // A picture in a link is part of its words.
-        let is_outer = !std::mem::replace(&mut self.is_in_link, true);
-        self.read_all(line);
-        if is_picture && line.words.text.len() == start {
-            line.words.text.push_str(&address);
+        if let Tag::Image { dest_url, title, .. } = tag {
+            let mut inner = Line::default();
+            self.read_all(&mut inner);
+            let (address, title) = (dest_url.to_string(), title.to_string());
+            line.image(Image { address, words: inner.words.text, title, ..Image::default() });
+            return;
         }
-        if is_outer {
-            self.is_in_link = false;
-            let place = start..line.words.text.len();
-            self.link(&mut line.words, place, address);
+        let start = line.words.end();
+        self.read_all(line);
+        match tag {
+            Tag::Strong => line.words.look(start, Look::Strong),
+            Tag::Emphasis => line.words.look(start, Look::Slanted),
+            Tag::Strikethrough => line.words.look(start, Look::Struck),
+            Tag::Link { link_type, dest_url, .. } => {
+                let scheme = if *link_type == LinkType::Email { "mailto:" } else { "" };
+                let images = &mut line.words.images[start.1..];
+                images.iter_mut().for_each(|image| image.link = Some(self.links));
+                let place = start.0..line.words.text.len();
+                if !(place.is_empty() && images.is_empty()) {
+                    self.link(&mut line.words, place, format!("{scheme}{dest_url}"));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -314,8 +353,8 @@ impl<'a> Reader<'a> {
             source,
             events: Parser::new_inline(source, DIALECT.difference(Options::ENABLE_MATH)).into_offset_iter(),
             links: self.links,
+            images: self.images,
             footnote: None,
-            is_in_link: self.is_in_link,
         };
         while let Some((event, place)) = inner.events.next() {
             inner.read(event, place, line);
@@ -324,10 +363,8 @@ impl<'a> Reader<'a> {
     }
 
     fn link(&mut self, words: &mut Words, place: Range<usize>, address: String) {
-        if !place.is_empty() {
-            words.links.push(Link { place, number: self.links, address });
-            self.links += 1;
-        }
+        words.links.push(Link { place, number: self.links, address });
+        self.links += 1;
     }
 
     /// The words of `line`, with what a tag began and none ended, and with the addresses in them as links.
@@ -349,23 +386,29 @@ impl<'a> Reader<'a> {
             }
         }
         words.links.sort_by_key(|link| link.place.start);
+        for image in &mut words.images {
+            image.number = self.images;
+            self.images += 1;
+        }
         words
     }
 }
 
 impl Line {
-    /// Takes `source` in: its words, and of its tags those that say how words look. In a `block` a line
-    /// stays a line, and a tag parts the words around it as the cells of a table are.
+    /// Puts `image` after the words that are there.
+    fn image(&mut self, image: Image) {
+        self.words.images.push(Image { at: self.words.text.len(), ..image });
+    }
+
+    /// Takes `source` in: its words, its pictures, and of its tags those that say how words look. In a `block`
+    /// a line stays a line, a paragraph ends one, and another tag parts the words around it as the cells of a
+    /// table are.
     fn html(&mut self, source: &str, is_block: bool) {
         let mut rest = source;
         while let Some(begin) = rest.find('<') {
             self.html_words(&rest[..begin]);
             rest = &rest[begin..];
-            let end = if rest.starts_with("<!--") {
-                rest.find("-->").map(|end| end + 3)
-            } else {
-                rest.find('>').map(|end| end + 1)
-            };
+            let end = if rest.starts_with("<!--") { rest.find("-->").map(|end| end + 3) } else { tag_length(rest) };
             let (tag, after) = rest.split_at(end.unwrap_or(rest.len()));
             self.html_tag(tag, is_block);
             rest = after;
@@ -374,17 +417,30 @@ impl Line {
     }
 
     fn html_words(&mut self, words: &str) {
+        let image = self.words.last_image();
         for letter in words.chars() {
             let text = &mut self.words.text;
             if letter == '\n' {
-                text.truncate(text.trim_end_matches(' ').len());
+                text.truncate(text.trim_end_matches(' ').len().max(image.unwrap_or_default()));
             }
-            let is_apart = text.is_empty() || text.ends_with(['\n', ' ']);
+            // A picture is no word: between two of them a line ends in a space.
+            let is_at_image = image == Some(text.len());
+            let is_apart = !is_at_image && (text.is_empty() || text.ends_with(['\n', ' ']));
             if !letter.is_whitespace() {
                 text.push(letter);
             } else if !is_apart {
-                text.push(if letter == '\n' { '\n' } else { ' ' });
+                text.push(if letter == '\n' && !is_at_image { '\n' } else { ' ' });
             }
+        }
+    }
+
+    /// Ends the line, unless it is empty.
+    fn html_line(&mut self) {
+        let image = self.words.last_image();
+        let text = &mut self.words.text;
+        text.truncate(text.trim_end_matches(' ').len().max(image.unwrap_or_default()));
+        if image == Some(text.len()) || !(text.is_empty() || text.ends_with('\n')) {
+            text.push('\n');
         }
     }
 
@@ -397,14 +453,73 @@ impl Line {
             "s" | "del" => Look::Struck,
             "code" | "kbd" => Look::Code,
             "br" => return self.words.text.push('\n'),
+            "img" => return self.image(image_of(tag)),
+            "p" | "div" | "center" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "table" | "tr"
+                if is_block =>
+            {
+                return self.html_line();
+            }
             _ if is_block => return self.html_words(" "),
             _ => return,
         };
         if !tag.starts_with("</") {
-            self.begun.push((look, self.words.text.len()));
+            self.begun.push((look, self.words.end()));
         } else if let Some(at) = self.begun.iter().rposition(|(begun, _)| *begun == look) {
             let (_, start) = self.begun.remove(at);
             self.words.look(start, look);
+        }
+    }
+}
+
+/// How long the tag at the start of `source` is. A `>` in quotes does not end it.
+fn tag_length(source: &str) -> Option<usize> {
+    let mut quote = None;
+    let end = source.find(|letter| {
+        match quote {
+            Some(open) if open == letter => quote = None,
+            None if matches!(letter, '"' | '\'') => quote = Some(letter),
+            _ => return letter == '>' && quote.is_none(),
+        }
+        false
+    });
+    end.or_else(|| source.find('>')).map(|end| end + 1)
+}
+
+/// The picture a tag of HTML stands for.
+fn image_of(tag: &str) -> Image {
+    let text = |name| attribute(tag, name).unwrap_or_default();
+    let length = |name| {
+        let value = attribute(tag, name)?;
+        let value = value.trim_start();
+        let digits = value.find(|letter: char| !letter.is_ascii_digit()).unwrap_or(value.len());
+        let number = value[..digits].parse().ok()?;
+        let unit = value[digits..].trim_start_matches(|letter: char| letter == '.' || letter.is_ascii_digit());
+        Some(if unit.starts_with('%') { Length::Percent(number) } else { Length::Points(number) })
+    };
+    let [address, words, title] = ["src", "alt", "title"].map(text);
+    Image { address, words, title, width: length("width"), height: length("height"), ..Image::default() }
+}
+
+/// What a tag of HTML says for `wanted`.
+fn attribute(tag: &str, wanted: &str) -> Option<String> {
+    let mut rest = tag.trim_start_matches('<').trim_start_matches(|letter: char| letter.is_ascii_alphanumeric());
+    loop {
+        rest = rest.trim_start_matches(|letter: char| letter.is_whitespace() || letter == '/');
+        let ends = |letter: char| letter.is_whitespace() || matches!(letter, '=' | '/' | '>');
+        let (name, after) = rest.split_at(rest.find(ends).unwrap_or(rest.len()));
+        if name.is_empty() {
+            return None;
+        }
+        rest = after.trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=').map(str::trim_start) {
+            let quoted = ['"', '\''].into_iter().find_map(|quote| after.strip_prefix(quote)?.split_once(quote));
+            let ends = |letter: char| letter.is_whitespace() || letter == '>';
+            (value, rest) = quoted.unwrap_or_else(|| after.split_at(after.find(ends).unwrap_or(after.len())));
+        }
+        if name.eq_ignore_ascii_case(wanted) {
+            let letters = [("&quot;", "\""), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")];
+            return Some(letters.iter().fold(value.to_owned(), |value, (word, letter)| value.replace(word, letter)));
         }
     }
 }
@@ -566,18 +681,69 @@ mod tests {
 
     #[test]
     fn links_are_numbered_through_the_text_and_lead_where_it_says() {
-        let text = "[一](https://a.cn/1) 与 <b@c.cn>\n\n- [二](src/二.ts)\n\n[![图](a.png)](https://a.cn) ![](b.png)";
+        let text =
+            "[一](https://a.cn/1) 与 <b@c.cn>\n\n- [二](src/二.ts)\n\n[![图](a.png)](https://a.cn) [](b.cn) [三](c.cn)";
         let wanted = [
             ("一", "https://a.cn/1"),
             ("b@c.cn", "mailto:b@c.cn"),
             ("二", "src/二.ts"),
-            ("图", "https://a.cn"),
-            ("b.png", "b.png"),
+            // Of one around a picture there are no words, and of one around nothing there is nothing to press.
+            ("", "https://a.cn"),
+            ("三", "c.cn"),
         ];
         assert_eq!(links(text), wanted.map(|(words, address)| (words.to_owned(), address.to_owned())));
         let mut numbers = Vec::new();
         each_words(&blocks(text), &mut |words| numbers.extend(words.links.iter().map(|link| link.number)));
         assert_eq!(numbers, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_picture_stands_between_the_words_and_knows_its_link() {
+        let words = only("前 ![一 **张** 图](https://a.cn/1.png \"说明\") 后 [字 ![](b.png)字](c.cn)![三](<d e.png>)");
+        assert_eq!(words.text, "前  后 字 字");
+        let image = |at, number, address: &str| Image { at, number, address: address.to_owned(), ..Image::default() };
+        let one =
+            Image { words: "一 张 图".to_owned(), title: "说明".to_owned(), ..image(4, 0, "https://a.cn/1.png") };
+        let two = Image { link: Some(0), ..image(13, 1, "b.png") };
+        let three = Image { words: "三".to_owned(), ..image(16, 2, "d e.png") };
+        assert_eq!(words.images, [one, two, three]);
+        // Its words look as those around them.
+        let words = only("**粗 ![一](a.png)**![二](a.png) ~~*![三](a.png)*~~ <b><img src=a.png></b><img src=a.png>");
+        let looks: Vec<_> = words.images.iter().map(|image| &image.looks[..]).collect();
+        assert_eq!(looks, [&[Look::Strong][..], &[], &[Look::Slanted, Look::Struck], &[Look::Strong], &[]]);
+        // What goes on in a formula that is none counts on.
+        let price = only("$5 ![一](a.png) 与 $6 ![二](b.png)");
+        assert_eq!(price.text, "$5  与 $6 ");
+        assert_eq!(price.images.iter().map(|image| (image.at, image.number)).collect::<Vec<_>>(), [(3, 0), (11, 1)]);
+    }
+
+    #[test]
+    fn a_tag_of_a_picture_says_its_address_and_its_size() {
+        let images = |text: &str| {
+            let mut images = Vec::new();
+            each_words(&blocks(text), &mut |words| {
+                images.extend(
+                    words.images.iter().map(|image| (image.at, image.address.clone(), image.width, image.height)),
+                );
+            });
+            images
+        };
+        let [points, percent] = [Length::Points, Length::Percent];
+        let words =
+            "字 <img src=\"https://a.cn/?a=1&amp;b=2\" alt='a > b' width=120> 与 <IMG height=\"40px\" src=b.png/>";
+        assert_eq!(only(words).text, "字  与 ");
+        assert_eq!(only(words).images[0].words, "a > b");
+        let found = [
+            (4, "https://a.cn/?a=1&b=2".to_owned(), Some(points(120)), None),
+            (9, "b.png/".to_owned(), None, Some(points(40))),
+        ];
+        assert_eq!(images(words), found);
+        // In a block pictures written on lines of their own stand in one line, as far as their paragraph goes.
+        let block = "<p align=\"center\">\n  <a href=\"x\"><img src=\"a.png\" width=\"50.5%\"></a>\n  <img src='b.png'>\n</p>\n<p>字</p>";
+        assert_eq!(only(block).text, " \n字");
+        let found = [(0, "a.png".to_owned(), Some(percent(50)), None), (1, "b.png".to_owned(), None, None)];
+        assert_eq!(images(block), found);
+        assert_eq!(images("<img alt=\"无\" width=auto>"), [(0, String::new(), None, None)]);
     }
 
     #[test]

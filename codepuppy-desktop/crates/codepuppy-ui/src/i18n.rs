@@ -958,6 +958,8 @@ messages! {
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
+    AnswerPictureSave = "answer.picture.save" { zh: "保存到…", en: "Save Image As…" }
+    AnswerPictureCopy = "answer.picture.copy" { zh: "复制图片", en: "Copy Image" }
     AnswerTable = "answer.table" { zh: "数据表", en: "Table" }
     AnswerTableExport = "answer.table.export" { zh: "导出 CSV", en: "Export CSV" }
     AnswerTableBroken = "answer.table.broken" { zh: "数据表无法显示", en: "The table cannot be shown" }

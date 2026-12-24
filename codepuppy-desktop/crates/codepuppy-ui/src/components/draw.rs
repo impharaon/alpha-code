@@ -225,6 +225,16 @@ impl Draw<'_> {
         self.theme.typography.body < 24.0
     }
 
+    /// `laid`, with how wide it was laid out remembered for `key`. The page is made again when that is news.
+    pub fn measured(&self, key: &str, laid: El) -> El {
+        let (memory, key) = (self.memory.clone(), key.to_owned());
+        laid.on_layout_any(move |[_, _, width, _], tx| {
+            if !memory.measure(&key, width) {
+                tx.live_only();
+            }
+        })
+    }
+
     // ── text ────────────────────────────────────────────────────────────────────────────
 
     pub fn style(&self, size: TextSize, weight: Weight) -> TextStyle {

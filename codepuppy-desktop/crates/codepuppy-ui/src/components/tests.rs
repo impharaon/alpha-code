@@ -17,6 +17,7 @@ mod fields;
 mod markdown;
 mod overlays;
 mod patterns;
+mod pictures;
 mod preview;
 mod ranges;
 mod tables;

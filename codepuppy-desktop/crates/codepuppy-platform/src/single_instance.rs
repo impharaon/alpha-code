@@ -3,7 +3,8 @@
 //! The first process holds a lock that belongs to the directory itself and that the system lets go of
 //! when the process ends, so what a process that died left behind is never taken for a running one. Only
 //! that process has a [`RootOwnership`], which everything that writes the root or starts something on it
-//! asks for. The lock is free once the last copy of it has gone.
+//! asks for. The lock is free once the last copy of it has gone. Where the file system of the root knows no
+//! locks it lies beside the door, for a process with a window as for one without.
 //!
 //! A later process finds the lock held, brings its launch through a door only this user can open, and
 //! waits until the first has taken it. A launch that arrives while the first one quits is not lost with
@@ -140,6 +141,10 @@ trait Door: Send + 'static {
     /// What the first process locks. `None`: there is nowhere to keep a lock, as on a file system
     /// without any.
     fn lock_target(&self) -> io::Result<Option<File>>;
+    /// What it locks where that knows no locks: a file beside the door, if that is on another file system.
+    fn lock_beside(&self) -> io::Result<File> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// Opens the door, in the place of one that a process that died left. Returns what a launch has to
     /// know to get through it.
     fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)>;
@@ -162,14 +167,25 @@ enum Place {
 }
 
 fn place(door: &impl Door) -> io::Result<Place> {
-    let target = door.lock_target()?;
-    let locked = target.as_ref().map(File::try_lock);
-    Ok(match locked {
-        Some(Ok(())) => Place::Free(target),
-        Some(Err(TryLockError::WouldBlock)) => Place::Held,
-        Some(Err(TryLockError::Error(_))) | None if door.knock().is_ok() => Place::Held,
-        Some(Err(TryLockError::Error(_))) | None => Place::Free(None),
+    if let Some(place) = door.lock_target()?.and_then(locked) {
+        return Ok(place);
+    }
+    let beside = door.lock_beside().ok().and_then(locked);
+    // The file beside the door may have been cleaned away while its process runs, and then it is a new one.
+    Ok(match beside {
+        Some(Place::Held) => Place::Held,
+        _ if door.knock().is_ok() => Place::Held,
+        beside => beside.unwrap_or(Place::Free(None)),
     })
+}
+
+/// The place `target` stands for. `None`: its file system knows no locks.
+fn locked(target: File) -> Option<Place> {
+    match target.try_lock() {
+        Ok(()) => Some(Place::Free(Some(target))),
+        Err(TryLockError::WouldBlock) => Some(Place::Held),
+        Err(TryLockError::Error(_)) => None,
+    }
 }
 
 // ── what only the first process has ─────────────────────────────────────────────────────────────

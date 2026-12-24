@@ -1,6 +1,6 @@
 //! The door of a data root on systems with sockets in the file system.
 
-use std::fs::{DirBuilder, File};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -58,6 +58,11 @@ impl Door for UnixSocketDoor {
 
     fn lock_target(&self) -> io::Result<Option<File>> {
         File::open(&self.root).map(Some)
+    }
+
+    fn lock_beside(&self) -> io::Result<File> {
+        self.ready()?;
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.socket.with_extension("lock"))
     }
 
     fn open(&self) -> io::Result<(UnixListener, Vec<u8>)> {

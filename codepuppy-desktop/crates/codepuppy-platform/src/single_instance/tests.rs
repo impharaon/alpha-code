@@ -269,36 +269,43 @@ fn a_root_that_cannot_be_told_from_another_says_why() {
     assert!(started.elapsed() < LONG);
 }
 
-/// Where the lock cannot be kept the application still runs, as on a file system that knows none; what
-/// answers at the door is told from that.
+/// A door to a root on a file system that knows no locks.
+struct Lockless<D>(D);
+
+impl<D: Door> Door for Lockless<D> {
+    type Listener = D::Listener;
+    type Stream = D::Stream;
+
+    fn lock_target(&self) -> io::Result<Option<File>> {
+        Ok(None)
+    }
+    fn lock_beside(&self) -> io::Result<File> {
+        self.0.lock_beside()
+    }
+    fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)> {
+        self.0.open()
+    }
+    fn accept(listener: &Self::Listener) -> io::Result<Self::Stream> {
+        D::accept(listener)
+    }
+    fn knock(&self) -> io::Result<(Self::Stream, Vec<u8>)> {
+        self.0.knock()
+    }
+    fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()> {
+        D::limit(stream, within)
+    }
+    fn remove(&self) {
+        self.0.remove();
+    }
+    fn notes(&self) -> io::Result<PathBuf> {
+        self.0.notes()
+    }
+}
+
+/// Where the lock cannot be kept anywhere the application still runs; what answers at the door is told
+/// from that.
 #[test]
 fn a_system_without_locks_still_has_a_process() {
-    struct Lockless(LoopbackDoor);
-    impl Door for Lockless {
-        type Listener = std::net::TcpListener;
-        type Stream = std::net::TcpStream;
-        fn lock_target(&self) -> io::Result<Option<File>> {
-            Ok(None)
-        }
-        fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)> {
-            self.0.open()
-        }
-        fn accept(listener: &Self::Listener) -> io::Result<Self::Stream> {
-            LoopbackDoor::accept(listener)
-        }
-        fn knock(&self) -> io::Result<(Self::Stream, Vec<u8>)> {
-            self.0.knock()
-        }
-        fn limit(stream: &Self::Stream, within: Duration) -> io::Result<()> {
-            LoopbackDoor::limit(stream, within)
-        }
-        fn remove(&self) {
-            self.0.remove();
-        }
-        fn notes(&self) -> io::Result<PathBuf> {
-            self.0.notes()
-        }
-    }
     let scratch = Scratch::new("lockless");
     let door = || Lockless(LoopbackDoor::within(&scratch.0.join("doors"), "test"));
     let instance = first(through(door(), &HandedLaunch::default(), LONG));
@@ -393,6 +400,37 @@ impl Drop for Owner {
         self.process.kill().ok();
         self.process.wait().ok();
     }
+}
+
+/// Where the file system of the root knows no locks it still has one process, with a window or without one.
+#[cfg(unix)]
+#[test]
+fn a_root_without_locks_has_one_process_with_a_window_or_without() {
+    let door = |root: &Path| Lockless(door_of(root).unwrap().1);
+    let held = |root: &Path| matches!(place(&door(root)).unwrap(), Place::Held);
+    if let Ok(root) = std::env::var(PLAYS_OWNER) {
+        // As a run without a window does: it listens to nobody.
+        let Place::Free(_lock) = place(&door(Path::new(&root))).unwrap() else { panic!("another one has it") };
+        println!("{}", Owner::RUNS);
+        loop {
+            std::thread::park();
+        }
+    }
+    let (scratch, other) = (Scratch::new("no-locks"), Scratch::new("no-locks-other"));
+    let root = scratch.root();
+    let owner = Owner::start("a_root_without_locks_has_one_process_with_a_window_or_without", &root);
+    assert!(held(&root), "two processes without a window have one data root");
+    assert!(!held(&other.root()), "another root is another process's");
+    let pending = unanswered(through(door(&root), &link("codepuppy://window"), SHORT));
+    drop(owner);
+    let instance = first(pending.go_on(LONG).unwrap());
+    assert!(held(&root), "a window has the root as well");
+    // As the system does with a file nobody touched for days.
+    let door = door(&root).0;
+    std::fs::remove_file(door.socket().with_extension("lock")).unwrap();
+    assert!(held(&root), "a window that runs for long loses its root");
+    drop(instance);
+    assert!(!held(&root), "it lets go of it with its end");
 }
 
 /// A process that stands still keeps the root to itself: nobody takes its place, and a launch acts there

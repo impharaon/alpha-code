@@ -6,7 +6,7 @@ kind: adr
 status: accepted
 date: 2026-12-21
 owners: [alpha-code]
-last_reviewed: 2026-12-21
+last_reviewed: 2026-12-24
 related: [ADR-004, ADR-005, ADR-029, ADR-036, ADR-037, ADR-043, ADR-044, ADR-048, ADR-059, ADR-060]
 active_clauses: {"rust":{"scope":"native","rule":"分清桌面工程、上游 Rust 来源及引擎专用模块，核对传递依赖与实际加载方。"}}
 retired_clauses: {}
@@ -38,3 +38,9 @@ OpenCode 保留回合、会话历史、工具执行、通用插件机制和模�
 ## 代价与检验
 
 版本更新多一次来源清点，但可区分新增上游工程和自有越界。让固定提交的真实清单通过，同时注入伪上游包、桌面传递链接引擎专用库、同一输入模型双发的反例。源码归属和编译依赖见 [alpha-work 架构基础验收 HC-03](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-architecture/spec.md#基础验收)，SDK 实际调用和双平台打包见 [alpha-work 真实接入规格](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-integration/spec.md)。
+
+## 构建输入与实际加载
+
+消费旧端脚本和资源会使原生包在运行时独立、构建时仍依赖旧端。区分长期生产输入、共用契约和固定历史样本。长期输入由引擎或构建属主维护，新旧端按需消费。保留旧端维护与对照，不为移目录复制两套协议或资产。退役前另证原生构建可脱离旧端源码。
+
+来源可追溯、可构建、进程实际加载、模型协议接管分别核验。候选自带独立 Node，不能用旧端内嵌版本的结果代签。Rust SDK 在官方引擎的单步模型接缝验证，桌面不接管回合。用候选摘要、实际进程及端点观测校验同一条路径，避免把不同构建的证据拼在一起。版本与三路六轴样本由[联合升级设计](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/design.md)维护，主线集成不改变 ADR-037 的独立换代决定。

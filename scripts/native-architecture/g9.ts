@@ -57,8 +57,8 @@ export type G9Options = {
   files: ReadonlyMap<string, string>
   /** Who owns the engine-native module and what names it. */
   native: NativeModule
-  /** The T12 receipt as committed, and the digest of every file it speaks for as it is now. */
-  evidence: { raw: string | undefined; inputs: Record<string, string> }
+  /** The T12 receipt as committed, the version of the engine in this repository, and the digest of every file the receipt speaks for as it is now. */
+  evidence: { raw: string | undefined; engine: string; inputs: Record<string, string> }
 }
 
 type Report = (check: G9Check, message: string) => void
@@ -87,6 +87,7 @@ export function readG9Options(root = resolve(import.meta.dir, "../..")): G9Optio
     native: readNativeModule(root, policy.workspace),
     evidence: {
       raw: existsSync(evidence) ? readFileSync(evidence, "utf8") : undefined,
+      engine: JSON.parse(readFileSync(join(root, "packages/core/package.json"), "utf8")).version,
       inputs: t12Inputs(root),
     },
   }
@@ -338,11 +339,49 @@ export const T12_TURNS = {
   "a hook changes the answer": [200],
 } as const satisfies Record<string, readonly (number | null)[]>
 const ROUTES = Object.keys(T12_ROUTES) as Array<keyof typeof T12_ROUTES>
-const REQUESTS = ROUTES.length * Object.values(T12_TURNS).reduce((sum, answers) => sum + answers.length, 0)
+/**
+ * Each turn on each route, and two more: a server the user gave the name of a vendor, which the engine asks through the API of that
+ * vendor, and the platform after its key was renewed under the running engine.
+ */
+export const T12_ASKED: Readonly<Record<string, readonly (number | null)[]>> = {
+  ...Object.fromEntries(ROUTES.flatMap(route => Object.entries(T12_TURNS).map(([turn, answers]) => [route + ": " + turn, answers]))),
+  "vendor: tool and next step": [200, 200],
+  "platform: after a new key": [200],
+}
+const REQUESTS = Object.values(T12_ASKED).reduce((sum, answers) => sum + answers.length, 0)
 const BUILDS = { native267: "ts", native267RustAi: "rust" } as const
+/** How the turns end that do not succeed: their outcome, and the kind of the error. */
+const ENDINGS: Readonly<Record<string, readonly [string, string | null]>> = {
+  "401": ["failed", "provider.auth"],
+  "400": ["failed", "provider.invalid-request"],
+  "an error in the answer": ["failed", "provider.invalid-request"],
+  "a frame that is no JSON": ["failed", "provider.invalid-output"],
+  "cancelled in the answer": ["interrupted", null],
+  "cancelled before the answer": ["interrupted", null],
+}
+/** What one turn has to come to in either engine. */
+function resultOf(turn: string, answers: readonly (number | null)[]) {
+  const [outcome, error] = ENDINGS[turn] ?? ["succeeded", null]
+  return {
+    // Both hooks run for each request. One that is given up has no answer, and one that a hook answers is not sent.
+    hooks: turn === "a hook answers by itself" ? 2 : answers.reduce<number>((sum, status) => sum + (status === null ? 1 : 2), 0),
+    asked: /approved|refused/.test(turn) ? ["shell"] : [],
+    outcome,
+    error,
+  }
+}
+/** What the check of each axis (`switch-axes.ts`) says of a route when that axis is broken on purpose. */
+export const AXIS_BROKEN: Readonly<Record<(typeof SWITCH_AXES)[number], string>> = {
+  credentials: "each request has the key of its route and no other",
+  toolRuntime: "the tool of the engine read the file",
+  pluginHooks: "both hooks ran once for each request",
+  events: "after each step comes one notice of what was used so far",
+  persistence: "the next step gives back the call and the text as the provider gave them",
+  approvals: "the approved command said its word to the history and to the model",
+}
 /** What the receipt has to say, by its place. */
 const FACTS: Record<string, unknown> = {
-  schema: 2,
+  schema: 3,
   task: "T12",
   "upstream.crate": SDK,
   "upstream.packagesOutsideUpstreamLock": 0,
@@ -352,7 +391,13 @@ const FACTS: Record<string, unknown> = {
     ["builds." + build + ".sdkMode", sdkMode],
     ["builds." + build + ".requests", REQUESTS],
     ["builds." + build + ".requestsElsewhere", 0],
+    // The check that nothing goes elsewhere saw the one request that did.
+    ["builds." + build + ".seenElsewhere", ["refused.invalid:443"]],
     ["builds." + build + ".withoutKey.requests", 0],
+    ["builds." + build + ".withoutKey.error", "provider.no-route"],
+    // The runtime a native package ships: Node 24 with its own ABI, and no Electron.
+    ["builds." + build + ".runtime.modules", "137"],
+    ["builds." + build + ".runtime.electron", null],
   ])),
   "builds.native267.module": null,
   "builds.native267RustAi.module": "assets/" + PACKAGE + ".node",
@@ -362,7 +407,12 @@ const FACTS: Record<string, unknown> = {
   // Taken away, the Rust part leaves nothing that could ask a model.
   "withoutTheModule.noModule.started": false,
   "withoutTheModule.noModule.requests": 0,
+  "withoutTheModule.noModule.says": "Cannot find module './assets/" + PACKAGE + ".node'",
   "withoutTheModule.noCargo.built": false,
+  "withoutTheModule.noCargo.says": "an engine with the Rust AI SDK needs its module, and cargo did not build it",
+  // Each step was followed through the module, and a step that went around it was seen although the sums were right.
+  "steps.proof": "passed",
+  "steps.reversal.sumIsRight": true,
   "sideBySide.stepsNotClosed": 0,
 }
 
@@ -389,19 +439,43 @@ function checkEvidence({ policy, evidence }: G9Options, report: Report) {
     if (actual !== expected) fail(path.join(".") + " is " + actual + ", not " + expected)
   }
 
+  /** When it was broken on purpose, its own check named every route. */
+  const seenToFail = (path: string[], routes: readonly string[], line: string | undefined, what: string) => {
+    const fails = at(...path)
+    const missed = routes.filter(route => !(Array.isArray(fails) && fails.some(text => String(text).startsWith(route + ": ") && (line === undefined || String(text).endsWith(line)))))
+    if (missed.length) fail("no check of its own failed on " + missed.join(", ") + " when " + what + " was broken on purpose")
+  }
+
   same(["upstream", "revision"], policy.pins.opencode)
   for (const [path, wanted] of Object.entries(FACTS)) same(path.split("."), wanted)
-  for (const route of ROUTES) for (const [turn, answers] of Object.entries(T12_TURNS)) {
-    const place = ["turns", route + ": " + turn]
+  for (const [name, answers] of Object.entries(T12_ASKED)) {
+    const place = ["turns", name], turn = name.slice(name.indexOf(": ") + 2)
+    const result = resultOf(turn, answers)
+    const steps = result.outcome !== "succeeded" ? 0 : turn.includes("tool") ? 2 : 1
     for (const build of Object.keys(BUILDS)) {
       same([...place, build, "answeredWith"], answers)
       same([...place, build, "keyed"], true)
       if (turn.startsWith("cancelled")) same([...place, build, "hungUp"], [true])
+      for (const [key, wanted] of Object.entries(result)) same([...place, build, key], wanted)
+      const tokens = at(...place, build, "tokens")
+      if (!Array.isArray(tokens) || tokens.length !== steps || !tokens.flat().every(count => Number.isInteger(count) && count > 0)) {
+        fail([...place, build, "tokens"].join(".") + " is " + JSON.stringify(tokens) + ", not what " + steps + " answers used")
+      }
     }
+    if (JSON.stringify(at(...place, "native267", "tokens")) !== JSON.stringify(at(...place, "native267RustAi", "tokens"))) fail(place.join(".") + " used other tokens in one engine than in the other")
     same([...place, "same"], true)
   }
-  for (const build of Object.keys(BUILDS)) same(["crossing", build, "sameNextRequest"], ROUTES)
-  if (!(Number(at("sideBySide", "comparisons")) > 0)) fail("sideBySide.comparisons compares nothing")
+  for (const build of Object.keys(BUILDS)) {
+    same(["builds", build, "runtime", "engineVersion"], evidence.engine)
+    const node = at("builds", build, "runtime", "node")
+    if (!/^24\.\d+\.\d+$/.test(String(node))) fail("builds." + build + ".runtime.node is " + JSON.stringify(node) + ", not the standalone Node 24")
+    same(["crossing", build, "sameNextRequest"], ROUTES)
+    same(["crossing", build, "givesBackTheAnswers"], ROUTES)
+    if (typeof at("clientCertificate", build, "holds") !== "boolean") fail("clientCertificate." + build + " says nothing of a request with a client certificate")
+  }
+  const [comparisons, equal] = [at("sideBySide", "comparisons"), at("sideBySide", "equal")].map(Number)
+  if (!(comparisons! > 0)) fail("sideBySide.comparisons compares nothing")
+  if (!(equal! > 0 && equal! <= comparisons!)) fail("sideBySide.equal is " + equal + " of " + comparisons)
   if (!/^[0-9a-f]{40}$/.test(String(at("codepuppyRevision")))) fail("codepuppyRevision is no full commit id")
 
   // A receipt speaks for the files that made it.
@@ -420,10 +494,10 @@ function checkEvidence({ policy, evidence }: G9Options, report: Report) {
   }
   for (const axis of Object.keys(proofs ?? {})) {
     same(["switchAxes", axis, "isolatedProof"], "passed")
-    // A check that was never seen to fail proves nothing.
-    const fails = at("switchAxes", axis, "reversal", "fails")
-    if (!Array.isArray(fails) || fails.length === 0) fail("nothing failed when switch axis " + axis + " was broken on purpose")
+    // A check that was never seen to fail proves nothing, and neither does the failure of another one.
+    seenToFail(["switchAxes", axis, "reversal", "fails"], ROUTES, AXIS_BROKEN[axis as keyof typeof AXIS_BROKEN], "switch axis " + axis)
   }
+  seenToFail(["steps", "reversal", "fails"], ["platform", "byok"], undefined, "the way of a step through the module")
 
   const axes = at("capabilityInventory", "axes") as Record<string, { today?: unknown; target?: unknown; open?: unknown }> | undefined
   if (Object.keys(axes ?? {}).sort().join() !== [...SWITCH_AXES].sort().join()) {

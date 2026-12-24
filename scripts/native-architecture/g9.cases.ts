@@ -2,7 +2,7 @@
 // `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { LOADER, type NativeModule } from "./engine-native"
-import { AC03_PENDING, checkG9, collectG9Violations, type G9Check, type G9Options, readG9Options, SWITCH_AXES, T12_EVIDENCE, T12_ROUTES, T12_TURNS } from "./g9"
+import { AC03_PENDING, AXIS_BROKEN, checkG9, collectG9Violations, type G9Check, type G9Options, readG9Options, SWITCH_AXES, T12_ASKED, T12_EVIDENCE } from "./g9"
 
 const real = readG9Options()
 /** The same without the Rust sources, which only the checks that read them need, and with the module registered as the design has it. */
@@ -12,6 +12,7 @@ const members = Object.values(real.policy.layers).flat()
 
 type Mutation = (options: G9Options) => G9Options
 const found = (mutate: Mutation, from = light) => collectG9Violations(mutate(from)).violations
+const messages = (mutate: Mutation) => found(mutate).map(item => item.message).join("\n")
 
 /** The defect is reported by its own check, in these words, and by nothing that has no business with it. */
 function expectOnly(mutate: Mutation, check: G9Check, message: string, name = message) {
@@ -228,7 +229,6 @@ test("the pins of OpenCode and Rune are one each", () => {
   const { opencode, rune, runeGit } = real.policy.pins
   const other = "0".repeat(40)
   const pin = (change: Partial<G9Options["policy"]["pins"]>): Mutation => options => ({ ...options, policy: { ...options.policy, pins: { ...options.policy.pins, ...change } } })
-  const messages = (mutate: Mutation) => found(mutate).map(item => item.message).join("\n")
   expect(messages(pin({ opencode: "v2.6.7" }))).toContain("G9 source-ownership: pins.opencode is no full commit id: v2.6.7")
   expect(messages(pin({ opencode: other }))).toContain(`G9 source-ownership: upstream-rust-inventory.json is of ${pinned} but architecture.json pins anomalyco/opencode@${other}`)
   expect(messages(pin({ opencode: other }))).toContain(`G9 t12-evidence: upstream.revision is "${opencode}", not "${other}"`)
@@ -271,7 +271,7 @@ test("a missing, broken or outdated receipt is refused", () => {
 })
 
 test("every turn of every route asked the model exactly as often as it should, in both engines", () => {
-  const turns = Object.keys(T12_ROUTES).flatMap(route => Object.entries(T12_TURNS).map(([turn, answers]): [string[], readonly (number | null)[]] => [["turns", `${route}: ${turn}`], answers]))
+  const turns = Object.entries(T12_ASKED).map(([turn, answers]): [string[], readonly (number | null)[]] => [["turns", turn], answers])
   /** One defect in every turn at once: each has to be named, and nothing else. */
   const inEach = (key: string[], change: (answers: readonly (number | null)[]) => unknown, only: (turn: string) => boolean = () => true) => {
     const wrong = turns.filter(([place]) => only(place[1]!)).map(([place, answers]) => [[...place, ...key], change(answers), key.at(-1) === "answeredWith" ? answers : key.at(-1) === "hungUp" ? [true] : true] as const)
@@ -302,12 +302,24 @@ test("a receipt with a wrong observation is refused", () => {
     [["builds", "native267RustAi", "sdkMode"], "ts"],
     [["builds", "native267RustAi", "module"], null],
     // A step that went another way than through the module, and one that was asked twice.
-    [["builds", "native267RustAi", "stepsAsked"], 104],
-    [["builds", "native267RustAi", "stepsAsked"], 106],
+    [["builds", "native267RustAi", "stepsAsked"], 107],
+    [["builds", "native267RustAi", "stepsAsked"], 109],
     [["builds", "native267RustAi", "stepsNotClosed"], 1],
     [["builds", "native267RustAi", "requests"], 103],
     [["builds", "native267RustAi", "requestsElsewhere"], 1],
     [["builds", "native267RustAi", "withoutKey", "requests"], 1],
+    // Run on another engine or another Node than the one that ships, or blind to what goes elsewhere.
+    [["builds", "native267RustAi", "runtime", "engineVersion"], "2.2.5"],
+    [["builds", "native267RustAi", "runtime", "modules"], "127"],
+    [["builds", "native267RustAi", "runtime", "electron"], "42.7.0"],
+    [["builds", "native267RustAi", "seenElsewhere"], []],
+    [["builds", "native267RustAi", "withoutKey", "error"], null],
+    // It did not start, but nobody knows why.
+    [["withoutTheModule", "noModule", "says"], null],
+    [["withoutTheModule", "noCargo", "says"], null],
+    [["steps", "proof"], "failed"],
+    [["steps", "reversal", "sumIsRight"], false],
+    [["crossing", "native267RustAi", "givesBackTheAnswers"], []],
     [["withoutTheModule", "noModule", "started"], true],
     [["withoutTheModule", "noModule", "requests"], 1],
     [["withoutTheModule", "noCargo", "built"], true],
@@ -315,9 +327,23 @@ test("a receipt with a wrong observation is refused", () => {
     [["sideBySide", "stepsNotClosed"], 2],
   ]
   for (const [path, value] of wrong) refused(path, value, `${path.join(".")} is ${JSON.stringify(value)}, not `)
-  refused(["sideBySide", "comparisons"], 0, "sideBySide.comparisons compares nothing")
+  refused(["builds", "native267RustAi", "runtime", "node"], "22.17.0", `builds.native267RustAi.runtime.node is "22.17.0", not the standalone Node 24`)
+  refused(["clientCertificate", "native267"], undefined, "clientCertificate.native267 says nothing of a request with a client certificate")
+  expect(messages(receipt(["sideBySide", "comparisons"], 0))).toContain("G9 t12-evidence: sideBySide.comparisons compares nothing")
+  refused(["sideBySide", "equal"], 0, "sideBySide.equal is 0 of ")
   refused(["codepuppyRevision"], "HEAD", "codepuppyRevision is no full commit id")
   refused(["host"], "Bearer something", "the receipt contains a credential")
+})
+
+test("a receipt without the results of a turn, or with those of another one, is refused", () => {
+  const tool = ["turns", "platform: tool and next step", "native267RustAi"]
+  for (const tokens of [undefined, [], [[243, 14]], [[243, 14], [0, 5]]])
+    expect(messages(receipt([...tool, "tokens"], tokens))).toContain(`G9 t12-evidence: turns.platform: tool and next step.native267RustAi.tokens is ${JSON.stringify(tokens)}, not what 2 answers used`)
+  refused([...tool, "tokens"], [[243, 14], [276, 6]], "turns.platform: tool and next step used other tokens in one engine than in the other")
+  refused([...tool, "hooks"], 3, "turns.platform: tool and next step.native267RustAi.hooks is 3, not 4")
+  refused(["turns", "byok: a tool that has to be approved", "native267", "asked"], [], `turns.byok: a tool that has to be approved.native267.asked is [], not ["shell"]`)
+  refused(["turns", "custom: 401", "native267RustAi", "error"], "provider.unknown", `turns.custom: 401.native267RustAi.error is "provider.unknown", not "provider.auth"`)
+  refused(["turns", "custom: cancelled in the answer", "native267RustAi", "outcome"], "succeeded", `is "succeeded", not "interrupted"`)
 })
 
 test("AC-03 stays pending until production is switched", () => {
@@ -331,10 +357,16 @@ test("each of the six axes is proven, was seen to fail and cites its source", ()
   for (const axis of SWITCH_AXES) {
     refused(["switchAxes", axis], undefined, "the receipt proves ")
     refused(["switchAxes", axis, "isolatedProof"], "failed", `switchAxes.${axis}.isolatedProof is "failed", not "passed"`)
-    refused(["switchAxes", axis, "reversal", "fails"], [], `nothing failed when switch axis ${axis} was broken on purpose`)
+    const broken = ["switchAxes", axis, "reversal", "fails"]
+    refused(broken, [], `no check of its own failed on platform, byok, custom when switch axis ${axis} was broken on purpose`)
+    // The check has to fail on each route, and what another check says is no proof.
+    refused(broken, [`platform: ${AXIS_BROKEN[axis]}`, `custom: ${AXIS_BROKEN[axis]}`], `no check of its own failed on byok when switch axis ${axis} was broken on purpose`)
+    const other = SWITCH_AXES[(SWITCH_AXES.indexOf(axis) + 1) % SWITCH_AXES.length]!
+    refused(broken, JSON.parse(real.evidence.raw!).switchAxes[other].reversal.fails, `no check of its own failed on `)
     refused(["capabilityInventory", "axes", axis], undefined, "the capability inventory answers ")
     for (const cited of [[], ["it should support this"], ["packages/core/src/session/runner/step.ts"]]) {
       refused(["capabilityInventory", "axes", axis, "target"], cited, `capability axis ${axis} cites no file:line for target`)
     }
   }
+  refused(["steps", "reversal", "fails"], ["byok: text: the module was asked 1 times more"], "no check of its own failed on platform when the way of a step through the module was broken on purpose")
 })

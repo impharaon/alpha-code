@@ -9,9 +9,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PLATFORM_KEY, sandbox } from "../managed-engine"
 import { modelEndpoint, type Answer, type Seen } from "../model-endpoint"
-import { PLAYS, type Route } from "../turns"
+import { PLAYS, type ROUTE_NAMES } from "../turns"
 import { live } from "./run"
 
+type Route = (typeof ROUTE_NAMES)[number]
 const KEY = "only-this-check-knows-it"
 process.env.PROBE_BOX = `live-check-${process.pid}`
 const box = sandbox()

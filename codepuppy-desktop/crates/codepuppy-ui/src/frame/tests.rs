@@ -23,7 +23,6 @@ struct Window {
     sidebar: Option<f32>,
     rail: Option<f32>,
     has_notice: bool,
-    has_dialog: bool,
     intents: Vec<FrameIntent>,
 }
 
@@ -35,7 +34,6 @@ impl Window {
             sidebar: Some(248.0),
             rail: None,
             has_notice: false,
-            has_dialog: false,
             intents: Vec::new(),
         }
     }
@@ -59,7 +57,6 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
     });
     let column =
         |body, width, label, edge_label| ColumnSlot { body, width, most: 480.0, label, edge_label, focus_return: None };
-    let answer = action_button("dialog/yes", "Yes", true, true, &theme, |_: &mut Window| {});
     let frame = WindowFrame {
         modes_label: "Modes",
         modes: &modes,
@@ -77,7 +74,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
             close_label: "Close",
             focus_return: None,
         }),
-        dialog: window.has_dialog.then_some(answer),
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |window: &mut Window, intent| {
         if let FrameIntent::Pressed(key) = intent
@@ -243,7 +240,7 @@ fn the_edges_of_the_columns_are_dragged_and_moved_with_the_arrow_keys() {
 }
 
 #[test]
-fn a_notice_stands_in_the_corner_until_it_is_closed_and_a_dialog_holds_the_window() {
+fn a_notice_stands_in_the_corner_until_it_is_closed() {
     let mut window = Window::new();
     window.has_notice = true;
     let mut rt = runtime(window);
@@ -252,15 +249,4 @@ fn a_notice_stands_in_the_corner_until_it_is_closed_and_a_dialog_holds_the_windo
     assert!(shown(&rt, "notice/text").is_some());
     press(&mut rt, NOTICE_CLOSE_KEY);
     assert_eq!(rt.state.intents, [FrameIntent::NoticeClosed]);
-
-    rt.state.has_dialog = true;
-    rt.invalidate();
-    settle(&mut rt);
-    assert_eq!(shown(&rt, DIALOG_KEY).unwrap().role, "dialog");
-    rt.state.intents.clear();
-    // Nothing behind it takes a press; one there leaves the dialog, as Escape does.
-    press(&mut rt, "nav/settings");
-    assert_eq!((rt.state.mode, &rt.state.intents[..]), ("nav/conversation", &[FrameIntent::DialogLeft][..]));
-    type_key(&mut rt, Key::Escape);
-    assert_eq!(rt.state.intents.len(), 2);
 }

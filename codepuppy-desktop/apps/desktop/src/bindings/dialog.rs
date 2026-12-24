@@ -2,13 +2,14 @@
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_session::EngineControl;
-use codepuppy_ui::{I18nCatalog, Message, Node, UiIntent};
+use codepuppy_ui::components::{AlertDialog, Button, Dialog, TextField};
+use codepuppy_ui::{I18nCatalog, Message, Node, UiIntent, nodes};
 
-/// Key of what the dialog says, of the field in it and of its buttons.
+/// Key of the dialog, of the field in it and of its buttons.
 pub const DIALOG: &str = "app/chat-dialog";
 pub const NAME_KEY: &str = "app/chat-dialog-name";
-pub const CONFIRM_KEY: &str = "app/chat-dialog-confirm";
-pub const CANCEL_KEY: &str = "app/chat-dialog-cancel";
+pub const CONFIRM_KEY: &str = "app/chat-dialog:confirm";
+pub const CANCEL_KEY: &str = "app/chat-dialog:cancel";
 
 const CONFIRM: &str = "app.dialog.confirm";
 const CANCEL: &str = "app.dialog.cancel";
@@ -89,39 +90,36 @@ pub fn press(intent: UiIntent) -> Option<DialogPress> {
 }
 
 /// Draws `dialog`.
-// LOOK: `Dialog` for the name and `AlertDialog` for the other, with their `busy` and `error`.
 pub fn view(dialog: &ChatDialog, catalog: &I18nCatalog) -> Node {
-    let (title, confirm, failure) = match dialog.question {
-        ChatQuestion::Rename(_) => (Message::ShellRenameTitle, Message::ShellSave, Message::ShellRenameFailed),
-        ChatQuestion::Delete(_) => (Message::ShellDeleteTitle, Message::ShellChatDelete, Message::ShellDeleteFailed),
-    };
-    let mut children = vec![Node::Heading { key: "app/chat-dialog-title", message: title.key() }];
-    children.push(match &dialog.question {
-        ChatQuestion::Rename(name) => Node::TextInput {
-            key: NAME_KEY,
-            label_message: Message::ShellRenameField.key(),
-            value: name.clone(),
-            placeholder_message: Message::ShellRenameField.key(),
-            editable: !dialog.is_busy,
-        },
+    let failure = |message| dialog.has_failed.then_some(message);
+    match &dialog.question {
+        ChatQuestion::Rename(name) => {
+            let field = TextField::new(NAME_KEY, Message::ShellRenameField, name.clone())
+                .error(failure(Message::ShellRenameFailed))
+                .read_only(dialog.is_busy)
+                .submit(CONFIRM);
+            let save = Button::primary(CONFIRM_KEY, Message::ShellSave)
+                .busy(dialog.is_busy)
+                .enabled(dialog.is_busy || dialog.control().is_some())
+                .press(CONFIRM);
+            Dialog::new(DIALOG, Message::ShellRenameTitle)
+                .children(nodes![field])
+                .footer(nodes![Button::ghost(CANCEL_KEY, Message::CommonCancel).press(CANCEL), save])
+                .close(CANCEL)
+                .into()
+        }
         ChatQuestion::Delete(name) => {
             let name = name.as_deref().unwrap_or_else(|| catalog.text(Message::ConversationUntitled));
-            Node::Text { key: "app/chat-dialog-detail", text: catalog.filled(Message::ShellDeleteDetail, name) }
+            let detail = catalog.filled(Message::ShellDeleteDetail, name);
+            AlertDialog::new(DIALOG, Message::ShellDeleteTitle, detail)
+                .danger()
+                .confirm(Message::ShellChatDelete, CONFIRM)
+                .cancel(CANCEL)
+                .busy(dialog.is_busy)
+                .error(failure(Message::ShellDeleteFailed))
+                .into()
         }
-    });
-    if dialog.has_failed {
-        children.push(Node::Alert { key: "app/chat-dialog-error", message: failure.key() });
     }
-    let button =
-        |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
-    children.push(Node::Row {
-        key: "app/chat-dialog-actions",
-        children: vec![
-            button(CANCEL_KEY, Message::ShellCancel, CANCEL, true),
-            button(CONFIRM_KEY, confirm, CONFIRM, dialog.control().is_some()),
-        ],
-    });
-    Node::Column { key: DIALOG, children }
 }
 
 #[cfg(test)]

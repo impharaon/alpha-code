@@ -691,7 +691,9 @@ export function collectG8Violations(
   }
   /** The texts each of the two edits, by the function that asks whether one has the focus. */
   const places = new Map<string, Set<string>>()
-  for (const [hook, target] of [["on_key", "handle_key"], ["on_ime", "handle_ime"]] as const) {
+  // What Rune hears first, whatever has the focus and also in a dialog over the page; what is left runs a command.
+  routed("on_key", "run_key")
+  for (const [hook, target] of [["on_key_capture", "handle_key"], ["on_ime", "handle_ime"]] as const) {
     for (const one of routed(hook, target)) {
       const words = wordsOf(one)
       if (!words.has("surface") || !words.has("focused")) {

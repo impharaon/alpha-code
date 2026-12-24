@@ -392,11 +392,6 @@ impl DesktopHost {
             }
         }
         if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
-            if field == PageTextField::ChatName && event.key == Key::Enter {
-                let taken = self.core.borrow_mut().answer_dialog(window);
-                self.record_intent_result(window, taken);
-                return true;
-            }
             let edited = match &event.key {
                 Key::Text(typed) => Some(current + &single_line(typed)),
                 Key::Backspace => {

@@ -11,6 +11,7 @@ use super::workspace::store_app_state;
 use super::*;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
 use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
+use crate::bindings::status::done;
 use crate::shell::SystemAsk;
 
 /// How long the clock on the wall is taken to stay as far ahead of UTC as it was.
@@ -39,12 +40,11 @@ pub(super) struct ShellScope {
 pub(crate) struct ShellWindow {
     /// Projects the window shows every chat of.
     expanded: BTreeSet<CanonicalDirectory>,
-    shows_archived: bool,
     /// The chat whose row was brought into view as the window went to it.
     revealed: Option<SessionId>,
     dialog: Option<ChatDialog>,
-    /// What the window says of something that went well.
-    notice: Option<Message>,
+    /// What the window says of something that went well, and since when.
+    toast: Option<(Message, MonotonicInstant)>,
     /// Where the window was before it went to the settings.
     before_settings: Option<Surface>,
 }
@@ -56,16 +56,12 @@ impl ShellWindow {
         &self.expanded
     }
 
-    pub(crate) const fn shows_archived(&self) -> bool {
-        self.shows_archived
-    }
-
     pub(crate) const fn dialog(&self) -> Option<&ChatDialog> {
         self.dialog.as_ref()
     }
 
-    pub(crate) const fn notice(&self) -> Option<Message> {
-        self.notice
+    pub(crate) fn toast(&self) -> Option<Message> {
+        self.toast.map(|(message, _)| message)
     }
 
     /// What is typed in the dialog, while it can be typed in.
@@ -80,7 +76,8 @@ pub(super) enum ShellEffect {
         session: SessionId,
         name: String,
     },
-    Deleted(SessionId),
+    /// The chat was deleted from the sidebar of a window.
+    Deleted(WindowId, SessionId),
     /// The text of a chat for the clipboard.
     Copy {
         window: WindowId,
@@ -138,7 +135,8 @@ impl DesktopHost {
     pub(crate) fn chat_copied(&self, window: WindowId, is_copied: bool) {
         let mut core = self.core.borrow_mut();
         if is_copied {
-            core.change_frame(window, |part| part.notice = Some(Message::ShellCopied)).ok();
+            let now = core.kernel.clock.monotonic();
+            core.change_frame(window, |part| part.toast = Some((Message::ShellCopied, now))).ok();
         } else {
             core.windows.tell(window, HostError::OperationRefused(Message::ShellCopyFailed));
         }
@@ -150,7 +148,11 @@ impl HostCore {
     pub(super) fn shell_effect(&mut self, effect: ShellEffect) -> Result<(), HostError> {
         match effect {
             ShellEffect::Renamed { session, name } => self.chat_renamed(session, name),
-            ShellEffect::Deleted(session) => self.chat_gone(session),
+            ShellEffect::Deleted(window, session) => {
+                self.chat_gone(session);
+                // The row that had the focus is gone with it.
+                self.windows.ask_system(window, SystemAsk::Focus(feature_conversation::COMPOSER));
+            }
             ShellEffect::Copy { window, text } => self.windows.ask_system(window, SystemAsk::CopyChat(text)),
             ShellEffect::Arranged => {
                 for state in self.windows.values_mut() {
@@ -242,6 +244,7 @@ impl HostCore {
         self.write_arrangement();
         for window in self.windows.ids() {
             self.reveal_chat(window);
+            self.take_toast_away(window);
         }
         let minute = self.kernel.clock.now_utc().epoch_millis().div_euclid(MINUTE_MS);
         if minute == std::mem::replace(&mut self.shell.minute, minute) {
@@ -331,25 +334,25 @@ impl HostCore {
         Ok(())
     }
 
-    /// The user closed what `window` said of something that went well.
-    pub(super) fn notice_read(&mut self, window: WindowId) {
-        self.change_frame(window, |part| part.notice = None).ok();
+    /// What `window` says of something that went well leaves by itself.
+    fn take_toast_away(&mut self, window: WindowId) {
+        let Some((message, since)) = self.windows.get(&window).and_then(|state| state.parts.shell().toast) else {
+            return;
+        };
+        let shown_for = self.kernel.clock.monotonic().nanos().saturating_sub(since.nanos());
+        if done(message).seconds().is_some_and(|seconds| shown_for >= u64::from(seconds) * 1_000_000_000) {
+            self.change_frame(window, |part| part.toast = None).ok();
+        }
     }
 
     pub(super) fn show_all_chats(&mut self, window: WindowId, folder: CanonicalDirectory) -> Result<(), HostError> {
         self.change_frame(window, |part| part.expanded.extend([folder]))
     }
 
-    pub(super) fn toggle_archived(&mut self, window: WindowId) -> Result<(), HostError> {
-        self.change_frame(window, |part| part.shows_archived = !part.shows_archived)
-    }
-
     /// Asks in `window` what the chat `session` is to be called.
     pub(super) fn ask_for_name(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
         let name = self.conversation.snapshot().chat_name(&session).unwrap_or_default();
-        self.change_frame(window, |part| part.dialog = Some(ChatDialog::new(session, ChatQuestion::Rename(name))))?;
-        self.windows.ask_system(window, SystemAsk::Focus(crate::bindings::dialog::NAME_KEY));
-        Ok(())
+        self.change_frame(window, |part| part.dialog = Some(ChatDialog::new(session, ChatQuestion::Rename(name))))
     }
 
     /// Asks in `window` whether the chat `session` is to be deleted.
@@ -395,7 +398,7 @@ impl HostCore {
                 if is_done {
                     effects.look_again(match control {
                         EngineControl::Rename { name, .. } => ShellEffect::Renamed { session, name },
-                        _ => ShellEffect::Deleted(session),
+                        _ => ShellEffect::Deleted(window, session),
                     });
                 }
                 None

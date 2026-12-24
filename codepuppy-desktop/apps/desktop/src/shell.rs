@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
     Titlebar, Tx, WindowSpec, col, open_window,
@@ -429,6 +429,7 @@ impl WindowShell {
         let (x, y) = TRAFFIC_LIGHTS;
         dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
+            .on_key_capture(typed_key)
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 // Every window hears that the application quits; the host they share ends once.
@@ -702,12 +703,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     close_label: catalog.text(Message::FrameNoticeClose),
                     focus_return: shell.writes_beside(Place::Notices, &places),
                 }),
-                dialog: drawn.remove(&Place::Dialog),
+                over: [Place::Dialog, Place::Toasts].iter().filter_map(|place| drawn.remove(place)).collect(),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
             .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
             })
@@ -721,8 +721,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 }
 
 impl WindowShell {
-    /// Writes a key in the text that has the focus. The text hears it first: Rune makes a press of the space
-    /// bar and Return on what has the focus.
+    /// Writes a key in the text that has the focus.
     fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
         let focused = tx.focused();
         if self.host.edit_before_key(self.window, event, focused, &mut self.editing) {
@@ -778,6 +777,12 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     taken
 }
 
+/// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune
+/// makes a press of the space bar and Return on what has the focus.
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    shell.handle_key(event, tx)
+}
+
 /// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
@@ -796,10 +801,6 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
-    }
-    // A dialog keeps its keys from the page behind it, where a text would have heard them.
-    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
-        return true;
     }
     let taken = shell.host.run_key(shell.window, event);
     shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);

@@ -4,18 +4,20 @@
 use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
+use crate::components::{IconButton, Menu, MenuItem, menu_item_key, overlay_layer, popup_key};
 use crate::theme::ThemeChoice;
-use crate::{DesktopTheme, I18nCatalog, Locale};
+use crate::{DesktopTheme, I18nCatalog, Locale, NativeSlots};
 
 const SIZE: (f32, f32) = (248.0, 600.0);
 
 struct Shown {
     sidebar: ContextualSidebar,
     presses: Vec<UiIntent>,
+    slots: NativeSlots,
 }
 
 const fn to(index: usize) -> UiIntent {
-    UiIntent::Choose { listbox: "side", index }
+    UiIntent::Choose { listbox: "app/side", index }
 }
 
 fn words(text: &str) -> ChoiceLabel {
@@ -28,17 +30,20 @@ fn view(shown: &Shown, _: &mut Cx<Shown>) -> El {
     node.validate().unwrap();
     let catalog = I18nCatalog::new(Locale::ZhCn);
     assert_eq!(catalog.missing_keys(&node), Vec::<&str>::new());
-    crate::render::render_node(
-        &node,
-        RenderContext { catalog: &catalog, theme: &theme },
-        |shown: &mut Shown, intent| {
-            shown.presses.push(intent);
-        },
-    )
+    let context = RenderContext { catalog: &catalog, theme: &theme };
+    let parts = WindowParts { selected: None, slots: Some(&shown.slots) };
+    let send = |shown: &mut Shown, intent| shown.presses.push(intent);
+    let sidebar = crate::render::render_node_in(&node, context, parts, send);
+    el().w_full().h_full().child(sidebar).child(overlay_layer())
 }
 
 fn draw_it(sidebar: ContextualSidebar) -> Runtime<Shown> {
-    let mut rt = Runtime::new(Shown { sidebar, presses: Vec::new() }, view, SIZE, Env::new(false, 2.0));
+    let mut rt = Runtime::new(
+        Shown { sidebar, presses: Vec::new(), slots: NativeSlots::default() },
+        view,
+        SIZE,
+        Env::new(false, 2.0),
+    );
     rt.frame(0.0);
     rt
 }
@@ -69,8 +74,9 @@ fn type_key(rt: &mut Runtime<Shown>, key: Key) {
 /// The projects of the user with their chats: two of the first are shown, the second is folded.
 fn projects() -> ContextualSidebar {
     let chat = |key: &str, index| SideRow { level: SideLevel::Nested, ..SideRow::new(key, words(key), to(index)) };
-    let menu = SideButton::new("ses_1/rename", IconName::Pencil, words("rename"), to(3));
-    let first = SideRow { buttons: vec![menu], end: Some(SideMark::Words(words("3 小时"))), ..chat("ses_1", 2) };
+    let menu = Menu::new(IconButton::new("ses_1/menu", IconName::More, words("actions")).sm())
+        .item(MenuItem::new(words("rename")).press(to(3)));
+    let first = SideRow { menu: Some(menu.into()), end: Some(SideMark::Words(words("3 小时"))), ..chat("ses_1", 2) };
     let more = SideRow { level: SideLevel::More, ..SideRow::new("more", words("more"), to(5)) };
     let project = |key: &str, is_folded, press, parts| SideSection {
         fold: Some((is_folded, to(press))),
@@ -91,12 +97,13 @@ fn projects() -> ContextualSidebar {
 
 #[test]
 fn everything_in_a_sidebar_can_be_pressed_with_the_pointer_and_with_the_keyboard() {
+    let entry = menu_item_key("ses_1/menu", 0);
     let expected = [
         ("new", UiIntent::Command("chat.new")),
         ("search", to(0)),
         ("open", to(1)),
         ("ses_1", to(2)),
-        ("ses_1/rename", to(3)),
+        ("ses_1/menu", to(3)),
         ("ses_2", to(4)),
         ("more", to(5)),
         ("folded", to(6)),
@@ -105,6 +112,9 @@ fn everything_in_a_sidebar_can_be_pressed_with_the_pointer_and_with_the_keyboard
     let mut rt = draw_it(projects());
     for (key, intent) in expected {
         press(&mut rt, key);
+        if key == "ses_1/menu" {
+            press(&mut rt, &entry);
+        }
         assert_eq!(rt.state.presses.pop(), Some(intent), "{key}");
     }
     let mut rt = draw_it(projects());
@@ -112,6 +122,11 @@ fn everything_in_a_sidebar_can_be_pressed_with_the_pointer_and_with_the_keyboard
         type_key(&mut rt, Key::Tab);
         assert!(info(&rt, key).focused, "Tab goes to {key} next");
         type_key(&mut rt, Key::Enter);
+        if key == "ses_1/menu" {
+            assert!(info(&rt, &entry).focused, "the first entry can be taken at once");
+            type_key(&mut rt, Key::Enter);
+            assert!(info(&rt, key).focused, "the keyboard is where it was");
+        }
         assert_eq!(rt.state.presses.pop(), Some(intent), "{key}");
     }
     assert!(!rt.elements().iter().any(|info| info.key.as_deref() == Some("ses_3")), "its project is folded");
@@ -145,13 +160,14 @@ fn only_the_list_scrolls() {
 }
 
 #[test]
-fn the_buttons_of_a_row_stand_in_the_place_of_its_age_and_take_no_press_from_it() {
+fn the_menu_of_a_row_stands_in_the_place_of_its_age_and_takes_no_press_from_it() {
     let mut rt = draw_it(projects());
-    let (row, button) = (info(&rt, "ses_1").rect, info(&rt, "ses_1/rename").rect);
+    let (row, button) = (info(&rt, "ses_1").rect, info(&rt, "ses_1/menu").rect);
     assert_eq!(button[0] + button[2], SIZE.0 - 8.0 - 4.0, "at the end of the row");
     assert_eq!(button[1] + button[3] / 2.0, row[1] + row[3] / 2.0);
-    press(&mut rt, "ses_1/rename");
-    assert_eq!(rt.state.presses, [to(3)], "the chat is not opened besides");
+    press(&mut rt, "ses_1/menu");
+    assert_eq!(rt.state.presses, [], "the chat is not opened besides");
+    assert!(rt.find(&popup_key("ses_1/menu")).is_some());
 }
 
 #[test]

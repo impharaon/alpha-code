@@ -39,7 +39,6 @@ impl HostCore {
             folded: &layout.folded_projects,
             expanded: part.expanded(),
             archived: archived.iter().cloned().zip(chats.folder_names(archived)).collect(),
-            shows_archived: part.shows_archived(),
             shown: state.chat.as_ref().and_then(|chat| chat.session.as_ref()),
             now: self.kernel.clock.now_utc(),
             offset_minutes: self.shell.offset_minutes(),
@@ -88,7 +87,6 @@ impl DesktopHost {
             SidebarTarget::Delete(session) => return self.core.borrow_mut().ask_to_delete(window, session),
             SidebarTarget::ShowAll(folder) => return self.core.borrow_mut().show_all_chats(window, folder),
             SidebarTarget::Arrange(change) => self.core.borrow_mut().arrange(change),
-            SidebarTarget::ToggleArchived => return self.core.borrow_mut().toggle_archived(window),
             SidebarTarget::Retry => return self.core.borrow_mut().retry_chats(window),
         }
         Ok(())

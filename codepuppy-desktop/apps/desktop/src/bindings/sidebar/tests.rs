@@ -1,5 +1,6 @@
 use codepuppy_session::ChatEntry;
 use codepuppy_ui::Locale;
+use codepuppy_ui::components::{MenuEntry, Trigger};
 
 use super::*;
 
@@ -23,12 +24,26 @@ fn project(path: &str, total: usize, listed: usize) -> ProjectEntry {
     ProjectEntry { folder, name: name.to_owned(), total, chats: chats.collect() }
 }
 
-/// Rows of `parts` that stand there, as their label with what is at their end.
-fn rows(parts: &[SidePart]) -> Vec<(String, String)> {
-    let words = |label: &ChoiceLabel| match label {
+/// What the menu `node` offers, as its words with where they lead.
+fn menu(sidebar: &Sidebar, node: Option<&Node>) -> Vec<(String, Option<SidebarTarget>)> {
+    let menu: &Menu = node.unwrap().try_into().unwrap();
+    let mut offered = Vec::new();
+    for entry in &menu.entries {
+        let MenuEntry::Item(item) = entry else { continue };
+        offered.push((words(&item.label), item.press.and_then(|press| sidebar.target(press)).cloned()));
+    }
+    offered
+}
+
+fn words(label: &ChoiceLabel) -> String {
+    match label {
         ChoiceLabel::Text(text) => text.clone(),
         ChoiceLabel::Message(key) => I18nCatalog::new(Locale::ZhCn).text(Message::from_key(key).unwrap()).to_owned(),
-    };
+    }
+}
+
+/// Rows of `parts` that stand there, as their label with what is at their end.
+fn rows(parts: &[SidePart]) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     for part in parts {
         match part {
@@ -57,7 +72,6 @@ fn a_project_shows_its_latest_chats_and_the_others_once_they_are_asked_for() {
             folded: &folded,
             expanded,
             archived: Vec::new(),
-            shows_archived: false,
             shown: Some(&shown),
             now: UtcTimestamp::from_epoch_millis(3 * 60_000),
             offset_minutes: 480,
@@ -77,13 +91,21 @@ fn a_project_shows_its_latest_chats_and_the_others_once_they_are_asked_for() {
         ["app/chat/ses_shop_1"]
     );
     assert_eq!(sidebar.target(drawn[1].press), Some(&SidebarTarget::Chat(shown.clone())));
-    let does = |at: usize| sidebar.target(drawn[1].buttons[at].press).cloned().unwrap();
+    let does = |words: &str, target| (words.to_owned(), Some(target));
     assert_eq!(
-        [does(0), does(1), does(2)],
+        menu(&sidebar, drawn[1].menu.as_ref()),
         [
-            SidebarTarget::Rename(shown.clone()),
-            SidebarTarget::Copy(shown.clone()),
-            SidebarTarget::Delete(shown.clone())
+            does("重命名", SidebarTarget::Rename(shown.clone())),
+            does("复制对话内容", SidebarTarget::Copy(shown.clone())),
+            does("删除", SidebarTarget::Delete(shown.clone()))
+        ]
+    );
+    let shop = sidebar.drawn.sections()[1];
+    assert_eq!(
+        menu(&sidebar, shop.menu.as_ref()),
+        [
+            does("在此项目新建对话", SidebarTarget::NewChat(Some(folder("/work/shop")))),
+            does("归档项目", SidebarTarget::Arrange(LayoutChange::ArchiveProject(folder("/work/shop"))))
         ]
     );
     assert_eq!(sidebar.target(drawn[5].press), Some(&SidebarTarget::ShowAll(folder("/work/shop"))));
@@ -96,28 +118,33 @@ fn a_project_shows_its_latest_chats_and_the_others_once_they_are_asked_for() {
 fn projects_that_were_put_away_come_back_from_the_foot() {
     let catalog = I18nCatalog::new(Locale::ZhCn);
     let none = BTreeSet::new();
-    let draw = |shows_archived| {
-        let named = |path: &str, name: &str| (folder(path), name.to_owned());
+    let draw = |away: &[&str]| {
+        let named = |name: &&str| (folder(&format!("/work/{name}")), (*name).to_owned());
         let list = Projects {
             listed: Vec::new(),
             folded: &none,
             expanded: &none,
-            archived: vec![named("/work/b", "b"), named("/work/a", "a")],
-            shows_archived,
+            archived: away.iter().map(named).collect(),
             shown: None,
             now: UtcTimestamp::from_epoch_millis(0),
             offset_minutes: 0,
         };
         chats(ChatList::Known(list), &catalog)
     };
-    let named = |sidebar: &Sidebar| rows(&sidebar.drawn.foot).into_iter().map(|(label, _)| label).collect::<Vec<_>>();
-    assert_eq!(named(&draw(false)), ["已归档 2 个项目"]);
-    let open = draw(true);
-    assert_eq!(named(&open), ["已归档 2 个项目", "恢复「b」", "恢复「a」", "全部恢复"]);
-    let [_, SidePart::Row(first), _, SidePart::Row(all)] = open.drawn.foot.as_slice() else { panic!("{open:?}") };
-    let back = SidebarTarget::Arrange(LayoutChange::RestoreProject(folder("/work/b")));
-    assert_eq!(open.target(first.press), Some(&back));
-    assert_eq!(open.target(all.press), Some(&SidebarTarget::Arrange(LayoutChange::RestoreEveryProject)));
+    let back = |words: &str, change| (words.to_owned(), Some(SidebarTarget::Arrange(change)));
+    let one =
+        |name: &str| back(&format!("恢复「{name}」"), LayoutChange::RestoreProject(folder(&format!("/work/{name}"))));
+    let offers = |sidebar: &Sidebar| {
+        let [SidePart::Page(node)] = sidebar.drawn.foot.as_slice() else { panic!("{sidebar:?}") };
+        let button = <&Menu>::try_from(node).unwrap().trigger.clone();
+        let Trigger::Button(button) = button else { panic!("{button:?}") };
+        (words(&button.label), menu(sidebar, Some(node)))
+    };
+    let (said, offered) = offers(&draw(&["b", "a"]));
+    assert_eq!(said, "已归档 2 个项目");
+    assert_eq!(offered, [one("b"), one("a"), back("全部恢复", LayoutChange::RestoreEveryProject)]);
+    assert_eq!(offers(&draw(&["a"])).1, [one("a")], "one needs no way back for all of them");
+    assert_eq!(draw(&[]).drawn.foot, []);
 }
 
 #[test]
@@ -144,7 +171,8 @@ fn every_state_of_the_list_can_be_drawn_and_leads_somewhere() {
         let sidebar = chats(list, &I18nCatalog::default());
         view(&sidebar).validate().unwrap();
         assert_eq!(sidebar.target(sidebar.drawn.buttons[0].press), Some(&SidebarTarget::NewChat(None)));
-        let again = sidebar.drawn.row(RETRY_KEY).and_then(|row| sidebar.target(row.press));
+        let node = view(&sidebar);
+        let again = node.component::<Button>(RETRY_KEY).and_then(|button| sidebar.target(button.press?));
         assert_eq!(again, is_failed.then_some(&SidebarTarget::Retry));
     }
     let sidebar = settings(Surface::Settings, SettingsSectionTab::Memory);

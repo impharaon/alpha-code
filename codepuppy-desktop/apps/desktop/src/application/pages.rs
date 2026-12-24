@@ -23,10 +23,13 @@ pub enum Place {
     Notices,
     /// Above everything, until it is answered.
     Dialog,
+    /// Above everything for a moment: something went well.
+    Toasts,
 }
 
 impl Place {
-    pub const ALL: [Place; 6] = [Place::Page, Place::Rail, Place::Sidebar, Place::Tools, Place::Notices, Place::Dialog];
+    pub const ALL: [Place; 7] =
+        [Place::Page, Place::Rail, Place::Sidebar, Place::Tools, Place::Notices, Place::Dialog, Place::Toasts];
 }
 
 /// What the places of one window are drawn from in one frame.
@@ -52,9 +55,9 @@ impl HostCore {
             Place::Notices => {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| unsent(state, drawing.models));
-                let told = || state.parts.shell().notice().map(status_binding::done);
-                failure.map(|failure| status_binding::view(&failure)).or_else(told)
+                failure.map(|failure| status_binding::view(&failure))
             }
+            Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
             Place::Dialog => {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 drawing.state.parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog))
@@ -105,7 +108,7 @@ impl DesktopHost {
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
                 None => Ok(()),
             },
-            Place::Tools | Place::Notices => Ok(()),
+            Place::Tools | Place::Notices | Place::Toasts => Ok(()),
         };
         self.record_intent_result(window, taken);
     }

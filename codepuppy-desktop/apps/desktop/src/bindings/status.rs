@@ -19,6 +19,7 @@ use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
+use codepuppy_ui::components::{Toast, ToastLook, Toasts};
 use codepuppy_ui::{Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError};
 
@@ -37,10 +38,17 @@ pub fn view(failure: &HostError) -> Node {
     Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(failure).key() }
 }
 
+/// Key of what a window says of something that went well.
+pub const TOAST_KEY: &str = "app/toast";
+
 /// What a window says of something that went well and shows nowhere else.
-// LOOK: `Toast`, which leaves by itself.
-pub fn done(message: Message) -> Node {
-    Node::Notice { key: "app/window-notice", message: message.key() }
+pub fn done(message: Message) -> Toast {
+    Toast::new(TOAST_KEY, ToastLook::Success, message)
+}
+
+/// [`done`] in the corner of the window.
+pub fn toasts(message: Message) -> Node {
+    Toasts::new("app/toasts", vec![done(message)]).into()
 }
 
 /// What home asks above the chat nothing was said in yet.

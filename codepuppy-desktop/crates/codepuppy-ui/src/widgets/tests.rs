@@ -172,7 +172,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         page: PageSlot { key: shell.surface.key(), body, is_subtle: false },
         rail: None,
         notice: None,
-        dialog: None,
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |s: &mut Shell, intent| {
         if let FrameIntent::Pressed(key) = intent

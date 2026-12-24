@@ -44,8 +44,20 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 9] =
-    ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", "automations"];
+const PAGES: [&str; 12] = [
+    "home",
+    "chat",
+    "composer",
+    "model-picker",
+    "approval",
+    "settings",
+    "account",
+    "extensions",
+    "automations",
+    "chat-menu",
+    "rename",
+    "delete",
+];
 
 /// The size of a new window of the released client.
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -81,6 +93,8 @@ fn main() {
     app.begins(look == "dark");
     app.shows(page);
     refresh(&mut app.rt);
+    // What the pointer left has faded.
+    app.rt.frame(1.0);
     let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
     write_png(Path::new(out), width, height, &rgba).unwrap();
     let drawn: Vec<String> = app.rt.elements().iter().filter_map(measured).collect();
@@ -175,7 +189,28 @@ impl App<'_> {
                 self.press("customization/refresh");
                 self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
             }
-            _ => self.automates(),
+            "automations" => self.automates(),
+            "chat-menu" => self.chat_menu(None),
+            "rename" => self.chat_menu(Some("重命名")),
+            _ => self.chat_menu(Some("删除")),
+        }
+    }
+
+    /// Opens the menu of the chat in the sidebar, and presses the entry `words` in it.
+    fn chat_menu(&mut self, words: Option<&str>) {
+        self.chats();
+        let named = |rt: &Runtime<WindowShell>, words: &str| {
+            let named = |info: &ElementInfo| info.accessible_name.as_deref() == Some(words);
+            rt.elements().into_iter().find(named).and_then(|info| info.key)
+        };
+        self.until("the chat in the list", |rt| named(rt, "对话操作").is_some());
+        let menu = named(&self.rt, "对话操作").unwrap();
+        press_only(&mut self.rt, &menu);
+        refresh(&mut self.rt);
+        if let Some(words) = words {
+            let entry = named(&self.rt, words).unwrap();
+            press_only(&mut self.rt, &entry);
+            refresh(&mut self.rt);
         }
     }
 

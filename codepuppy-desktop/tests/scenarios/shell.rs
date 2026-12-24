@@ -30,6 +30,7 @@ use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
 use codepuppy_ui::Locale;
+use codepuppy_ui::components::menu_item_key;
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY,
@@ -440,8 +441,19 @@ fn chat(id: &str) -> String {
     chat_key(&SessionId::new(id).unwrap())
 }
 
-fn part(id: &str, part: &str) -> String {
-    chat_part_key(&SessionId::new(id).unwrap(), part)
+/// Presses the entry `words` of the menu behind the button `menu`.
+fn choose(rt: &mut Runtime<WindowShell>, menu: &str, words: &str) {
+    press(rt, menu);
+    let entry = (0..8).map(|index| menu_item_key(menu, index));
+    let entry = entry.into_iter().find(|entry| label_of(rt, entry).as_deref() == Some(words));
+    let entry = entry.unwrap_or_else(|| panic!("{menu} offers no {words}: {:?}", drawn(rt)));
+    press_only(rt, &entry);
+    refresh(rt);
+}
+
+/// The button with what can be done with the chat `id`.
+fn actions(id: &str) -> String {
+    chat_part_key(&SessionId::new(id).unwrap(), "menu")
 }
 
 /// What stands in the row `key`.
@@ -474,13 +486,13 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     assert_eq!(a11y_node(&rt, &chat("ses_notes")).unwrap().is_selected(), Some(true));
 
     // A new chat of a project is in its folder.
-    press(&mut rt, &project_part_key(&shop, "new"));
+    choose(&mut rt, &project_part_key(&shop, "menu"), "New chat in this project");
     until(&mut rt, "the new chat", |rt| host.chat(id_of(rt)).is_some_and(|chat| chat.directory == shop));
     assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
 
     press(&mut rt, &project_key(&shop));
     assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is folded");
-    press(&mut rt, &project_part_key(&notes, "archive"));
+    choose(&mut rt, &project_part_key(&notes, "menu"), "Archive project");
     assert!(element(&rt, &project_key(&notes)).is_none());
     tab_to(&mut rt, SIDEBAR_EDGE_KEY);
     key(&mut rt, Key::Right, Mods::NONE);
@@ -496,8 +508,8 @@ fn the_sidebar_lists_the_chats_of_every_project() {
     assert_eq!(edges(&rt, SIDEBAR_KEY)[2], wide, "it is as wide as it was made");
     assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");
     assert!(element(&rt, &project_key(&notes)).is_none(), "it is still put away");
-    press(&mut rt, ARCHIVED_KEY);
-    press(&mut rt, &project_part_key(&notes, "restore"));
+    let name = notes.as_str().rsplit('/').next().unwrap();
+    choose(&mut rt, ARCHIVED_KEY, &format!("Restore “{name}”"));
     assert!(element(&rt, &chat("ses_notes")).is_some());
     assert!(element(&rt, ARCHIVED_KEY).is_none(), "nothing is put away any more");
     world.nothing_left_this_computer();
@@ -543,13 +555,13 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
 
-    press(&mut rt, &part("ses_shop0", "rename"));
+    choose(&mut rt, &actions("ses_shop0"), "Rename");
     assert_eq!(focused(&rt).as_deref(), Some(NAME_KEY), "the name can be typed at once");
     for _ in 0.."Shop 0".len() {
         key(&mut rt, Key::Backspace, Mods::NONE);
     }
     assert!(a11y_node(&rt, CONFIRM_KEY).unwrap().is_disabled(), "a chat has a name");
-    type_text(&mut rt, "Spring sale");
+    ["Spring", " ", "sale"].into_iter().for_each(|letters| type_text(&mut rt, letters));
     world.engine.state().obstinate = true;
     key(&mut rt, Key::Enter, Mods::NONE);
     assert!(shows_words(&rt, "The chat was not renamed. Try again."));
@@ -560,15 +572,15 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     assert_eq!(label_of(&rt, &chat("ses_shop0")).as_deref(), Some("Spring sale"));
     assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));
 
-    press(&mut rt, &part("ses_shop0", "delete"));
+    choose(&mut rt, &actions("ses_shop0"), "Delete");
     assert!(shows_words(&rt, "“Spring sale” and all of its messages will be deleted."));
     press(&mut rt, CANCEL_KEY);
     assert!(element(&rt, &chat("ses_shop0")).is_some() && element(&rt, CONFIRM_KEY).is_none());
-    press(&mut rt, &part("ses_shop0", "delete"));
+    choose(&mut rt, &actions("ses_shop0"), "Delete");
     key(&mut rt, Key::Escape, Mods::NONE);
     assert!(element(&rt, CONFIRM_KEY).is_none(), "Escape is no answer");
     assert!(world.engine.state().chats.contains_key("ses_shop0"));
-    press(&mut rt, &part("ses_shop0", "delete"));
+    choose(&mut rt, &actions("ses_shop0"), "Delete");
     world.engine.state().obstinate = true;
     press(&mut rt, CONFIRM_KEY);
     assert!(shows_words(&rt, "The chat was not deleted. Try again."));
@@ -576,6 +588,8 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     press(&mut rt, CONFIRM_KEY);
     assert!(element(&rt, &chat("ses_shop0")).is_none() && element(&rt, CONFIRM_KEY).is_none());
     assert!(!world.engine.state().chats.contains_key("ses_shop0"));
+    type_text(&mut rt, "next");
+    assert_eq!(value(&rt, COMPOSER), "next", "what had the focus is gone with the chat");
     assert!(element(&rt, &chat("ses_shop1")).is_some());
 }
 
@@ -586,19 +600,21 @@ fn a_chat_is_copied_from_the_sidebar() {
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
-    press(&mut rt, &part("ses_shop0", "copy"));
-    refresh(&mut rt);
+    choose(&mut rt, &actions("ses_shop0"), "Copy chat");
     let copied = rt.take_copy_request().expect("the text of the chat");
     assert_eq!(copied.content().text(), "## User\nShop 0\n\n## Assistant\nAbout Shop 0");
     assert!(!shows_words(&rt, "Chat copied"), "nobody knows yet");
     rt.complete_copy(copied.id().unwrap(), Ok(()));
     refresh(&mut rt);
     assert!(shows_words(&rt, "Chat copied"));
-    press(&mut rt, NOTICE_CLOSE_KEY);
-    assert!(!shows_words(&rt, "Chat copied"));
+    world.clock.advance_millis(3_900);
+    refresh(&mut rt);
+    assert!(shows_words(&rt, "Chat copied"));
+    world.clock.advance_millis(200);
+    until(&mut rt, "the words leave by themselves", |rt| !shows_words(rt, "Chat copied"));
 
     world.engine.state().mute = true;
-    press_only(&mut rt, &part("ses_shop0", "copy"));
+    choose(&mut rt, &actions("ses_shop0"), "Copy chat");
     until(&mut rt, "the refusal", |rt| shows_words(rt, "The chat could not be read"));
 }
 

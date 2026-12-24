@@ -809,6 +809,7 @@ messages! {
     ShellProjects = "shell.projects" { zh: "项目", en: "Projects" }
     ShellProjectAdd = "shell.project.add" { zh: "添加项目", en: "Add project" }
     ShellProjectNewChat = "shell.project.new-chat" { zh: "在此项目新建对话", en: "New chat in this project" }
+    ShellProjectActions = "shell.project.actions" { zh: "{} 的操作", en: "Actions for {}" }
     ShellProjectArchive = "shell.project.archive" { zh: "归档项目", en: "Archive project" }
     ShellProjectsArchived = "shell.projects.archived" { zh: "已归档 {} 个项目", en: "Archived projects: {}" }
     ShellProjectRestore = "shell.project.restore" { zh: "恢复「{}」", en: "Restore “{}”" }
@@ -819,6 +820,7 @@ messages! {
     ShellChatsNone = "shell.chats.none" { zh: "还没有对话", en: "No chats yet" }
     ShellRetry = "shell.retry" { zh: "重试", en: "Try again" }
     ShellChatRunning = "shell.chat.running" { zh: "正在回答", en: "Answering" }
+    ShellChatActions = "shell.chat.actions" { zh: "对话操作", en: "Chat actions" }
     ShellChatRename = "shell.chat.rename" { zh: "重命名", en: "Rename" }
     ShellChatCopy = "shell.chat.copy" { zh: "复制对话内容", en: "Copy chat" }
     ShellChatDelete = "shell.chat.delete" { zh: "删除", en: "Delete" }
@@ -838,7 +840,6 @@ messages! {
     ShellSaidByUser = "shell.said-by.user" { zh: "用户", en: "User" }
     ShellSaidByAssistant = "shell.said-by.assistant" { zh: "助手", en: "Assistant" }
     ShellCopied = "shell.copied" { zh: "已复制对话内容", en: "Chat copied" }
-    ShellCancel = "shell.cancel" { zh: "取消", en: "Cancel" }
     ShellSave = "shell.save" { zh: "保存", en: "Save" }
     ShellBack = "shell.back" { zh: "返回", en: "Back" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }

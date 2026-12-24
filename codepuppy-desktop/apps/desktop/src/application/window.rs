@@ -60,8 +60,6 @@ impl HostCore {
         }
         if state.job_error.as_ref().map(status_binding::view) == shown {
             state.job_error = None;
-        } else if state.parts.shell().notice().map(status_binding::done) == shown {
-            self.notice_read(window);
         } else {
             self.unsent_read(window);
         }
@@ -196,7 +194,6 @@ impl DesktopHost {
             FrameIntent::NoticeClosed => {
                 self.close_notice(window);
             }
-            FrameIntent::DialogLeft => drop(self.core.borrow_mut().leave_dialog(window)),
         }
     }
 

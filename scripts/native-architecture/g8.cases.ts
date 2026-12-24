@@ -295,6 +295,10 @@ impl DesktopHost {
         }
         false
     }
+
+    pub fn run_key(&self, window: u64, event: &KeyEvent) -> bool {
+        event.mods.cmd && self.windows.get(window).preedit.is_none()
+    }
 }
 `
 /** Each page on its own surface: what is drawn, and where a press goes. */
@@ -312,7 +316,7 @@ const shell = `impl WindowShell {
     pub fn app(self) -> App<WindowShell> {
         let mut spec = AppSpec::new(window_view);
         spec.on_key = Some(window_key);
-        spec.with_state(self).on_ime(window_ime)
+        spec.with_state(self).on_key_capture(typed_key).on_ime(window_ime)
     }
 }
 
@@ -321,17 +325,19 @@ pub fn window_view(shell: &WindowShell) -> El {
     let body = match shell.surface {
 ${Object.entries(PRODUCT_ENTRIES).map(([area, surface]) => `        Surface::${surface} => render_node(&page, |shell, intent| shell.host.${area}_intent(shell.window, intent)),`).join("\n")}
     };
-    frame(body).on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| {
-        shell.host.handle_key(shell.window, event, tx.focused())
-    })
+    frame(body)
 }
 
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     shell.host.handle_ime(shell.window, event, tx.focused())
 }
 
-fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     shell.host.handle_key(shell.window, event, tx.focused())
+}
+
+fn window_key(shell: &mut WindowShell, event: &KeyEvent, _: &mut Tx) -> bool {
+    shell.host.run_key(shell.window, event)
 }
 `
 const entryTest = (area: string, surface: string) => `#[test]
@@ -541,7 +547,9 @@ test("keys and compositions have to reach the page in front, without waiting for
   const cases: Array<[Mutation, string]> = [
     [edit(APP + "/src/shell.rs", ".on_ime(window_ime)", ""), "shell.rs: input-route: the window registers no on_ime"],
     [edit(APP + "/src/shell.rs", "    shell.host.handle_ime(shell.window, event, tx.focused())", "    false"), "the on_ime of the window does not hand the event to handle_ime"],
-    [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to handle_key"],
+    [edit(APP + "/src/shell.rs", ".on_key_capture(typed_key)", ""), "shell.rs: input-route: the window registers no on_key_capture"],
+    [edit(APP + "/src/shell.rs", "on_key_capture(typed_key)", "on_key_capture(ignored)"), "the on_key_capture of the window does not hand the event to handle_key"],
+    [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to run_key"],
     [append(HOST + "/input.rs", "\nfn remember(text: &str) {\n    std::fs::write(\"draft\", text).ok();\n}\n"), "input-route: std::fs would hold up the window"],
     [append(HOST + "/input.rs", "\nuse std::{net, time};\n"), "input-route: std::net would hold up the window"],
     [append(APP + "/src/bindings/settings.rs", "\nuse std as system;\nfn load() {\n    system::fs::read(\"x\").ok();\n}\n"), "bindings/settings.rs:13: input-route: std::fs would hold up the window"],

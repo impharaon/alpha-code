@@ -31,6 +31,17 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 左栏里那段对话的菜单,和菜单里的一项。 */
+const chatMenu = async (view: Page) => {
+  await openChat(view)
+  await view.locator(".cs-item", { hasText: "看看周报文件夹" }).first().hover()
+  await view.getByRole("button", { name: "对话操作" }).first().click()
+}
+const inChatMenu = (name: string) => async (view: Page) => {
+  await chatMenu(view)
+  await view.getByRole("menuitem", { name }).click()
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -42,6 +53,9 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
+  "chat-menu": { go: chatMenu, sees: ["复制对话内容"] },
+  rename: { go: inChatMenu("重命名"), sees: ["重命名对话"] },
+  delete: { go: inChatMenu("删除"), sees: ["删除这个对话?"] },
 }
 
 const wanted = PAGES[page ?? ""]

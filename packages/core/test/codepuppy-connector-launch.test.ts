@@ -1032,9 +1032,9 @@ function npmDeclarationFixture() {
   const root = connectionRoot()
   const npm = path.join(root, "npm")
   for (const dir of ["bin", "lib/utils", "node_modules/@npmcli"]) mkdirSync(path.join(npm, dir), { recursive: true })
-  copyFileSync(new URL("./fixture/npm-launch/npx-cli.js", import.meta.url), path.join(npm, "bin/npx-cli.js"))
-  copyFileSync(new URL("./fixture/npm-launch/npm-cli.js", import.meta.url), path.join(npm, "bin/npm-cli.js"))
-  copyFileSync(new URL("./fixture/npm-launch/cmd-list.js", import.meta.url), path.join(npm, "lib/utils/cmd-list.js"))
+  copyFileSync(new URL("./fixture/npm-launch/codepuppy-npx-cli.js", import.meta.url), path.join(npm, "bin/npx-cli.js"))
+  copyFileSync(new URL("./fixture/npm-launch/codepuppy-npm-cli.js", import.meta.url), path.join(npm, "bin/npm-cli.js"))
+  copyFileSync(new URL("./fixture/npm-launch/codepuppy-cmd-list.js", import.meta.url), path.join(npm, "lib/utils/cmd-list.js"))
   const util = createRequire(new URL("../../util/package.json", import.meta.url))
   const config = util.resolve("@npmcli/config/package.json")
   symlinkSync(path.dirname(config), path.join(npm, "node_modules/@npmcli/config"), "dir")
@@ -1403,7 +1403,7 @@ test("official npm resolution facts preserve relative release age without a cloc
   const configModule = path.join(path.dirname(path.dirname(input.launchers.npmCli)), "node_modules/@npmcli/config")
   rmSync(configModule) // Only the symlink created by npmDeclarationFixture.
   const sources: Record<string, string> = JSON.parse(
-    gunzipSync(readFileSync(new URL("./fixture/npm-launch/npm-config-source.json.gz", import.meta.url))).toString(),
+    gunzipSync(readFileSync(new URL("./fixture/npm-launch/codepuppy-npm-config-source.json.gz", import.meta.url))).toString(),
   )
   for (const [file, source] of Object.entries(sources)) {
     const target = path.join(configModule, file)
@@ -1456,21 +1456,21 @@ function npmCaptureFixture() {
   const prefix = path.join(f.launchers.runtimeRoot, "prepared", key)
   mkdirSync(path.join(prefix, "node_modules/.bin"), { recursive: true })
   copyFileSync(
-    new URL("./fixture/npm-launch/installed-package.json", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-installed-package.json", import.meta.url),
     path.join(prefix, "package.json"),
   )
   copyFileSync(
-    new URL("./fixture/npm-launch/installed-package-lock.json", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-installed-package-lock.json", import.meta.url),
     path.join(prefix, "package-lock.json"),
   )
   const npm = path.dirname(path.dirname(f.launchers.npmCli))
   mkdirSync(path.join(npm, "node_modules/libnpmexec/lib"), { recursive: true })
   copyFileSync(
-    new URL("./fixture/npm-launch/libnpmexec-package.json", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-libnpmexec-package.json", import.meta.url),
     path.join(npm, "node_modules/libnpmexec/package.json"),
   )
   copyFileSync(
-    new URL("./fixture/npm-launch/get-bin-from-manifest.js", import.meta.url),
+    new URL("./fixture/npm-launch/codepuppy-get-bin-from-manifest.js", import.meta.url),
     path.join(npm, "node_modules/libnpmexec/lib/get-bin-from-manifest.js"),
   )
   const util = createRequire(new URL("../../util/package.json", import.meta.url))
@@ -1520,7 +1520,7 @@ test("npm capture records actual package bins and its receipt survives an offlin
 
 test("npm capture uses the official package-name default among distinct bins", async () => {
   const f = npmCaptureFixture()
-  const manifest = JSON.parse(readFileSync(new URL("./fixture/npm-launch/npm-package.json", import.meta.url), "utf8"))
+  const manifest = JSON.parse(readFileSync(new URL("./fixture/npm-launch/codepuppy-npm-package.json", import.meta.url), "utf8"))
   // Counterfactual ordering of the actual npm manifest: first-key selection would choose npx.
   manifest.bin = { npx: manifest.bin.npx, npm: manifest.bin.npm }
   const root = JSON.parse(readFileSync(path.join(f.prefix, "package.json"), "utf8"))
@@ -1591,7 +1591,7 @@ function npmSourceFixture() {
     mkdirSync(path.dirname(target), { recursive: true })
     symlinkSync(directory, target, "dir")
   }
-  const sources: Record<string, string> = JSON.parse(gunzipSync(readFileSync(new URL("./fixture/npm-launch/npm-source-helpers.json.gz", import.meta.url))).toString())
+  const sources: Record<string, string> = JSON.parse(gunzipSync(readFileSync(new URL("./fixture/npm-launch/codepuppy-npm-source-helpers.json.gz", import.meta.url))).toString())
   for (const [file, source] of Object.entries(sources)) {
     const target = path.join(npm, "node_modules", file)
     mkdirSync(path.dirname(target), { recursive: true })
@@ -1741,7 +1741,7 @@ test("uv content facts retain requirements config and editable contents across L
     root: string; declaration: ReturnType<typeof parseUvToolSettings>;
     replies: { input: string; output: string }[];
     sourceFiles: Record<string, string>; requirementsFiles: Record<string, string>;
-  } = JSON.parse(readFileSync(new URL("./fixture/uv-requirements.json", import.meta.url), "utf8"))
+  } = JSON.parse(readFileSync(new URL("./fixture/codepuppy-uv-requirements.json", import.meta.url), "utf8"))
   const prepare = async (root: string, business: string) => {
     const input = npmSourceFixture()
     const declaration: typeof capture.declaration = JSON.parse(JSON.stringify(capture.declaration).replaceAll(capture.root, root))
@@ -1877,7 +1877,7 @@ test("npm call binding keeps shell syntax and current business values out of the
 // Component layer: real local source bytes from the r8 setuptools/uv probe.
 test("Python source identity excludes dotenv business credentials", async () => {
   const input = npmSourceFixture()
-  const capture = JSON.parse(readFileSync(new URL("./fixture/uv-requirements.json", import.meta.url), "utf8")) as { sourceFiles: Record<string, string> }
+  const capture = JSON.parse(readFileSync(new URL("./fixture/codepuppy-uv-requirements.json", import.meta.url), "utf8")) as { sourceFiles: Record<string, string> }
   const source = path.join(input.root, "source")
   mkdirSync(source)
   writeFileSync(path.join(source, "module.py"), capture.sourceFiles["src/owned_editable/__init__.py"]!)
@@ -1937,7 +1937,7 @@ test("connector preparation repairs missing Python and a damaged standard librar
 // and pinned packaging/pip JSON replies. No invented external-format fixture.
 test("uv remote requirements keep credential rotation offline and detect changed source contents", async () => {
   const input = npmSourceFixture()
-  const capture = JSON.parse(readFileSync(new URL("./fixture/uv-requirements.json", import.meta.url), "utf8")) as { remoteSettings: string; remoteOfflineSettings: string; remoteOrigin: string; remoteArguments: string[]; replies: { input: string; output: string }[] }
+  const capture = JSON.parse(readFileSync(new URL("./fixture/codepuppy-uv-requirements.json", import.meta.url), "utf8")) as { remoteSettings: string; remoteOfflineSettings: string; remoteOrigin: string; remoteArguments: string[]; replies: { input: string; output: string }[] }
   let requests = 0, status = 200, body = "packaging<25\n"
   const authorizations: string[] = []
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) { requests++; authorizations.push(request.headers.get("authorization") ?? ""); return new Response(body, { status, headers: { "cache-control": "max-age=0, must-revalidate" } }) } })

@@ -353,12 +353,12 @@ fn a_copy_replaces_what_the_user_agreed_to_and_nothing_that_came_there_since() {
     fs::remove_dir_all(&place).unwrap();
 }
 
-/// A large file is checked and put together away from the window: none of its turns takes a good part of what
+/// The largest file the released client shows is checked and put together away from the window: none of its turns takes a good part of what
 /// that takes.
 #[test]
 fn a_large_file_is_checked_while_the_window_goes_on() {
     let desktop = Desktop::new("files-large");
-    let bytes = vec![7_u8; 16 * 1024 * 1024];
+    let bytes = vec![7_u8; 32 * 1024 * 1024];
     fs::write(desktop.world.folder.path.join("scan.png"), &bytes).unwrap();
     let (host, rt) = desktop.start(true, Surface::Workspace);
     let since = Instant::now();

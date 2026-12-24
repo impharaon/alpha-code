@@ -622,12 +622,12 @@ impl CloudHost {
         Ok(CloudDesk {
             jobs,
             line: AccountLine {
-                transport: self.transport.clone().ok_or(HostError::CloudOffline)?,
+                transport: self.transport.clone().ok_or(HostError::CloudNotConnected)?,
                 account: self.account.clone(),
                 epoch,
             },
             storage: Arc::clone(&self.storage),
-            limits: self.limits.map_err(|_| HostError::CloudOffline)?,
+            limits: self.limits.map_err(CloudError::from)?,
             consents: self.held().consents.clone(),
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),
@@ -1765,7 +1765,7 @@ fn sidecar_reply(
         Err(HostError::Cloud(error @ (CloudError::Payload(_) | CloudError::InvalidCall))) => {
             failed("invalid-input", error.to_string(), CloudFailureNext::None)
         }
-        Err(HostError::CloudOffline) => {
+        Err(HostError::CloudOffline | HostError::CloudNotConnected) => {
             failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
         }
         Err(error) => failed("cloud_failed", error.to_string(), CloudFailureNext::None),

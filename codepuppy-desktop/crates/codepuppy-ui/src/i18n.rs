@@ -127,6 +127,10 @@ messages! {
         zh: "本地记录读不出来，原文件没有改动",
         en: "The local records can’t be read. The file was left as it is."
     }
+    AppRecordRefused = "app.record-refused" {
+        zh: "本地记录没有接受这次改动，什么也没有变",
+        en: "The local records didn’t take this change. Nothing changed."
+    }
     AppDataNoPermission = "app.data.no-permission" {
         zh: "没有权限写入 Code Puppy 的数据文件夹，没有保存，请检查文件夹权限后重试",
         en: "Code Puppy isn’t allowed to write to its data folder, so nothing was saved. Check the folder’s permissions and try again."
@@ -138,6 +142,10 @@ messages! {
     AppKeychainUnavailable = "app.keychain-unavailable" {
         zh: "系统钥匙串不可用，没有保存，请解锁钥匙串后再试",
         en: "The system keychain isn’t available, so nothing was saved. Unlock it and try again."
+    }
+    AppServiceMissing = "app.service-missing" {
+        zh: "这个版本没有接上这项服务，没有执行任何操作",
+        en: "This version isn’t connected to that service. Nothing was done."
     }
     AppLinkUnusable = "app.link-unusable" { zh: "这个链接打不开，没有执行任何操作", en: "This link can’t be opened. Nothing was done." }
     StatusFollowupQueue = "app.status.followup-queue" {
@@ -628,6 +636,10 @@ messages! {
         en: "This is over the cloud limit. Make it smaller and try again."
     }
     CloudRefused = "cloud.refused" { zh: "云服务没有接受这次请求", en: "The cloud didn’t accept this request." }
+    CloudAnswerUnreadable = "cloud.answer-unreadable" {
+        zh: "这个版本读不懂云服务的回答，请更新应用",
+        en: "This version doesn’t understand the cloud’s answer. Update the app."
+    }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
@@ -778,6 +790,18 @@ messages! {
         zh: "这个会话已不存在，草稿已保留，可在新会话中发送",
         en: "This session no longer exists. Your draft is kept; send it in a new session."
     }
+    ConversationUnread = "conversation.unread" {
+        zh: "对话读取失败，重新打开这个对话会再读一次",
+        en: "Couldn’t load this conversation. Open it again to read it once more."
+    }
+    ConversationSessionsUnread = "conversation.sessions.unread" {
+        zh: "历史对话读取失败，重新打开列表会再读一次",
+        en: "Couldn’t load your past chats. Open the list again to read them once more."
+    }
+    ConversationControlRefused = "conversation.control-refused" {
+        zh: "引擎没有接受这次操作，对话没有变化",
+        en: "The engine didn’t accept this. The conversation hasn’t changed."
+    }
     ConversationRejectedSelection = "conversation.rejected.selection" {
         zh: "所选模型或助手不可用，这条消息没有发送，草稿已保留",
         en: "The selected model or agent isn’t available, so this message wasn’t sent. Your draft is kept."
@@ -892,6 +916,14 @@ messages! {
     ApprovalProtected = "approval.protected" {
         zh: "这个位置受保护，不能授权写入",
         en: "This location is protected and can’t be opened for writing."
+    }
+    ApprovalNotTaken = "approval.not-taken" {
+        zh: "还没有允许，请求还在等，请重新回答",
+        en: "Nothing was allowed yet. The request is still waiting; answer it again."
+    }
+    ApprovalFolderClosed = "approval.folder-closed" {
+        zh: "这个文件夹不能单独放开，请求还在等，可以拒绝后换一个位置",
+        en: "This folder can’t be opened on its own. The request is still waiting; you can deny it and use another place."
     }
 
     // ── permission tiers ────────────────────────────────────────────────────────────────

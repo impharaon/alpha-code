@@ -1,4 +1,8 @@
 //! What a window says of a press, or of the work it queued, that failed.
+//!
+//! Every kind is named: one that is new has no sentence until somebody gives it the one that is true for it.
+//! "Try again" is for what is over with the next press, and says nothing to anybody else.
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
 use codepuppy_automation::DomainError as AutomationDomainError;
@@ -84,7 +88,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
         HostError::Preview(error) => preview_error(error),
         HostError::Account(error) => account_error(error),
         HostError::Gateway(error) => gateway_error(*error),
-        HostError::AccountUnavailable => Message::AccountUnreachable,
+        HostError::AccountUnavailable | HostError::CloudNotConnected => Message::AppServiceMissing,
         HostError::Cloud(error) => cloud_error(error),
         HostError::CloudOffline => Message::CloudUnreachable,
         HostError::Automation(AutomationError::LedgerUnreadable(_)) => Message::AppRecordUnreadable,
@@ -97,11 +101,12 @@ pub(crate) fn window_error(error: &HostError) -> Message {
             | SessionError::UnknownSession
             | SessionError::StaleSnapshot
             | SessionError::Dock(_),
-        ) => Message::AppItemChanged,
-        HostError::Control(ControlFailure::Refused)
-        | HostError::Session(SessionError::IdMint(_))
+        )
+        | HostError::UnknownWindow => Message::AppItemChanged,
+        HostError::Control(ControlFailure::Refused) => Message::ConversationControlRefused,
+        // The next press asks for the same anew.
+        HostError::Session(SessionError::IdMint(_))
         | HostError::AppState(AppStateWriteError::Conflict)
-        | HostError::UnknownWindow
         | HostError::RandomSource
         | HostError::Clear(ClearError::StaleGeneration | ClearError::WrongPhase) => Message::AppOperationFailed,
     }
@@ -201,20 +206,22 @@ const fn approval_error(error: &ApprovalError) -> Message {
         ApprovalError::Permissions(PermissionsError::ProtectedTarget) => Message::ApprovalProtected,
         ApprovalError::Permissions(PermissionsError::TargetUnavailable) => Message::WorkspaceFolderMissing,
         ApprovalError::ComputerUse(ComputerUseError::ScreenUnavailable) => Message::ApprovalScreenUnavailable,
-        ApprovalError::NoDecisionId
-        | ApprovalError::RuleGone
-        | ApprovalError::Permissions(
+        // The list the rule was taken from is of another account or folder.
+        ApprovalError::RuleGone => Message::AppItemChanged,
+        ApprovalError::Permissions(
             PermissionsError::NotADirectoryTarget
             | PermissionsError::DirectoryWriteNeedsIdentityCheck
             | PermissionsError::NoFence,
-        )
-        | ApprovalError::ComputerUse(
+        ) => Message::ApprovalFolderClosed,
+        ApprovalError::ComputerUse(
             ComputerUseError::Unattended
             | ComputerUseError::InvalidLifetime
             | ComputerUseError::LeaseInUse
             | ComputerUseError::NoGrant
             | ComputerUseError::Expired,
-        ) => Message::AppOperationFailed,
+        ) => Message::ApprovalNotTaken,
+        // The next answer gets a decision of its own.
+        ApprovalError::NoDecisionId => Message::AppOperationFailed,
     }
 }
 
@@ -224,12 +231,13 @@ const fn ledger_error(error: &PackagesDbError) -> Message {
         PackagesDbError::Integrity | PackagesDbError::UnsupportedVersion => Message::AppRecordUnreadable,
         PackagesDbError::NotRecovered => Message::CustomizationReopen,
         PackagesDbError::ComponentConflict => Message::CustomizationNameConflict,
-        PackagesDbError::NotInstalled | PackagesDbError::TransactionState => Message::AppItemChanged,
+        // One that was removed for good is installed like any other: from the list, by the user.
+        PackagesDbError::NotInstalled | PackagesDbError::TransactionState | PackagesDbError::Tombstoned => {
+            Message::AppItemChanged
+        }
         PackagesDbError::ChannelRollback => Message::CustomizationCatalogUntrusted,
         PackagesDbError::Storage(failure) => storage_error(*failure),
-        PackagesDbError::Tombstoned | PackagesDbError::InvalidInput | PackagesDbError::Constraint => {
-            Message::AppOperationFailed
-        }
+        PackagesDbError::InvalidInput | PackagesDbError::Constraint => Message::AppRecordRefused,
     }
 }
 
@@ -290,9 +298,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationImportFailed
         }
         CustomizationError::Untestable => Message::CustomizationCannotTest,
-        CustomizationError::NotConnected(_)
-        | CustomizationError::ConnectionRecord(_)
-        | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => Message::AppOperationFailed,
+        CustomizationError::NotConnected(_) => Message::AppServiceMissing,
+        CustomizationError::ConnectionRecord(_) | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => {
+            Message::AppRecordRefused
+        }
     }
 }
 
@@ -357,7 +366,8 @@ const fn gateway_error(error: GatewayError) -> Message {
     match error {
         GatewayError::BrowserFailed => Message::AccountBrowserFailed,
         GatewayError::Refused => Message::AccountSignInIncomplete,
-        GatewayError::Unavailable | GatewayError::Unreachable => Message::AccountUnreachable,
+        GatewayError::Unavailable => Message::AppServiceMissing,
+        GatewayError::Unreachable => Message::AccountUnreachable,
     }
 }
 
@@ -387,7 +397,9 @@ const fn cloud_error(error: &CloudError) -> Message {
         CloudError::Refused(CloudFailure::Unauthorized) => Message::AccountReauthRequired,
         CloudError::Refused(CloudFailure::PaymentRequired) => Message::ModelsSelectedNeedsCredit,
         CloudError::Refused(CloudFailure::RateLimited) => Message::CloudRateLimited,
-        CloudError::Limits(_) | CloudError::Payload(_) => Message::CloudOverLimit,
+        CloudError::Payload(_) => Message::CloudOverLimit,
+        // The limits this build was made with contradict each other.
+        CloudError::Limits(_) => Message::AppServiceMissing,
         CloudError::StaleEpoch => Message::AccountChanged,
         CloudError::Storage(failure) => storage_error(*failure),
         CloudError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
@@ -398,7 +410,18 @@ const fn cloud_error(error: &CloudError) -> Message {
         | CloudError::Refused(CloudFailure::NotFound | CloudFailure::Conflict)
         | CloudError::InvalidState
         | CloudError::TicketExpired => Message::AppItemChanged,
-        _ => Message::CloudRefused,
+        CloudError::Refused(CloudFailure::ContractIncompatible)
+        | CloudError::ContractIncompatible
+        | CloudError::JobConflict { .. }
+        | CloudError::ResultInArtifact { .. } => Message::CloudAnswerUnreadable,
+        CloudError::Refused(CloudFailure::Forbidden | CloudFailure::InvalidRequest { .. })
+        | CloudError::UploadConsentMissing
+        | CloudError::ProjectConsentMissing
+        | CloudError::Envelope(_)
+        | CloudError::AuthModeMismatch { .. }
+        | CloudError::InvalidCall
+        | CloudError::InvalidIdentifier(_)
+        | CloudError::DuplicateRequestId(_) => Message::CloudRefused,
     }
 }
 
@@ -614,6 +637,64 @@ mod tests {
                 failures.iter().map(|failure| window_error(failure).key()).collect();
             assert_eq!(words.len(), failures.len(), "{failures:?}: {words:?}");
             assert!(!words.contains(Message::AutomationRunFailed.key()), "{failures:?}");
+        }
+    }
+
+    /// What trying again does not mend never says so, and each of it has the sentence that is true for it.
+    #[test]
+    fn only_what_is_over_with_the_next_press_is_to_be_tried_again() {
+        use codepuppy_session::ControlFailure;
+        use codepuppy_workspace::MemoryError;
+        let definite = MutationFailure::<StorageFailure>::definite;
+        let mended: Vec<(HostError, Message)> = vec![
+            (ApprovalError::RuleGone.into(), Message::AppItemChanged),
+            (PermissionsError::NoFence.into_host(), Message::ApprovalFolderClosed),
+            (PermissionsError::NotADirectoryTarget.into_host(), Message::ApprovalFolderClosed),
+            (PermissionsError::DirectoryWriteNeedsIdentityCheck.into_host(), Message::ApprovalFolderClosed),
+            (ApprovalError::ComputerUse(ComputerUseError::Unattended).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::InvalidLifetime).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::LeaseInUse).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::NoGrant).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::Expired).into(), Message::ApprovalNotTaken),
+            (CustomizationError::Ledger(PackagesDbError::Tombstoned).into(), Message::AppItemChanged),
+            (CustomizationError::Ledger(PackagesDbError::InvalidInput).into(), Message::AppRecordRefused),
+            (CustomizationError::Ledger(PackagesDbError::Constraint).into(), Message::AppRecordRefused),
+            (CustomizationError::Domain(ExtensionsError::HostCodeSupervised).into(), Message::AppRecordRefused),
+            (CustomizationError::NotConnected("connector sign-in").into(), Message::AppServiceMissing),
+            (HostError::AccountUnavailable, Message::AppServiceMissing),
+            (HostError::CloudNotConnected, Message::AppServiceMissing),
+            (GatewayError::Unavailable.into(), Message::AppServiceMissing),
+            (ControlFailure::Refused.into(), Message::ConversationControlRefused),
+            (HostError::UnknownWindow, Message::AppItemChanged),
+            (CloudError::ContractIncompatible.into(), Message::CloudAnswerUnreadable),
+            (CloudError::Refused(CloudFailure::ContractIncompatible).into(), Message::CloudAnswerUnreadable),
+            (
+                AccountError::CredentialStore(definite(StorageFailure::KeyStoreUnavailable)).into(),
+                Message::AppKeychainUnavailable,
+            ),
+            (AccountError::CredentialStore(definite(StorageFailure::NotAFile)).into(), Message::AppDataBlocked),
+            (
+                AccountError::CredentialStore(definite(StorageFailure::PermissionDenied)).into(),
+                Message::AppDataNoPermission,
+            ),
+            (CloudError::Storage(StorageFailure::Unreadable).into(), Message::AppRecordUnreadable),
+            (MemoryError::ReadFailed(StorageFailure::PermissionDenied).into(), Message::WorkspaceFileNoPermission),
+            (MemoryError::ReadFailed(StorageFailure::NotAFile).into(), Message::AppDataBlocked),
+            (MemoryError::NotACandidate.into(), Message::AppItemChanged),
+            (MemoryError::WriteFailed(Some(definite(StorageFailure::StorageFull))).into(), Message::WorkspaceDiskFull),
+        ];
+        for (failure, said) in mended {
+            assert_eq!(window_error(&failure), said, "{failure:?}");
+        }
+        let over: Vec<HostError> = vec![
+            HostError::RandomSource,
+            ApprovalError::NoDecisionId.into(),
+            HostError::AppState(AppStateWriteError::Conflict),
+            ClearError::StaleGeneration.into(),
+            ClearError::WrongPhase.into(),
+        ];
+        for failure in over {
+            assert_eq!(window_error(&failure), Message::AppOperationFailed, "{failure:?}");
         }
     }
 

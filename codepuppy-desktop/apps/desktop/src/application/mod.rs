@@ -241,6 +241,8 @@ pub enum HostError {
     Cloud(#[from] codepuppy_cloud::DomainError),
     #[error("no cloud connection is available")]
     CloudOffline,
+    #[error("this build has no way to the cloud")]
+    CloudNotConnected,
     #[error(transparent)]
     Preview(#[from] codepuppy_preview::DomainError),
     #[error(transparent)]

@@ -1948,7 +1948,7 @@ mod tests {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
         press(&mut rt, "customization/refresh");
-        assert_eq!(failure(&rt), Some(Message::AppOperationFailed.key()));
+        assert_eq!(failure(&rt), Some(Message::AppServiceMissing.key()));
         assert_eq!(notice(&rt), None);
     }
 

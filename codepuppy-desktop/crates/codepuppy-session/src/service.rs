@@ -549,6 +549,37 @@ impl SessionService {
         }
     }
 
+    /// Goes on with what was done in `since`, which began empty when this one was put aside: the words of a draft
+    /// are behind those it had and its files beside them, with their transcripts under way. What was picked
+    /// since counts instead of what was picked before.
+    pub fn go_on_after(&mut self, since: SessionService) {
+        let SessionService { snapshot: since, effects, started, .. } = since;
+        for (key, draft) in since.drafts {
+            self.edit_draft(key, |had| {
+                let before = had.text.trim();
+                if !draft.text.trim().is_empty() {
+                    had.text = if before.is_empty() { draft.text } else { format!("{before}\n\n{}", draft.text) };
+                }
+                for file in draft.attachments {
+                    if !had.attachments.iter().any(|kept| kept.url == file.url) {
+                        had.attachments.push(file);
+                    }
+                }
+                had.agent = draft.agent.or(had.agent.take());
+                if draft.model.is_some() {
+                    (had.model, had.variant) = (draft.model, draft.variant);
+                }
+            });
+        }
+        let cancelled = self.snapshot.media.go_on_after(since.media);
+        self.effects.extend(cancelled.into_iter().map(SessionEffect::Prefetch).chain(effects));
+        self.snapshot.picked_models.extend(since.picked_models);
+        self.snapshot.chosen_tiers.extend(since.chosen_tiers);
+        self.snapshot.viewports.extend(since.viewports);
+        self.snapshot.chats_used_since(since.chats);
+        self.started.extend(started);
+    }
+
     fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {
         let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
         edit(&mut draft);

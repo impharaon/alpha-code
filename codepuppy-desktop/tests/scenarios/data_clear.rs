@@ -25,14 +25,19 @@ use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
+use codepuppy_session::AttachmentRef;
 use codepuppy_ui::Message;
+use codepuppy_ui::host::Ime;
 use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
-use feature_conversation::FeatureAction as ConversationAction;
+use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
+use feature_models::FeatureAction as ModelsAction;
 use feature_settings::{FeatureAction as SettingsAction, FontSlot};
 use feature_workspace::FeatureAction as WorkspaceAction;
 use production::*;
@@ -165,6 +170,11 @@ fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     found
+}
+
+/// Types `text` into the field `key` of the page `window` shows.
+fn type_into(host: &DesktopHost, window: WindowId, key: &str, text: &str) {
+    assert!(host.handle_ime(window, &Ime::Commit(text.to_owned()), Some(key)), "{key} takes no text");
 }
 
 /// Another window of `host` on `surface`, in the folder `name` beside the one the others are in.
@@ -601,4 +611,45 @@ fn a_save_waits_for_the_clear_that_removes_and_never_lands_beside_it() {
             assert_eq!((size, is_empty(&root)), (Some(14), true));
         }
     }
+}
+
+/// The clear finds a terminal that runs again and removes nothing. What was written, attached and chosen in a
+/// chat meanwhile is there beside what it had.
+#[test]
+fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
+    let root = TempRoot::new("clear-meanwhile", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Conversation);
+    let act = |action| host.conversation_action(other, action).unwrap();
+    let attach = |name: &str| {
+        let url = format!("file:///{name}");
+        let file = AttachmentRef { mime: String::new(), url, filename: Some(name.to_owned()) };
+        host.attach_to_draft(other, file, None).unwrap();
+    };
+    act(ConversationAction::EditDraft(String::from("typed before")));
+    act(ConversationAction::SelectTier(PermissionTier::FullUnsandboxed));
+    attach("before.md");
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    assert_eq!(host.draft(other), "");
+    act(ConversationAction::EditDraft(String::from("typed meanwhile")));
+    act(ConversationAction::SelectTier(PermissionTier::ReadOnly));
+    type_into(&host, other, ATTACHMENT_INPUT, "/a path");
+    attach("after.md");
+    let model = model_key(ModelSource::Byok, BYOK, "deepseek-reasoner");
+    host.models_action(other, ModelsAction::Select(model.clone())).unwrap();
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+
+    let (key, kept) = (host.draft_key(other).unwrap(), host.session_snapshot());
+    let draft = &kept.drafts[&key];
+    let names: Vec<_> = draft.attachments.iter().filter_map(|file| file.filename.as_deref()).collect();
+    assert_eq!((draft.text.as_str(), names), ("typed before\n\ntyped meanwhile", vec!["before.md", "after.md"]));
+    assert_eq!(kept.tier(&key), Some(PermissionTier::ReadOnly));
+    assert_eq!(kept.picked_models.get(&key).map(|pick| &pick.model), Some(&model));
+    assert!(format!("{:?}", host.page(other).unwrap()).contains("/a path"));
 }

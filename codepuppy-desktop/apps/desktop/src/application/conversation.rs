@@ -185,20 +185,14 @@ impl ConversationScope {
         LeftChats { session: before, unsent }
     }
 
-    /// The data root was not emptied after all: the chats are those of `before` again, and what was written
-    /// since is in their drafts behind what they had.
+    /// The data root was not emptied after all: the chats are those of `before` again, with what was written,
+    /// attached and chosen since.
     pub(super) fn returned(&mut self, before: LeftChats) {
-        let LeftChats { session: before, mut unsent } = before;
+        let LeftChats { session, mut unsent } = before;
         unsent.append(&mut self.unsent);
         self.unsent = unsent;
-        let since = std::mem::replace(&mut self.session, before);
-        for (key, draft) in &since.snapshot().drafts {
-            let had = self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.trim());
-            let text = if had.is_empty() { draft.text.clone() } else { format!("{had}\n\n{}", draft.text) };
-            if !draft.text.trim().is_empty() {
-                self.session.apply(codepuppy_session::Command::EditDraft { key: key.clone(), text }).ok();
-            }
-        }
+        let since = std::mem::replace(&mut self.session, session);
+        self.session.go_on_after(since);
     }
 
     /// Keeps the outcome of `control`. A transcript nobody makes has failed: its file is sent as it is.

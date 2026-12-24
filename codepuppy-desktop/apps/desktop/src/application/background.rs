@@ -152,6 +152,7 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
+        core.windows.values_mut().for_each(WindowState::frame_begins);
         // What nobody asks for just now waits while a clear removes what is stored: it may write there.
         if !core.data_clear.is_running() {
             core.restore_after_frame();

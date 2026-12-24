@@ -1960,6 +1960,8 @@ mod tests {
         settle(&host);
         assert_eq!(told(), []);
         assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
+        // It is seen before it is pressed: the press comes with the next frame.
+        host.poll_background();
         press(&host, window, ELICITATION_CANCEL);
         settle(&host);
         assert_eq!(told().len(), 1);

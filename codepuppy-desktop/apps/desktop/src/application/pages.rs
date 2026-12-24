@@ -35,6 +35,8 @@ pub(super) struct Drawing<'a> {
     pub(super) models: &'a ModelsSnapshot,
     /// What the rail is drawn from, while it is open.
     pub(super) workspace: Option<&'a PresentedWorkspace>,
+    /// What the settings page is drawn from, while it is shown.
+    pub(super) settings_page: Option<&'a feature_settings::ViewProps>,
     /// Where the sidebar leads.
     pub(super) sidebar: &'a Sidebar,
 }
@@ -64,7 +66,7 @@ impl HostCore {
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
-            Surface::Settings => feature_settings::view(&self.settings_props(state, settings, models)),
+            Surface::Settings => feature_settings::view(drawing.settings_page?),
             Surface::Account => feature_account::view(&self.account_page(window, settings)),
         })
     }

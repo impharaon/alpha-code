@@ -3,7 +3,7 @@
 use codepuppy_ui::{Columns, I18nCatalog};
 
 use super::*;
-use crate::windows::PresentedWorkspace;
+use crate::windows::{PresentedSettings, PresentedWorkspace};
 
 impl HostCore {
     /// What every place of `window` shows now, with what the rail and the sidebar are drawn from.
@@ -15,6 +15,10 @@ impl HostCore {
             workspace: state.chat.as_ref().map(|chat| chat.workspace.clone()),
             props: self.workspace_page_props(window, state),
         });
+        let settings_page = state.shows(Surface::Settings).then(|| PresentedSettings {
+            rules: state.parts.approvals().saved_rules().cloned(),
+            props: self.settings_props(state, &settings, &models),
+        });
         let sidebar = self.sidebar(state);
         let drawing = Drawing {
             window,
@@ -22,6 +26,7 @@ impl HostCore {
             settings: &settings,
             models: &models,
             workspace: workspace.as_ref(),
+            settings_page: settings_page.as_ref().map(|page| &page.props),
             sidebar: &sidebar,
         };
         let mut nodes: BTreeMap<Place, Node> =
@@ -29,7 +34,7 @@ impl HostCore {
         if let Some((field, preedit)) = &state.page_composing {
             nodes.values_mut().for_each(|node| show_composition(node, field, preedit));
         }
-        Some(Places { nodes, workspace, sidebar })
+        Some(Places { nodes, workspace, settings_page, sidebar })
     }
 
     /// What the avatar shows and is read as.
@@ -58,6 +63,7 @@ impl HostCore {
 struct Places {
     nodes: BTreeMap<Place, Node>,
     workspace: Option<PresentedWorkspace>,
+    settings_page: Option<PresentedSettings>,
     sidebar: Sidebar,
 }
 
@@ -163,7 +169,7 @@ impl DesktopHost {
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size).with_fonts(&ui.appearance);
         let account_epoch = account_epoch.unwrap_or(published_epoch);
-        state.presented = Some(Presented {
+        state.presented = Some(Arc::new(Presented {
             surface: summary.surface,
             theme,
             system_dark: env.system_dark,
@@ -176,8 +182,9 @@ impl DesktopHost {
             elicitation,
             chats,
             sidebar: places.sidebar,
-            workspace: places.workspace.map(Arc::new),
-        });
+            workspace: places.workspace,
+            settings_page: places.settings_page,
+        }));
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);

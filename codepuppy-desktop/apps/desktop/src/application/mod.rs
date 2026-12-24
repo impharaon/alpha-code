@@ -117,7 +117,7 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
 pub mod approval_desk;
-mod approvals;
+pub(crate) mod approvals;
 mod automation;
 pub mod automation_host;
 pub(crate) mod background;

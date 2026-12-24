@@ -67,9 +67,17 @@ pub(crate) struct ApprovalsWindow {
 
 impl WindowPart for ApprovalsWindow {}
 
+impl ApprovalsWindow {
+    /// The rules its settings page read last.
+    pub(super) const fn saved_rules(&self) -> Option<&SavedRules> {
+        self.saved_rules.as_ref()
+    }
+}
+
 /// What the user allowed for good, as a window last read it: by the account signed in then, in the
 /// workspace the window was in.
-struct SavedRules {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedRules {
     account_epoch: AccountEpoch,
     workspace: Option<WorkspaceId>,
     /// Where they are saved.
@@ -185,6 +193,9 @@ impl ApprovalHost {
         }
     }
 }
+
+/// Where a card that waits for the user stands.
+const CARD: &str = "conversation/approval";
 
 /// The saved rules a window lists are those of its account and of the folder it is in.
 const RULES: &[Scope] = &[Scope::Account, Scope::Window, Scope::Workspace];
@@ -393,12 +404,20 @@ impl HostCore {
     }
 
     /// Takes back what the user allowed for good, wherever the page of `window` lists it from and under every
-    /// name it was saved for. It counts from the next call on, in the engine that runs too. The fence of that
-    /// one still has a folder until the next turn, which is given another engine.
-    pub(super) fn revoke_rule(&mut self, window: WindowId, rule: SavedRuleView) -> Result<(), HostError> {
+    /// name it was saved for: `listed` is the list as it was drawn, which may be of a project the window has
+    /// left. It counts from the next call on, in the engine that runs too. The fence of that one still has a
+    /// folder until the next turn, which is given another engine.
+    pub(super) fn revoke_rule(
+        &mut self,
+        window: WindowId,
+        rule: SavedRuleView,
+        listed: Option<SavedRules>,
+    ) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        // What the page read for the account and the project it is still about.
-        let partitions = self.read_rules(state).ok_or(ApprovalError::RuleGone)?.partitions.clone();
+        let listed = listed.or_else(|| self.read_rules(state).cloned());
+        // Another account's stay as they are.
+        let listed = listed.filter(|listed| listed.account_epoch == self.fence().account_epoch);
+        let partitions = listed.ok_or(ApprovalError::RuleGone)?.partitions;
         let (policy, engine) = (self.approvals.policy.clone(), self.server.engine().cloned());
         let work = move || -> Settle<ApprovalHost> {
             let left = policy.take_back_rule(&partitions, &rule.action, &rule.resource);
@@ -415,6 +434,7 @@ impl HostCore {
                     Ok(rules) => {
                         if standing.is_current()
                             && let Some(saved) = own.window(window).and_then(|part| part.saved_rules.as_mut())
+                            && saved.partitions == partitions
                         {
                             saved.rules = rules;
                         }
@@ -435,8 +455,10 @@ impl HostCore {
     fn presented_card(&self, window: WindowId) -> Result<(SessionId, PresentedApproval), HostError> {
         let session = self.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        // Other cards stand in the same place.
+        let drawn = state.pressed(|drawn| (drawn.approval.is_some() || drawn.find(CARD).is_some()).then_some(drawn));
         let target = match &state.presented {
-            Some(presented) => presented.approval.clone(),
+            Some(_) => drawn.and_then(|drawn| drawn.approval.clone()),
             None => self.approvals.view.shown_in(state).map(PendingApproval::presented),
         }
         .ok_or(ApprovalError::Unknown)?;
@@ -453,7 +475,7 @@ impl HostCore {
         let state = self.windows.get(&window)?;
         let (key, card) = self.upload_card(window)?;
         let shown = match &state.presented {
-            Some(presented) => match presented.find("conversation/approval") {
+            Some(_) => match state.pressed(|drawn| drawn.find(CARD)) {
                 Some(Node::ApprovalBanner { title, scope_detail, .. }) => {
                     (title, scope_detail) == (&card.title, &card.scope_detail)
                 }
@@ -774,7 +796,7 @@ impl DesktopHost {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
 
     use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
@@ -788,8 +810,6 @@ mod tests {
     use crate::application::input::tests::run_tool;
     use crate::shell::WindowShell;
     use crate::windows::ChatSlot;
-
-    const CARD: &str = "conversation/approval";
 
     /// A conversation window of `host` that shows the chat `session`.
     fn chat_window(host: &DesktopHost, session: &SessionId) -> Runtime<WindowShell> {
@@ -824,6 +844,15 @@ mod tests {
             Some(Node::ApprovalBanner { title, .. }) => Some(title.clone()),
             _ => None,
         }
+    }
+
+    /// Presses `key` as the window drew it last. The next frame polls and draws first, and only then hands
+    /// the press on.
+    fn press_as_drawn(rt: &mut Runtime<WindowShell>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
     }
 
     fn escape(rt: &mut Runtime<WindowShell>) {
@@ -867,6 +896,39 @@ mod tests {
         host.set_surface(window, Surface::Conversation);
         assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
         assert_eq!(host.job_error(window), None);
+    }
+
+    /// The button stands where that of the card before stood. A press made on that one says nothing about a
+    /// request its user has not seen.
+    #[test]
+    fn a_press_decides_the_card_it_was_made_on_and_never_the_next_one() {
+        let root = std::env::temp_dir().join("cp-approval-next-card");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let replies = Arc::<Replies>::default();
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.approvals = Some(Arc::<Replies>::clone(&replies));
+        let host = composition.desktop_host(crate::bootstrap::launch_config(None).unwrap(), environment);
+        let session = SessionId::new("ses_1").unwrap();
+        let (mut one, mut two) = (chat_window(&host, &session), chat_window(&host, &session));
+        ask(&host, &session, "apr_1");
+        ask(&host, &session, "apr_2");
+        for rt in [&mut one, &mut two] {
+            assert_eq!(card(rt).as_deref(), Some("apr_1"));
+        }
+        let allow = codepuppy_ui::approval_part_key(CARD, "allow-once");
+        press_as_drawn(&mut one, &allow);
+        host.flush_background();
+        // The second window still shows it, and its next frame has the next request already.
+        press_as_drawn(&mut two, &allow);
+        host.flush_background();
+        assert_eq!(*replies.0.lock().unwrap(), ["apr_1"], "nobody saw the second request yet");
+        let waits: Vec<_> = host.pending_approvals().into_iter().map(|card| card.request).collect();
+        assert_eq!(waits, [ApprovalRequestId::new("apr_2").unwrap()]);
+        assert_eq!(card(&mut two).as_deref(), Some("apr_2"));
+        press_as_drawn(&mut two, &allow);
+        host.flush_background();
+        assert_eq!(*replies.0.lock().unwrap(), ["apr_1", "apr_2"]);
     }
 
     // ── what was allowed for good ───────────────────────────────────────────────────────────
@@ -956,6 +1018,76 @@ mod tests {
         assert!(mine.iter().all(|partition| resources(partition).is_empty()));
     }
 
+    /// The page finds a rule by its row. A press means the rule its window drew there, where it was drawn from,
+    /// whatever the row holds by now.
+    #[test]
+    fn a_press_takes_back_the_rule_its_window_drew_there_and_no_other() {
+        let (folder, elsewhere) = (repository("drawn"), repository("drawn-elsewhere"));
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, Some(Path::new(folder.as_str()))).unwrap();
+        let policy = host.core.borrow().approvals.policy.clone();
+        let kept = |partitions: &[PolicyPartition]| -> Vec<String> {
+            let document = policy.rules().unwrap();
+            document.grants_for(&partitions[0]).iter().map(|grant| grant.resource.clone()).collect()
+        };
+        let show = |window| {
+            let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+            host.settings_action(window, permissions).unwrap();
+            host.flush_background();
+        };
+        let draw = |rt: &mut Runtime<WindowShell>| {
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.settle_all();
+        };
+        let [mut one, mut two] =
+            [(); 2].map(|()| host.open_window(Surface::Settings).headless((1280.0, 1800.0), Env::new(false, 2.0)));
+        let window = two.state.window();
+        // Where the rules of the project `window` is in are saved.
+        let saved_in = || {
+            let (project_id, workspace, directory) = host.core.borrow().chat_project(window).unwrap();
+            let scope = ApprovalScope::Project { project_id, workspace_key: workspace.as_str().to_owned() };
+            partitions_of(&scope, None, EngineProjects::default().name(&directory))
+        };
+        let mine = saved_in();
+        policy.save_rules(&mine, &["cargo test", "ls", "make"].map(|command| grant("shell", command))).unwrap();
+        for rt in [&mut one, &mut two] {
+            show(rt.state.window());
+            draw(rt);
+        }
+        let take_back = |entry| codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, entry, "revoke");
+        press_as_drawn(&mut one, &take_back(0));
+        host.flush_background();
+        assert_eq!(kept(&mine), ["ls", "make"]);
+
+        // The second window drew the rule that has gone since. Its frame has the shorter list already.
+        press_as_drawn(&mut two, &take_back(0));
+        host.flush_background();
+        assert_eq!(kept(&mine), ["ls", "make"], "the row it was pressed in has another rule by now");
+        draw(&mut two);
+        press_as_drawn(&mut two, &take_back(0));
+        host.flush_background();
+        assert_eq!(kept(&mine), ["make"]);
+
+        // The window went to another project since, where the same is allowed.
+        draw(&mut two);
+        let path = elsewhere.as_str().to_owned();
+        host.workspace_action(window, feature_workspace::FeatureAction::OpenDirectory { path }).unwrap();
+        host.flush_background();
+        let other = saved_in();
+        assert_ne!(mine, other);
+        policy.save_rules(&other, &[grant("shell", "make")]).unwrap();
+        show(window);
+        press_as_drawn(&mut two, &take_back(0));
+        host.flush_background();
+        assert_eq!((kept(&mine), kept(&other)), (Vec::new(), vec![String::from("make")]));
+        assert_eq!((listed(&host, window), host.job_error(window)), (vec![String::from("make")], None));
+    }
+
     /// The answers the engine was given, in order.
     #[derive(Default)]
     struct Replies(Mutex<Vec<String>>);
@@ -973,29 +1105,44 @@ mod tests {
         }
     }
 
-    /// Git waits in the repository `folder` for as long as this lasts: its settings are a pipe nobody writes.
-    struct SlowRepository {
+    /// A repository git waits in for as long as its settings are a pipe nobody writes.
+    pub(in crate::application) struct SlowRepository {
         settings: std::path::PathBuf,
         kept: std::path::PathBuf,
     }
 
     impl SlowRepository {
-        fn new(name: &str) -> (CanonicalDirectory, Self) {
+        /// One that answers still.
+        pub(in crate::application) fn quick(name: &str) -> (CanonicalDirectory, Self) {
             let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
             let folder = std::env::temp_dir().join(format!("cp-slow-repository-{started}-{name}"));
-            let make = r#"git init -q "$1" && cd "$1" && mv .git/config .git/kept && mkfifo .git/config && pwd -P"#;
+            let make = r#"git init -q "$1" && cd "$1" && pwd -P"#;
             let made = run_tool("/bin/sh", &["-c", make, "sh", folder.to_str().unwrap()], &std::env::temp_dir());
             let folder = CanonicalDirectory::new(made.trim_end()).unwrap();
             let store = Path::new(folder.as_str()).join(".git");
             (folder, Self { settings: store.join("config"), kept: store.join("kept") })
         }
 
+        fn new(name: &str) -> (CanonicalDirectory, Self) {
+            let (folder, repository) = Self::quick(name);
+            repository.waits();
+            (folder, repository)
+        }
+
+        /// Git waits from now on.
+        pub(in crate::application) fn waits(&self) {
+            self.make(r#"mv "$1" "$2" && mkfifo "$1""#);
+        }
+
         /// Opened for both, a pipe waits for nobody. Git reads its end as this closes it, and from then on the
         /// real settings.
-        fn answers(self) {
-            let give = r#"exec 3<>"$1" && mv "$2" "$1""#;
+        pub(in crate::application) fn answers(&self) {
+            self.make(r#"exec 3<>"$1" && mv "$2" "$1""#);
+        }
+
+        fn make(&self, script: &str) {
             let [settings, kept] = [&self.settings, &self.kept].map(|file| file.to_str().unwrap());
-            run_tool("/bin/sh", &["-c", give, "sh", settings, kept], &std::env::temp_dir());
+            run_tool("/bin/sh", &["-c", script, "sh", settings, kept], &std::env::temp_dir());
         }
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // AC-08 acceptance (#1761): a Word file that asks for 宋体, 黑体 and 微软雅黑 is rendered by the fixed renderer
-// (resources/document-runtime/render_document.py) with a given LibreOffice, twice:
+// (packages/ext/resources/document-runtime/render_document.py) with a given LibreOffice, twice:
 //   control — a private profile whose fontconfig lists only the system font directories (no bundled fonts, no
 //             substitution table): what LibreOffice does without the app's font configuration;
 //   product — the profile the app itself prepares for every render (prepareDocumentProfile / prepareDocumentFonts).
@@ -26,8 +26,8 @@ if (!soffice || !out) throw Error("usage: bun ./scripts/document-font-acceptance
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const packageDir = resolve(scriptDir, "..")
 const platform = process.platform === "win32" ? "win32" : "darwin"
-const python = officePythonPath(join(packageDir, OFFICE_RUNTIME_BUILD_DIR, platform === "win32" ? "win32-x64" : "arm64"), platform)
-const assets = join(packageDir, DOCUMENT_ASSET_BUILD_DIR)
+const python = officePythonPath(join(packageDir, "../ext", OFFICE_RUNTIME_BUILD_DIR, platform === "win32" ? "win32-x64" : "arm64"), platform)
+const assets = join(packageDir, "../ext", DOCUMENT_ASSET_BUILD_DIR)
 const check = join(scriptDir, "document-font-check.py")
 const python3 = (args: string[]) => spawnSync(python, ["-I", "-B", ...args], { encoding: "utf8" })
 
@@ -52,7 +52,7 @@ for (const arm of ["control", "product"] as const) {
     join(job, "render.json"),
     JSON.stringify({ kind: "docx", source, sourceSha256: createHash("sha256").update(readFileSync(source)).digest("hex"), dpi: 144, profileRoot: jobRoot, executable: soffice, version: "acceptance" }),
   )
-  const rendered = python3([join(packageDir, "resources", "document-runtime", "render_document.py"), job])
+  const rendered = python3([join(packageDir, "../ext/resources", "document-runtime", "render_document.py"), job])
   const render = JSON.parse(rendered.stdout || "null") as { status: string; pageCount?: number; renderer?: string; detail?: string } | null
   if (rendered.status !== 0 || render?.status !== "rendered") {
     report[arm] = { render: render ?? rendered.stderr }

@@ -91,7 +91,7 @@ test("packages/ext/src 的生产代码没有会在引擎里载入第二份 schem
 })
 
 const EXT = resolve(SRC, "..")
-const PARTS = ["src", "host", "engine", "scripts", "test", "test-fixtures"]
+const PARTS = ["src", "host", "engine", "scripts", "resources", "test", "test-fixtures"]
 const TSGO = join(EXT, "node_modules/.bin/tsgo")
 /** 类型检查器对这些文件(含测试与用例)实际读到的每一个文件:经包名、动态 import 或第三个文件转手的都在内。 */
 function filesRead(ext: string) {

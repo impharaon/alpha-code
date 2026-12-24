@@ -25,10 +25,10 @@ try {
     return new Response(readFileSync(file))
   } : fetch
   // R-08: the verified in-repo snapshot is the rollback baseline; an older remote set is rejected, never written back.
-  await seedCatalogBaseline(root, store, resolve(import.meta.dirname, "../resources/catalog-v2/snapshot.json"))
+  await seedCatalogBaseline(root, store, resolve(import.meta.dirname, "../../ext/resources/catalog-v2/snapshot.json"))
   const result = await refreshChannelCatalog(root, "stable", { fetchImpl, store, baseUrl: CHANNEL_BASE_URL })
   if (result.source !== "remote") throw Error(result.error ?? "Verified V2 snapshot unavailable")
-  const directory = resolve(import.meta.dirname, "../resources/catalog-v2")
+  const directory = resolve(import.meta.dirname, "../../ext/resources/catalog-v2")
   mkdirSync(directory, { recursive: true })
   const target = join(directory, "snapshot.json")
   const metadata = resolve(import.meta.dirname, "../src/renderer/extensions/codepuppy-catalog.snapshot.json")

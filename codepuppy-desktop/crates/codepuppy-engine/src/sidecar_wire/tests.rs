@@ -998,7 +998,7 @@ fn pinned_files_are_checked_by_size_then_digest() {
         serde_json::to_value(&pinned).unwrap(),
         json!({ "logicalKey": "office-mcp@1.2.0", "sha256": HEX, "sizeBytes": 10 })
     );
-    // An id of `packages/ui-mac/resources/pinned-files.json`, and what would name a place instead.
+    // An id of `packages/ext/resources/pinned-files.json`, and what would name a place instead.
     assert!(PinnedFileKey::new("ffmpeg/darwin-arm64/9.1-openh264-2.7.0-dav1d-1.5.3").is_ok());
     for place in ["../escape", "python/../escape", "python//3", "/python", "python/", "python\\3"] {
         assert!(PinnedFileKey::new(place).is_err(), "{place}");

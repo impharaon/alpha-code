@@ -1,6 +1,6 @@
 // Everything of this package, its tests and cases too: `src/ext-imports.test.ts` reads which files that takes. Nothing is checked with it.
 {
   "extends": "./tsconfig.host.json",
-  "include": ["src", "host", "engine", "scripts", "test", "test-fixtures"],
+  "include": ["src", "host", "engine", "scripts", "resources", "test", "test-fixtures"],
   "exclude": []
 }

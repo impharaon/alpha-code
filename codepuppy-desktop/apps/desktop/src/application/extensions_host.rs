@@ -128,7 +128,7 @@ use crate::runtime::{
 /// Version of the project trust prompt this host asks; older answers are not carried.
 const TRUST_PROMPT_VERSION: u32 = 1;
 
-/// The global packages this app seeds (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`).
+/// The global packages this app seeds (`packages/ext/resources/catalog-v2/preinstall-seed.json`).
 /// Installing one marks its row as the seed does, so removing it leaves the tombstone.
 const PREINSTALL_SEED: [&str; 5] =
     ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];

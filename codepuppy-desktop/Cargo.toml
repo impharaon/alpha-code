@@ -52,6 +52,7 @@ thiserror = "2"
 raw-window-handle = "0.6"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog"] }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 rune-objc = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 # Without its feeds, its transport and its keys: what we offer and what we trust is in our own signed manifest.

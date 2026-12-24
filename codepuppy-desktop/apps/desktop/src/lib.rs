@@ -37,7 +37,7 @@ pub mod bindings {
 }
 
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, UserFiles,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{

@@ -90,6 +90,12 @@ impl SystemFilesPort for SystemFiles {
     }
 }
 
+/// Makes the folder at `path`, with those above it. One that is there stays as it is; anything else in its
+/// place is refused.
+pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
+    Ok(fs::create_dir_all(path)?)
+}
+
 /// Written straight to `to`: beside it the system may let us write nothing, because the user chose this one
 /// place. What was begun there and could not be finished is taken away again.
 pub(super) fn copy_to(from: &Path, to: &Path) -> io::Result<()> {
@@ -138,6 +144,19 @@ mod tests {
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
             assert_eq!(files.save_copy(&from, &closed.join("copy.md")), Err(SystemFailure::NotPermitted));
         }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_is_made_once_and_never_in_the_place_of_a_file() {
+        let folder = folder("made");
+        let made = folder.join("home/code-puppy");
+        make_folder(&made).unwrap();
+        fs::write(made.join("kept"), "x").unwrap();
+        make_folder(&made).unwrap();
+        assert_eq!(fs::read_to_string(made.join("kept")).unwrap(), "x");
+        assert!(make_folder(&made.join("kept")).is_err());
+        assert_eq!(fs::read_to_string(made.join("kept")).unwrap(), "x");
         fs::remove_dir_all(&folder).unwrap();
     }
 

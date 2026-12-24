@@ -6,6 +6,7 @@
 //! Those happen when a capability is first used, off the UI thread.
 
 use std::any::type_name;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -22,6 +23,8 @@ use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
+use codepuppy_platform::system::SystemFailure;
+use codepuppy_platform::system::files::{SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
 };
@@ -51,9 +54,9 @@ use super::{
     AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
     WalletPagePort, boot_id_mint, compose_with_sealer,
 };
-use crate::application::PreviewViewsPort;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
+use crate::application::{PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
@@ -80,6 +83,8 @@ pub struct HostSeams {
     /// without a network.
     pub egress_listener: Option<Arc<dyn EgressListener>>,
     pub process_endpoints: ProcessEndpointOverrides,
+    /// The user's folders and the applications that open their files.
+    pub user_files: UserFiles,
 }
 
 impl HostSeams {
@@ -111,6 +116,7 @@ impl HostSeams {
             engine: Some(engine),
             egress_listener: Some(egress),
             process_endpoints: process_endpoints(read_variable),
+            user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
         })
     }
 
@@ -152,6 +158,23 @@ impl BrowserOpener for Watched<dyn BrowserOpener> {
     fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
         self.diagnostics.frame().note_blocking();
         self.seam.open(url)
+    }
+}
+
+impl SystemFilesPort for Watched<dyn SystemFilesPort> {
+    fn open(&self, path: &Path, with: Option<&str>) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.open(path, with)
+    }
+
+    fn reveal(&self, path: &Path) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.reveal(path)
+    }
+
+    fn save_copy(&self, from: &Path, to: &Path) -> Result<(), SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.save_copy(from, to)
     }
 }
 
@@ -244,6 +267,7 @@ pub struct ProductionPorts {
     pub egress: Arc<EngineEgress>,
     /// Runs the terminals of every window.
     pub pty: Arc<dyn PtySupervisor>,
+    pub user_files: UserFiles,
     /// The published catalog, and the engine that runs connectors and signs in to them.
     pub customization: CustomizationServices,
     pub settings: SettingsFileStore,
@@ -377,6 +401,7 @@ impl HostEnvironment {
                 Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
             }),
             workspace_disk: None,
+            user_files: ports.user_files,
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
@@ -578,8 +603,20 @@ pub fn production_ports(
     seams: HostSeams,
     diagnostics: Arc<RuntimeDiagnostics>,
 ) -> ProductionPorts {
-    let HostSeams { clock, ids, secrets, key_store: _, http, browser, engine, egress_listener, process_endpoints } =
-        seams;
+    let HostSeams {
+        clock,
+        ids,
+        secrets,
+        key_store: _,
+        http,
+        browser,
+        engine,
+        egress_listener,
+        process_endpoints,
+        user_files,
+    } = seams;
+    let watch = |seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn SystemFilesPort>;
+    let user_files = UserFiles { system: user_files.system.map(watch), ..user_files };
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
@@ -658,6 +695,7 @@ pub fn production_ports(
         account_link: link,
         uploads,
         pty: Arc::new(terminals(composition.layout.clone(), composition.policy.clone(), Arc::clone(&egress))),
+        user_files,
         egress,
         customization,
         settings: composition.settings.clone(),

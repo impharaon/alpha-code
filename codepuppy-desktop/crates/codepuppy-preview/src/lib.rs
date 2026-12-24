@@ -26,6 +26,7 @@ mod service;
 
 pub use content::{
     Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, kind_of_extension, kind_of_media_type,
+    opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_picture};

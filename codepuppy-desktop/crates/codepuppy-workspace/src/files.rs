@@ -6,6 +6,7 @@
 //! call waits for the disk: none belongs on the thread that draws.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
@@ -142,6 +143,8 @@ pub trait FolderFilesPort: Send + Sync {
     ) -> Result<Vec<TreeRow>, FileFailure>;
     /// Where the file at `path` really lies below `root`, also while there is none.
     fn place(&self, root: &CanonicalDirectory, path: &str) -> Result<String, FileFailure>;
+    /// The real path of the file at `path`. It is a regular one that really lies below `root`.
+    fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure>;
     /// The whole file at `path`, however large.
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure>;
 }

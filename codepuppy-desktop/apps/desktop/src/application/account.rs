@@ -812,6 +812,7 @@ mod tests {
     use codepuppy_workspace::{ClearLevel, ClearSubsystem};
 
     use super::*;
+    use crate::application::UserFiles;
     use crate::composition::production::{HostSeams, production_ports};
     use crate::composition::{HostConfig, HostEnvironment, PlatformWriteHardening, compose};
     use crate::runtime::RuntimeDiagnostics;
@@ -960,6 +961,7 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                user_files: UserFiles::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();

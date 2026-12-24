@@ -541,7 +541,7 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
     let empty = ViewProps::for_directory(None);
     let rt = runtime(view(&empty), Locale::EnUs);
     assert_eq!(a11y(&rt, "workspace/preview-empty").label(), Some("Choose a file to preview it here"));
-    assert_eq!(a11y(&rt, "workspace/choose").label(), Some("Choose a folder"));
+    assert_eq!(a11y(&rt, "workspace/choose").label(), Some("Open project…"));
     assert!(!has(&rt, TABS_KEY) && !has(&rt, "workspace/terminal-strip"));
 }
 
@@ -606,11 +606,14 @@ fn an_open_folder_can_be_left_for_another_one_that_is_typed() {
     let mut rt = runtime(view(&open), Locale::ZhCn);
     assert_eq!(a11y(&rt, "workspace/switch").label(), Some("切换文件夹"));
     let intent = press(&mut rt, "workspace/switch").unwrap();
-    assert_eq!(intent_action(&open, intent), Some(FeatureAction::ChooseDirectory));
+    assert_eq!(intent_action(&open, intent), Some(FeatureAction::SwitchDirectory));
 
     let choosing = ViewProps { switching: true, typed: String::from(" /Users/a/other "), ..page() };
     let mut rt = runtime(view(&choosing), Locale::ZhCn);
     assert!(a11y(&rt, "workspace/switch").is_disabled());
+    assert_eq!(intent_action(&choosing, UiIntent::Command(SWITCH_FOLDER_COMMAND)), None);
+    let intent = press(&mut rt, "workspace/open-project").unwrap();
+    assert_eq!(intent_action(&choosing, intent), Some(FeatureAction::ChooseDirectory));
     assert!(has(&rt, "workspace/directory") && has(&rt, FILES_KEY), "the open folder stays until the other is found");
     assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("工作目录路径"));
     let intent = press(&mut rt, "workspace/open-folder").unwrap();
@@ -618,6 +621,62 @@ fn an_open_folder_can_be_left_for_another_one_that_is_typed() {
     assert_eq!(intent_action(&choosing, intent), Some(other));
     let intent = press(&mut rt, "workspace/keep-folder").unwrap();
     assert_eq!(intent_action(&choosing, intent), Some(FeatureAction::KeepDirectory));
+}
+
+#[test]
+fn a_folder_is_picked_from_the_list_only_while_one_is_chosen() {
+    let folder = |path: &str, label: &str| FolderChoiceView {
+        directory: CanonicalDirectory::new(path).unwrap(),
+        label: label.to_owned(),
+    };
+    let folders = vec![folder("/Users/a/code-puppy", "Code Puppy · 默认工作区"), folder("/Users/a/repo", "repo")];
+    let none = ViewProps { folders: folders.clone(), ..ViewProps::for_directory(None) };
+    let mut rt = runtime(view(&none), Locale::ZhCn);
+    let row = |index| format!("{FOLDER_OPTION_KEY}#{index}");
+    assert_eq!(a11y(&rt, &row(0)).label(), Some("Code Puppy · 默认工作区"));
+    let intent = press(&mut rt, &row(1)).unwrap();
+    let repo = FeatureAction::OpenDirectory { path: String::from("/Users/a/repo") };
+    assert_eq!(intent_action(&none, intent), Some(repo));
+    assert_eq!(intent_action(&none, UiIntent::Choose { listbox: FOLDERS_KEY, index: 2 }), None);
+
+    let open = ViewProps { folders, ..page() };
+    assert!(!has(&runtime(view(&open), Locale::ZhCn), &row(0)));
+    assert_eq!(intent_action(&open, UiIntent::Choose { listbox: FOLDERS_KEY, index: 0 }), None);
+}
+
+#[test]
+fn a_file_is_handed_on_unless_it_may_not_be_shown_or_is_gone() {
+    let shown = |state| ViewProps {
+        preview: PreviewPaneView { file: Some(String::from("a.bin")), state, ..PreviewPaneView::default() },
+        has_finder: true,
+        ..page()
+    };
+    let path = || String::from("a.bin");
+    let buttons = [
+        ("workspace/file-save-copy", "保存到…", FeatureAction::SaveCopy { path: path() }),
+        ("workspace/file-open-with", "用默认应用打开", FeatureAction::OpenWith { path: path() }),
+        ("workspace/file-reveal", "在访达中显示", FeatureAction::RevealFile { path: path() }),
+    ];
+    use PreviewPaneState::{Empty, Failed, Gone, IntegrityMismatch, NotAuthorised, TooLarge, Unsupported};
+    for state in [Unsupported, TooLarge, Failed] {
+        let props = shown(state);
+        let mut rt = runtime(view(&props), Locale::ZhCn);
+        for (key, label, action) in &buttons {
+            assert_eq!(a11y(&rt, key).label(), Some(*label));
+            let intent = press(&mut rt, key).unwrap();
+            assert_eq!(intent_action(&props, intent).as_ref(), Some(action));
+        }
+    }
+    let elsewhere = ViewProps { has_finder: false, ..shown(Unsupported) };
+    let rt = runtime(view(&elsewhere), Locale::ZhCn);
+    assert_eq!(a11y(&rt, "workspace/file-reveal").label(), Some("打开所在目录"));
+    for state in [Empty, Gone, NotAuthorised, IntegrityMismatch] {
+        let props = shown(state);
+        assert!(!has(&runtime(view(&props), Locale::ZhCn), "workspace/file-actions"), "{:?}", props.preview.state);
+        for command in [OPEN_WITH_COMMAND, REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND] {
+            assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{:?}", props.preview.state);
+        }
+    }
 }
 
 #[test]

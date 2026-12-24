@@ -453,7 +453,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
 
     assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
-    press(&mut rt, "workspace/choose");
+    press(&mut rt, "workspace/open-folder");
     until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
     assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));
     choose(&mut rt, "workspace/file", "▸ src");

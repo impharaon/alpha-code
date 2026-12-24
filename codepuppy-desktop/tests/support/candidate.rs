@@ -22,7 +22,7 @@ use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, compose_for_profile};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
@@ -555,6 +555,7 @@ impl Machine {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            user_files: UserFiles::default(),
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
         (composed.desktop_host(world.config(None)), activator)

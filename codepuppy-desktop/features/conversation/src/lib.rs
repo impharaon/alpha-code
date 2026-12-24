@@ -17,7 +17,9 @@ use std::ops::Range;
 use codepuppy_contracts::entities::{InboxItemId, PartId, PreviewResourceRef, RiskClassification, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
+use codepuppy_ui::{
+    ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, linked_text, risk_tone,
+};
 
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
@@ -465,6 +467,8 @@ pub enum FeatureAction {
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
     OpenPreview(PreviewResourceRef),
+    /// Open what a link of an answer names.
+    OpenLink(String),
     AnswerApproval(ApprovalAnswer),
     /// Attach the file the path field names.
     Attach,
@@ -597,8 +601,11 @@ const fn chip_tone(status: ChipStatus) -> Tone {
 fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
     let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
     let children = match item {
+        TimelineItemView::AssistantText { text: content } => {
+            let (text, links) = linked_text(content);
+            vec![Node::LinkedText { key: keys.body, text, links }]
+        }
         TimelineItemView::UserText { text: content }
-        | TimelineItemView::AssistantText { text: content }
         | TimelineItemView::Reasoning { summary: content }
         | TimelineItemView::CompactionSummary { summary: content } => vec![text(content)],
         TimelineItemView::ToolCard(card) => {
@@ -963,6 +970,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 _ => None,
             }
         }
+        UiIntent::Link { text, index } => {
+            let start = props.viewport_start();
+            let mut mounted = props.timeline.iter().enumerate();
+            match mounted.find(|(offset, _)| slot(start + offset).body == text)?.1 {
+                TimelineItemView::AssistantText { text } => linked_text(text).1.into_iter().nth(index),
+                _ => None,
+            }
+            .map(|link| FeatureAction::OpenLink(link.target))
+        }
         UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
     }
 }
@@ -974,7 +990,11 @@ pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScro
         UiIntent::Choose { listbox, index } if listbox == HISTORY && props.shows_history() => {
             TimelineScroll::ALL.get(index).copied().filter(|scroll| props.can_scroll(*scroll))
         }
-        UiIntent::Choose { .. } | UiIntent::Command(_) | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
+        UiIntent::Choose { .. }
+        | UiIntent::Command(_)
+        | UiIntent::Link { .. }
+        | UiIntent::Placed { .. }
+        | UiIntent::Terminal { .. } => None,
     }
 }
 

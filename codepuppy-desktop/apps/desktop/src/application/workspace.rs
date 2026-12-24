@@ -24,12 +24,14 @@ use codepuppy_workspace::{
 };
 use feature_workspace::{ChangeAction, WorkspaceTab};
 
-use super::receipts::nothing;
 use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
 
 mod terminals;
+mod user_files;
+pub use user_files::UserFiles;
+
 use crate::shell::{DropInbox, DropTarget, DroppedPaths};
 
 /// What the engine adapter reported about one workspace's files and changes.
@@ -60,6 +62,7 @@ pub(super) struct WorkspaceScope {
     pty: Option<Arc<dyn PtySupervisor>>,
     /// Keeps the folder opened last for the next run.
     app_state: AppStateFileStore,
+    folders: user_files::UserFolders,
     previews: PreviewScope,
 }
 
@@ -84,6 +87,7 @@ pub(super) struct WorkspaceStart {
     pub(super) default_directory: Option<CanonicalDirectory>,
     pub(super) disk: codepuppy_workspace::FolderDisk,
     pub(super) app_state: AppStateFileStore,
+    pub(super) user_files: UserFiles,
     pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
     pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
@@ -139,8 +143,9 @@ type FolderFound = Result<(WorkspaceId, CanonicalDirectory), HostError>;
 pub(super) enum WorkspaceEffect {
     /// The folder `window` opens next was looked up.
     FolderFound { window: WindowId, found: FolderFound },
-    /// The folder that was typed in `window` was looked up.
-    DirectoryFound { window: WindowId, found: FolderFound },
+    /// The folder that was typed or chosen in `window` was looked up. When it is there the window goes on
+    /// on the page `then`.
+    DirectoryFound { window: WindowId, found: FolderFound, then: Option<Surface> },
     /// The folder of the last run was looked up for the windows a start has.
     LastFolderFound(Vec<(WindowId, (WorkspaceId, CanonicalDirectory))>),
     /// The preview domain is told. It refuses what no pane waits for any more.
@@ -226,23 +231,38 @@ impl Look {
 }
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
-/// changed meanwhile is read again. A document that cannot be read is kept as it is. Off the frame only.
-pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateCommand) {
+/// changed meanwhile is read again. A document that cannot be read is kept as it is. Returns what is stored
+/// then, `None` when that is not known. Off the frame only.
+pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateCommand) -> Option<AppStateV1> {
     for _ in 0..STORE_ATTEMPTS {
-        let Ok(document) = store.read() else { return };
+        let document = store.read().ok()?;
         let state = document.state();
-        if state.apply(command.clone()) == state
-            || store.apply(app_state_revision(&document), command.clone()) != Err(AppStateWriteError::Conflict)
-        {
-            return;
+        let next = state.apply(command.clone());
+        if next == state {
+            return Some(state);
+        }
+        match store.apply(app_state_revision(&document), command.clone()) {
+            Err(AppStateWriteError::Conflict) => {}
+            written => return written.is_ok().then_some(next),
         }
     }
+    None
 }
 
 impl WorkspaceScope {
     pub(super) fn start(parts: WorkspaceStart, fence: &EpochFence) -> Self {
-        let WorkspaceStart { folders, pty, roots, default_directory, disk, app_state, authority, reader, views } =
-            parts;
+        let WorkspaceStart {
+            folders,
+            pty,
+            roots,
+            default_directory,
+            disk,
+            app_state,
+            user_files,
+            authority,
+            reader,
+            views,
+        } = parts;
         let previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
         if let Some(views) = &views {
             views.serve_documents(Arc::new(previews.documents()));
@@ -258,6 +278,7 @@ impl WorkspaceScope {
             terminals: BTreeMap::new(),
             pty,
             app_state,
+            folders: user_files::UserFolders::new(user_files),
             previews: PreviewScope {
                 service: previews,
                 authority,
@@ -536,7 +557,9 @@ impl HostCore {
     pub(super) fn workspace_effect(&mut self, effect: WorkspaceEffect) -> Result<(), HostError> {
         match effect {
             WorkspaceEffect::FolderFound { window, found } => self.folder_found(window, found),
-            WorkspaceEffect::DirectoryFound { window, found } => return self.directory_found(window, found),
+            WorkspaceEffect::DirectoryFound { window, found, then } => {
+                return self.directory_found(window, found, then);
+            }
             WorkspaceEffect::LastFolderFound(found) => self.last_folder_found(found),
             WorkspaceEffect::Preview(command) => return self.preview(command).map(drop),
             WorkspaceEffect::Read { window, request, read } => self.deliver_read(window, request, read),
@@ -569,6 +592,7 @@ impl HostCore {
     /// The data root was emptied: facts, local listings and open previews go.
     pub(super) fn workspaces_cleared(&mut self) {
         self.workspace.facts.clear();
+        self.workspace.folders.forget();
         // Reads and views asked for before the clear are dropped; the closes below are kept so the
         // native views go.
         self.workspace.previews.effects.clear();
@@ -656,10 +680,15 @@ impl HostCore {
     fn store_last_folder(&mut self) {
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
-        let write = move || {
+        let write = move || -> Settle<WorkspaceScope> {
             // One that cannot be stored leaves the next start without a folder.
-            store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
-            nothing::<WorkspaceScope>()
+            let state = store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
+            Box::new(move |own, _, _| {
+                if let Some(state) = state {
+                    own.folders.know(state.recent_workspaces);
+                }
+                None
+            })
         };
         if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
             self.workspace.service.keep_unstored_folder(folder);
@@ -943,6 +972,8 @@ impl HostCore {
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);
+        props.folders = self.workspace.folders.choices(state.summary.locale);
+        props.has_finder = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let Some(directory) = directory {
             let shown = self.workspace.shown_file(window, chat);
             let listed = |key: &DraftKey| props.files.iter().any(|file| file.protected && file.path == key.path);
@@ -1071,42 +1102,48 @@ impl HostCore {
         self.windows.get(&window).and_then(|state| state.chat.clone()).ok_or(HostError::NoWorkspace)
     }
 
-    /// Shows the page where a folder is chosen; there, opens the one already typed. In a window that has
-    /// one the page asks for another, and the open one stays until that is found.
-    fn choose_directory(&mut self, window: WindowId) -> Result<(), HostError> {
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let (has_folder, elsewhere) = (state.chat.is_some(), state.summary.surface != Surface::Workspace);
-        let typed = state.parts.workspace().typed.trim().to_owned();
-        if elsewhere {
-            self.switch_surface(window, Surface::Workspace);
-        }
+    /// Shows the page where another folder is chosen. The open one stays until that is found.
+    fn show_folders(&mut self, window: WindowId) {
+        self.switch_surface(window, Surface::Workspace);
+        let has_folder = self.chat_of(window).is_ok();
         let asked = self.workspace.service.with_work(window, |work| work.line == TypedLine::Folder);
         if has_folder && !asked {
             self.own::<WorkspaceScope>().type_for(window, TypedLine::Folder, String::new());
-            return Ok(());
-        }
-        match typed.is_empty() {
-            false if !elsewhere => self.open_directory(window, typed),
-            true if !elsewhere && !has_folder => Err(HostError::NoWorkspace),
-            _ => Ok(()),
         }
     }
 
-    /// Opens the folder at the typed `path` in `window`. Until it is found, and when it is not, the
+    /// Opens the folder at `path`, typed or picked on the page. Until it is found, and when it is not, the
     /// window keeps what it shows and what was typed.
     fn open_directory(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
+        self.look_for_directory(window, path, None)
+    }
+
+    /// Opens the folder at `path`, chosen in a dialog. Whoever chose it from another page than the one of
+    /// the folders goes on in a new chat in it.
+    fn open_chosen(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
+        let surface = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.surface;
+        self.look_for_directory(window, path, (surface != Surface::Workspace).then_some(Surface::Conversation))
+    }
+
+    fn look_for_directory(&mut self, window: WindowId, path: String, then: Option<Surface>) -> Result<(), HostError> {
         let service = Arc::clone(&self.workspace.service);
+        let make = self.workspace.folders.maker(&path);
         let lookup = move || -> Settle<WorkspaceScope> {
-            let found = attach_typed(&service, &path, window);
+            let found = make().and_then(|()| attach_typed(&service, &path, window));
             Box::new(move |_, _, effects| {
-                effects.look_again(WorkspaceEffect::DirectoryFound { window, found });
+                effects.look_again(WorkspaceEffect::DirectoryFound { window, found, then });
                 None
             })
         };
         Ok(self.submit(lookup_job(lookup).asked_in(window))?)
     }
 
-    fn directory_found(&mut self, window: WindowId, found: FolderFound) -> Result<(), HostError> {
+    fn directory_found(
+        &mut self,
+        window: WindowId,
+        found: FolderFound,
+        then: Option<Surface>,
+    ) -> Result<(), HostError> {
         let (workspace, directory) = found?;
         self.workspace.sync_roots();
         let Some(state) = self.windows.get(&window) else {
@@ -1116,11 +1153,14 @@ impl HostCore {
         };
         // New windows start in the folder chosen last.
         self.workspace.default_directory = Some(directory.clone());
-        if state.chat.as_ref().is_none_or(|chat| chat.workspace != workspace) {
+        if then.is_some() || state.chat.as_ref().is_none_or(|chat| chat.workspace != workspace) {
             self.enter_chat(window, workspace, directory, None);
         } else {
             // The folder that was typed is the one the window is in.
             self.own::<WorkspaceScope>().type_for_page(window);
+        }
+        if let Some(surface) = then {
+            self.switch_surface(window, surface);
         }
         Ok(())
     }
@@ -1390,6 +1430,7 @@ impl HostCore {
         for state in self.windows.values_mut() {
             state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
         }
+        self.read_recent_folders();
         self.restore_last_folder();
         self.store_last_folder();
         for window in self.windows.ids() {
@@ -1666,7 +1707,8 @@ impl DesktopHost {
         let mut own = core.own::<WorkspaceScope>();
         let view = own.view(window)?;
         match action {
-            WorkspaceAction::ChooseDirectory => core.choose_directory(window)?,
+            WorkspaceAction::ChooseDirectory => core.ask_for_folder(window),
+            WorkspaceAction::SwitchDirectory => core.show_folders(window),
             WorkspaceAction::OpenDirectory { path } => core.open_directory(window, path)?,
             WorkspaceAction::KeepDirectory => own.type_for_page(window),
             WorkspaceAction::CloseWorkspace => core.close_workspace(window)?,
@@ -1691,6 +1733,9 @@ impl DesktopHost {
                 core.open_file(window, workspace, path)?;
             }
             WorkspaceAction::Change { path, action } => core.change_file(window, path, action)?,
+            WorkspaceAction::OpenWith { path } => core.open_with(window, path)?,
+            WorkspaceAction::RevealFile { path } => core.reveal_file(window, path)?,
+            WorkspaceAction::SaveCopy { path } => core.save_copy(window, path)?,
             WorkspaceAction::EditFile => core.edit_file(window)?,
             WorkspaceAction::EditLine { index } => own.change_draft(window, |draft| draft.select(index))?,
             WorkspaceAction::ListLines { from } => own.change_draft(window, |draft| draft.list_from(from))?,
@@ -2000,9 +2045,13 @@ mod tests {
             assert!(host.workspaces_snapshot().open.is_empty());
         };
         unselected(&host);
-        // Nothing typed names nothing, and neither does a path that is relative or not there.
+        // The dialog of the system names a folder; closed, it names none. Neither does a path that is
+        // relative or not there.
         press(&mut rt, "workspace/choose");
-        assert_eq!(host.job_error(window), Some(HostError::NoWorkspace));
+        rt.resolve_file_dialog(None).unwrap();
+        draw(&mut rt);
+        assert_eq!(host.job_error(window), None);
+        unselected(&host);
         for wrong in ["not/absolute", "/nowhere/at/all"] {
             host.core.borrow_mut().type_in_workspace(window, String::new());
             type_text(&mut rt, wrong);
@@ -2033,7 +2082,7 @@ mod tests {
         let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
         draw(&mut rt);
         type_text(&mut rt, folder.0.to_str().unwrap());
-        press(&mut rt, "workspace/choose");
+        press(&mut rt, "workspace/open-folder");
         assert_eq!(host.chat(window).unwrap().directory, folder.directory());
         assert_eq!((host.job_error(window), props(&host, window).typed.as_str()), (None, ""));
 
@@ -2347,7 +2396,7 @@ mod tests {
         press(&mut rt, "workspace/close");
         assert_eq!((host.chat(window), host.window_leases(window)), (None, kept.clone()));
         type_text(&mut rt, first.0.to_str().unwrap());
-        press(&mut rt, "workspace/choose");
+        press(&mut rt, "workspace/open-folder");
         assert_eq!(host.chat(window).unwrap().workspace, left);
         assert_eq!(props(&host, window).terminals.len(), 1);
         assert_eq!(props(&host, window).selected_terminal, Some(kept[0].lease_id));
@@ -2366,11 +2415,19 @@ mod tests {
         draw(&mut rt);
         host.run_command(window, Command::WorkspaceChoose).unwrap();
         draw(&mut rt);
-        assert!(rt.find("workspace/open-folder").is_some(), "the page asks for the folder at once");
-        type_text(&mut rt, second.0.to_str().unwrap());
-        host.run_command(window, Command::WorkspaceChoose).unwrap();
+        rt.resolve_file_dialog(Some(second.0.clone())).unwrap();
         draw(&mut rt);
         assert_eq!(host.chat(window).unwrap().directory, second.directory());
+        assert_eq!(host.window(window).unwrap().surface, Surface::Conversation, "a new chat begins there");
+
+        // Where the system shows no dialog, the page where a path can be typed comes instead.
+        host.folder_chosen(window, Err(codepuppy_contracts::system::SystemFailure::Unknown));
+        draw(&mut rt);
+        assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::WorkspaceOpenProjectFailed)));
+        type_text(&mut rt, first.0.to_str().unwrap());
+        press(&mut rt, "workspace/open-folder");
+        assert_eq!(host.chat(window).unwrap().directory, first.directory());
+        assert_eq!((host.job_error(window), props(&host, window).switching), (None, false));
     }
 
     /// Lets the start of `host` and what follows from it end.
@@ -2708,6 +2765,10 @@ mod tests {
 
         fn place(&self, root: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
             self.disk.files.place(root, path)
+        }
+
+        fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+            self.disk.files.real(root, path)
         }
 
         fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {

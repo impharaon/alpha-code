@@ -1289,6 +1289,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::application::UserFiles;
     use crate::composition::account_link::AccountLink;
     use crate::composition::engine::{
         EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
@@ -2183,6 +2184,7 @@ mod tests {
                 engine: Some(Arc::new(Handle(Arc::clone(&engine)))),
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                user_files: UserFiles::default(),
             };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             codepuppy_platform::prepare_channel_root(&root.layout()).unwrap();

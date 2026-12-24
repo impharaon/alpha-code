@@ -98,6 +98,10 @@ impl FolderFilesPort for PlatformWorkspaceFs {
         place_below(root, path).map_err(file_failure)?.to_str().map(str::to_owned).ok_or(FileFailure::Outside)
     }
 
+    fn real(&self, root: &CanonicalDirectory, path: &str) -> Result<PathBuf, FileFailure> {
+        Ok(pinned_file(root, path).map_err(file_failure)?.file)
+    }
+
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
         let (mut file, _) =
             open_contained_file(&pinned_file(root, path).map_err(file_failure)?).map_err(file_failure)?;

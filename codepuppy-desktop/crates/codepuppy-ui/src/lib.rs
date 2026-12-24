@@ -8,6 +8,7 @@
 //!
 //! - [`theme`]: the CodePuppy [`DesktopTheme`] (light and dark palettes, type scale).
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
+//! - [`links`]: the links of a Markdown text.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
@@ -17,6 +18,7 @@
 
 pub mod commands;
 pub mod i18n;
+pub mod links;
 pub mod native_slot;
 pub mod render;
 pub mod system;
@@ -43,7 +45,7 @@ pub mod host {
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
     };
     // Dialogs, the share sheet and the events `system` puts into words.
-    pub use rune::{FileDialogOptions, PowerEvent, Share};
+    pub use rune::{FileDialogError, FileDialogKind, FileDialogOptions, PowerEvent, Share};
 }
 
 pub use commands::{
@@ -51,6 +53,7 @@ pub use commands::{
     name_menus,
 };
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use links::{TextLink, link_key, linked_text};
 pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
@@ -179,6 +182,12 @@ pub enum Node {
     Text {
         key: &'static str,
         text: String,
+    },
+    /// Text with links in it. A press on one arrives as [`UiIntent::Link`] with this node's key.
+    LinkedText {
+        key: &'static str,
+        text: String,
+        links: Vec<TextLink>,
     },
     Notice {
         key: &'static str,
@@ -345,6 +354,7 @@ impl Node {
             Self::Column { key, .. }
             | Self::Heading { key, .. }
             | Self::Text { key, .. }
+            | Self::LinkedText { key, .. }
             | Self::Notice { key, .. }
             | Self::Alert { key, .. }
             | Self::Button { key, .. }
@@ -371,7 +381,7 @@ impl Node {
         match self {
             Self::Column { .. } => Role::Group,
             Self::Heading { .. } => Role::Heading,
-            Self::Text { .. } | Self::Code { .. } => Role::Text,
+            Self::Text { .. } | Self::LinkedText { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
             Self::Button { .. } => Role::Button,
@@ -444,7 +454,7 @@ impl Node {
             | Self::Notice { message, .. }
             | Self::Alert { message, .. }
             | Self::Textbox { message, .. } => check_message(message),
-            Self::Text { .. } | Self::Code { .. } => Ok(()),
+            Self::Text { .. } | Self::LinkedText { .. } | Self::Code { .. } => Ok(()),
             Self::Button { message, command, .. } | Self::Switch { message, command, .. } => {
                 check_message(message)?;
                 check_command(command)

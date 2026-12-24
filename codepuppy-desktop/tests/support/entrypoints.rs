@@ -32,7 +32,7 @@ use codepuppy_desktop::composition::engine::{
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
     ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, PlatformWriteHardening, Surface,
-    WindowShell, compose_for_profile,
+    UserFiles, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument};
 use codepuppy_engine::{
@@ -1035,6 +1035,7 @@ impl World {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            user_files: UserFiles::default(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()

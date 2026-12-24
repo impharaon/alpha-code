@@ -389,6 +389,18 @@ messages! {
         zh: "找不到这个文件夹，请检查后重试，或选择其他文件夹",
         en: "This folder can’t be found. Check it and try again, or choose another folder."
     }
+    WorkspaceFolders = "workspace.folders" { zh: "工作区", en: "Workspace" }
+    WorkspaceDefaultFolder = "workspace.folder.default" { zh: "默认工作区", en: "Default workspace" }
+    WorkspaceDefaultFolderFailed = "workspace.folder.default-failed" {
+        zh: "没能建立默认工作区，请选择其他文件夹",
+        en: "The default workspace couldn’t be created. Choose another folder."
+    }
+    WorkspaceOpenProject = "workspace.open-project" { zh: "打开项目…", en: "Open project…" }
+    WorkspaceOpenProjectTitle = "workspace.open-project.title" { zh: "打开项目", en: "Open project" }
+    WorkspaceOpenProjectFailed = "workspace.open-project.failed" {
+        zh: "打开项目失败，请重试",
+        en: "Could not open the project. Try again."
+    }
     WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
@@ -475,6 +487,30 @@ messages! {
     WorkspaceFileElsewhere = "workspace.file.elsewhere" {
         zh: "修改还在，可以放弃修改或选择其他文件",
         en: "Your changes are still here. Discard them or choose another file."
+    }
+    WorkspaceFileOpenWith = "workspace.file.open-with" { zh: "用默认应用打开", en: "Open with default app" }
+    WorkspaceFileOpenFailed = "workspace.file.open-failed" {
+        zh: "没有打开这个文件，请重试",
+        en: "This file couldn’t be opened. Try again."
+    }
+    WorkspaceFileNoApplication = "workspace.file.no-application" {
+        zh: "没有应用能打开这个文件",
+        en: "No app can open this file."
+    }
+    WorkspaceFileRevealInFinder = "workspace.file.reveal-in-finder" { zh: "在访达中显示", en: "Show in Finder" }
+    WorkspaceFileReveal = "workspace.file.reveal" { zh: "打开所在目录", en: "Open containing folder" }
+    WorkspaceFileSaveCopy = "workspace.file.save-copy" { zh: "保存到…", en: "Save to…" }
+    WorkspaceFileCopyFailed = "workspace.file.copy-failed" {
+        zh: "没有保存下来，请重试",
+        en: "The copy couldn’t be saved. Try again."
+    }
+    WorkspaceFileCopyRefused = "workspace.file.copy-refused" {
+        zh: "不能保存到这里，请换一个位置",
+        en: "It can’t be saved here. Choose another place."
+    }
+    WorkspaceLinkOutside = "workspace.link.outside" {
+        zh: "这个链接指向的文件不在当前项目里",
+        en: "This link points to a file outside the current project"
     }
     WorkspaceDiskFull = "workspace.disk.full" {
         zh: "磁盘空间不足，腾出空间后再试",
@@ -1110,6 +1146,7 @@ impl I18nCatalog {
             Node::Column { .. }
             | Node::Row { .. }
             | Node::Text { .. }
+            | Node::LinkedText { .. }
             | Node::Code { .. }
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }

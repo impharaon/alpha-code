@@ -78,8 +78,9 @@ pub struct ContentFacts {
 
 const CODE_EXTENSIONS: &[&str] = &[
     "txt", "text", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "toml", "yaml", "yml", "py", "go",
-    "rb", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "css", "scss", "sh", "bash", "zsh", "sql", "xml",
-    "ini", "cfg", "conf", "lock", "diff", "patch", "csv", "tsv", "log", "proto", "graphql", "vue", "svelte",
+    "rb", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "php", "lua", "zig", "css", "scss", "less", "sh",
+    "bash", "zsh", "sql", "xml", "ini", "cfg", "conf", "lock", "diff", "patch", "csv", "tsv", "tab", "log", "proto",
+    "graphql", "vue", "svelte", "mdx", "geojson",
 ];
 
 /// The kind of a byte resource, or `None` when it cannot be previewed.
@@ -117,6 +118,15 @@ pub fn kind_of_media_type(media_type: &str) -> Option<ContentKind> {
     }
 }
 
+/// Whether the user's editor opens the file `name` rather than what the system has for it: text and code
+/// do, a table and a drawing do not.
+pub fn opens_in_editor(name: &str) -> bool {
+    let is_table = name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| ["csv", "tsv", "tab"].iter().any(|table| extension.eq_ignore_ascii_case(table)));
+    !is_table && kind_of_extension(name).is_some_and(ContentKind::is_text)
+}
+
 /// The kind a file name's extension suggests.
 pub fn kind_of_extension(name: &str) -> Option<ContentKind> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -127,7 +137,7 @@ pub fn kind_of_extension(name: &str) -> Option<ContentKind> {
     let extension = extension.to_ascii_lowercase();
     let office = |format| Some(ContentKind::OfficeDocument { format });
     match extension.as_str() {
-        "html" | "htm" => Some(ContentKind::SandboxedHtml),
+        "html" | "htm" | "xhtml" => Some(ContentKind::SandboxedHtml),
         "md" | "markdown" => Some(ContentKind::MarkdownDoc),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Some(ContentKind::ImageMedia),
         "pdf" => office(OfficeFormat::Pdf),

@@ -11,6 +11,7 @@ use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
 
 use crate::commands::Command;
 use crate::i18n::{I18nCatalog, Message};
+use crate::links::pressable;
 use crate::native_slot::NativeSlots;
 use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone, risk_tone};
@@ -51,6 +52,8 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
+    /// Open the link at `index` of the text keyed `text`.
+    Link { text: &'static str, index: usize },
     /// What became of the terminal keyed `terminal`.
     Terminal { terminal: &'static str, act: TerminalAct },
     /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
@@ -62,7 +65,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } | Self::Placed { .. } | Self::Terminal { .. } => None,
+            Self::Choose { .. } | Self::Link { .. } | Self::Placed { .. } | Self::Terminal { .. } => None,
         }
     }
 }
@@ -187,6 +190,17 @@ where
             .font(type_scale.regular(type_scale.body))
             .color(palette.text_primary.color())
             .wrap(),
+        Node::LinkedText { key, text: content, links } => {
+            let shown = text(content.clone())
+                .key(*key)
+                .font(type_scale.regular(type_scale.body))
+                .color(palette.text_primary.color())
+                .wrap();
+            let (key, dispatch) = (*key, Rc::clone(dispatch));
+            pressable(shown, key, links, theme, move |state: &mut S, index| {
+                dispatch(state, UiIntent::Link { text: key, index });
+            })
+        }
         Node::Code { key, face, text: content } => text(content.clone())
             .key(*key)
             .font(match face {

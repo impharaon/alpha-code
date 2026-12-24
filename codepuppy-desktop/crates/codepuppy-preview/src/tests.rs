@@ -1125,3 +1125,22 @@ fn a_file_that_cannot_be_read_is_not_one_that_is_refused() {
         assert_eq!(status(&service), shown, "{why:?} while it was read");
     }
 }
+
+/// The files the released client shows as text (`renderers/registry.ts`), and what of them its own
+/// "open files with" leaves to the system.
+#[test]
+fn every_text_file_of_the_released_client_is_one_here_and_opens_in_the_editor() {
+    let code = "ts tsx js jsx mjs cjs py rb go rs java kt swift c h cc cpp hpp cs php scss less vue svelte zig lua \
+                diff patch ini conf mdx json geojson txt log xml yml yaml toml css sh sql md markdown";
+    for extension in code.split_whitespace() {
+        let name = format!("src/a.{}", extension.to_uppercase());
+        assert!(kind_of_extension(&name).is_some_and(ContentKind::is_text) && opens_in_editor(&name), "{name}");
+    }
+    for table in ["a.csv", "a.tsv", "a.tab"] {
+        assert!(kind_of_extension(table).is_some_and(ContentKind::is_text) && !opens_in_editor(table), "{table}");
+    }
+    for other in ["a.svg", "a.png", "a.docx", "a.pdf", "a.html", "a.xhtml", "a.bin", "Makefile", ".env"] {
+        assert!(!opens_in_editor(other), "{other}");
+    }
+    assert_eq!(kind_of_extension("a.xhtml"), Some(ContentKind::SandboxedHtml));
+}

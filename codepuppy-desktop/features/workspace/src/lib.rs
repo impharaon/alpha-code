@@ -25,6 +25,10 @@ pub const TABS_KEY: &str = "workspace/tabs";
 /// is the folder path while no folder is open or another one is chosen, and the selected line of a file
 /// that is edited.
 pub const FOLDER_INPUT_KEY: &str = "workspace/folder-input";
+/// Key of the list of folders the user goes on in.
+pub const FOLDERS_KEY: &str = "workspace/folders";
+/// Shared key of the rows of [`FOLDERS_KEY`].
+pub const FOLDER_OPTION_KEY: &str = "workspace/folder-option";
 /// Key of the file tree listbox.
 pub const FILES_KEY: &str = "workspace/files";
 /// Shared key of the file tree rows (each gets `#<row>` appended when there are several).
@@ -55,6 +59,10 @@ pub const PREVIEW_RELOAD_COMMAND: &str = "workspace.preview.reload";
 pub const OPEN_FOLDER_COMMAND: &str = "workspace.folder.open";
 pub const CLOSE_FOLDER_COMMAND: &str = "workspace.folder.close";
 pub const KEEP_FOLDER_COMMAND: &str = "workspace.folder.keep";
+pub const SWITCH_FOLDER_COMMAND: &str = "workspace.folder.switch";
+pub const OPEN_WITH_COMMAND: &str = "workspace.file.open-with";
+pub const REVEAL_FILE_COMMAND: &str = "workspace.file.reveal";
+pub const SAVE_COPY_COMMAND: &str = "workspace.file.save-copy";
 pub const EDIT_FILE_COMMAND: &str = "workspace.file.edit";
 pub const SAVE_FILE_COMMAND: &str = "workspace.file.save";
 pub const OVERWRITE_FILE_COMMAND: &str = "workspace.file.overwrite";
@@ -68,6 +76,13 @@ const CHANGE_BUTTONS: [ActionListButton; 3] = [
     ActionListButton { part: "stage", message: Message::WorkspaceDiffStage.key() },
     ActionListButton { part: "revert", message: Message::WorkspaceDiffRevert.key() },
 ];
+
+/// A folder the user can go on in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderChoiceView {
+    pub directory: CanonicalDirectory,
+    pub label: String,
+}
 
 /// The pane beside the preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -383,6 +398,13 @@ impl PreviewPaneView {
         use PreviewPaneState::{Failed, Gone, NoPermission, NotConverted};
         self.file.as_ref().filter(|_| matches!(self.state, Gone | NoPermission | NotConverted | Failed))
     }
+
+    /// The file for another program, whatever became of its preview. One that may not be shown is handed to
+    /// nobody, and one that is gone cannot be.
+    fn to_hand_on(&self) -> Option<&String> {
+        use PreviewPaneState::{Empty, Gone, IntegrityMismatch, NotAuthorised};
+        self.file.as_ref().filter(|_| !matches!(self.state, Empty | Gone | IntegrityMismatch | NotAuthorised))
+    }
 }
 
 /// What puts an edit into its file after a save that did not work.
@@ -504,6 +526,10 @@ pub struct ViewProps {
     pub typed: String,
     /// Another folder is being chosen while `directory` stays open.
     pub switching: bool,
+    /// The folders that can be opened at once, the default one or the last one first.
+    pub folders: Vec<FolderChoiceView>,
+    /// The Finder shows the files of this computer.
+    pub has_finder: bool,
     pub preview: PreviewPaneView,
     /// The file the preview shows can be edited.
     pub editable: bool,
@@ -528,6 +554,8 @@ impl ViewProps {
             terminal: None,
             typed: String::new(),
             switching: false,
+            folders: Vec::new(),
+            has_finder: false,
             preview: PreviewPaneView::default(),
             editable: false,
             draft: None,
@@ -569,11 +597,13 @@ impl ChangeAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
-    /// Start choosing a folder, or another one than the open one; it opens the one already typed.
+    /// Open the folder already typed, or let the user choose one in the dialog of the system.
     ChooseDirectory,
+    /// Show the folders another one than the open one is chosen from.
+    SwitchDirectory,
     /// Stay in the open folder after all.
     KeepDirectory,
-    /// Open the folder at this typed path.
+    /// Open the folder at this path, as it was typed or picked.
     OpenDirectory {
         path: String,
     },
@@ -630,6 +660,18 @@ pub enum FeatureAction {
     },
     PreviewBack,
     PreviewForward,
+    /// Open this file with the user's editor or with what the system has for it.
+    OpenWith {
+        path: String,
+    },
+    /// Show this file in its folder.
+    RevealFile {
+        path: String,
+    },
+    /// Copy this file to where the user says.
+    SaveCopy {
+        path: String,
+    },
 }
 
 fn header(props: &ViewProps) -> Vec<Node> {
@@ -644,7 +686,7 @@ fn header(props: &ViewProps) -> Vec<Node> {
             Node::Button {
                 key: "workspace/switch",
                 message: Message::WorkspaceSwitchFolder.key(),
-                command: Command::WorkspaceChoose.id_str(),
+                command: SWITCH_FOLDER_COMMAND,
                 enabled: !props.switching,
             },
             Node::Button {
@@ -656,17 +698,28 @@ fn header(props: &ViewProps) -> Vec<Node> {
         ],
         None => vec![Node::Button {
             key: "workspace/choose",
-            message: Message::WorkspaceChoose.key(),
+            message: Message::WorkspaceOpenProject.key(),
             command: Command::WorkspaceChoose.id_str(),
             enabled: true,
         }],
     }
 }
 
-/// The path field and the button that opens the folder it names. A window that has a folder can also
-/// stay in it.
+/// The folders the user goes on in, the dialog for any other, the path field and the button that opens the
+/// folder it names. A window that has a folder can also stay in it.
 fn folder_field(props: &ViewProps) -> Node {
-    let mut children = vec![
+    let mut children = Vec::new();
+    if !props.folders.is_empty() {
+        let is_open = |folder: &FolderChoiceView| props.directory.as_ref() == Some(&folder.directory);
+        let choice =
+            |folder: &FolderChoiceView| Choice::text(FOLDER_OPTION_KEY, folder.label.clone(), is_open(folder), true);
+        children.push(Node::Listbox {
+            key: FOLDERS_KEY,
+            message: Message::WorkspaceFolders.key(),
+            choices: props.folders.iter().map(choice).collect(),
+        });
+    }
+    children.extend([
         typed_line(props, Message::WorkspacePathLabel),
         Node::Button {
             key: "workspace/open-folder",
@@ -674,8 +727,14 @@ fn folder_field(props: &ViewProps) -> Node {
             command: OPEN_FOLDER_COMMAND,
             enabled: props.typed_folder().is_some(),
         },
-    ];
+    ]);
     if props.switching {
+        children.push(Node::Button {
+            key: "workspace/open-project",
+            message: Message::WorkspaceOpenProject.key(),
+            command: Command::WorkspaceChoose.id_str(),
+            enabled: true,
+        });
         children.push(Node::Button {
             key: "workspace/keep-folder",
             message: Message::ModelsCustomCancel.key(),
@@ -949,6 +1008,19 @@ fn preview_bar(props: &ViewProps) -> Node {
     Node::Row { key: "workspace/preview-bar", children }
 }
 
+/// What the system does with the file of the preview.
+fn file_actions(props: &ViewProps) -> Option<Node> {
+    props.preview.to_hand_on()?;
+    let button = |key, message: Message, command| Node::Button { key, message: message.key(), command, enabled: true };
+    let reveal = if props.has_finder { Message::WorkspaceFileRevealInFinder } else { Message::WorkspaceFileReveal };
+    let children = vec![
+        button("workspace/file-save-copy", Message::WorkspaceFileSaveCopy, SAVE_COPY_COMMAND),
+        button("workspace/file-reveal", reveal, REVEAL_FILE_COMMAND),
+        button("workspace/file-open-with", Message::WorkspaceFileOpenWith, OPEN_WITH_COMMAND),
+    ];
+    Some(Node::Row { key: "workspace/file-actions", children })
+}
+
 fn draft_label(row: DraftRow, draft: &DraftView) -> String {
     match row {
         DraftRow::List { from: 0, count } => format!("… −{count}"),
@@ -1155,7 +1227,7 @@ fn preview_pane(props: &ViewProps) -> Node {
     Node::Section {
         key: "workspace/preview",
         title_message: Message::WorkspacePreviewLabel.key(),
-        children: vec![preview_bar(props), body],
+        children: [Some(preview_bar(props)), file_actions(props), Some(body)].into_iter().flatten().collect(),
     }
 }
 
@@ -1180,6 +1252,18 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             props.typed_folder().map(|path| FeatureAction::OpenDirectory { path: path.to_owned() })
         }
         UiIntent::Command(CLOSE_FOLDER_COMMAND) => open.then_some(FeatureAction::CloseWorkspace),
+        UiIntent::Command(SWITCH_FOLDER_COMMAND) => {
+            (open && !props.switching).then_some(FeatureAction::SwitchDirectory)
+        }
+        UiIntent::Command(OPEN_WITH_COMMAND) => {
+            props.preview.to_hand_on().map(|path| FeatureAction::OpenWith { path: path.clone() })
+        }
+        UiIntent::Command(REVEAL_FILE_COMMAND) => {
+            props.preview.to_hand_on().map(|path| FeatureAction::RevealFile { path: path.clone() })
+        }
+        UiIntent::Command(SAVE_COPY_COMMAND) => {
+            props.preview.to_hand_on().map(|path| FeatureAction::SaveCopy { path: path.clone() })
+        }
         UiIntent::Command(KEEP_FOLDER_COMMAND) => props.switching.then_some(FeatureAction::KeepDirectory),
         UiIntent::Command(EDIT_FILE_COMMAND) => {
             (props.editable && !props.types_file()).then_some(FeatureAction::EditFile)
@@ -1196,6 +1280,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => {
             (Command::from_id_str(id) == Some(Command::WorkspaceChoose)).then_some(FeatureAction::ChooseDirectory)
         }
+        UiIntent::Choose { listbox: FOLDERS_KEY, index } if props.types_folder() => props
+            .folders
+            .get(index)
+            .map(|folder| FeatureAction::OpenDirectory { path: folder.directory.as_str().to_owned() }),
         UiIntent::Choose { listbox: TABS_KEY, index } if open => {
             WorkspaceTab::ALL.get(index).copied().map(FeatureAction::SelectTab)
         }
@@ -1231,7 +1319,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Terminal { terminal: TERMINAL_SCREEN_KEY, act } if open => props
             .selected_terminal()
             .map(|terminal| FeatureAction::ActOnTerminal { lease: terminal.lease.clone(), act }),
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
     }
 }
 

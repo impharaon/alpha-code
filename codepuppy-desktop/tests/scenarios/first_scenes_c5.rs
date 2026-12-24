@@ -357,7 +357,7 @@ impl<'a> Run<'a> {
         choose(&mut self.rt, "models/picker-option-platform", FLASH.0);
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
-        press(&mut self.rt, "workspace/choose");
+        press(&mut self.rt, "workspace/open-folder");
         self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }

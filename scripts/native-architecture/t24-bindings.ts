@@ -459,32 +459,33 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.workspace": {
     action: "WorkspaceRegistry",
-    unserved: 17,
+    unserved: 14,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'press(&mut run.rt, "workspace/choose");',
+        'press(&mut run.rt, "workspace/open-folder");',
         'run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());',
       ],
     },
-    seen: ["workspace/directory", "workspace/choose", "drop_paths", "OpenDirectory", "last_active_workspace"],
-    absent: ["install_wsl", "default_workspace"],
-    says: { gap: "默认工作区" },
+    seen: ["workspace/directory", "workspace/open-project", "drop_paths", "OpenDirectory", "last_active_workspace"],
+    absent: ["install_wsl"],
+    says: { gap: "WSL" },
     published:
       /^(open-directory-picker|workspace-open-record|codepuppy-workspace-.+|codepuppy-engine-internal-directories|wsl-servers-.+)$/,
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 11,
+    unserved: 5,
     proof: {
       says: [
-        'choose(&mut rt, "workspace/file", "README.md");',
-        'assert_eq!(value(&rt, "workspace/preview-text"), "# read me\\n");',
+        'choose(&mut rt, "workspace/file", "main.rs");',
+        'assert_eq!(taken(&mut rt, "workspace/file-open-with"), [by("main.rs", EDITOR)]);',
+        "assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));",
       ],
     },
-    seen: ["FILES_KEY", "SaveFile"],
-    absent: ["NSWorkspace", "installed_editors", "reveal_file"],
-    says: { gap: "访达" },
+    seen: ["FILES_KEY", "SaveFile", "workspace/file", "link_key"],
+    absent: ["installed_editors"],
+    says: { gap: "编辑器" },
     published:
       /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,
   },
@@ -767,8 +768,9 @@ export const COMMANDS: Record<string, Binding> = {
     action: "WorkspaceChoose",
     proof: {
       says: [
-        'press(&mut rt, "workspace/choose");',
-        'assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));',
+        "key(&mut rt, Key::Command('o'), Mods::CMD);",
+        "answer(&mut rt, Some(&project));",
+        'assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Conversation, "a new chat begins in it");',
       ],
     },
     native: /^workspace\.choose$/,

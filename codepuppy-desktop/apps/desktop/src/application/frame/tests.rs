@@ -278,7 +278,7 @@ fn rows(page: &Node) -> (usize, usize, Vec<String>) {
     let said = |row: &Node| {
         let Node::Column { children, .. } = row else { panic!("{row:?}") };
         let text = children.iter().find_map(|child| match child {
-            Node::Text { text, .. } => Some(text.clone()),
+            Node::Text { text, .. } | Node::LinkedText { text, .. } => Some(text.clone()),
             Node::ActionList { entries, .. } => entries.first().cloned(),
             _ => None,
         });

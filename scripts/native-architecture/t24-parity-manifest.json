@@ -910,9 +910,6 @@
         "wsl-servers-start"
       ],
       "unservedChannels": [
-        "open-directory-picker",
-        "codepuppy-workspace-default",
-        "codepuppy-workspace-ensure",
         "wsl-servers-get-state",
         "wsl-servers-event",
         "wsl-servers-subscribe",
@@ -932,11 +929,15 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-workspace/src/registry.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/identity.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/app_state.rs",
         "codepuppy-desktop/crates/codepuppy-permissions/src/protected.rs",
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs"
+        "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
+        "codepuppy-desktop/apps/desktop/src/application/workspace/user_files.rs"
       ],
       "requiredSymbols": [
-        "choose_directory",
+        "ask_for_folder",
+        "folder_chosen",
+        "recent_workspaces",
         "restore_last_folder",
         "WorkspaceRegistry",
         "ProtectedRoots",
@@ -944,6 +945,7 @@
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_folder_is_chosen_in_the_dialog_of_the_system_and_gone_back_to_from_the_list",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::the_folder_open_last_is_opened_again_by_the_next_start_and_none_is_when_none_was",
         "codepuppy-desktop/apps/desktop/src/application/input.rs::a_dropped_folder_opens_in_the_window_and_every_further_one_in_its_own"
@@ -951,8 +953,8 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "文件夹能输入路径、拖入或用 `--workspace` 打开，下次启动会恢复上一个。没有系统文件夹选择框、默认工作区和最近列表。WSL 只有路径换算，不能探测、安装或启动。",
-      "absentInNative": ["install_wsl", "default_workspace"]
+      "gap": "WSL 只有路径换算，不能探测、安装或启动。",
+      "absentInNative": ["install_wsl"]
     },
     {
       "id": "ipc.files",
@@ -974,37 +976,46 @@
         "open-link"
       ],
       "unservedChannels": [
-        "workspace-file-open-external",
-        "workspace-file-reveal",
-        "workspace-file-save-copy",
         "workspace-file-stat",
         "workspace-file-digest",
-        "save-file-picker",
         "check-app-exists",
         "resolve-app-path",
-        "installed-editors",
-        "open-path",
-        "open-link"
+        "installed-editors"
       ],
       "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/filesystem.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/network/browser.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/files.rs",
+        "codepuppy-desktop/crates/codepuppy-workspace/src/links.rs",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
+        "codepuppy-desktop/apps/desktop/src/application/workspace/user_files.rs",
         "codepuppy-desktop/features/workspace/src/lib.rs"
       ],
-      "requiredSymbols": ["open_file", "PlatformPreviewReader", "SystemBrowserOpener", "FILES_KEY"],
+      "requiredSymbols": [
+        "open_file",
+        "PlatformPreviewReader",
+        "SystemBrowserOpener",
+        "FILES_KEY",
+        "SystemFilesPort",
+        "save_copy",
+        "reveal_file",
+        "follow_link",
+        "link_target"
+      ],
       "verificationTests": [
+        "codepuppy-desktop/tests/integration/native_files.rs::the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_else",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::a_folder_is_opened_looked_through_changed_and_closed_from_the_page",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::a_save_never_writes_over_what_somebody_else_wrote_and_an_edit_given_up_writes_nothing",
         "codepuppy-desktop/crates/codepuppy-platform/src/filesystem/tests.rs::a_symlink_swapped_in_after_authorisation_reads_nothing"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
+      "provenBy": "codepuppy-desktop/tests/integration/native_files.rs::the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "能浏览、预览、编辑和保存工作区文件。不能用其他应用打开、在访达里显示或另存副本：`system/files.rs` 已能做，没有页面调用。对话里的链接也打不开。`open_files_with` 只保存，没有功能读取。预览读取上限 16 MiB，不显示文件摘要。编辑和保存只在宿主替身上验过（③）。",
-      "absentInNative": ["NSWorkspace", "installed_editors", "reveal_file"]
+      "gap": "设置页没有已装编辑器的清单，`open_files_with` 要手填应用标识。预览读取上限 16 MiB，不显示文件摘要。没有快速查看。编辑和保存只在宿主替身上验过（③）。",
+      "absentInNative": ["installed_editors"]
     },
     {
       "id": "ipc.diff",
@@ -1850,15 +1861,16 @@
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs"
+        "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
+        "codepuppy-desktop/apps/desktop/src/application/workspace/user_files.rs"
       ],
-      "requiredSymbols": ["WorkspaceChoose", "workspace.choose", "choose_directory"],
+      "requiredSymbols": ["WorkspaceChoose", "workspace.choose", "ask_for_folder"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
+        "codepuppy-desktop/tests/integration/native_files.rs::a_folder_is_chosen_in_the_dialog_of_the_system_and_gone_back_to_from_the_list",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::the_command_that_chooses_a_folder_also_chooses_another_one",
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::every_menu_entry_runs_the_one_command_it_is_named_after"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
+      "provenBy": "codepuppy-desktop/tests/integration/native_files.rs::a_folder_is_chosen_in_the_dialog_of_the_system_and_gone_back_to_from_the_list",
       "evidenceLevel": "④",
       "status": "verified"
     },

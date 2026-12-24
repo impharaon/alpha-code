@@ -47,7 +47,7 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
-use crate::application::{DesktopHost, PreviewViewsPort};
+use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
@@ -283,6 +283,7 @@ impl Composition {
             engine,
             workspace_fs,
             workspace_disk,
+            user_files,
             pty,
             customization,
             preview_reader,
@@ -333,6 +334,7 @@ impl Composition {
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(system_disk),
+            user_files,
             pty,
             account_link,
             diagnostics,
@@ -469,6 +471,8 @@ pub struct HostEnvironment {
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
     /// The files and the git of the open folders; `None` uses those of this computer.
     pub workspace_disk: Option<FolderDisk>,
+    /// What opens the user's files and where they work without a project; nothing unless given.
+    pub user_files: UserFiles,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -514,6 +518,7 @@ impl HostEnvironment {
             engine: None,
             workspace_fs: None,
             workspace_disk: None,
+            user_files: UserFiles::default(),
             pty: None,
             customization: None,
             preview_reader: None,
@@ -583,6 +588,7 @@ pub(crate) struct HostParts {
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,
+    pub user_files: UserFiles,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,

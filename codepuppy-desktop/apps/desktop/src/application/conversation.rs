@@ -840,6 +840,7 @@ impl DesktopHost {
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.
             ConversationAction::AnswerApproval(answer) => return self.submit_approval(window, answer),

@@ -20,9 +20,10 @@ use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_preview::NativeBounds;
 use codepuppy_session::DraftKey;
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
-    WindowSpec, open_window,
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
+    Mods, Runtime, Tx, WindowSpec, open_window,
 };
+use codepuppy_ui::system::FailureKind;
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NativeSlots, NavTab, Node,
     RenderContext, UiIntent, WindowParts, app_frame, name_menus, press_scope, render_node, render_node_in,
@@ -44,6 +45,10 @@ pub(crate) enum SystemAsk {
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
+    /// The user chooses a folder, beginning in `start`.
+    ChooseFolder { start: Option<PathBuf> },
+    /// The user says where a copy of `file` goes, which is called `name` to begin with.
+    SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -325,6 +330,8 @@ pub struct WindowShell {
     dropped: DropInbox,
     /// Where the views of the operating system go in the window.
     slots: NativeSlots,
+    /// A dialog for a file or a folder is open. The system has one at a time.
+    has_dialog: bool,
     /// The window was drawn.
     drawn: Cell<bool>,
     /// What runs beside it from then on, and since when it waits.
@@ -342,6 +349,7 @@ impl WindowShell {
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
             slots: NativeSlots::default(),
+            has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
         }
@@ -664,6 +672,38 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     }
 }
 
+impl WindowShell {
+    /// Has the system do `ask` for the window. While a dialog is open another one is not asked for: the
+    /// first press is what it answers.
+    fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        match ask {
+            SystemAsk::Copy(text) => tx.copy(text),
+            // An address the system may not be given is none.
+            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
+            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}
+            SystemAsk::ChooseFolder { start } => {
+                let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, directory: start, ..FileDialogOptions::default() };
+                tx.open_folder(options, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::SaveCopy { file, name } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
+                });
+            }
+        }
+    }
+}
+
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
@@ -677,12 +717,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     shell.host.follow_terminal_focus(shell.window, tx.focused());
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
-        match ask {
-            SystemAsk::Copy(text) => tx.copy(text),
-            // An address the system may not be given is none.
-            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
-            SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
-        }
+        shell.have_done(ask, tx);
     }
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);

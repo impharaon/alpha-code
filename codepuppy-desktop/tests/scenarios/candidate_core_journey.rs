@@ -407,7 +407,7 @@ fn an_account_and_models(run: &mut Run) {
 fn a_project_is_opened_and_looked_at(run: &mut Run) {
     go(&mut run.rt, Surface::Workspace);
     fill(&mut run.rt, "workspace/folder-input", run.machine.world.directory().as_str());
-    press(&mut run.rt, "workspace/choose");
+    press(&mut run.rt, "workspace/open-folder");
     run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
     choose(&mut run.rt, "workspace/file", "chart.png");
     run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());

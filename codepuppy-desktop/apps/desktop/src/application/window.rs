@@ -183,8 +183,9 @@ impl DesktopHost {
             }
             CommandRoute::CollapseApproval => return self.core.borrow_mut().collapse_approval(window),
             CommandRoute::NewWindow => {
-                let WindowSummary { locale, theme, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
-                let opened = self.open_window_with(Surface::Models, locale, theme).window();
+                let WindowSummary { locale, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
+                // It looks like what is saved; the switch of the window it was opened from is of that one only.
+                let opened = self.open_window_with(Surface::Models, locale, None).window();
                 self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
         }

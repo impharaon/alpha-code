@@ -352,6 +352,7 @@ impl HostCore {
             let Some(part) = own.window(window) else { continue };
             // The edit that picked the scheme, if this was it.
             let picked = part.scheme_edit.take_if(|(edit, _)| *edit == seq).map(|(_, picked)| picked);
+            let mut is_saved = false;
             match effect {
                 WriteEffect::Committed { .. } => {
                     // An older edit landing after a newer one was refused does not answer for it.
@@ -362,6 +363,7 @@ impl HostCore {
                     part.text_drafts.retain(|field, draft| {
                         field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
                     });
+                    is_saved = picked.is_some();
                     // The window now shows its own commit; its next edit is based on it.
                     self.windows.settings_shown(window, &published.ui);
                 }
@@ -373,6 +375,15 @@ impl HostCore {
                     part.scheme_edit = picked.map(|picked| (seq, picked));
                     part.refused.refused(seq, code);
                     continue;
+                }
+            }
+            if is_saved {
+                // One that was not saved is over for every window: they all follow this one.
+                let mut own = self.own::<SettingsScope>();
+                for other in own.windows() {
+                    if let Some(part) = own.window(other) {
+                        part.unsaved_scheme = None;
+                    }
                 }
             }
             if picked.is_some() {

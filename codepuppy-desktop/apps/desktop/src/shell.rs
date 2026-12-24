@@ -24,8 +24,8 @@ use codepuppy_ui::host::{
     WindowSpec, open_window,
 };
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NavTab, Node, RenderContext,
-    UiIntent, app_frame, name_menus, press_scope, render_node, render_node_selecting,
+    ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NativeSlots, NavTab, Node,
+    RenderContext, UiIntent, WindowParts, app_frame, name_menus, press_scope, render_node, render_node_in,
 };
 use feature_settings::SettingsTextField;
 
@@ -309,6 +309,8 @@ pub struct WindowShell {
     editing: TextEditing,
     /// Files and folders dropped on the window, once they are told apart.
     dropped: DropInbox,
+    /// Where the views of the operating system go in the window.
+    slots: NativeSlots,
 }
 
 impl WindowShell {
@@ -321,6 +323,7 @@ impl WindowShell {
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
+            slots: NativeSlots::default(),
         }
     }
 
@@ -340,6 +343,11 @@ impl WindowShell {
 
     pub const fn host(&self) -> &DesktopHost {
         &self.host
+    }
+
+    /// Where the views of the operating system go in this window.
+    pub const fn native_slots(&self) -> &NativeSlots {
+        &self.slots
     }
 
     /// A headless Rune runtime of this window (tests and `--headless-smoke`): the same
@@ -545,57 +553,48 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             };
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
-            let selected = shell.editing.selected_key();
+            let parts = WindowParts { selected: shell.editing.selected_key(), slots: Some(&shell.slots) };
             // A refused press leaves the domains as they were; its window says why.
             let body = match summary.surface {
-                Surface::Models => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.models_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Settings => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.settings_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
+                Surface::Models => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    let taken = shell.host.models_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
+                }),
+                Surface::Settings => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    let taken = shell.host.settings_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
+                }),
                 // The account page is drawn under its account epoch: a press on a frame of an
                 // earlier account never reaches the controls of the account that replaced it.
                 Surface::Account => press_scope(
                     format!("account-epoch-{}", account_epoch.get()),
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
+                    render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                        if matches!(intent, UiIntent::Placed { .. }) {
+                            return;
+                        }
                         let taken = shell.host.account_intent(shell.window, intent);
                         shell.host.record_intent_result(shell.window, taken);
                     }),
                 ),
-                Surface::Conversation => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.conversation_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Workspace => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        if let UiIntent::Placed { x, y, width, height, .. } = intent {
-                            return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
-                        }
-                        let taken = shell.host.workspace_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Customization => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.customization_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Automations => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.automation_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
+                Surface::Conversation => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    let taken = shell.host.conversation_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
+                }),
+                Surface::Workspace => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    if let UiIntent::Placed { x, y, width, height, .. } = intent {
+                        return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
+                    }
+                    let taken = shell.host.workspace_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
+                }),
+                Surface::Customization => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    let taken = shell.host.customization_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
+                }),
+                Surface::Automations => render_node_in(&page, context, parts, |shell: &mut WindowShell, intent| {
+                    let taken = shell.host.automation_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
+                }),
             };
             let status = render_node(&status, context, ignore);
             let tabs: Vec<NavTab<'_>> = Surface::ALL
@@ -634,6 +633,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
         shell.take_launch(launch);
     }
     shell.host.run_due_work();
+    shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
     shell.refresh_menu();

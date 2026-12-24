@@ -11,6 +11,7 @@ use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
 
 use crate::commands::Command;
 use crate::i18n::{I18nCatalog, Message};
+use crate::native_slot::NativeSlots;
 use crate::theme::{DesktopTheme, Tone, risk_tone};
 use crate::widgets::{
     BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
@@ -136,20 +137,29 @@ where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
 {
-    render_node_selecting(node, context, None, dispatch)
+    render_node_in(node, context, WindowParts::default(), dispatch)
 }
 
-/// [`render_node`] with all the text of the editable field keyed `selected` shown as selected.
-pub fn render_node_selecting<S, F>(node: &Node, context: RenderContext<'_>, selected: Option<&str>, dispatch: F) -> El
+/// What a page shows of the window it is in.
+#[derive(Clone, Copy, Default)]
+pub struct WindowParts<'a> {
+    /// The key of the editable field whose text is shown as selected, all of it.
+    pub selected: Option<&'a str>,
+    /// Where the views of the operating system go. Without it their regions stay empty.
+    pub slots: Option<&'a NativeSlots>,
+}
+
+/// [`render_node`] in a window that has `parts`.
+pub fn render_node_in<S, F>(node: &Node, context: RenderContext<'_>, parts: WindowParts<'_>, dispatch: F) -> El
 where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
 {
     forget_unused_rasters();
-    render_with(node, &context, selected, &Rc::new(dispatch))
+    render_with(node, &context, parts, &Rc::new(dispatch))
 }
 
-fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, selected: Option<&str>, dispatch: &Rc<F>) -> El
+fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, parts: WindowParts<'_>, dispatch: &Rc<F>) -> El
 where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
@@ -163,7 +173,7 @@ where
             .key(*key)
             .w_full()
             .gap(theme.space(3))
-            .children(children.iter().map(|child| render_with(child, context, selected, dispatch))),
+            .children(children.iter().map(|child| render_with(child, context, parts, dispatch))),
         Node::Heading { key, message } => text(say(message))
             .key(*key)
             .role(Role::Heading.aria())
@@ -190,14 +200,21 @@ where
             .max_w(*width as f32)
             .pixels(&raster_pixels(*width, *height, rgba)),
         Node::NativeRegion { key } => {
-            let (dispatch, region) = (Rc::clone(dispatch), *key);
-            el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT).on_layout(
-                move |state: &mut S, [x, y, width, height]| {
-                    let (x, y) = (x.round() as i32, y.round() as i32);
-                    let (width, height) = (width.round() as u32, height.round() as u32);
-                    dispatch(state, UiIntent::Placed { region, x, y, width, height });
-                },
-            )
+            let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
+            let place = el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT);
+            let place = match &slots {
+                Some(slots) => place.native_view(&slots.container(region)),
+                None => place,
+            };
+            place.on_layout(move |state: &mut S, [x, y, width, height]| {
+                let (x, y) = (x.round() as i32, y.round() as i32);
+                let (width, height) = (width.round() as u32, height.round() as u32);
+                let placed = UiIntent::Placed { region, x, y, width, height };
+                if let Some(slots) = &slots {
+                    slots.place(region, placed);
+                }
+                dispatch(state, placed);
+            })
         }
         Node::Notice { key, message } => info_banner(key, BannerRole::Status, say(message), "", Tone::Info, theme),
         Node::Alert { key, message } => info_banner(key, BannerRole::Alert, say(message), "", Tone::Warning, theme),
@@ -236,13 +253,13 @@ where
             }))
         }
         Node::Textbox { key, message, value, preedit } => {
-            composer_box::<S>(key, say(message), value, preedit.as_deref(), "", selected == Some(*key), theme)
+            composer_box::<S>(key, say(message), value, preedit.as_deref(), "", parts.selected == Some(*key), theme)
         }
         Node::Row { key, children } => {
             // What does not fit beside its neighbours, at a large font size say, goes on the next line.
             let line = row().key(*key).w_full().flex_wrap().items_center().gap(theme.space(2));
             line.children(children.iter().map(|child| {
-                let drawn = render_with(child, context, selected, dispatch);
+                let drawn = render_with(child, context, parts, dispatch);
                 // A text box takes the width its neighbours leave, instead of pushing them out.
                 if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) {
                     drawn.grow(1.0).flex_basis(type_scale.body * TEXT_BOX_EMS)
@@ -265,7 +282,7 @@ where
                     .font(type_scale.strong(type_scale.body))
                     .color(palette.text_primary.color()),
             )
-            .children(children.iter().map(|child| render_with(child, context, selected, dispatch))),
+            .children(children.iter().map(|child| render_with(child, context, parts, dispatch))),
         Node::Tabs { key, label_message, tabs } => {
             let list = row()
                 .key(*key)
@@ -294,7 +311,7 @@ where
         }
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {
-                let selected = selected == Some(*key);
+                let selected = parts.selected == Some(*key);
                 composer_box::<S>(key, say(label_message), value, None, say(placeholder_message), selected, theme)
             } else {
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
@@ -356,7 +373,7 @@ where
                         .role(Role::ListItem.aria())
                         .position_in_set(position.saturating_add(1), *total_count)
                         .w_full()
-                        .child(render_with(item, context, selected, dispatch))
+                        .child(render_with(item, context, parts, dispatch))
                 }),
             )
         }

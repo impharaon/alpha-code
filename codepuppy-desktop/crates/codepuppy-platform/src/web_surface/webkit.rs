@@ -1,0 +1,876 @@
+//! The web views of macOS (`WKWebView`) behind the backend. It carries out the orders it is given and
+//! decides nothing: what a page may do is in its [`SurfacePolicy`] and in [`judge`].
+//!
+//! This is the only module of the crate that uses `unsafe`: the system's web view has no other interface.
+//! Three rules hold for all of it, and each block says what else it relies on.
+//! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
+//!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`],
+//!   [`application_runs`] and [`give`] run elsewhere, and they touch no view.
+//! - **Messages.** Every message goes to an object of the class that documents it, with the argument and
+//!   result types of the macOS 13.3 SDK or newer. What needs a newer system is asked for in [`draws`]
+//!   first, and a missing object ends the function that needs it.
+//! - **Ownership.** What `new` and `alloc` return is owned and taken with `from_retained`; every other
+//!   object is somebody else's and kept with `retain_raw` before it is used later.
+//!
+//! Nothing is called while [`VIEWS`] is borrowed, because WebKit may call back at once.
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::entities::WebSurfaceProfile;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use rune_objc::cf::NSString;
+use rune_objc::foundation::NSData;
+use rune_objc::runtime::{objc_getProtocol, objc_lookUpClass};
+use rune_objc::{
+    AnyObject, BOOL, Block, Class, Imp, NIL, NO, NSPoint, NSRect, NSSize, RcBlock, Retained, Sel, YES, autoreleasepool,
+    msg_send, register_once, sel,
+};
+
+use super::page::{
+    Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge, store_id,
+};
+use super::partitioned::app_origin_of;
+use super::{
+    CaptureFrame, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie, SurfacePlacement, SurfacePolicy,
+    WebSurfaceHandle,
+};
+use crate::proxy::PROXY_USER;
+
+type Object = Retained<AnyObject>;
+
+/// How long the removal of a storage waits for the views that used it to end, and how often it asks.
+const REMOVED_WITHIN: Duration = Duration::from_secs(2);
+const RETRY_REMOVAL: Duration = Duration::from_millis(50);
+/// What a page loaded goes to the cache on the disk up to a second later, even when its view is closed and
+/// its storage removed by then. That long after the last view nothing is written any more.
+const WRITTEN_WITHIN: Duration = Duration::from_millis(1_500);
+/// A page whose process ends again sooner than this stays empty.
+const REVIVE_EVERY: Duration = Duration::from_secs(10);
+/// The size of a view that has no place yet, in points.
+const UNPLACED: NSSize = NSSize { width: 800.0, height: 480.0 };
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    /// The application object, once the shell made it.
+    static NSApp: *mut AnyObject;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(context: *mut c_void, rect: NSRect, image: *mut c_void);
+    fn CGContextRelease(context: *mut c_void);
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn pthread_main_np() -> c_int;
+}
+
+/// A web view that is open.
+struct View {
+    policy: SurfacePolicy,
+    events: Option<Arc<dyn PageEvents>>,
+    view: Object,
+    store: Object,
+    placement: SurfacePlacement,
+    page: Option<Rc<Page>>,
+    /// When its page was last loaded again because its process had ended.
+    revived: Option<Instant>,
+}
+
+thread_local! {
+    /// The web views there are, on the main thread.
+    static VIEWS: RefCell<BTreeMap<WebSurfaceHandle, View>> = const { RefCell::new(BTreeMap::new()) };
+    /// The container the shell has for each of them. It may come before the view.
+    static CONTAINERS: RefCell<BTreeMap<WebSurfaceHandle, Object>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What `pick` takes from the view `handle`; `None` once it is closed.
+fn open<T>(handle: WebSurfaceHandle, pick: impl FnOnce(&mut View) -> T) -> Option<T> {
+    VIEWS.with_borrow_mut(|views| views.get_mut(&handle).map(pick))
+}
+
+/// The surface that `view` draws.
+fn handle_of(view: *mut AnyObject) -> Option<WebSurfaceHandle> {
+    VIEWS.with_borrow(|views| views.iter().find(|(_, open)| open.view.as_ptr() == view).map(|(handle, _)| *handle))
+}
+
+// ── what this system can do ──────────────────────────────────────────────────────────────────
+
+/// The class `name` of WebKit or Foundation.
+fn class(name: &CStr) -> Option<&'static Class> {
+    // SAFETY: the name is a C string, and a class once registered stays for good.
+    unsafe { objc_lookUpClass(name.as_ptr()).as_ref() }
+}
+
+// Only its classes are used, and those are looked up by name.
+#[link(name = "WebKit", kind = "framework")]
+unsafe extern "C" {}
+
+#[link(name = "Network", kind = "framework")]
+unsafe extern "C" {
+    fn nw_endpoint_create_host(host: *const c_char, port: *const c_char) -> *mut AnyObject;
+    #[link_name = "codepuppy_proxy_functions"]
+    static PROXY_FUNCTIONS: ProxyFunctions;
+}
+
+/// The functions of the Network framework that give a proxy its address and credential, as
+/// `Network/proxy_config.h` declares them. They came with macOS 14, and an older system has to start the
+/// application all the same: they are weak references, which are null there.
+#[repr(C)]
+struct ProxyFunctions {
+    connect: Option<unsafe extern "C" fn(*mut AnyObject, *mut AnyObject) -> *mut AnyObject>,
+    credential: Option<unsafe extern "C" fn(*mut AnyObject, *const c_char, *const c_char)>,
+    failover: Option<unsafe extern "C" fn(*mut AnyObject, bool)>,
+}
+
+// Rust has no weak references of its own. This is `PROXY_FUNCTIONS`, in the order of its fields.
+std::arch::global_asm!(
+    ".weak_reference _nw_proxy_config_create_http_connect",
+    ".weak_reference _nw_proxy_config_set_username_and_password",
+    ".weak_reference _nw_proxy_config_set_failover_allowed",
+    ".section __DATA,__const",
+    ".private_extern _codepuppy_proxy_functions",
+    ".globl _codepuppy_proxy_functions",
+    ".p2align 3",
+    "_codepuppy_proxy_functions:",
+    ".quad _nw_proxy_config_create_http_connect",
+    ".quad _nw_proxy_config_set_username_and_password",
+    ".quad _nw_proxy_config_set_failover_allowed",
+    ".text",
+);
+
+/// Whether this system has what a page of `profile` needs. A storage of its own for a wallet and a proxy
+/// of its own for an MCP App came with macOS 14. An MCP App also needs the switch that keeps WebRTC from
+/// going around its proxy, and every page the switches of [`switch_off`].
+pub(super) fn draws(profile: WebSurfaceProfile) -> bool {
+    let has = |name: &CStr, selector: Sel| {
+        // SAFETY: the class is registered. This looks the method up and calls nothing.
+        class(name).is_some_and(|class| unsafe { msg_send![class, instancesRespondToSelector: selector] })
+    };
+    let class_has = |name: &CStr, selector: Sel| {
+        // SAFETY: as above, for a method of the class itself.
+        class(name).is_some_and(|class| unsafe { msg_send![class, respondsToSelector: selector] })
+    };
+    // SAFETY: a constant table; the system filled it in when it started the process.
+    let ProxyFunctions { connect, credential, failover } = unsafe { &PROXY_FUNCTIONS };
+    let own = match profile {
+        WebSurfaceProfile::WalletSession => class_has(c"WKWebsiteDataStore", sel!(dataStoreForIdentifier:)),
+        WebSurfaceProfile::McpAppSandbox => {
+            has(c"WKWebsiteDataStore", sel!(setProxyConfigurations:))
+                && has(c"WKPreferences", sel!(_setPeerConnectionEnabled:))
+                && connect.is_some()
+                && credential.is_some()
+                && failover.is_some()
+        }
+        WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => true,
+    };
+    own && class_has(c"WKPreferences", sel!(_features)) && has(c"WKPreferences", sel!(_setEnabled:forFeature:))
+}
+
+/// Whether this process is an application that runs its events. In any other nothing carries out an
+/// order, and nothing was ever drawn.
+fn application_runs() -> bool {
+    // SAFETY: AppKit sets the pointer once and keeps the object; `isRunning` only reads a flag.
+    unsafe { !NSApp.is_null() && msg_send![NSApp, isRunning] }
+}
+
+// ── the orders ───────────────────────────────────────────────────────────────────────────────
+
+/// Has the main thread carry out `order` after those given before it. Waits for nothing.
+pub(super) fn give(order: Order) {
+    extern "C" fn carry_out(order: *mut c_void) {
+        // SAFETY: the pointer is the box made below, and the queue calls this once for it.
+        let order = unsafe { Box::from_raw(order.cast::<Order>()) };
+        autoreleasepool(|| execute(*order));
+    }
+    let order = Box::into_raw(Box::new(order)).cast();
+    // SAFETY: the main queue lasts as long as the process, and `carry_out` takes the box over. An order is
+    // `Send`; what it creates stays on the main thread.
+    unsafe { dispatch_async_f(&raw const _dispatch_main_q, order, carry_out) }
+}
+
+fn execute(order: Order) {
+    match order {
+        Order::Create { handle, policy, events } => {
+            if let Some((view, store)) = create(&policy) {
+                let placement = SurfacePlacement::Detached;
+                let open = View { policy: *policy, events, view, store, placement, page: None, revived: None };
+                VIEWS.with_borrow_mut(|views| views.insert(handle, open));
+            }
+        }
+        Order::Load { handle, page } => load(handle, page),
+        Order::Place { handle, placement } => {
+            let before = open(handle, |open| std::mem::replace(&mut open.placement, placement));
+            let had_focus = matches!(before, Some(SurfacePlacement::Attached { focused: true, .. }));
+            settle(handle, !had_focus);
+        }
+        Order::Tell { handle, message, credit } => tell(handle, message.as_deref(), credit),
+        Order::Destroy { handle } => destroy(handle),
+        Order::Remove { store, done } => remove(store, done),
+    }
+}
+
+/// Removes the storage `store`, whose last view closed at `closed` if this run had one, and waits until it
+/// is gone for good. Never from the main thread, which does it.
+pub(super) fn remove_store(store: StoreId, closed: Option<Instant>) -> bool {
+    if !application_runs() {
+        return true;
+    }
+    // SAFETY: only asks which thread this is.
+    if unsafe { pthread_main_np() } != 0 {
+        return false;
+    }
+    let late = closed.map(|closed| (closed + WRITTEN_WITHIN).saturating_duration_since(Instant::now()));
+    is_removed(store)
+        && late.filter(|late| !late.is_zero()).is_none_or(|late| {
+            thread::sleep(late);
+            is_removed(store)
+        })
+}
+
+/// Has `store` removed. The system refuses while a view that used it is still closing, so it is asked
+/// again.
+fn is_removed(store: StoreId) -> bool {
+    let deadline = Instant::now() + REMOVED_WITHIN;
+    loop {
+        let (done, said) = mpsc::channel();
+        give(Order::Remove { store, done });
+        match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(true) => return true,
+            Ok(false) if Instant::now() + RETRY_REMOVAL < deadline => thread::sleep(RETRY_REMOVAL),
+            _ => return false,
+        }
+    }
+}
+
+fn remove(store: StoreId, done: mpsc::Sender<bool>) {
+    let removed = RcBlock::<dyn Fn(*mut AnyObject)>::new(move |error: *mut AnyObject| {
+        done.send(error.is_null()).ok();
+    });
+    if let (Some(stores), Some(id)) = (class(c"WKWebsiteDataStore"), uuid(store)) {
+        // SAFETY: the profile that has storage needs the class method. The block lives until it was called.
+        unsafe { msg_send![stores, removeDataStoreForIdentifier: id.as_ptr(), completionHandler: removed.as_ptr()] }
+    }
+}
+
+// ── a view ───────────────────────────────────────────────────────────────────────────────────
+
+fn new(name: &CStr) -> Option<Object> {
+    // SAFETY: `new` returns an owned object of a class without arguments.
+    unsafe { Retained::from_retained(msg_send![class(name)?, new]) }
+}
+
+fn text(value: &str) -> NSString {
+    NSString::from_str(value)
+}
+
+/// The characters of the `NSString` at `string`; nothing for null.
+fn read(string: *mut AnyObject) -> String {
+    if string.is_null() {
+        return String::new();
+    }
+    // SAFETY: the caller has an `NSString`. Its characters are copied before the pool that owns them ends.
+    unsafe {
+        let characters: *const c_char = msg_send![string, UTF8String];
+        if characters.is_null() { String::new() } else { CStr::from_ptr(characters).to_string_lossy().into_owned() }
+    }
+}
+
+fn url(address: &str) -> Option<Object> {
+    let address = text(address);
+    // SAFETY: `URLWithString:` takes a string and returns a URL or null.
+    unsafe { Retained::retain_raw(msg_send![class(c"NSURL")?, URLWithString: address.as_objc_ptr()]) }
+}
+
+fn uuid(id: StoreId) -> Option<Object> {
+    // SAFETY: the initializer reads the sixteen bytes and returns the owned object.
+    unsafe {
+        let allocated: *mut AnyObject = msg_send![class(c"NSUUID")?, alloc];
+        Retained::from_retained(msg_send![allocated, initWithUUIDBytes: id.as_ptr()])
+    }
+}
+
+/// The address of the `NSURLRequest` at `request`.
+fn address_of(request: *mut AnyObject) -> String {
+    // SAFETY: a request has a URL, and messages to null answer null.
+    unsafe {
+        let url: *mut AnyObject = msg_send![request, URL];
+        read(msg_send![url, absoluteString])
+    }
+}
+
+/// The storage of a page under `policy`: the wallet's own on the disk, or one in memory that is gone
+/// with the view, behind the proxy of the view if it has one.
+fn data_store(policy: &SurfacePolicy) -> Option<Object> {
+    let stores = class(c"WKWebsiteDataStore")?;
+    if policy.partition.persistent {
+        let id = uuid(store_id(&policy.partition.name))?;
+        // SAFETY: `draws` found the method before the surface was opened.
+        return unsafe { Retained::retain_raw(msg_send![stores, dataStoreForIdentifier: id.as_ptr()]) };
+    }
+    // SAFETY: returns a new storage in memory.
+    let store: Object = unsafe { Retained::retain_raw(msg_send![stores, nonPersistentDataStore]) }?;
+    if let NetworkAccess::LoopbackProxy { port, token, .. } = &policy.network {
+        let [port, token] =
+            [port.to_string(), token.expose_secret().clone()].map(|text| std::ffi::CString::new(text).ok());
+        let (port, token, user) = (port?, token?, std::ffi::CString::new(PROXY_USER).ok()?);
+        // SAFETY: the functions have the signatures of their headers, the strings live through the calls,
+        // and `create` functions return owned objects. The array keeps the configuration.
+        unsafe {
+            let endpoint = Retained::from_retained(nw_endpoint_create_host(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
+            let proxy = Retained::from_retained(PROXY_FUNCTIONS.connect?(endpoint.as_ptr(), NIL))?;
+            PROXY_FUNCTIONS.credential?(proxy.as_ptr(), user.as_ptr(), token.as_ptr());
+            // A proxy that does not answer is no reason to go without it.
+            PROXY_FUNCTIONS.failover?(proxy.as_ptr(), false);
+            let proxies: *mut AnyObject = msg_send![class(c"NSArray")?, arrayWithObject: proxy.as_ptr()];
+            let (): () = msg_send![store.as_ptr(), setProxyConfigurations: proxies];
+        }
+    }
+    Some(store)
+}
+
+/// What a document has the system do for a page it only announces: connect to its host, and look the host
+/// up. No CSP covers either, so a document could tell a server that it was opened, or in the name of a
+/// host all that a script knows. The first is as old as the systems this runs on, the second is not.
+const ANNOUNCED: [&str; 2] = ["LinkPreconnect", "LinkDNSPrefetchEnabled"];
+
+/// Screen Time watches the pages of an application since macOS 26. The system ends the application when a
+/// view closes before Screen Time answered for it, so no page takes part, as none did before.
+const SCREEN_TIME: &str = "ScreenTimeEnabled";
+
+/// Switches off what the pages of `profile` do without. A page of a document that could still announce
+/// others is not made.
+fn switch_off(preferences: *mut AnyObject, profile: WebSurfaceProfile) -> Option<()> {
+    let is_document = profile != WebSurfaceProfile::WalletSession;
+    let mut quiet = !is_document;
+    // SAFETY: `draws` found both methods. The array is the class's own list of features, each of which has
+    // a key, and the preferences take any of them.
+    unsafe {
+        let features: *mut AnyObject = msg_send![class(c"WKPreferences")?, _features];
+        let count: usize = msg_send![features, count];
+        for at in 0..count {
+            let feature: *mut AnyObject = msg_send![features, objectAtIndex: at];
+            let key = read(msg_send![feature, key]);
+            if key == SCREEN_TIME || is_document && ANNOUNCED.contains(&key.as_str()) {
+                let (): () = msg_send![preferences, _setEnabled: NO, forFeature: feature];
+                quiet |= key == ANNOUNCED[0];
+            }
+        }
+    }
+    quiet.then_some(())
+}
+
+/// A new web view under `policy`, in no window, and its storage.
+fn create(policy: &SurfacePolicy) -> Option<(Object, Object)> {
+    let (configuration, store, delegate) = (new(c"WKWebViewConfiguration")?, data_store(policy)?, delegate()?);
+    let (wallet, app) = (WebSurfaceProfile::WalletSession, WebSurfaceProfile::McpAppSandbox);
+    let size = match &policy.capture {
+        Some(capture) => NSSize::new(f64::from(capture.css_width), f64::from(capture.css_height)),
+        None => UNPLACED,
+    };
+    // SAFETY: the setters are WKWebViewConfiguration's and those of the objects it has; the private one was
+    // found by `draws`. The configuration is copied by the view, which keeps what it needs. The delegate
+    // lives as long as the thread.
+    unsafe {
+        let (): () = msg_send![configuration.as_ptr(), setWebsiteDataStore: store.as_ptr()];
+        if policy.profile != wallet {
+            let scheme = text(if policy.profile == app { MCP_APP_SCHEME } else { HTML_PREVIEW_SCHEME });
+            let (): () = msg_send![configuration.as_ptr(), setURLSchemeHandler: delegate.as_ptr(),
+                forURLScheme: scheme.as_objc_ptr()];
+        }
+        switch_off(msg_send![configuration.as_ptr(), preferences], policy.profile)?;
+        if policy.profile == app {
+            let preferences: *mut AnyObject = msg_send![configuration.as_ptr(), preferences];
+            let (): () = msg_send![preferences, _setPeerConnectionEnabled: NO];
+            install_bridge(msg_send![configuration.as_ptr(), userContentController], &delegate, policy)?;
+        } else if policy.profile != wallet {
+            let page: *mut AnyObject = msg_send![configuration.as_ptr(), defaultWebpagePreferences];
+            let (): () = msg_send![page, setAllowsContentJavaScript: NO];
+        }
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
+        let allocated: *mut AnyObject = msg_send![class(c"WKWebView")?, alloc];
+        let view: *mut AnyObject = msg_send![allocated, initWithFrame: frame, configuration: configuration.as_ptr()];
+        let view: Object = Retained::from_retained(view)?;
+        let (): () = msg_send![view.as_ptr(), setNavigationDelegate: delegate.as_ptr()];
+        let (): () = msg_send![view.as_ptr(), setUIDelegate: delegate.as_ptr()];
+        // A preview of a link would load a page nobody decided about.
+        let (): () = msg_send![view.as_ptr(), setAllowsLinkPreview: NO];
+        Some((view, store))
+    }
+}
+
+/// The world the bridge of an MCP App runs in, apart from every page.
+fn bridge_world() -> Option<Object> {
+    let name = text(BRIDGE);
+    // SAFETY: returns the world of that name, the same one every time.
+    unsafe { Retained::retain_raw(msg_send![class(c"WKContentWorld")?, worldWithName: name.as_objc_ptr()]) }
+}
+
+/// Puts the bridge in the trusted shell of the MCP App, and in none of its frames.
+fn install_bridge(controller: *mut AnyObject, delegate: &Object, policy: &SurfacePolicy) -> Option<()> {
+    let (world, name) = (bridge_world()?, text(BRIDGE));
+    let source = text(&bridge_script(&app_origin_of(policy)?));
+    // SAFETY: the controller is the configuration's. It keeps the script and the handler.
+    unsafe {
+        let (): () = msg_send![controller, addScriptMessageHandler: delegate.as_ptr(),
+            contentWorld: world.as_ptr(), name: name.as_objc_ptr()];
+        const AT_START: isize = 0;
+        let allocated: *mut AnyObject = msg_send![class(c"WKUserScript")?, alloc];
+        let script: *mut AnyObject = msg_send![allocated, initWithSource: source.as_objc_ptr(),
+            injectionTime: AT_START, forMainFrameOnly: YES, inContentWorld: world.as_ptr()];
+        let script: Object = Retained::from_retained(script)?;
+        let (): () = msg_send![controller, addUserScript: script.as_ptr()];
+    }
+    Some(())
+}
+
+fn load(handle: WebSurfaceHandle, page: Page) {
+    let page = Rc::new(page);
+    let kept = open(handle, |open| {
+        open.page = Some(Rc::clone(&page));
+        (open.view.clone(), open.store.clone())
+    });
+    let Some((view, store)) = kept else { return };
+    let Some(cookie) = &page.cookie else { return visit(&view, &page.url) };
+    let signed_in = Rc::clone(&page);
+    sign_in(&store, cookie, move || {
+        // Another page may have been asked for since, or the wallet closed.
+        let still = |open: &mut View| open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, &signed_in));
+        if open(handle, still) == Some(true) {
+            visit(&view, &signed_in.url);
+        }
+    });
+}
+
+fn visit(view: &Object, address: &str) {
+    if let (Some(url), Some(requests)) = (url(address), class(c"NSURLRequest")) {
+        // SAFETY: the view keeps the request it is given.
+        unsafe {
+            let request: *mut AnyObject = msg_send![requests, requestWithURL: url.as_ptr()];
+            let _: *mut AnyObject = msg_send![view.as_ptr(), loadRequest: request];
+        }
+    }
+}
+
+/// Puts `cookie` in `store` as its origin would have set it, then calls `then`. It has no expiry of its
+/// own, so WebKit keeps it in memory and never writes it down.
+fn sign_in(store: &Object, cookie: &SessionCookie, then: impl Fn() + 'static) {
+    let made = || {
+        let (value, name) = (text(cookie.header().expose_secret()), text("Set-Cookie"));
+        let origin = url(&cookie.origin().serialize())?;
+        // SAFETY: the dictionary keeps both strings, and the array that is returned its cookies.
+        unsafe {
+            let header: *mut AnyObject = msg_send![class(c"NSDictionary")?, dictionaryWithObject: value.as_objc_ptr(),
+                forKey: name.as_objc_ptr()];
+            let cookies: *mut AnyObject = msg_send![class(c"NSHTTPCookie")?, cookiesWithResponseHeaderFields: header,
+                forURL: origin.as_ptr()];
+            Retained::retain_raw(msg_send![cookies, firstObject])
+        }
+    };
+    let Some(cookie): Option<Object> = made() else { return then() };
+    let done = RcBlock::<dyn Fn()>::new(then);
+    // SAFETY: the cookie store is the data store's, and it keeps the block until it called it.
+    unsafe {
+        let cookies: *mut AnyObject = msg_send![store.as_ptr(), httpCookieStore];
+        msg_send![cookies, setCookie: cookie.as_ptr(), completionHandler: done.as_ptr()]
+    }
+}
+
+/// Brings the view `handle` to where it was placed: into its container, or out of every window. A view
+/// in no window draws nothing. `focus` is whether it takes the keyboard if it is placed with it: a view
+/// that only moved leaves the keyboard where the user has it now.
+fn settle(handle: WebSurfaceHandle, focus: bool) {
+    let Some((view, placement)) = open(handle, |open| (open.view.clone(), open.placement)) else { return };
+    let container = CONTAINERS.with_borrow(|containers| containers.get(&handle).cloned());
+    // SAFETY: both are views of this application. The container keeps what is put into it.
+    unsafe {
+        let within: *mut AnyObject = msg_send![view.as_ptr(), superview];
+        match (placement, container) {
+            (SurfacePlacement::Attached { focused, .. }, Some(container)) => {
+                if within != container.as_ptr() {
+                    const WIDTH_AND_HEIGHT: usize = 2 | 16;
+                    let bounds: NSRect = msg_send![container.as_ptr(), bounds];
+                    let (): () = msg_send![view.as_ptr(), setFrame: bounds];
+                    let (): () = msg_send![view.as_ptr(), setAutoresizingMask: WIDTH_AND_HEIGHT];
+                    let (): () = msg_send![container.as_ptr(), addSubview: view.as_ptr()];
+                }
+                if focused && focus {
+                    let window: *mut AnyObject = msg_send![view.as_ptr(), window];
+                    let _: BOOL = msg_send![window, makeFirstResponder: view.as_ptr()];
+                }
+            }
+            _ if !within.is_null() => msg_send![view.as_ptr(), removeFromSuperview],
+            _ => {}
+        }
+    }
+}
+
+/// Has the view `handle` drawn in `container`, whenever it is placed. Only the thread that draws has one.
+pub(super) fn host(handle: WebSurfaceHandle, container: &dyn HasWindowHandle) {
+    // SAFETY: only asks which thread this is.
+    if unsafe { pthread_main_np() } == 0 {
+        return;
+    }
+    let Ok(RawWindowHandle::AppKit(container)) = container.window_handle().map(|handle| handle.as_raw()) else {
+        return;
+    };
+    // SAFETY: the handle names a live `NSView` while it is borrowed, and it is kept before that ends.
+    let Some(container) = (unsafe { Retained::retain_raw(container.ns_view.as_ptr().cast::<AnyObject>()) }) else {
+        return;
+    };
+    let known = CONTAINERS
+        .with_borrow(|containers| containers.get(&handle).is_some_and(|known| known.as_ptr() == container.as_ptr()));
+    if !known {
+        CONTAINERS.with_borrow_mut(|containers| containers.insert(handle, container));
+        settle(handle, true);
+    }
+}
+
+fn destroy(handle: WebSurfaceHandle) {
+    CONTAINERS.with_borrow_mut(|containers| containers.remove(&handle));
+    let Some(closed) = VIEWS.with_borrow_mut(|views| views.remove(&handle)) else { return };
+    // SAFETY: the view is still kept here. It ends with `closed`, and its process with it.
+    unsafe {
+        let (): () = msg_send![closed.view.as_ptr(), stopLoading];
+        let (): () = msg_send![closed.view.as_ptr(), setNavigationDelegate: NIL];
+        let (): () = msg_send![closed.view.as_ptr(), setUIDelegate: NIL];
+        let (): () = msg_send![closed.view.as_ptr(), removeFromSuperview];
+    }
+}
+
+/// Hands `message` and a `credit` to the bridge in the shell of `handle`.
+fn tell(handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
+    let Some(view) = open(handle, |open| open.view.clone()) else { return };
+    let (Some(world), Some(dictionaries), Some(numbers)) = (bridge_world(), class(c"NSDictionary"), class(c"NSNumber"))
+    else {
+        return;
+    };
+    let (message, names) = (text(message.unwrap_or_default()), [text("message"), text("credit")]);
+    let body = text("globalThis.fromHost?.(message, credit)");
+    // SAFETY: the two arrays have two objects each, the dictionary keeps them, and the call copies what it
+    // is given. No answer is asked for.
+    unsafe {
+        let credit: *mut AnyObject = msg_send![numbers, numberWithBool: BOOL::from(credit)];
+        let values = [message.as_objc_ptr(), credit.cast_const()];
+        let names = names.each_ref().map(NSString::as_objc_ptr);
+        let arguments: *mut AnyObject =
+            msg_send![dictionaries, dictionaryWithObjects: values.as_ptr(), forKeys: names.as_ptr(), count: 2_usize];
+        msg_send![view.as_ptr(), callAsyncJavaScript: body.as_objc_ptr(), arguments: arguments, inFrame: NIL,
+            inContentWorld: world.as_ptr(), completionHandler: NIL]
+    }
+}
+
+// ── what a page asks ─────────────────────────────────────────────────────────────────────────
+
+/// The one object WebKit asks about every view. It holds nothing: the view it is called with says which
+/// surface is meant, and a view that was closed is meant no more.
+fn delegate() -> Option<Object> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    thread_local! {
+        static DELEGATE: RefCell<Option<Object>> = const { RefCell::new(None) };
+    }
+    type One = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+    type Two = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
+    type Three = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject);
+    type Deciding = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut Answers);
+    type Opening = extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        *mut AnyObject,
+        *mut AnyObject,
+    ) -> *mut AnyObject;
+    type Asking =
+        extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, isize, *mut Answers);
+    let object = class(c"NSObject")?;
+    let class = register_once(&CLASS, object, c"CodePuppyPageDelegate", |class| {
+        for name in [c"WKURLSchemeHandler", c"WKNavigationDelegate", c"WKUIDelegate", c"WKScriptMessageHandler"] {
+            // SAFETY: a registered protocol stays for good; WebKit asks for the methods and not for it.
+            if let Some(protocol) = unsafe { objc_getProtocol(name.as_ptr()).as_ref() } {
+                class.add_protocol(protocol);
+            }
+        }
+        // SAFETY: every function has the arguments and the result its selector is documented with, which
+        // the encoding repeats, after the receiver and the selector.
+        unsafe {
+            let of_two = |function: Two| std::mem::transmute::<Two, Imp>(function);
+            let start = of_two(answer);
+            class.add_method(sel!(webView:startURLSchemeTask:), start, c"v@:@@");
+            class.add_method(sel!(webView:stopURLSchemeTask:), of_two(ignore), c"v@:@@");
+            class.add_method(sel!(webView:didFinishNavigation:), of_two(finished), c"v@:@@");
+            class.add_method(sel!(userContentController:didReceiveScriptMessage:), of_two(received), c"v@:@@");
+            let failed = std::mem::transmute::<Three, Imp>(failed);
+            class.add_method(sel!(webView:didFailProvisionalNavigation:withError:), failed, c"v@:@@@");
+            class.add_method(sel!(webView:didFailNavigation:withError:), failed, c"v@:@@@");
+            let ended = std::mem::transmute::<One, Imp>(process_ended);
+            class.add_method(sel!(webViewWebContentProcessDidTerminate:), ended, c"v@:@");
+            let decide = std::mem::transmute::<Deciding, Imp>(decide);
+            class.add_method(sel!(webView:decidePolicyForNavigationAction:decisionHandler:), decide, c"v@:@@@?");
+            let open_window = std::mem::transmute::<Opening, Imp>(open_window);
+            class.add_method(
+                sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
+                open_window,
+                c"@@:@@@@",
+            );
+            let permit = std::mem::transmute::<Asking, Imp>(permit);
+            class.add_method(
+                sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
+                permit,
+                c"v@:@@@q@?",
+            );
+        }
+    });
+    DELEGATE.with_borrow_mut(|known| {
+        if known.is_none() {
+            // SAFETY: `new` returns an owned object of the class made above.
+            *known = unsafe { Retained::from_retained(msg_send![class, new]) };
+        }
+        known.clone()
+    })
+}
+
+/// How WebKit takes the answer to a question it asked.
+type Answers = Block<dyn Fn(isize)>;
+
+extern "C-unwind" fn ignore(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject) {}
+
+/// A page asks its registered scheme for a document.
+extern "C-unwind" fn answer(_: *mut AnyObject, _: Sel, view: *mut AnyObject, task: *mut AnyObject) {
+    // SAFETY: a scheme task has a request.
+    let address = address_of(unsafe { msg_send![task, request] });
+    let page = handle_of(view).and_then(|handle| open(handle, |open| open.page.clone()).flatten());
+    let found = page.and_then(|page| page.answer(&address));
+    respond(task, &address, found);
+}
+
+/// Answers the scheme `task` for `address` with `found`, or that there is no such document.
+fn respond(task: *mut AnyObject, address: &str, found: Option<Answer>) -> Option<()> {
+    let status: isize = if found.is_some() { 200 } else { 404 };
+    let Answer { headers, body, .. } =
+        found.unwrap_or_else(|| Answer { url: String::new(), headers: Vec::new(), body: Arc::from([]) });
+    let names: Vec<NSString> = headers.iter().map(|(name, _)| text(name)).collect();
+    let values: Vec<NSString> = headers.iter().map(|(_, value)| text(value)).collect();
+    let names: Vec<*const AnyObject> = names.iter().map(NSString::as_objc_ptr).collect();
+    let values: Vec<*const AnyObject> = values.iter().map(NSString::as_objc_ptr).collect();
+    let (url, version, body) = (url(address)?, text("HTTP/1.1"), NSData::with_bytes(&body));
+    // SAFETY: names and values are as many, and the strings behind them live to the end of the function.
+    // The task is answered at once, before WebKit can stop it, in the order it demands.
+    unsafe {
+        let headers: *mut AnyObject = msg_send![class(c"NSDictionary")?, dictionaryWithObjects: values.as_ptr(),
+            forKeys: names.as_ptr(), count: names.len()];
+        let allocated: *mut AnyObject = msg_send![class(c"NSHTTPURLResponse")?, alloc];
+        let response: *mut AnyObject = msg_send![allocated, initWithURL: url.as_ptr(), statusCode: status,
+            HTTPVersion: version.as_objc_ptr(), headerFields: headers];
+        let response: Object = Retained::from_retained(response)?;
+        let (): () = msg_send![task, didReceiveResponse: response.as_ptr()];
+        let (): () = msg_send![task, didReceiveData: body.as_objc_ptr()];
+        let (): () = msg_send![task, didFinish];
+    }
+    Some(())
+}
+
+/// Decides where `view` may go, and sees to what becomes of the page it may not show itself.
+fn follow(view: *mut AnyObject, address: &str, place: Place) -> bool {
+    let known = handle_of(view).and_then(|handle| {
+        open(handle, |open| {
+            let loaded = open.page.as_ref().map(|page| page.url.as_str()).unwrap_or_default();
+            (handle, judge(&open.policy, loaded, address, place), open.view.clone(), open.events.clone())
+        })
+    });
+    let Some((handle, verdict, view, events)) = known else { return false };
+    match verdict {
+        Verdict::Allow => return true,
+        Verdict::Refuse => {}
+        Verdict::LoadHere => visit(&view, address),
+        Verdict::Leave => {
+            if let Some(events) = events {
+                events.leaves(handle, address);
+            }
+        }
+    }
+    false
+}
+
+extern "C-unwind" fn decide(
+    _: *mut AnyObject,
+    _: Sel,
+    view: *mut AnyObject,
+    action: *mut AnyObject,
+    answers: *mut Answers,
+) {
+    // SAFETY: the action has a request and, unless it opens a window, the frame it is for.
+    let (address, place, download): (String, Place, bool) = unsafe {
+        let frame: *mut AnyObject = msg_send![action, targetFrame];
+        let place = if frame.is_null() {
+            Place::NewWindow
+        } else if msg_send![frame, isMainFrame] {
+            Place::Page
+        } else {
+            Place::Frame
+        };
+        (address_of(msg_send![action, request]), place, msg_send![action, shouldPerformDownload])
+    };
+    // No page saves a file.
+    let allowed = !download && follow(view, &address, place);
+    // SAFETY: WebKit's block, called once with cancel (0) or allow (1).
+    unsafe { (*answers).call((isize::from(allowed),)) }
+}
+
+/// A script opens a window: there is none, but the page it is for may be shown elsewhere.
+extern "C-unwind" fn open_window(
+    _: *mut AnyObject,
+    _: Sel,
+    view: *mut AnyObject,
+    _configuration: *mut AnyObject,
+    action: *mut AnyObject,
+    _features: *mut AnyObject,
+) -> *mut AnyObject {
+    // SAFETY: the action has a request.
+    let address = address_of(unsafe { msg_send![action, request] });
+    follow(view, &address, Place::NewWindow);
+    NIL
+}
+
+/// No page uses the camera or the microphone.
+extern "C-unwind" fn permit(
+    _: *mut AnyObject,
+    _: Sel,
+    _view: *mut AnyObject,
+    _origin: *mut AnyObject,
+    _frame: *mut AnyObject,
+    _kind: isize,
+    answers: *mut Answers,
+) {
+    const DENY: isize = 2;
+    // SAFETY: WebKit's block, called once.
+    unsafe { (*answers).call((DENY,)) }
+}
+
+/// The bridge of an MCP App hands a message on.
+extern "C-unwind" fn received(_: *mut AnyObject, _: Sel, _: *mut AnyObject, message: *mut AnyObject) {
+    // SAFETY: the bridge posts strings only, from the view the message names.
+    let (view, text) = unsafe { (msg_send![message, webView], read(msg_send![message, body])) };
+    let events = handle_of(view).and_then(|handle| Some((handle, open(handle, |open| open.events.clone())??)));
+    if let Some((handle, events)) = events {
+        events.app_message(handle, &text);
+    }
+}
+
+extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, _: *mut AnyObject) {
+    let Some(handle) = handle_of(view) else { return };
+    let loaded = open(handle, |open| {
+        (open.view.clone(), open.events.clone(), open.page.as_ref().and_then(|page| page.capture.take()))
+    });
+    let Some((view, events, capture)) = loaded else { return };
+    if let Some(events) = events {
+        events.loaded(handle);
+    }
+    if let Some((frame, taken)) = capture {
+        capture_page(&view, frame, taken);
+    }
+}
+
+/// The document could not be loaded, so there is nothing to capture.
+extern "C-unwind" fn failed(
+    _: *mut AnyObject,
+    _: Sel,
+    view: *mut AnyObject,
+    _: *mut AnyObject,
+    _error: *mut AnyObject,
+) {
+    if let Some(handle) = handle_of(view) {
+        open(handle, |open| open.page.as_ref().map(|page| page.capture.take()));
+    }
+}
+
+/// The process that drew the page ended, which leaves the view empty: the page is loaded once more.
+extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObject) {
+    let now = Instant::now();
+    let again = handle_of(view).and_then(|handle| {
+        open(handle, |open| {
+            let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
+            open.revived = Some(now);
+            due.then(|| (open.view.clone(), open.page.clone()))
+        })
+        .flatten()
+    });
+    if let Some((view, Some(page))) = again {
+        visit(&view, &page.url);
+    }
+}
+
+// ── pixels ───────────────────────────────────────────────────────────────────────────────────
+
+/// Hands `taken` the page as `frame` wants it, laid out in CSS pixels and drawn at the size it asks for.
+fn capture_page(view: &Object, frame: CaptureFrame, taken: mpsc::Sender<CapturedImage>) -> Option<()> {
+    let configuration = new(c"WKSnapshotConfiguration")?;
+    let drawn =
+        RcBlock::<dyn Fn(*mut AnyObject, *mut AnyObject)>::new(move |image: *mut AnyObject, _error: *mut AnyObject| {
+            if let Some(pixels) = pixels(image, frame.pixel_width, frame.pixel_height) {
+                taken.send(pixels).ok();
+            }
+        });
+    // SAFETY: a screen's scale is a number above zero, null answers zero, and the block is kept until it
+    // was called.
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class(c"NSScreen")?, mainScreen];
+        let scale: f64 = msg_send![screen, backingScaleFactor];
+        // The width is given in points of the screen.
+        let width = f64::from(frame.pixel_width) / if scale > 0.0 { scale } else { 1.0 };
+        let width: *mut AnyObject = msg_send![class(c"NSNumber")?, numberWithDouble: width];
+        let (): () = msg_send![configuration.as_ptr(), setSnapshotWidth: width];
+        let (): () = msg_send![view.as_ptr(), takeSnapshotWithConfiguration: configuration.as_ptr(),
+            completionHandler: drawn.as_ptr()];
+    }
+    Some(())
+}
+
+/// The `NSImage` at `image` as exactly `width` by `height` pixels in sRGB, the colours CSS names.
+fn pixels(image: *mut AnyObject, width: u32, height: u32) -> Option<CapturedImage> {
+    if image.is_null() {
+        return None;
+    }
+    const RED_GREEN_BLUE_ALPHA: u32 = 1;
+    let (columns, rows) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    let mut rgba = vec![0_u8; columns.checked_mul(rows)?.checked_mul(4)?];
+    let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(f64::from(width), f64::from(height)));
+    // SAFETY: the context writes into `rgba`, which has its rows times their bytes and outlives it. The
+    // image keeps the bitmap it hands out. What the create functions returned is released once.
+    unsafe {
+        let mut proposed = whole;
+        let bitmap: *mut c_void = msg_send![image, CGImageForProposedRect: &raw mut proposed, context: NIL, hints: NIL];
+        let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        let data = rgba.as_mut_ptr().cast();
+        let context = CGBitmapContextCreate(data, columns, rows, 8, columns * 4, space, RED_GREEN_BLUE_ALPHA);
+        CGColorSpaceRelease(space);
+        if bitmap.is_null() || context.is_null() {
+            CGContextRelease(context);
+            return None;
+        }
+        CGContextDrawImage(context, whole, bitmap);
+        CGContextRelease(context);
+    }
+    Some(CapturedImage { width, height, rgba: Arc::from(rgba) })
+}

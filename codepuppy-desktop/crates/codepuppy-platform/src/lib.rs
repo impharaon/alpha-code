@@ -1,6 +1,6 @@
 //! Platform adapter: the only crate allowed OS-conditional compilation and `std::os` (E5).
 //! It performs operating-system mechanics and never decides product rules or retries.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::path::PathBuf;
 

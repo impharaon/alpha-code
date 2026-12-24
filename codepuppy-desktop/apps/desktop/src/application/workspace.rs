@@ -3400,6 +3400,8 @@ mod tests {
                 proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
                 connect_origins: Vec::new(),
                 resource_origins: Vec::new(),
+                document: Arc::from(*b"<p>app"),
+                proxy: None,
             })
         };
         // What the application does on every frame: poll, draw, and bring the native views along.

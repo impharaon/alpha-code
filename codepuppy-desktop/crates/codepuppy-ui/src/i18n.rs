@@ -509,6 +509,7 @@ messages! {
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
     AccountRefresh = "account.refresh" { zh: "刷新账户状态", en: "Refresh account" }
     AccountWalletOpen = "account.wallet.open" { zh: "打开钱包", en: "Open wallet" }
+    AccountWalletClose = "account.wallet.close" { zh: "关闭钱包", en: "Close wallet" }
     AccountWalletUnavailable = "account.wallet.unavailable" {
         zh: "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
         en: "Built-in wallet view is unavailable; open your account in the browser."
@@ -1222,6 +1223,7 @@ mod tests {
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, chinese, english) in [
             (Message::AccountWalletOpen, "打开钱包", "Open wallet"),
+            (Message::AccountWalletClose, "关闭钱包", "Close wallet"),
             (Message::AccountRefresh, "刷新账户状态", "Refresh account"),
             (Message::AccountCloudTasksLabel, "云端任务", "Cloud tasks"),
             (Message::AccountCloudEmpty, "暂无运行中的云端任务", "No active cloud tasks"),

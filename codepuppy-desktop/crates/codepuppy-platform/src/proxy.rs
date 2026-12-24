@@ -606,7 +606,7 @@ pub const NO_PROXY_VARIABLES: [&str; 2] = ["NO_PROXY", "no_proxy"];
 /// This computer itself, which is never proxied.
 pub const LOOPBACK_HOSTS: &str = "127.0.0.1,localhost,::1";
 /// The proxy knows a caller by the credential alone.
-const PROXY_USER: &str = "cp";
+pub(crate) const PROXY_USER: &str = "cp";
 
 /// The variables that send a process and everything it starts through the loopback proxy on `port`
 /// and nowhere else. Every client that reads them shows `credential` as Basic.
@@ -1610,7 +1610,8 @@ fn answer(client: &TcpStream, status: u16, body: &str) {
     };
     let extra = match status {
         405 => "Allow: CONNECT\r\n",
-        407 => "Proxy-Authenticate: Bearer\r\n",
+        // A web view gives its credential only once it is asked, and knows no other way than Basic.
+        407 => "Proxy-Authenticate: Bearer\r\nProxy-Authenticate: Basic realm=\"codepuppy\"\r\n",
         _ => "",
     };
     let response = format!(

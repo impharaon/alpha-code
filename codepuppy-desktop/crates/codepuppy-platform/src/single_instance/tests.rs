@@ -366,11 +366,17 @@ struct Owner {
 impl Owner {
     /// Starts this test binary for `test`, which says [`Owner::RUNS`] once it has `root`.
     fn start(test: &str, root: &Path) -> Self {
+        Self::start_in(test, root, &[])
+    }
+
+    /// The same with these variables in its environment.
+    fn start_in(test: &str, root: &Path, variables: &[(&str, PathBuf)]) -> Self {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
         let mut process = Command::new(std::env::current_exe().unwrap())
             .args([&format!("single_instance::tests::{test}"), "--exact", "--nocapture"])
             .env(PLAYS_OWNER, root)
+            .envs(variables.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -431,6 +437,35 @@ fn a_root_without_locks_has_one_process_with_a_window_or_without() {
     assert!(held(&root), "a window that runs for long loses its root");
     drop(instance);
     assert!(!held(&root), "it lets go of it with its end");
+}
+
+/// Two shells of one user may name a temporary directory each. The processes started in them find each other,
+/// and the next one finds what a process that died noted.
+#[cfg(unix)]
+#[test]
+fn a_port_is_found_from_every_shell_of_its_user() {
+    let door = |root: &str| LoopbackDoor::of(Path::new(root), "test").unwrap();
+    if let Ok(root) = std::env::var(PLAYS_OWNER) {
+        let place = place(&door(&root)).unwrap();
+        println!("{}", Owner::RUNS);
+        println!("has it: {}, notes {}", matches!(place, Place::Free(_)), door(&root).notes().unwrap().display());
+        loop {
+            std::thread::park();
+        }
+    }
+    let scratch = Scratch::new("shells");
+    let mut said = Vec::new();
+    let _owners = ["one", "two"].map(|shell| {
+        let temporary = scratch.0.join(shell);
+        std::fs::create_dir_all(&temporary).unwrap();
+        let mut variables = Vec::from(["TEMP", "TMP", "TMPDIR"].map(|name| (name, temporary.clone())));
+        variables.push(("LOCALAPPDATA", scratch.0.join("local")));
+        let mut owner = Owner::start_in("a_port_is_found_from_every_shell_of_its_user", &scratch.root(), &variables);
+        said.push(owner.says("has it"));
+        owner
+    });
+    let notes = scratch.0.join("local/codepuppy-instances/test.children");
+    assert_eq!(said, [true, false].map(|has_it| format!("has it: {has_it}, notes {}", notes.display())));
 }
 
 /// A process that stands still keeps the root to itself: nobody takes its place, and a launch acts there

@@ -120,7 +120,7 @@ fn journey(locale: Locale, system_dark: bool) {
     assert_eq!(host.window(id1).unwrap().surface, Surface::Settings);
     assert_accessible(&rt1);
     press(&mut rt1, "settings/tab-appearance");
-    let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
+    let dark_choice = if system_dark { "settings/theme#0" } else { "settings/theme#1" };
     press(&mut rt1, dark_choice);
     settle_writes(&mut rt1);
     let saved = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;

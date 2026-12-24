@@ -188,7 +188,7 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["settings/tab-"],
-    says: { gap: "九个分区" },
+    says: { gap: "十个分区" },
   },
   "overlay.session-search": {
     action: "open_found",
@@ -1124,7 +1124,7 @@ export const CALLBACKS: Record<string, Binding> = {
   },
   notifications: {
     action: "SetSound",
-    proof: { says: ['press(&mut rt, &format!("settings/sound-agent-option#{index}"));', '.sounds.agent, "yup-02");'] },
+    proof: { says: ['let option = format!("settings/sound-agent#{index}");', '.sounds.agent, "yup-02");'] },
     absent: ["UNUserNotificationCenter", "NSUserNotification", "show_notification"],
     says: { gap: "系统通知" },
     published: /^notification$/,

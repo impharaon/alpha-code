@@ -48,7 +48,8 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
+use codepuppy_ui::components::Component;
+use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
 use feature_workspace::TERMINAL_SCREEN_KEY;
@@ -1478,9 +1479,15 @@ pub fn node(rt: &Runtime<WindowShell>, key: &str) -> Option<Node> {
     host_of(rt).page(id_of(rt)).unwrap().find(key).cloned()
 }
 
+/// The word `label` names, unless it is a text.
+fn word(label: &ChoiceLabel) -> Option<&'static str> {
+    if let ChoiceLabel::Message(message) = label { Some(message) } else { None }
+}
+
 pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Badge { label: ChoiceLabel::Message(message), .. } => Some(message),
+        Node::Component(Component::Badge(badge)) => word(&badge.label),
         _ => None,
     }
 }
@@ -1548,6 +1555,9 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        Node::Component(Component::InlineNotice(notice)) => word(&notice.words),
+        Node::Component(Component::Banner(banner)) => word(&banner.words),
+        Node::Component(Component::SettingRow(row)) => word(&row.error?),
         _ => None,
     }
 }
@@ -1569,6 +1579,16 @@ pub fn offers(rt: &Runtime<WindowShell>, key: &str, text: &str) -> Option<String
 /// Presses the option of the list `key` that shows `text`.
 pub fn choose(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
     let option = offers(rt, key, text).unwrap_or_else(|| panic!("{key} does not offer {text}: {:?}", drawn(rt)));
+    press(rt, &option);
+}
+
+/// Opens the select `key` and presses the option that shows `text`.
+pub fn choose_in(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+    press(rt, key);
+    let of_it = |info: &ElementInfo| info.key.as_deref().is_some_and(|own| own.starts_with(&format!("{key}#")));
+    let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
+    let option =
+        option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}: {:?}", drawn(rt)));
     press(rt, &option);
 }
 

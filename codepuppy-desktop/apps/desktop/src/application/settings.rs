@@ -6,6 +6,7 @@ use std::time::Instant;
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_settings::{CapabilityDocument, CapabilityEditError};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
+use feature_settings::new_chat::NewChatModel;
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsWriter, WriteDone, WriteJob};
@@ -274,7 +275,6 @@ impl HostCore {
         &self,
         state: &WindowState,
         settings: &SettingsSnapshot,
-        models: &ModelsSnapshot,
     ) -> feature_settings::ViewProps {
         let part = state.parts.settings();
         let window = WindowSettings {
@@ -290,7 +290,17 @@ impl HostCore {
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
         };
-        settings_binding::props(settings, models, window)
+        settings_binding::props(settings, window)
+    }
+
+    /// The model of new chats, as the page of the models shows it in the window of `state`.
+    pub(super) fn new_chat_model(
+        &self,
+        state: &WindowState,
+        settings: &SettingsSnapshot,
+        models: &ModelsSnapshot,
+    ) -> NewChatModel {
+        settings_binding::new_chat_model(settings, models, state.parts.settings().refused.error())
     }
 
     /// `window` typed `text` into `field`.
@@ -324,14 +334,22 @@ impl HostCore {
     /// The text of `field` in the settings of `window`, when the field takes typing now.
     pub(super) fn setting_text(&self, window: WindowId, field: SettingsTextField) -> Option<String> {
         let settings = self.settings.shared_snapshot();
-        let props = self.settings_props(self.windows.get(&window)?, &settings, &self.window_models(window, &settings));
+        let props = self.settings_props(self.windows.get(&window)?, &settings);
         props.editable(field).then(|| props.field_text(field))?
     }
 
-    /// The settings page of `window` is at `section` the next time it is shown.
-    pub(super) fn go_to_section(&mut self, window: WindowId, section: SettingsSectionTab) {
+    /// The settings page of `window` is at `section`, which shows what it reads as that is now.
+    pub(super) fn open_section(&mut self, window: WindowId, section: SettingsSectionTab) {
         if let Some(part) = self.own::<SettingsScope>().window(window) {
             part.section = section;
+        }
+        match section {
+            SettingsSectionTab::Memory => self.observe_memory(Some(window)),
+            SettingsSectionTab::Tools => {
+                self.observe_capability();
+                self.observe_saved_rules(window);
+            }
+            _ => {}
         }
     }
 
@@ -522,7 +540,7 @@ impl HostCore {
     pub(super) fn settings_cleared(&mut self) {
         self.observe_memory(None);
         self.settings.writer.capability.reset();
-        if self.windows.values().any(|state| state.parts.settings().section == SettingsSectionTab::Permissions) {
+        if self.windows.values().any(|state| state.parts.settings().section == SettingsSectionTab::Tools) {
             self.observe_capability();
         }
     }
@@ -701,7 +719,7 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let mut props = core.settings_props(state, &settings, &core.window_models(window, &settings));
+            let mut props = core.settings_props(state, &settings);
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
             let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
             let waiting = props.memory.candidates.clone();
@@ -709,7 +727,6 @@ impl DesktopHost {
                 // The press was made on the lists as they were drawn.
                 props.saved_rules.clone_from(&drawn.props.saved_rules);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
-                props.new_chat_options.clone_from(&drawn.props.new_chat_options);
             }
             let action = feature_settings::intent_action(&props, intent);
             let action = action.filter(|action| match action {
@@ -761,11 +778,6 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
-            SettingsAction::OpenAccount => {
-                self.is_open(window)?;
-                self.core.borrow_mut().open_account(window);
-                return Ok(());
-            }
             SettingsAction::ClearCredentials => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);
@@ -785,15 +797,7 @@ impl DesktopHost {
         let base = shown.and_then(|presented| presented.settings.clone()).or_else(|| current.ui.clone());
         match action {
             SettingsAction::SelectSection(section) => {
-                core.go_to_section(window, section);
-                match section {
-                    SettingsSectionTab::Memory => core.observe_memory(Some(window)),
-                    SettingsSectionTab::Permissions => {
-                        core.observe_capability();
-                        core.observe_saved_rules(window);
-                    }
-                    _ => {}
-                }
+                core.open_section(window, section);
                 core.windows.redraw(window);
                 return Ok(());
             }
@@ -851,6 +855,7 @@ mod tests {
     use codepuppy_session::{ControlFailure, EngineControl, HistorySnapshot, ReconcileOutcome};
     use codepuppy_settings::CapabilityConfigPorts;
     use codepuppy_ui::Node;
+    use codepuppy_ui::components::Button;
     use codepuppy_workspace::MemoryPorts;
 
     use super::*;
@@ -1099,10 +1104,9 @@ mod tests {
     }
 
     fn is_off(host: &DesktopHost, window: WindowId, key: &str) -> bool {
-        match node(host, window, key) {
-            Some(Node::Button { enabled, .. }) => !enabled,
-            other => panic!("{key} is a button: {other:?}"),
-        }
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Diagnostics)).unwrap();
+        let page = host.page(window).unwrap();
+        !page.component::<Button>(key).unwrap_or_else(|| panic!("{key} is no button")).is_usable()
     }
 
     #[test]
@@ -1297,7 +1301,7 @@ mod tests {
         let host = crate::desktop_host(&root.0, None).unwrap();
         let windows = [(); 2].map(|()| host.open_window(Surface::Settings).window());
         for window in windows {
-            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         }
         host.flush_background();
         (host, windows)
@@ -1373,7 +1377,7 @@ mod tests {
         root.0.capability_config.commit_config(b"[").unwrap();
         assert!(start().unwrap().contains("a/one"));
 
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.flush_background();
         assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
         assert!(last_good().unwrap().contains("a/one"), "until the next start");
@@ -1396,7 +1400,7 @@ mod tests {
         let unread = SettingsError::Write(SettingsWriteError::ReadFailed);
         assert_eq!(refused, Err(HostError::Settings(unread)), "a document nobody saw is not replaced");
 
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.flush_background();
         assert_eq!(capability_text(&host, window).as_deref(), Some(STORED));
         host.settings_action(window, SettingsAction::SaveCapability(String::from("{}"))).unwrap();
@@ -1646,15 +1650,5 @@ mod tests {
         assert_ne!(last, first);
         saved(&mut core, 8);
         assert_eq!(switched(&core), last);
-    }
-
-    #[test]
-    fn a_missing_balance_leads_to_the_account_page_of_that_window_only() {
-        let root = Root::new("credit");
-        let host = crate::desktop_host(&root.0, None).unwrap();
-        let [window, other] = [(); 2].map(|()| host.open_window(Surface::Settings).window());
-        host.settings_action(window, SettingsAction::OpenAccount).unwrap();
-        assert_eq!(host.window(window).unwrap().surface, Surface::Account);
-        assert_eq!(host.window(other).unwrap().surface, Surface::Settings);
     }
 }

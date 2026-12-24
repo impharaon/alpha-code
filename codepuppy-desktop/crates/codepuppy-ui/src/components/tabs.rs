@@ -181,6 +181,7 @@ pub struct Segmented {
     pub chosen: Option<usize>,
     pub is_small: bool,
     pub is_wide: bool,
+    pub is_repeating: bool,
     pub(crate) is_quiet: bool,
 }
 
@@ -195,7 +196,7 @@ impl Segmented {
     ) -> Segmented {
         let (items, chosen) = (super::item::items(items), chosen.into().0);
         let (key, label) = (key.into(), label.into());
-        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_quiet: false }
+        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_repeating: false, is_quiet: false }
     }
 
     /// As the review of changes has it: small, the chosen one neither heavier nor with a line around it.
@@ -209,6 +210,8 @@ impl Segmented {
         fn sm() => is_small = true;
         /// As wide as the column, each segment as wide as the others.
         fn wide() => is_wide = true;
+        /// A press on the chosen one arrives too, where it does more than choose.
+        fn repeating() => is_repeating = true;
     }
 }
 
@@ -287,7 +290,7 @@ impl Part for Segmented {
             match &item.gate.reason {
                 Some(reason) => segment.aria_disabled(true).help(draw.say(reason)),
                 None if !is_usable => segment.disabled(true),
-                None if is_on => segment,
+                None if is_on && !self.is_repeating => segment,
                 None => segment.press_on_return().on_press(draw.press(self.key.choice(index, self.items.len()))),
             }
         });

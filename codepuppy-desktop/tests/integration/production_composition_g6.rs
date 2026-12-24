@@ -756,6 +756,7 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     // The question before a clear stays where a shortcut leads to another page.
     host.set_surface(window, Surface::Settings);
     step(&mut rt);
+    press(&mut rt, "settings/tab-diagnostics");
     press(&mut rt, "settings/clear-data");
     support::key(&mut rt, Key::Command('1'), Mods::CMD);
     step(&mut rt);

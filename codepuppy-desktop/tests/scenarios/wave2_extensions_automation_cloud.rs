@@ -1678,7 +1678,7 @@ mod with_the_engine_of_this_repository {
 
         let (host, mut rt) = start();
         go(&mut rt, Surface::Settings);
-        press(&mut rt, "settings/section-general");
+        press(&mut rt, "settings/tab-diagnostics");
         assert_eq!(sign_ins(), "2");
         scroll_to(&mut rt, "settings/clear-credentials");
         press_only(&mut rt, "settings/clear-credentials");

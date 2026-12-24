@@ -648,9 +648,9 @@ pub const APPEARANCE_CONTROLS: [&str; 11] = [
     "settings/font-terminal",
     "settings/fonts-apply",
     "settings/fonts-reset",
-    "settings/theme-option#0",
-    "settings/theme-option#1",
-    "settings/theme-option#2",
+    "settings/theme#0",
+    "settings/theme#1",
+    "settings/theme#2",
 ];
 
 /// The `keys` that are not wholly inside the part of the window they are drawn in.

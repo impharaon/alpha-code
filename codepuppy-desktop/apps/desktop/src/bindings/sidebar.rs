@@ -325,22 +325,24 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
             SidebarTarget::Section(SettingsSectionTab::General),
             SidebarTarget::Section(SettingsSectionTab::Appearance),
             SidebarTarget::Section(SettingsSectionTab::Notifications),
-            SidebarTarget::Section(SettingsSectionTab::Sounds),
             SidebarTarget::Section(SettingsSectionTab::Keybinds),
         ],
     ),
     (
         "settings/nav-account",
         Message::SettingsGroupAccount,
+        &[SidebarTarget::Page(Surface::Account), SidebarTarget::Page(Surface::Models)],
+    ),
+    ("settings/nav-safety", Message::SettingsGroupSafety, &[SidebarTarget::Section(SettingsSectionTab::Tools)]),
+    (
+        "settings/nav-data",
+        Message::SettingsGroupData,
         &[
-            SidebarTarget::Page(Surface::Account),
-            SidebarTarget::Page(Surface::Models),
-            SidebarTarget::Section(SettingsSectionTab::Models),
-            SidebarTarget::Section(SettingsSectionTab::Endpoints),
+            SidebarTarget::Section(SettingsSectionTab::Memory),
+            SidebarTarget::Section(SettingsSectionTab::Runtimes),
+            SidebarTarget::Section(SettingsSectionTab::Diagnostics),
         ],
     ),
-    ("settings/nav-safety", Message::SettingsGroupSafety, &[SidebarTarget::Section(SettingsSectionTab::Permissions)]),
-    ("settings/nav-data", Message::SettingsGroupData, &[SidebarTarget::Section(SettingsSectionTab::Memory)]),
 ];
 
 /// The settings: their sections, and the account and the models between them. `surface` is the page the
@@ -387,13 +389,12 @@ const fn section_icon(section: SettingsSectionTab) -> IconName {
     match section {
         SettingsSectionTab::General => IconName::Settings,
         SettingsSectionTab::Appearance => IconName::Sun,
-        SettingsSectionTab::Keybinds => IconName::Keyboard,
-        SettingsSectionTab::Permissions => IconName::Wrench,
-        SettingsSectionTab::Memory => IconName::Notebook,
-        SettingsSectionTab::Models => IconName::Message,
         SettingsSectionTab::Notifications => IconName::Bell,
-        SettingsSectionTab::Sounds => IconName::Volume,
-        SettingsSectionTab::Endpoints => IconName::Link,
+        SettingsSectionTab::Keybinds => IconName::Keyboard,
+        SettingsSectionTab::Tools => IconName::Wrench,
+        SettingsSectionTab::Memory => IconName::Notebook,
+        SettingsSectionTab::Runtimes => IconName::Package,
+        SettingsSectionTab::Diagnostics => IconName::Activity,
     }
 }
 

@@ -55,7 +55,7 @@ pub struct PresentedWorkspace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
     Settings(Box<PresentedSettings>),
-    Models(Box<feature_models::ViewProps>),
+    Models(Box<PresentedModels>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
 }
@@ -65,7 +65,7 @@ impl PresentedPage {
         if let Self::Settings(page) = self { Some(page) } else { None }
     }
 
-    pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
+    pub(crate) fn models(&self) -> Option<&PresentedModels> {
         if let Self::Models(page) = self { Some(page) } else { None }
     }
 
@@ -84,6 +84,14 @@ pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
     pub(crate) rules: Option<SavedRules>,
     pub props: feature_settings::ViewProps,
+}
+
+/// The page of the models a window drew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentedModels {
+    /// The model of new chats, a preference whose row stands on this page.
+    pub new_chat: feature_settings::new_chat::NewChatModel,
+    pub props: feature_models::ViewProps,
 }
 
 /// What a window showed in its last frame.

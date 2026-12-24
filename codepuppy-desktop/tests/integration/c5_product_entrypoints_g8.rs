@@ -267,9 +267,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
     // Another account has another engine, which the open picker has just started.
     until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-models");
-    choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
+    choose_in(&mut rt, "settings/new-chat", "DeepSeek V4 Pro");
     world.platform.state().models.retain(|model| model != "deepseek-v4-pro");
     world.engine.state().platform.retain(|(_, model)| model != "deepseek-v4-pro");
     // To look at the account has it asked what it may use.
@@ -280,23 +278,19 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert_eq!(host.window_models(id_of(&rt)).executable_target, None, "nothing takes its place");
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("codepuppy/deepseek-v4-pro"));
     assert_blocked(&mut rt, gone, "say hello");
-    go(&mut rt, Surface::Settings);
-    let kept = rt.elements().into_iter().any(|info| info.text.as_deref() == Some("codepuppy/deepseek-v4-pro"));
-    assert!(kept, "the settings keep it for new chats too");
+    let kept = a11y_node(&rt, "settings/new-chat").unwrap().value().map(str::to_owned);
+    assert_eq!(kept.as_deref(), Some("deepseek-v4-pro"), "the settings keep it for new chats too");
 
     // The same for a model whose account ran out of credit, and here there is a way out.
-    choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Flash");
-    go(&mut rt, Surface::Models);
+    choose_in(&mut rt, "settings/new-chat", "DeepSeek V4 Flash");
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
     assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     world.platform.state().without_credit.insert("acct_m".into());
     // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
     let credit = SelectedInvalidReason::NeedsCredit;
-    go(&mut rt, Surface::Settings);
-    assert_eq!(says(&rt, "settings/models-needs-credit"), Some(Message::selected_invalid(credit).key()));
-    assert_eq!(badge(&rt, "settings/new-chat-unavailable"), Some(Message::selected_invalid(credit).key()));
     go(&mut rt, Surface::Models);
+    assert_eq!(badge(&rt, "settings/new-chat-unavailable"), Some(Message::selected_invalid(credit).key()));
     assert_blocked(&mut rt, credit, "");
     assert_eq!(badge(&rt, "models/badge-unavailable"), Some(Message::selected_invalid(credit).key()));
     press(&mut rt, "models/picker-recovery");
@@ -773,7 +767,7 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
 
     go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/section-general");
+    press(&mut rt, "settings/tab-diagnostics");
     let clear = |rt: &mut Runtime<WindowShell>| {
         scroll_to(rt, "settings/clear-credentials");
         press_only(rt, "settings/clear-credentials");
@@ -1069,7 +1063,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     press_only(&mut rt, "settings/fonts-apply");
     type_font_size(&mut other, 17);
     press_only(&mut rt, "settings/tab-general");
-    press_only(&mut rt, "settings/followup-steer");
+    press_only(&mut rt, "settings/followup#1");
     for rt in [&mut rt, &mut other] {
         refresh(rt);
         assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);
@@ -1104,7 +1098,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
         let servers = json!({ name: { "type": "remote", "url": format!("https://{name}.example.test") } });
         json!({ "mcp": { "servers": servers } }).to_string()
     };
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     let write = |rt: &mut Runtime<WindowShell>, text: &str| {
         empty(rt, "settings/capability-text");
         type_text(rt, text);
@@ -1129,7 +1123,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let first = terminal(&mut rt);
     assert!(runs(first) && runs(second));
     go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-general");
+    press(&mut rt, "settings/tab-diagnostics");
     press_only(&mut rt, "settings/clear-data");
     until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
     press_only(&mut rt, "app/clear-dialog:confirm");
@@ -1222,7 +1216,7 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         let field = a11y_node(&rt, "settings/font-size").unwrap();
         assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
         assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
-        tab_to(&mut rt, "settings/theme-option#0");
+        tab_to(&mut rt, "settings/theme#2");
         // It is saved for every window, so the last pick gives the next one the system's look back.
         for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {
             key(&mut rt, arrow, Mods::NONE);

@@ -3,7 +3,7 @@
 use codepuppy_ui::{Columns, I18nCatalog};
 
 use super::*;
-use crate::windows::{PresentedSettings, PresentedWorkspace};
+use crate::windows::{PresentedModels, PresentedSettings, PresentedWorkspace};
 
 impl HostCore {
     /// What every place of `window` shows now under `settings`, with what the rail and the sidebar are drawn
@@ -18,11 +18,12 @@ impl HostCore {
         let page = match state.summary.surface {
             Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                 rules: state.parts.approvals().saved_rules().cloned(),
-                props: self.settings_props(state, settings, &models),
+                props: self.settings_props(state, settings),
             }))),
-            Surface::Models => {
-                Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))
-            }
+            Surface::Models => Some(PresentedPage::Models(Box::new(PresentedModels {
+                new_chat: self.new_chat_model(state, settings, &models),
+                props: self.models_props(window, state, settings, &models),
+            }))),
             Surface::Customization => {
                 Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
             }

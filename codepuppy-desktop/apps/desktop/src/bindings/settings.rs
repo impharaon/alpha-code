@@ -7,22 +7,23 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
-use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
+use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
 use codepuppy_settings::{
     CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
     Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{Message, ShortcutReport, ThemeChoice};
+use feature_settings::new_chat::{ModelOption, NewChatModel};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EndpointKind,
-    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption,
-    SavedRuleView, SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SavedRuleView,
+    SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
 };
 
 use super::status;
 use crate::application::{HostError, WindowMemory};
-use crate::composition::{SettingsPortsBox, short_revision};
+use crate::composition::SettingsPortsBox;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
@@ -170,9 +171,22 @@ fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
     status::window_error(refused)
 }
 
-/// Full page props from the published snapshots and the window's own state. `models` is the
-/// resolution of the chat the window shows.
-pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
+/// The model of new chats from the published snapshots. `models` is the resolution of the chat the window shows,
+/// and `refused` why the window's last edit of the settings was not made.
+pub fn new_chat_model(
+    settings: &SettingsSnapshot,
+    models: &ModelsSnapshot,
+    refused: Option<&HostError>,
+) -> NewChatModel {
+    NewChatModel {
+        saved: settings.ui.as_ref().map(|authority| authority.value.models.new_chat.clone()),
+        options: new_chat_options(models),
+        refused: refused.map(|refused| last_error(refused, health(settings.state))),
+    }
+}
+
+/// Full page props from the published snapshot and the window's own state.
+pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsProps {
     let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
     let shortcuts = ShortcutReport::new(
         ui.as_ref().map(|ui| &ui.keybinds).unwrap_or(&CodePuppySettings::default().keybinds),
@@ -189,11 +203,8 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         os_sandbox: window.os_sandbox,
         keychain: window.keychain,
         clearing: window.clearing,
-        needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
-        revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health(settings.state))),
         unsaved_scheme: window.unsaved_scheme,
-        new_chat_options: new_chat_options(models),
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
         shortcuts,
         text_drafts: window.text_drafts,
@@ -319,33 +330,5 @@ mod tests {
             assert_eq!(last_error(&damaged, health), Message::SettingsErrorNeedsRepair, "{health:?}");
         }
         assert_eq!(last_error(&damaged, DocumentHealth::Healthy), Message::SettingsErrorRevisionConflict);
-    }
-
-    #[test]
-    fn only_a_chosen_model_without_credit_is_answered_with_the_account_page() {
-        use codepuppy_contracts::entities::AccountEpoch;
-        use codepuppy_contracts::models::SelectedInvalidReason;
-
-        let needs_credit = |selected_invalid| {
-            let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
-            let window = WindowSettings {
-                section: SettingsSectionTab::Models,
-                refused: None,
-                unsaved_scheme: None,
-                memory: memory_view(&WindowMemory::default()),
-                capability: None,
-                saved_rules: Vec::new(),
-                os_sandbox: true,
-                keychain: true,
-                clearing: false,
-                text_drafts: BTreeMap::new(),
-                composing: None,
-            };
-            props(&SettingsSnapshot::unread(), &models, window).needs_credit
-        };
-        assert!(needs_credit(Some(SelectedInvalidReason::NeedsCredit)));
-        for other in [None, Some(SelectedInvalidReason::NeedsLogin), Some(SelectedInvalidReason::ProviderGone)] {
-            assert!(!needs_credit(other), "{other:?}");
-        }
     }
 }

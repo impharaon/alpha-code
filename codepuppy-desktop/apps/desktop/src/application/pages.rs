@@ -2,9 +2,11 @@
 //! what a place shows now and [`DesktopHost::take`] where a press on it goes; the window frame draws every
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
-use super::*;
+use codepuppy_ui::components::Stack;
 use feature_conversation::SubmissionState;
+use feature_settings::new_chat::{self, NewChatModel};
 
+use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::gone;
 use crate::windows::PresentedWorkspace;
@@ -60,6 +62,11 @@ pub(super) struct Drawing<'a> {
     pub(super) sidebar: &'a Sidebar,
 }
 
+/// The page of the models under the card with the model of new chats, which the settings keep.
+fn under_the_new_chat_card(new_chat: &NewChatModel, page: Node) -> Node {
+    Stack::column("models/cards").gap(24).children(vec![new_chat::view(new_chat), page]).into()
+}
+
 impl HostCore {
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
@@ -101,7 +108,10 @@ impl HostCore {
                 let page = feature_conversation::view(&props);
                 if is_home { status_binding::greeted(page) } else { page }
             }
-            Surface::Models => feature_models::view(page?.models()?),
+            Surface::Models => {
+                let models = page?.models()?;
+                under_the_new_chat_card(&models.new_chat, feature_models::view(&models.props))
+            }
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),

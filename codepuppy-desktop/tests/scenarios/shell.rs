@@ -1357,7 +1357,7 @@ fn a_clear_is_asked_about_before_anything_goes() {
     let world = World::new("shell-clear");
     let host = world.start();
     let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
-    press(&mut rt, SettingsSectionTab::General.tab_key());
+    press(&mut rt, SettingsSectionTab::Diagnostics.tab_key());
     let is_idle = || matches!(host.clear_phase(), ClearPhase::Idle);
     let (cancel, confirm) = ("app/clear-dialog:cancel", "app/clear-dialog:confirm");
     for (button, yes) in

@@ -270,7 +270,7 @@
       "id": "overlay.settings",
       "nativeOwnerCrate": "feature-settings",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/settings/src/full.rs",
+        "codepuppy-desktop/features/settings/src/sections.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs"
       ],
       "requiredSymbols": ["SettingsSectionTab", "settings_action"],
@@ -283,7 +283,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "九个分区都能读写并保存。通知开关和「用什么打开文件」只保存，没有功能读取它们。没有版本号、存储占用和更新入口。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；运行环境还没有内容。通知开关和「用什么打开文件」只保存，没有功能读取它们。没有版本号、存储占用和更新入口。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",
@@ -332,7 +332,7 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/bindings/dialog.rs",
         "codepuppy-desktop/apps/desktop/src/application/shell.rs",
-        "codepuppy-desktop/features/settings/src/full.rs"
+        "codepuppy-desktop/features/settings/src/sections/diagnostics.rs"
       ],
       "requiredSymbols": ["ChatDialog", "answer_dialog", "clear_controls"],
       "verificationTests": [
@@ -1894,7 +1894,7 @@
         "codepuppy-desktop/crates/codepuppy-storage/src/data_wipe.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/app_state.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs",
-        "codepuppy-desktop/features/settings/src/full.rs"
+        "codepuppy-desktop/features/settings/src/sections/diagnostics.rs"
       ],
       "requiredSymbols": ["ClearLevel", "press_clear", "CLEAR_DATA", "DataRootWiper"],
       "verificationTests": [
@@ -2375,7 +2375,7 @@
       "nativeCommands": [],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/settings/src/full.rs",
+        "codepuppy-desktop/features/settings/src/sections/diagnostics.rs",
         "codepuppy-desktop/apps/desktop/src/application/data_clear/host.rs"
       ],
       "requiredSymbols": ["CLEAR_DATA", "press_clear"],

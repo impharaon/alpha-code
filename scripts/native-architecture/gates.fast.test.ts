@@ -1403,7 +1403,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: in the real tree
     ["apps/desktop/src/bindings/settings.rs", "pub fn chosen_by_the_saved_default(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    codepuppy_models::preferred_model_ref(&ui.models.new_chat)\n}"],
     [COMPOSITION, `pub fn chosen_in_the_composition(text: &str) -> Option<${KEY}> {\n    serde_json::from_str(text).ok()\n}\npub fn heard_in_the_composition(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscription().subscribe());\n}`],
     ["features/models/src/lib.rs", "pub fn chosen_on_a_page(props: &ViewProps) -> FeatureAction {\n    FeatureAction::Select(props.rows[0].key.clone())\n}"],
-    ["features/settings/src/lib.rs", "pub fn chosen_for_new_chats(options: &[ModelOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
+    ["features/settings/src/new_chat.rs", "pub fn chosen_for_new_chats(options: &[ModelOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
   ]
   const tree = added.reduce((current, [file, code]) => appendSource(file, code)(current), realSources())
   const found = collectG5Violations(tree, rules, moduleStandards)
@@ -2159,7 +2159,7 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
     ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
       /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],
     ["nobody takes the presses of the menu", rewrite(HOST_USE_CASES + "/account/menu.rs", /feature_account::menu::intent_action\(/, "nothing("), /the application has no use case that takes the presses of menu of feature-account/],
-    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /Surface::Models => feature_models::view/, "Surface::Models => feature_account::view"), /surface-route: Surface::Models is answered with view of feature-account/],
+    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /(&models\.new_chat, )feature_models::view\(/, "$1feature_account::view("), /surface-route: Surface::Models is answered with view of feature-account/],
     ["the models surface is pressed into another page", rewrite(HOST_USE_CASES + "/pages.rs", /self\.models_intent\(/, "self.settings_intent("), /surface-route: Surface::Models is answered with settings_intent of feature-settings/],
     ["the composer drops what was chosen", rewrite(input, /Ime::Commit\(text\) => self\.write_composed\(window, text\),/, "Ime::Commit(_) => {}"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
     ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => \{[^}]*compose_draft\(window, text\);\s*\}/, "Ime::Preedit(..) => {}"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],

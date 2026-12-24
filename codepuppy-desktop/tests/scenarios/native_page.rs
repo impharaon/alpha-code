@@ -323,7 +323,7 @@ impl App<'_> {
         self.until("the folder", |rt| rail::lists(rt, "notes.txt"));
         go(&mut self.rt, Surface::Settings);
         self.press("settings/tab-appearance");
-        self.press(if dark { "settings/theme-option#2" } else { "settings/theme-option#1" });
+        self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");

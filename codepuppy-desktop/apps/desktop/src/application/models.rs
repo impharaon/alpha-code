@@ -26,6 +26,7 @@ use codepuppy_session::ModelPick;
 use codepuppy_storage::CustomProvidersInvalid;
 use codepuppy_ui::Message;
 use feature_models::{CustomProviderField, CustomProviderForm, FormProblem};
+use feature_settings::new_chat;
 
 use super::account::AccountEffect;
 use super::cloud::renewed;
@@ -1290,19 +1291,26 @@ impl DesktopHost {
 
     /// A press on the models page, its open picker included.
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = {
+        let (preference, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.models());
             match drawn {
-                Some(drawn) => feature_models::intent_action(drawn, intent),
+                Some(drawn) => (
+                    new_chat::intent_action(&drawn.new_chat, intent),
+                    feature_models::intent_action(&drawn.props, intent),
+                ),
                 None => {
                     let models = core.window_models(window, &settings);
-                    feature_models::intent_action(&core.models_props(window, state, &settings, &models), intent)
+                    let props = core.models_props(window, state, &settings, &models);
+                    (None, feature_models::intent_action(&props, intent))
                 }
             }
         };
+        if let Some(preference) = preference {
+            return self.settings_action(window, preference);
+        }
         if let Some(action) = action {
             return self.models_action(window, action);
         }
@@ -2567,12 +2575,12 @@ mod tests {
         composition.desktop_host(config(root, account, catalog), environment)
     }
 
-    /// What the settings page offers as the model of new chats.
+    /// What is offered as the model of new chats.
     fn settings_list(page: &Page) -> Vec<String> {
         let core = page.host.core.borrow();
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(core.windows.get(&page.window).unwrap(), &settings, &page.models());
-        props.new_chat_options.into_iter().map(|option| option.reference).collect()
+        let offered = core.new_chat_model(core.windows.get(&page.window).unwrap(), &settings, &page.models());
+        offered.options.into_iter().map(|option| option.reference).collect()
     }
 
     /// The picker row of `key` in `page`: whether it has one, and why it cannot be chosen.

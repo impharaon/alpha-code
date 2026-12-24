@@ -26,6 +26,7 @@ use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_desktop::{Composition, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{CapabilityEdit, CapabilityEditError, CapabilityKey};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Ime, Key, Mods};
 use codepuppy_ui::{ChoiceLabel, Node};
 use codepuppy_workspace::{
@@ -78,14 +79,14 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     // Each round both windows show their section at the same revision; window 1 commits first,
     // so window 2 edits from a revision that is already gone and its edit is merged, not lost.
     let rounds: [(&str, &str, &str, &str); 4] = [
-        ("settings/tab-general", "settings/followup-steer", "settings/tab-memory", "settings/memory-inject"),
+        ("settings/tab-general", "settings/followup#1", "settings/tab-memory", "settings/memory-inject"),
         (
             "settings/tab-appearance",
             "settings/font-size-increase",
             "settings/tab-memory",
-            "settings/memory-max-items-option#2",
+            "settings/memory-max-items:more",
         ),
-        ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-models", "settings/new-chat-option#2"),
+        ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-notifications", "settings/notify-agent"),
         (
             "settings/tab-general",
             "settings/show-reasoning-summaries",
@@ -101,8 +102,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         assert_ne!(host.settings_snapshot().ui.unwrap().revision, shown, "window 2 now shows an earlier revision");
         press(&mut rt2, edit2);
     }
-    press_only(&mut rt2, "settings/tab-sounds");
-    press_only(&mut rt1, "settings/tab-endpoints");
+    press_only(&mut rt1, "settings/tab-diagnostics");
     host.settings_action(
         id1,
         SettingsAction::SetEndpoint(EndpointKind::Cloud, Some("https://manual-cloud.test".into())),
@@ -123,15 +123,15 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     assert_eq!(ui.general.show_reasoning_summaries, !before.general.show_reasoning_summaries);
     assert_eq!(ui.permissions, before.permissions, "no control of any page edits them (U-27)");
     assert_eq!(ui.memory.inject, !before.memory.inject);
-    assert_eq!(ui.memory.max_items, 3);
-    assert_ne!(ui.models.new_chat, before.models.new_chat);
+    assert_eq!(ui.memory.max_items, before.memory.max_items + 1);
+    assert_eq!(ui.notifications.agent, !before.notifications.agent);
     assert_eq!(ui.notifications.errors, !before.notifications.errors);
     assert_eq!(ui.sounds.agent_enabled, !before.sounds.agent_enabled);
     assert_eq!(after.endpoints.clone().unwrap().cloud.as_deref(), Some("https://manual-cloud.test"));
     // The section a window shows is that window's own.
     assert_eq!(
         (host.settings_section(id1), host.settings_section(id2)),
-        (Some(SettingsSectionTab::Endpoints), Some(SettingsSectionTab::Sounds))
+        (Some(SettingsSectionTab::Diagnostics), Some(SettingsSectionTab::Notifications))
     );
     for (rt, id) in [(&mut rt1, id1), (&mut rt2, id2)] {
         refresh(rt);
@@ -398,15 +398,16 @@ fn every_built_in_sound_is_offered_and_choosing_one_saves_it() {
     let window = host.open_window(Surface::Settings);
     let id = window.window();
     let mut rt = runtime(window, false);
-    press_only(&mut rt, "settings/tab-sounds");
+    press_only(&mut rt, "settings/tab-notifications");
 
-    let Node::Listbox { choices, .. } = node(&host, id, "settings/sound-agent") else {
+    let Node::Component(Component::Select(list)) = node(&host, id, "settings/sound-agent") else {
         panic!("the agent sound is a list")
     };
-    let offered: Vec<String> = choices
+    let offered: Vec<String> = list
+        .items
         .iter()
-        .filter(|choice| choice.enabled)
-        .map(|choice| match &choice.label {
+        .filter(|sound| sound.is_usable())
+        .map(|sound| match &sound.label {
             ChoiceLabel::Text(text) => text.clone(),
             ChoiceLabel::Message(message) => panic!("a sound is named by its id, not {message}"),
         })
@@ -418,7 +419,10 @@ fn every_built_in_sound_is_offered_and_choosing_one_saves_it() {
     }
 
     let index = offered.iter().position(|offer| offer == "yup-02").unwrap();
-    press(&mut rt, &format!("settings/sound-agent-option#{index}"));
+    press(&mut rt, "settings/sound-agent");
+    let option = format!("settings/sound-agent#{index}");
+    scroll_to(&mut rt, &option);
+    press(&mut rt, &option);
     host.flush_settings();
     assert_eq!(host.settings_snapshot().ui.unwrap().value.sounds.agent, "yup-02");
 }
@@ -454,8 +458,8 @@ fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_wind
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.sans, committed);
     refresh(&mut rt2);
     assert_eq!(field(&host, id2, "settings/font-sans"), (committed.clone(), None));
-    assert!(matches!(node(&host, id1, "settings/fonts-apply"), Node::Button { enabled: true, .. }));
-    assert!(matches!(node(&host, id2, "settings/fonts-apply"), Node::Button { enabled: false, .. }));
+    assert!(!element(&rt1, "settings/fonts-apply").unwrap().disabled);
+    assert!(element(&rt2, "settings/fonts-apply").unwrap().disabled);
 
     // Return applies the field; every window then shows the committed value.
     key(&mut rt1, Key::Enter, Mods::NONE);
@@ -463,7 +467,7 @@ fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_wind
     refresh(&mut rt2);
     assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto 宋体"), None));
     assert_eq!(field(&host, id2, "settings/font-sans"), (String::from("Noto 宋体"), None));
-    assert!(matches!(node(&host, id1, "settings/fonts-apply"), Node::Button { enabled: false, .. }));
+    assert!(element(&rt1, "settings/fonts-apply").unwrap().disabled);
 
     // The editor field takes its text the same way and the Apply button submits it. A value the
     // settings domain refuses is shown as refused and stays typed, so it can be corrected.
@@ -471,7 +475,7 @@ fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_wind
     press(&mut rt2, "settings/open-files-with");
     type_text(&mut rt2, "zed");
     press(&mut rt2, "settings/open-files-with-apply");
-    assert!(matches!(node(&host, id2, "settings/error"), Node::Alert { .. }));
+    assert!(matches!(node(&host, id2, "settings/error"), Node::Component(Component::InlineNotice(_))));
     assert_eq!(field(&host, id2, "settings/open-files-with"), (String::from("zed"), None));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.general.open_files_with, "");
     press(&mut rt2, "settings/open-files-with");

@@ -17,7 +17,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
     EngineConfigFiles, EngineConfigPathError, FileRegistrationSource, PerceptionFiles, ProjectionReport,
@@ -731,11 +731,4 @@ impl codepuppy_settings::Ports for SettingsPortsBox {
     fn quarantine_corrupt(&self, raw: &[u8]) -> Result<(), StorageFailure> {
         self.0.quarantine_corrupt(raw)
     }
-}
-
-/// Short, display-only form of a revision token.
-pub fn short_revision(revision: &RevisionToken) -> String {
-    let text = revision.encode();
-    let digest = text.rsplit(':').next().unwrap_or(&text);
-    digest.chars().take(12).collect()
 }

@@ -613,7 +613,8 @@ describe("finalizeArtifactWithQuota", () => {
       limits: limits({ runMaxBytes: 1, projectMaxBytes: 1 }),
       now: () => new Date(RACE_STARTED_AT),
       pidAlive: () => true,
-      testHooks: { waitPolicy: { deadlineMs: 100, maxRounds: 3, intervalMs: 5 } },
+      // The rounds end it, not the clock: a deadline of 100 ms came first on a busy machine.
+      testHooks: { waitPolicy: { deadlineMs: 60_000, maxRounds: 3, intervalMs: 5 } },
     })
 
     expect(result).toEqual({

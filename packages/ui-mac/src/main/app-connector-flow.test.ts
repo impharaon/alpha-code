@@ -189,6 +189,14 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
       const written = JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number; port: number }
       return { written, listener: listening().find((item) => item.pid === written.pid) }
     }
+    // The fence answers the same way each time; LaunchServices itself now and then fails to start an app on a very busy machine (once
+    // in three whole runs at a load of 50). So it may be asked three times: what the fence refuses is refused three times.
+    const open = (target: string) => {
+      const attempts = [1, 2, 3].map(() => () => fencedShell(`/usr/bin/open -n -g ${target}`))
+      let last = attempts[0]!()
+      for (const attempt of attempts.slice(1)) if (last.exit !== 0 && !existsSync(connectionFile)) last = attempt()
+      expect(last.exit, last.stdout + last.stderr).toBe(0)
+    }
     // The app's binary run by the shell itself is the shell's child and keeps the fence: its bridge socket is refused (`deny
     // network*`, listener.c exit 5) and it writes no connection file.
     const listenerBinary = join(app, "Contents", "MacOS", "listener")
@@ -196,7 +204,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     expect(direct.stdout.trim()).toBe("exit=5")
     expect(existsSync(connectionFile)).toBe(false)
     // `open -a` by path: outside the tree, it writes its state.
-    expect(fencedShell(`/usr/bin/open -n -g -a ${JSON.stringify(app)}`).exit).toBe(0)
+    open(`-a ${JSON.stringify(app)}`)
     const byPath = await opened()
     expect(byPath.listener).toMatchObject({ pid: byPath.written.pid, descendsFromHost: false, tcpPorts: [byPath.written.port] })
     process.kill(byPath.written.pid, "SIGKILL")
@@ -204,7 +212,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     // `open -b` by bundle identifier, once LaunchServices knows the bundle (as an installed app is known): the bridge used below.
     expect(spawnSync(LSREGISTER, ["-f", app]).status).toBe(0)
     registered = app
-    expect(fencedShell(`/usr/bin/open -n -g -b ${BUNDLE_ID}`).exit).toBe(0)
+    open(`-b ${BUNDLE_ID}`)
     const byIdentifier = await opened()
     expect(byIdentifier.listener).toMatchObject({ pid: byIdentifier.written.pid, descendsFromHost: false, tcpPorts: [byIdentifier.written.port] })
     const bridge = byIdentifier.written

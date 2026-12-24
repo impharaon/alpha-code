@@ -13,6 +13,7 @@ mod memory;
 mod registry;
 mod sha256;
 mod terminal;
+mod terminal_input;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -46,6 +47,9 @@ pub use memory::{
 };
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, WorkspaceRegistry};
 pub use terminal::{TERMINAL_LINE_CELLS, TERMINAL_LINES, TerminalText};
+pub use terminal_input::{
+    MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,
+};
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,

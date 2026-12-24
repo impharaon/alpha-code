@@ -114,7 +114,12 @@ fn new(reading: Reading) -> NewView {
 }
 
 fn on(page: PageView) -> ViewProps {
-    ViewProps { side: side(), page }
+    ViewProps { part: Part::Page, side: side(), page }
+}
+
+/// The list left of the page of `props`.
+fn beside(props: &ViewProps) -> Node {
+    view(&ViewProps { part: Part::Side, ..props.clone() })
 }
 
 fn shows(task: TaskView) -> ViewProps {
@@ -168,7 +173,7 @@ fn meant(rt: &mut Runtime<Window>, props: &ViewProps) -> Vec<FeatureAction> {
 
 /// Presses `key` of what is drawn from `props`, on the page or in the sidebar.
 fn pressed(props: &ViewProps, key: &str) -> Vec<FeatureAction> {
-    let drawn = [view(props), sidebar(props)].into_iter().find(|node| runtime(node.clone()).find(key).is_some());
+    let drawn = [view(props), beside(props)].into_iter().find(|node| runtime(node.clone()).find(key).is_some());
     let mut rt = runtime(drawn.unwrap_or_else(|| panic!("{key} is not drawn")));
     press(&mut rt, key);
     meant(&mut rt, props)
@@ -218,7 +223,7 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
     let lists = [SideList::Loading, SideList::Unreadable, SideList::Tasks(Vec::new())];
     sides.extend(lists.map(|list| SideView { list, paused: None, login: None, ..side() }));
     let drawn = pages.into_iter().map(|page| view(&on(page)));
-    let drawn = drawn.chain(sides.into_iter().map(|side| sidebar(&ViewProps { side, page: PageView::Loading })));
+    let drawn = drawn.chain(sides.into_iter().map(|side| beside(&ViewProps { side, ..on(PageView::Loading) })));
     for tree in drawn {
         assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
@@ -231,7 +236,7 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
 #[test]
 fn the_list_names_every_automation_with_what_is_next_and_goes_to_the_one_pressed() {
     let props = on(PageView::Loading);
-    let rt = runtime(sidebar(&props));
+    let rt = runtime(beside(&props));
     let words = ["automation/task#0:name", "automation/task#0:detail"].map(|key| text(&rt, key).unwrap());
     assert_eq!(words, ["daily", "明天 09:00"]);
     let cloud = |index: usize| element(&rt, &format!("automation/task#{index}:cloud")).is_some();
@@ -243,9 +248,9 @@ fn the_list_names_every_automation_with_what_is_next_and_goes_to_the_one_pressed
     assert_eq!(pressed(&props, "automation/login"), [FeatureAction::SetLogin(true)]);
     assert_eq!(pressed(&props, "automation/pause-all"), [FeatureAction::SetPaused(true)]);
 
-    let on = Toggle { is_on: true, is_busy: false };
-    let side = SideView { paused: Some(on), login: Some(on), login_waits: true, ..side() };
-    let props = ViewProps { side, page: PageView::NoneHere(TaskFilter::Cloud) };
+    let is_on = Some(Toggle { is_on: true, is_busy: false });
+    let side = SideView { paused: is_on, login: is_on, login_waits: true, ..side() };
+    let props = ViewProps { side, ..on(PageView::NoneHere(TaskFilter::Cloud)) };
     assert_eq!(pressed(&props, "automation/pause-all"), [FeatureAction::SetPaused(false)]);
     assert_eq!(pressed(&props, "automation/login"), [FeatureAction::SetLogin(false)]);
     assert_eq!(pressed(&props, "automation/login-allow"), [FeatureAction::AllowLogin]);
@@ -258,7 +263,7 @@ fn a_control_whose_press_is_on_its_way_takes_no_second_one() {
     let busy = Toggle { is_on: true, is_busy: true };
     let side = SideView { paused: Some(busy), login: Some(busy), ..side() };
     let task = TaskView { enabled: busy, is_starting: true, ..task(DetailTab::Runs) };
-    let props = ViewProps { side, page: PageView::Task(Box::new(task)) };
+    let props = ViewProps { side, ..on(PageView::Task(Box::new(task))) };
     for key in ["automation/pause-all", "automation/login", "automation/enabled", "automation/run-now"] {
         assert_eq!(pressed(&props, key), [], "{key}");
     }

@@ -14,7 +14,6 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
 
-use super::automation::{AutomationJob, AutomationScope};
 use super::*;
 use crate::windows::PageTextField;
 
@@ -38,6 +37,21 @@ pub(crate) enum Press {
     Make,
     /// A model reads what the new automation is told.
     Ask,
+}
+
+impl Press {
+    /// The press that `action` is, for one whose control waits until it is done. What makes, saves or asks
+    /// something first looks whether there is anything to do, and begins its press itself.
+    pub(super) fn of(action: &AutomationAction) -> Option<Self> {
+        match action {
+            AutomationAction::SetPaused(_) => Some(Self::PauseAll),
+            AutomationAction::SetEnabled { id, .. } => Some(Self::Enable(id.clone())),
+            AutomationAction::RunNow(id) => Some(Self::Run(id.clone())),
+            AutomationAction::CancelRun(run) => Some(Self::Stop(run.clone())),
+            AutomationAction::Delete(id) => Some(Self::Remove(id.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// What the user chose for an automation.
@@ -243,28 +257,6 @@ impl NewTask {
     }
 }
 
-/// What a window keeps of the automations.
-#[derive(Default)]
-pub(crate) struct AutomationWindow {
-    /// The automation it selected.
-    selected: Option<AutomationId>,
-    /// The run it was asked to show before the automations were read.
-    pub(super) awaited_run: Option<AutomationRunId>,
-    /// The file it opens as soon as it is in its folder.
-    pub(super) awaited_file: Option<String>,
-    pub(crate) filter: TaskFilter,
-    pub(crate) new: Option<NewTask>,
-    page: TaskPage,
-    tickets: u64,
-    under_way: Vec<Press>,
-    /// The user is to choose a folder for an automation, or for the new one (`None`).
-    asks_folder: Option<Option<AutomationId>>,
-    /// The second its last frame counted, while a run goes on.
-    counted: Option<i64>,
-}
-
-impl WindowPart for AutomationWindow {}
-
 /// What the page of a window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Page<'a> {
@@ -277,6 +269,16 @@ pub(crate) enum Page<'a> {
 }
 
 impl AutomationWindow {
+    /// Where the list looks.
+    pub(crate) const fn filter(&self) -> TaskFilter {
+        self.filter
+    }
+
+    /// The new automation, once something of it was written or chosen.
+    pub(crate) const fn new_automation(&self) -> Option<&NewTask> {
+        self.new.as_ref()
+    }
+
     pub(crate) const fn selected(&self) -> Option<&AutomationId> {
         self.selected.as_ref()
     }
@@ -315,11 +317,6 @@ impl AutomationWindow {
             self.filter = TaskFilter::All;
         }
         (self.selected, self.new) = (Some(id), None);
-    }
-
-    /// The new automation, as far as it is written.
-    pub(super) fn new_task(&mut self) -> &mut NewTask {
-        self.new.get_or_insert_default()
     }
 
     /// Whether a model reads the sentence of the new automation, or is being asked to.
@@ -440,7 +437,11 @@ impl Own<'_, AutomationScope> {
 
 impl HostCore {
     /// What the window writes for an automation and is keyed `key`, when its page has that field now.
-    pub(super) fn automation_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+    pub(in crate::application) fn automation_text(
+        &self,
+        window: WindowId,
+        key: &str,
+    ) -> Option<(PageTextField, String)> {
         let input = TextInput::from_key(key)?;
         let state = self.windows.get(&window).filter(|state| state.shows(Surface::Automations))?;
         let part = state.parts.automation();
@@ -460,7 +461,7 @@ impl HostCore {
     }
 
     /// `window` typed `text` into the field `input`.
-    pub(super) fn type_automation(&mut self, window: WindowId, input: TextInput, text: String) {
+    pub(in crate::application) fn type_automation(&mut self, window: WindowId, input: TextInput, text: String) {
         let shown = self.shown_automation(window);
         let mut own = self.own::<AutomationScope>();
         let Some(part) = own.window(window) else { return };
@@ -478,7 +479,7 @@ impl HostCore {
     }
 
     /// The automation the page of `window` shows.
-    pub(super) fn shown_automation(&self, window: WindowId) -> Option<AutomationId> {
+    pub(in crate::application) fn shown_automation(&self, window: WindowId) -> Option<AutomationId> {
         match self.windows.get(&window)?.parts.automation().shown(self.automations()) {
             Page::Task(task) => Some(task.id.clone()),
             _ => None,
@@ -486,7 +487,7 @@ impl HostCore {
     }
 
     /// `window` goes to the automation `id`; `None` leaves it where it is.
-    pub(super) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
+    pub(in crate::application) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
         let Some(id) = id else { return };
         let in_cloud = self.automations().service().is_some_and(|service| service.cloud_place(&id).is_some());
         if let Some(part) = self.own::<AutomationScope>().window(window) {
@@ -518,22 +519,26 @@ impl HostCore {
         }
     }
 
-    /// Does `start` for `press` of `window`, unless the same press is still on its way.
-    pub(super) fn press_automation(
-        &mut self,
-        window: WindowId,
-        press: Press,
-        start: impl FnOnce(&mut Self) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
+    /// Whether `press` of `window` begins now; `false` while the same press is still on its way.
+    pub(super) fn begins(&mut self, window: WindowId, press: &Press) -> Result<bool, HostError> {
         let mut own = self.own::<AutomationScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-        if part.waits_for(&press) {
-            return Ok(());
+        if part.waits_for(press) {
+            return Ok(false);
         }
         part.begin(press.clone());
-        let begun = start(self);
+        Ok(true)
+    }
+
+    /// `begun` is how `press` of `window` began. One that did not is over.
+    pub(super) fn has_begun(
+        &mut self,
+        window: WindowId,
+        press: &Press,
+        begun: Result<(), HostError>,
+    ) -> Result<(), HostError> {
         if begun.is_err() {
-            self.on_automation_page(window, |part| part.end(&press));
+            self.on_automation_page(window, |part| part.end(press));
         }
         begun
     }
@@ -578,18 +583,20 @@ impl HostCore {
         let project = new.project.or_else(|| self.chat_folder(window));
         let options = TaskOptions { notify: new.notify, ..TaskOptions::default() };
         self.on_automation_page(window, |part| part.new_task().failure = None);
-        self.press_automation(window, Press::Make, |core| {
-            if new.in_cloud {
-                return core.make_in_cloud(window, task, project, options);
-            }
-            core.automation_job(AutomationJob {
+        if !self.begins(window, &Press::Make)? {
+            return Ok(());
+        }
+        let begun = if new.in_cloud {
+            self.make_in_cloud(window, task, project, options)
+        } else {
+            self.automation_job(AutomationJob {
                 window: Some(window),
                 press: Some(Press::Make),
                 change: Box::new(move |host, ids, clock| host.create(task, project, options, ids, clock)),
                 settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
             })
-        })
-        .or_else(|error| {
+        };
+        self.has_begun(window, &Press::Make, begun).or_else(|error| {
             self.on_automation_page(window, |part| part.new_task().failure = Some(words(&error)));
             Ok(())
         })
@@ -692,20 +699,25 @@ impl HostCore {
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         let ticket = part.save(&id, change.clone(), Saving::UnderWay);
         let press = Press::Save(ticket);
-        let begun = self.press_automation(window, press.clone(), |core| match (&change, place) {
-            (Change::InCloud(true), None) => core.move_to_cloud(window, id, ticket),
-            (Change::InCloud(false), Some(place)) => core.move_home(window, id, place, ticket),
+        // Every change has a ticket of its own, so none waits for another.
+        part.begin(press.clone());
+        let begun = match (&change, place) {
+            (Change::InCloud(true), None) => self.move_to_cloud(window, id, ticket),
+            (Change::InCloud(false), Some(place)) => self.move_home(window, id, place, ticket),
             (Change::When(_) | Change::Name(_) | Change::Prompt(_), Some(place)) => {
-                core.change_in_cloud(window, id, place, change.edit(), ticket)
+                self.change_in_cloud(window, id, place, change.edit(), ticket)
             }
-            _ => core.automation_job(AutomationJob {
+            _ => self.automation_job(AutomationJob {
                 window: Some(window),
-                press: Some(press),
+                press: Some(press.clone()),
                 change: Box::new(move |host, ids, clock| host.update(&id, change.edit(), ids, clock)),
                 settled: Box::new(move |own, _, result| own.saved(window, ticket, result.map_err(HostError::from))),
             }),
-        });
-        let told = begun.err().and_then(|error| self.own::<AutomationScope>().saved(window, ticket, Err(error)));
+        };
+        let told = self
+            .has_begun(window, &press, begun)
+            .err()
+            .and_then(|error| self.own::<AutomationScope>().saved(window, ticket, Err(error)));
         told.map_or(Ok(()), Err)
     }
 

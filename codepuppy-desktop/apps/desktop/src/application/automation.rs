@@ -16,17 +16,22 @@ use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, E
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
-use feature_automation::{Row, RunRef};
+use feature_automation::{Row, RunRef, TaskFilter};
 
 use self::automation_host::ScheduleNeed;
-use self::automation_login::LoginSwitch;
-use self::automation_page::Press;
 use self::automation_wakes::ScheduledWakes;
 use self::cloud::CloudDesk;
+use self::login::LoginSwitch;
+use self::page::{NewTask, Press, TaskPage};
 use self::sidecar_answers::linked;
 use super::use_cases::HostEffect;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
+
+mod in_cloud;
+mod login;
+mod model;
+pub(crate) mod page;
 
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);
@@ -161,7 +166,7 @@ impl ReportAsked {
 pub(super) struct AutomationScope {
     host: Arc<Mutex<AutomationHost>>,
     /// The automation state after its last change, for pages and readers.
-    pub(super) view: AutomationView,
+    view: AutomationView,
     /// The reports of runs that were read from the engine, so opening one again asks it nothing.
     reports: Vec<(PreviewResourceRef, String)>,
     /// What starts the application when something is due while it is closed; `None` for one nobody starts.
@@ -169,11 +174,40 @@ pub(super) struct AutomationScope {
     /// What tells the user that a run ended; `None` where nothing does.
     notices: Option<Notices>,
     /// What starts it when the user logs in; `None` for a program that is not installed.
-    pub(super) login: Option<LoginSwitch>,
+    login: Option<LoginSwitch>,
     /// Questions to a model that are being ended.
-    pub(super) ending: Vec<StagedPromptRef>,
+    ending: Vec<StagedPromptRef>,
     ids: Arc<dyn IdMintPort>,
-    pub(super) clock: Arc<dyn ClockPort>,
+    clock: Arc<dyn ClockPort>,
+}
+
+/// What a window keeps of the automations.
+#[derive(Default)]
+pub(crate) struct AutomationWindow {
+    /// The automation it selected.
+    selected: Option<AutomationId>,
+    /// The run it was asked to show before the automations were read.
+    awaited_run: Option<AutomationRunId>,
+    /// The file it opens as soon as it is in its folder.
+    awaited_file: Option<String>,
+    filter: TaskFilter,
+    new: Option<NewTask>,
+    page: TaskPage,
+    tickets: u64,
+    under_way: Vec<Press>,
+    /// The user is to choose a folder for an automation, or for the new one (`None`).
+    asks_folder: Option<Option<AutomationId>>,
+    /// The second its last frame counted, while a run goes on.
+    counted: Option<i64>,
+}
+
+impl WindowPart for AutomationWindow {}
+
+impl AutomationWindow {
+    /// The new automation, as far as it is written.
+    fn new_task(&mut self) -> &mut NewTask {
+        self.new.get_or_insert_default()
+    }
 }
 
 /// What the automations do for others, and for their own receipts.
@@ -735,13 +769,16 @@ impl DesktopHost {
     /// failure shows on the page. A run's report opens read-only in the window's preview pane;
     /// reopening it never runs anything again.
     pub fn automation_action(&self, window: WindowId, action: AutomationAction) -> Result<(), HostError> {
-        if action == AutomationAction::SignIn {
-            return self.run_command(window, codepuppy_ui::Command::AccountSignIn);
-        }
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
+        let press = Press::of(&action);
+        let mut core = self.core.borrow_mut();
         core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        if let Some(press) = &press
+            && !core.begins(window, press)?
+        {
+            return Ok(());
+        }
         core.kernel.redraw();
+        let mut begun = Ok(());
         match action {
             AutomationAction::Select(id) => core.select_automation(window, Some(id)),
             AutomationAction::Filter(filter) => core.on_automation_page(window, |part| part.filter = filter),
@@ -757,46 +794,46 @@ impl DesktopHost {
             }
             AutomationAction::ShowTab(tab) => core.on_shown_page(window, |page| page.tab = tab),
             AutomationAction::ShowAllRuns => core.on_shown_page(window, |page| page.shows_all = true),
-            AutomationAction::Create => return core.make_automation(window),
-            AutomationAction::AskModel => return core.ask_model_when(window),
-            AutomationAction::Set { id, setting } => return core.set_automation(window, id, setting),
-            AutomationAction::SaveName(id) => return core.save_automation_text(window, id, Row::Name),
-            AutomationAction::SavePrompt(id) => return core.save_automation_text(window, id, Row::Prompt),
-            AutomationAction::SaveAgain { id, row } => return core.save_automation_again(window, id, row),
-            AutomationAction::SetLogin(on) => return core.start_at_login(window, on),
-            AutomationAction::AllowLogin => return core.allow_start_at_login(window),
+            AutomationAction::Create => begun = core.make_automation(window),
+            AutomationAction::AskModel => begun = core.ask_model_when(window),
+            AutomationAction::Set { id, setting } => begun = core.set_automation(window, id, setting),
+            AutomationAction::SaveName(id) => begun = core.save_automation_text(window, id, Row::Name),
+            AutomationAction::SavePrompt(id) => begun = core.save_automation_text(window, id, Row::Prompt),
+            AutomationAction::SaveAgain { id, row } => begun = core.save_automation_again(window, id, row),
+            AutomationAction::SetLogin(on) => begun = core.start_at_login(window, on),
+            AutomationAction::AllowLogin => begun = core.allow_start_at_login(window),
             AutomationAction::SetPaused(paused) => {
-                return core.press_automation(window, Press::PauseAll, |core| core.pause_automations(window, paused));
+                begun = core.pause_automations(window, paused);
             }
             AutomationAction::SetEnabled { id, enabled } => {
-                let press = Press::Enable(id.clone());
-                return core.press_automation(window, press, |core| core.turn_automation(window, id, enabled));
+                begun = core.turn_automation(window, id, enabled);
             }
             AutomationAction::RunNow(id) => {
-                let press = Press::Run(id.clone());
-                return core.press_automation(window, press, |core| core.run_automation(window, id));
+                begun = core.run_automation(window, id);
             }
             AutomationAction::CancelRun(run) => {
                 let press = Press::Stop(run.clone());
-                return core.press_automation(window, press.clone(), |core| {
-                    let cancel = AutomationJob::pressed(window, press, move |host, ids, clock| {
-                        host.cancel(&run, ids, clock).map(|_| ())
-                    });
-                    let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                    core.automation_engine_job(cancel, ask)
+                let cancel = AutomationJob::pressed(window, press, move |host, ids, clock| {
+                    host.cancel(&run, ids, clock).map(|_| ())
                 });
+                let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+                begun = core.automation_engine_job(cancel, ask);
             }
-            AutomationAction::ShowResult(RunRef::Here(run)) => return core.open_run_report(window, &run),
-            AutomationAction::ShowResult(RunRef::InCloud(job)) => return core.open_cloud_files(window, &job),
-            AutomationAction::OpenRunChat(run) => return core.open_run_chat(window, &run),
+            AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
+            AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
+            AutomationAction::OpenRunChat(run) => begun = core.open_run_chat(window, &run),
             AutomationAction::Delete(id) => {
-                let press = Press::Remove(id.clone());
-                return core.press_automation(window, press, |core| core.remove_automation(window, id));
+                begun = core.remove_automation(window, id);
             }
-            // Taken before the host was.
-            AutomationAction::SignIn => {}
+            AutomationAction::SignIn => {
+                drop(core);
+                return self.run_command(window, codepuppy_ui::Command::AccountSignIn);
+            }
         }
-        Ok(())
+        match press {
+            Some(press) => core.has_begun(window, &press, begun),
+            None => begun,
+        }
     }
 
     /// Adds or replaces an automation.
@@ -915,8 +952,8 @@ mod tests {
     use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
-    use super::automation_login::tests::Entry;
     use super::automation_wakes::tests::Jobs;
+    use super::login::tests::Entry;
     use super::notices::tests::Center;
     use super::startup::GIVES_UP_AFTER;
     use super::*;
@@ -2574,37 +2611,37 @@ mod tests {
     /// Whatever goes wrong is said where the user asked, and they can ask again or choose by hand.
     #[test]
     fn a_model_that_makes_nothing_of_it_is_said_and_can_be_asked_again() {
-        let silent = |world: &World| {
-            world.engines.inbox.unreachable.store(1, Ordering::SeqCst);
-            world.clock.advance_millis(31_000);
-        };
-        let ways: [(&str, TurnOutcome, Message, &dyn Fn(&World)); 7] = [
-            ("我不确定", done(), Message::AutomationModelSaysNothing, &|_| {}),
-            ("{\"error\":\"没有周期\"}", done(), Message::AutomationModelSaysNothing, &|_| {}),
+        // What the model said, how it ended, the words for it and whether its end stayed unheard.
+        let ways = [
+            ("我不确定", done(), Message::AutomationModelSaysNothing, false),
+            ("{\"error\":\"没有周期\"}", done(), Message::AutomationModelSaysNothing, false),
             (
                 "{\"name\":\"\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"0 9 * * *\"},\"prompt\":\"检查\"}",
                 done(),
                 Message::AutomationModelSaysNothing,
-                &|_| {},
+                false,
             ),
             (
                 "{\"name\":\"检查\",\"schedule\":{\"kind\":\"interval\",\"everyMinutes\":0},\"prompt\":\"检查\"}",
                 done(),
                 Message::AutomationModelSaysNothing,
-                &|_| {},
+                false,
             ),
-            ("", TurnOutcome::Failed, Message::AutomationModelUnavailable, &|_| {}),
-            ("", TurnOutcome::BlockedByModeration, Message::AutomationModelBlocked, &|_| {}),
-            ("", done(), Message::AutomationModelUnavailable, &silent),
+            ("", TurnOutcome::Failed, Message::AutomationModelUnavailable, false),
+            ("", TurnOutcome::BlockedByModeration, Message::AutomationModelBlocked, false),
+            ("", done(), Message::AutomationModelUnavailable, true),
         ];
-        for (at, (answer, outcome, words, way)) in ways.into_iter().enumerate() {
+        for (at, (answer, outcome, words, is_silent)) in ways.into_iter().enumerate() {
             let world = World::new(&format!("model-fails-{at}"));
             let host = world.start();
             let (_, mut rt) = unclear(&host);
             press(&mut rt, ASK);
             rest(&host);
             world.engines.inbox.say(answer);
-            way(&world);
+            if is_silent {
+                world.engines.inbox.unreachable.store(1, Ordering::SeqCst);
+                world.clock.advance_millis(31_000);
+            }
             answers(&world, &host, outcome);
             world.engines.inbox.unreachable.store(0, Ordering::SeqCst);
             assert!(reads(&mut rt, &said(words)), "{at}: {answer}");
@@ -3551,7 +3588,7 @@ mod tests {
         });
         press(&mut rt, "automation/tab#1");
         rest(&host);
-        let blank = automation_page::Saving::Failed(Message::AutomationNameBlank.into());
+        let blank = page::Saving::Failed(Message::AutomationNameBlank.into());
         assert_eq!(row(Row::Name).map(|edit| edit.saving), Some(blank));
         assert_eq!(tasks(&host)[0].name, "brief");
         type_into(&mut rt, NAME, "n");
@@ -3562,7 +3599,7 @@ mod tests {
         press(&mut rt, "automation/notify");
         rest(&host);
         let failed = row(Row::Notify).unwrap();
-        assert!(matches!(failed.saving, automation_page::Saving::Failed(_)), "{failed:?}");
+        assert!(matches!(failed.saving, page::Saving::Failed(_)), "{failed:?}");
         assert_eq!(host.job_error(window), None, "the row says it, and nothing else has to");
         world.pass(Duration::from_secs(60));
         rest(&host);
@@ -3572,7 +3609,7 @@ mod tests {
         let again = UiIntent::Choose { listbox: "automation/save-again", index: Row::Notify as usize };
         host.automation_intent(window, again).unwrap();
         drive(&host, "the change", |_| {
-            row(Row::Notify).is_some_and(|edit| matches!(edit.saving, automation_page::Saving::Done(_)))
+            row(Row::Notify).is_some_and(|edit| matches!(edit.saving, page::Saving::Done(_)))
         });
         let stored = world.disk.automations.lock().unwrap().clone().unwrap();
         drop((rt, host));

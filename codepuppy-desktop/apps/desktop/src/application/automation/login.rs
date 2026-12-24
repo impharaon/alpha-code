@@ -5,8 +5,6 @@ use std::time::Duration;
 
 use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 
-use super::automation::AutomationScope;
-use super::automation_page::Press;
 use super::*;
 
 /// How often the system is asked while a window shows it.
@@ -64,10 +62,12 @@ impl HostCore {
 
     /// Has the system start the application when the user logs in, or not any more.
     pub(super) fn start_at_login(&mut self, window: WindowId, on: bool) -> Result<(), HostError> {
-        self.press_automation(window, Press::Login, |core| {
-            let port = core.automation.login.as_ref().map(|login| Arc::clone(&login.port));
-            let failed = if on { Message::AutomationLoginNotOn } else { Message::AutomationLoginNotOff };
-            let port = port.ok_or(HostError::OperationRefused(failed))?;
+        if !self.begins(window, &Press::Login)? {
+            return Ok(());
+        }
+        let failed = if on { Message::AutomationLoginNotOn } else { Message::AutomationLoginNotOff };
+        let port = self.automation.login.as_ref().map(|login| Arc::clone(&login.port));
+        let begun = port.ok_or(HostError::OperationRefused(failed)).and_then(|port| {
             let turn = move || -> Settle<AutomationScope> {
                 let turned = port.turn(on);
                 Box::new(move |own, _, _| {
@@ -80,8 +80,9 @@ impl HostCore {
                 })
             };
             let turn = Job::on(LaneName::Host, turn).asked_in(window).within(&[]);
-            Ok(core.submit(turn.if_lost(move |own, _, _| own.end_press(Some(window), Some(&Press::Login))))?)
-        })
+            Ok(self.submit(turn.if_lost(move |own, _, _| own.end_press(Some(window), Some(&Press::Login))))?)
+        });
+        self.has_begun(window, &Press::Login, begun)
     }
 
     /// Opens the page of the system where the user allows it.

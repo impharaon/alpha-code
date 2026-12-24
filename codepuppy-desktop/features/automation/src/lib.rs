@@ -52,8 +52,19 @@ impl TextInput {
 /// What the automations of a window show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
+    /// What of it is drawn.
+    pub part: Part,
     pub side: SideView,
     pub page: PageView,
+}
+
+/// A place of the window the automations are drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The middle.
+    Page,
+    /// The list left of it.
+    Side,
 }
 
 /// What stands in the middle.
@@ -149,23 +160,21 @@ pub struct Standing {
     pub word: Message,
 }
 
-/// The middle of the window.
 pub fn view(props: &ViewProps) -> Node {
-    match &props.page {
+    if props.part == Part::Side {
+        return side::view(&props.side);
+    }
+    let page = match &props.page {
         PageView::Loading => side::loading("automation/loading"),
         PageView::Unreadable => side::unreadable("automation/unreadable"),
         PageView::NoneHere(filter) => side::none_here(*filter),
         PageView::New(new) => new::view(new),
         PageView::Task(task) => task::view(task),
-    }
+    };
+    Node::Column { key: "automation/root", children: vec![page] }
 }
 
-/// What stands left of it.
-pub fn sidebar(props: &ViewProps) -> Node {
-    side::view(&props.side)
-}
-
-/// What a press on what [`view`] and [`sidebar`] drew from `props` means.
+/// What a press on what [`view`] drew from `props` means, whichever part that was.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if intent.command() == Some(Command::AutomationRunNow) {
         return match &props.page {

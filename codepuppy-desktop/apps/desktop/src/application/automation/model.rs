@@ -9,9 +9,8 @@ use codepuppy_contracts::entities::StagedPromptRef;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use serde_json::Value;
 
-use super::automation::{AutomationEffect, AutomationJob, AutomationScope, EngineAsk};
 use super::automation_host::Answer;
-use super::automation_page::{Asked, ModelSaid, Press};
+use super::page::{Asked, ModelSaid};
 use super::*;
 
 /// How often a question is looked up.
@@ -104,25 +103,28 @@ impl HostCore {
             text: format!("{INSTRUCTION}{}", new.sentence),
         };
         let sentence = new.sentence;
-        self.press_automation(window, Press::Ask, |core| {
-            let job = AutomationJob {
-                window: Some(window),
-                press: Some(Press::Ask),
-                change: Box::new(move |host, ids, clock| host.ask(&question, ids, clock)),
-                settled: Box::new(move |own, _, result| {
-                    let now = own.clock.monotonic();
-                    if result.is_err() {
-                        own.no_model(window, Message::AutomationModelUnavailable);
-                    } else if let Some(new) = own.window(window).and_then(|part| part.new.as_mut())
-                        && new.sentence == sentence
-                    {
-                        new.question = Some(Asked { staged, looked: now, heard: now, is_looked_up: false });
-                    }
-                    None
-                }),
-            };
-            core.automation_engine_job(job, EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction))
-        })
+        if !self.begins(window, &Press::Ask)? {
+            return Ok(());
+        }
+        let job = AutomationJob {
+            window: Some(window),
+            press: Some(Press::Ask),
+            change: Box::new(move |host, ids, clock| host.ask(&question, ids, clock)),
+            settled: Box::new(move |own, _, result| {
+                let now = own.clock.monotonic();
+                if result.is_err() {
+                    own.no_model(window, Message::AutomationModelUnavailable);
+                } else if let Some(new) = own.window(window).and_then(|part| part.new.as_mut())
+                    && new.sentence == sentence
+                {
+                    new.question = Some(Asked { staged, looked: now, heard: now, is_looked_up: false });
+                }
+                None
+            }),
+        };
+        let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        let begun = self.automation_engine_job(job, ask);
+        self.has_begun(window, &Press::Ask, begun)
     }
 
     fn mint_question(&self) -> Result<StagedPromptRef, codepuppy_contracts::entities::IdError> {

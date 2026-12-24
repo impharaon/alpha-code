@@ -46,7 +46,9 @@ impl HostCore {
             Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
             Place::Rail => self.draw_page(Surface::Workspace, drawing),
             Place::Sidebar if drawing.state.summary.surface == Surface::Automations => {
-                Some(feature_automation::sidebar(&self.automation_props(drawing.state)))
+                let props = self.automation_props(drawing.state);
+                let part = feature_automation::Part::Side;
+                Some(feature_automation::view(&feature_automation::ViewProps { part, ..props }))
             }
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Notices => {

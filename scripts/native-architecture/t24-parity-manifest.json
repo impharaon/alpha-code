@@ -150,18 +150,20 @@
       "nativeOwnerCrate": "feature-automation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/automation/src/lib.rs",
+        "codepuppy-desktop/features/automation/src/side.rs",
+        "codepuppy-desktop/features/automation/src/new.rs",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs"
       ],
-      "requiredSymbols": ["AutomationAction", "automation_props", "CREATE_COMMAND"],
+      "requiredSymbols": ["AutomationAction", "automation_props", "SideView", "PAUSE", "CREATE"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
-        "codepuppy-desktop/features/automation/src/tests.rs::the_list_names_every_task_and_choosing_selects_it",
+        "codepuppy-desktop/features/automation/src/tests.rs::the_list_names_every_automation_with_what_is_next_and_goes_to_the_one_pressed",
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "本机任务能建、改、停、删，报告能重开。缺每日定时与 cron、全部暂停、自然语言排期、云端日程和登录时启动。"
+      "gap": "自动化页能建、改、停、删、全部暂停，报告能重开。左栏还没有搜索框。"
     },
     {
       "id": "inline.composer",
@@ -1554,41 +1556,46 @@
         "automations-cloud-sync",
         "automation-event"
       ],
-      "unservedChannels": [
-        "automations-pause-all",
-        "automations-login-item",
-        "automations-nl-llm",
-        "automations-cloud-sync"
-      ],
       "inProcessChannels": ["automation-event"],
       "nativeOwnerCrate": "codepuppy-automation",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-automation/src/schedule.rs",
-        "codepuppy-desktop/crates/codepuppy-automation/src/runner.rs",
+        "codepuppy-desktop/crates/codepuppy-automation/src/words.rs",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs",
-        "codepuppy-desktop/features/automation/src/lib.rs"
+        "codepuppy-desktop/apps/desktop/src/application/automation/page.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation/in_cloud.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation/login.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation/model.rs",
+        "codepuppy-desktop/features/automation/src/new.rs"
       ],
       "requiredSymbols": [
         "ScheduleSpec",
-        "create_automation",
-        "update_automation",
-        "delete_automation",
-        "NEW_SCHEDULES",
-        "CREATE_COMMAND"
+        "read_schedule",
+        "make_automation",
+        "pause_automations",
+        "remove_automation",
+        "make_in_cloud",
+        "start_at_login",
+        "ask_model_when",
+        "CREATE"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_automation_entry_runs_each_slot_once_with_and_without_a_window",
-        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_first_automation_is_made_by_clicks_and_typing_and_runs_when_it_is_due",
-        "codepuppy-desktop/apps/desktop/src/application/automation.rs::an_automation_is_changed_on_its_page_and_what_was_typed_for_a_new_one_comes_back",
-        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_removed_automation_leaves_the_page_and_the_disk_and_its_run_is_stopped"
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_first_automation_is_made_from_one_sentence_and_runs_when_it_is_due",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::an_automation_is_changed_on_its_page_as_it_is_written_and_chosen",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_removed_automation_leaves_the_page_and_the_disk_and_its_run_is_stopped",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_press_pauses_all_and_what_passed_meanwhile_is_not_made_up_for",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_model_reads_a_sentence_no_phrase_here_fits_when_the_user_asks_for_it",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::starting_at_login_is_what_the_system_says_and_what_it_refuses_is_said",
+        "codepuppy-desktop/tests/scenarios/cloud_schedules.rs::an_automation_moves_there_and_back_and_is_due_in_one_place",
+        "codepuppy-desktop/tests/scenarios/cloud_schedules.rs::pausing_all_turns_every_schedule_or_none"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "页面只能选每小时、每天或每周，从创建时起算，不能定时刻或写 cron。没有全部暂停、自然语言排期、云端日程同步、完成通知和登录时启动。修改和删除任务只在宿主替身上验过（③）。",
-      "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。",
-      "absentInNative": ["pause_all", "CloudSchedule", "SMAppService"]
+      "gap": "云端日程只由本机测试服务器应答，没有连过平台。让 AI 解析一句话时，应答的是替身，没有用过真实模型。登录时启动没有在真实系统上登记过。修改、删除和全部暂停只在宿主替身上验过（③）。",
+      "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {
       "id": "ipc.runner",
@@ -1600,6 +1607,7 @@
         "codepuppy-desktop/crates/codepuppy-automation/src/runner.rs",
         "codepuppy-desktop/crates/codepuppy-automation/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/automation_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation_wakes.rs",
         "codepuppy-desktop/apps/desktop/src/application/background.rs",
         "codepuppy-desktop/apps/desktop/src/composition/engine.rs"
       ],
@@ -1608,6 +1616,7 @@
         "publish_unattended",
         "start_background_schedule_ticker",
         "run_due_work",
+        "ScheduledWakes",
         "UnattendedList",
         "AutomationService"
       ],
@@ -1620,9 +1629,9 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the_chat_asks",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "定时任务只在应用运行时触发。`system/scheduled_wake.rs` 能向 `launchd` 登记到点启动，但还没有页面或服务使用，退出应用后仍不会运行，错过的时间默认跳过。任务计划程序没有接。`run_background_schedule` 只有用例在调用。",
+      "gap": "退出应用后，由 `launchd` 到点启动应用来跑，只有安装好的应用会登记。登记用临时标签验过，到点启动用替身验过，没有用正式包在真实机器上跑过。Windows 的任务计划程序没有接。`run_background_schedule` 只有用例在调用。",
       "justification": "对话和自动化共用一个引擎，由宿主持有，没有另外的连接要交给页面。",
-      "absentInNative": ["SMAppService", "schtasks", "LaunchdWakes::new"]
+      "absentInNative": ["schtasks"]
     },
     {
       "id": "ipc.settings",
@@ -2516,8 +2525,8 @@
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "靠时钟跳变发现睡眠，还不接收系统的睡眠通知：`codepuppy-ui` 的 `system.rs` 能认出系统的睡眠、唤醒和锁屏事件，也能让电脑在工作时不睡，都没有接上，也没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
-      "absentInNative": ["SMAppService", "schtasks", "LaunchdWakes::new"]
+      "gap": "靠时钟跳变发现睡眠，还不接收系统的睡眠通知：`codepuppy-ui` 的 `system.rs` 能认出系统的睡眠、唤醒和锁屏事件，也能让电脑在工作时不睡，都没有接上，也没有让真实机器睡眠后验过。应用退出后由 `launchd` 到点启动，任务计划程序没有接。",
+      "absentInNative": ["schtasks"]
     },
     {
       "id": "shutdown-drain",
@@ -2583,35 +2592,36 @@
       "nativeOwnerCrate": "feature-settings",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/settings/src/full.rs",
-        "codepuppy-desktop/crates/codepuppy-contracts/src/settings.rs"
+        "codepuppy-desktop/crates/codepuppy-contracts/src/settings.rs",
+        "codepuppy-desktop/apps/desktop/src/application/notices.rs"
       ],
-      "requiredSymbols": ["SetNotification", "NotificationSettings", "SetSound"],
+      "requiredSymbols": ["SetNotification", "NotificationSettings", "SetSound", "Notices"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::every_built_in_sound_is_offered_and_choosing_one_saves_it"
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::every_built_in_sound_is_offered_and_choosing_one_saves_it",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::the_end_of_a_run_is_told_with_a_sound_and_a_click_on_it_opens_the_run"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::every_built_in_sound_is_offered_and_choosing_one_saves_it",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "不发系统通知，也不播放提示音。`system/notifications.rs` 能发出、撤回并认出点了哪一条，没有功能调用它。通知开关和声音能保存，但没有功能读取。旧端在自动化、云端任务和备份完成时会通知。",
-      "absentInNative": ["UNUserNotificationCenter", "NSUserNotification", "show_notification"]
+      "gap": "自动化跑完会发系统通知并响系统的提示音，点它打开那次运行，只在替身上验过，没有让真实系统弹过。对话、等待许可、出错、云端任务和备份完成时还不通知。设置里的通知开关和声音能保存，但没有功能读取。"
     },
     {
       "id": "login-item",
       "legacyEvents": ["app:setLoginItemSettings"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/background.rs",
-        "codepuppy-desktop/crates/codepuppy-automation/src/lib.rs"
+        "codepuppy-desktop/apps/desktop/src/application/automation/login.rs",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs"
       ],
-      "requiredSymbols": ["start_background_schedule_ticker", "AUTOMATIC_AGENT"],
+      "requiredSymbols": ["LoginSwitch", "start_at_login", "follow_start_at_login"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind_it"
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::starting_at_login_is_what_the_system_says_and_what_it_refuses_is_said",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::one_the_user_has_to_allow_first_leads_to_where_that_is_done"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind_it",
-      "evidenceLevel": "④",
+      "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::starting_at_login_is_what_the_system_says_and_what_it_refuses_is_said",
+      "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "不能设置登录时启动，所以重启电脑后要先打开应用，定时任务才会继续。`codepuppy-ui` 的 `system.rs` 能读取、打开和关闭，设置页没有这个开关。",
-      "absentInNative": ["SMAppService", "dyn LoginItemPort"]
+      "gap": "自动化页有登录时启动的开关，按系统说的显示。系统由替身应答，没有在真实系统上登记过。"
     },
     {
       "id": "updater",

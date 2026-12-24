@@ -15,10 +15,6 @@ use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 
-use super::automation::{AutomationEffect, AutomationJob, AutomationScope, LedgerChange};
-use super::automation_page::Press;
-use super::cloud::CloudDesk;
-use super::sidecar_answers::linked;
 use super::*;
 
 /// Characters the cloud takes for a name.

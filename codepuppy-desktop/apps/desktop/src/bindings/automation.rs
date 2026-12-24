@@ -14,12 +14,14 @@ use codepuppy_platform::system::notifications::{Notice, NotificationTarget};
 use codepuppy_ui::components::{SaveStatus, Status};
 use codepuppy_ui::{IconName, Locale, Message, Tone};
 use feature_automation::{
-    ChoiceView, CloudJobView, ContentView, NewView, PageView, PlanView, Reading, Remark, RowState, RunRef, RunView,
-    RunsView, SettingsView, SideList, SideView, Standing, TaskFilter, TaskRow, TaskState, TaskView, Toggle, ViewProps,
+    ChoiceView, CloudJobView, ContentView, NewView, PageView, Part, PlanView, Reading, Remark, RowState, RunRef,
+    RunView, RunsView, SettingsView, SideList, SideView, Standing, TaskFilter, TaskRow, TaskState, TaskView, Toggle,
+    ViewProps,
 };
 
+use crate::application::automation::AutomationWindow;
+use crate::application::automation::page::{Change, NewTask, Page, Press, Saving, TaskPage};
 use crate::application::automation_host::AutomationView;
-use crate::application::automation_page::{AutomationWindow, Change, NewTask, Page, Press, Saving, TaskPage};
 
 /// How many runs a page lists until the user wants all.
 const RECENT: usize = 10;
@@ -165,7 +167,7 @@ fn span(minutes: u32, locale: Locale) -> String {
     }
 }
 
-/// Everything a schedule offers, in the order `application/automation_page.rs` reads a choice of it by.
+/// Everything a schedule offers, in the order `application/automation/page.rs` reads a choice of it by.
 fn plan_view(plan: &Plan, locale: Locale) -> PlanView {
     let chinese = locale == Locale::ZhCn;
     let said = |zh: &str, en: &str| String::from(if chinese { zh } else { en });
@@ -227,13 +229,13 @@ pub fn props(shown: &Shown<'_>) -> ViewProps {
     let page = match shown.part.shown(shown.view) {
         Page::Unread => PageView::Loading,
         Page::Unreadable => PageView::Unreadable,
-        Page::NoneHere => PageView::NoneHere(shown.part.filter),
+        Page::NoneHere => PageView::NoneHere(shown.part.filter()),
         Page::New => PageView::New(Box::new(shown.new_view())),
         Page::Task(task) => {
             shown.task_view(&task.id).map_or(PageView::Unreadable, |task| PageView::Task(Box::new(task)))
         }
     };
-    ViewProps { side: shown.side(), page }
+    ViewProps { part: Part::Page, side: shown.side(), page }
 }
 
 /// How the last run of an automation went, wherever it was made.
@@ -303,7 +305,7 @@ impl Shown<'_> {
             (false, _) => SideList::Unreadable,
             (true, false) => SideList::Loading,
             (true, true) => {
-                let listed = tasks.iter().filter(|(_, in_cloud)| self.part.filter.has(*in_cloud));
+                let listed = tasks.iter().filter(|(_, in_cloud)| self.part.filter().has(*in_cloud));
                 let row = |(task, in_cloud): &(&codepuppy_automation::AutomationTask, bool)| {
                     let (status, detail) = self.row_words(&task.id);
                     TaskRow {
@@ -325,7 +327,7 @@ impl Shown<'_> {
         SideView {
             list,
             paused: (!tasks.is_empty()).then_some(paused),
-            filter: self.part.filter,
+            filter: self.part.filter(),
             counts: TaskFilter::ALL.map(|filter| tasks.iter().filter(|(_, in_cloud)| filter.has(*in_cloud)).count()),
             login: self.login.map(|(is_on, _)| Toggle { is_on, is_busy: self.part.waits_for(&Press::Login) }),
             login_waits: self.login.is_some_and(|(_, waits)| waits),
@@ -364,7 +366,7 @@ impl Shown<'_> {
 
     fn new_view(&self) -> NewView {
         let fresh = NewTask::default();
-        let new = self.part.new.as_ref().unwrap_or(&fresh);
+        let new = self.part.new_automation().unwrap_or(&fresh);
         let schedule = new.plan.schedule();
         let words = schedule.as_ref().map(|schedule| schedule_label(schedule, self.view.zone(), self.locale));
         let templates: Vec<_> = templates(self.locale).collect();

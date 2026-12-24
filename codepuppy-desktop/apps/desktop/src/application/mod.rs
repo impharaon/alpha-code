@@ -96,9 +96,8 @@ use self::approval_desk::{
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::approvals::{ApprovalHost, ApprovalsEffect, ApprovalsWindow};
-use self::automation::{AutomationEffect, AutomationScope};
+use self::automation::{AutomationEffect, AutomationScope, AutomationWindow};
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
-use self::automation_page::AutomationWindow;
 use self::background::ScheduleTicker;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow};
@@ -120,12 +119,8 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 mod account;
 pub mod approval_desk;
 mod approvals;
-mod automation;
-mod automation_cloud;
+pub(crate) mod automation;
 pub mod automation_host;
-mod automation_login;
-mod automation_model;
-pub(crate) mod automation_page;
 pub mod automation_wakes;
 pub(crate) mod background;
 mod cloud;

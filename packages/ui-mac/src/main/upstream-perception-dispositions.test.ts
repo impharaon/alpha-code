@@ -11,6 +11,7 @@ import { Location } from "@opencode/core/location"
 import { PluginInternal } from "@opencode/core/plugin/internal"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
+import { Api } from "@opencode/server/api"
 import { Tool } from "@opencode/core/tool"
 import { definition } from "@opencode/core/tool/runtime"
 import { Skill } from "@opencode/core/skill"
@@ -24,6 +25,7 @@ import { PluginTestLayer } from "../../../core/test/plugin/fixture"
 import { define } from "@opencode/plugin/effect/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
 import { ECOSYSTEM_COMPATIBILITY_PLUGIN, ENGINE_EXPERIMENTAL_FLAGS, HELD_UPSTREAM_PLUGINS, UPSTREAM_ONLY_PLUGINS } from "./codepuppy-config-injection"
+import { UPSTREAM_ROUTES } from "../shared/upstream-routes"
 import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, ENGINE_FLAG_HOLDS, REHOMED_TOOL_NAMESPACES, UNCLASSIFIED_UPSTREAM_CAPABILITY, UPSTREAM_PERCEPTION_DISPOSITIONS, type UpstreamCapability } from "./upstream-perception-dispositions"
 
 const it = testEffect(PluginTestLayer)
@@ -166,6 +168,14 @@ it.live("a new skill, and a changed system part under an unchanged plugin ID, ar
     expect(report(classifyUpstreamCapabilities(swapped.filter((capability) => capability !== tools && capability.id !== "opencode.tools")))).toEqual([`missing plugin opencode.tools ${tools.surfaceDigest}`])
   }),
 )
+
+test("every route the engine declares is in the closed list, once, and the list names no other", () => {
+  const groups = Object.values(Api.groups) as unknown as { endpoints: Record<string, { method: string; path: string }> }[]
+  const declared = groups.flatMap((group) => Object.values(group.endpoints).map((endpoint) => `${endpoint.method} ${endpoint.path}`))
+  const listed = UPSTREAM_ROUTES.flatMap((group) => group.routes)
+  expect(listed.toSorted()).toEqual([...new Set(declared)].toSorted())
+  for (const group of UPSTREAM_ROUTES) if (group.state !== "served") expect(group.reason!.length).toBeGreaterThan(20)
+})
 
 test("the ledger is one closed set: unique rows, no wildcard, retirements agree with what the engine config removes", () => {
   const keys = UPSTREAM_PERCEPTION_DISPOSITIONS.map((row) => `${row.capability.kind}\0${row.capability.id}`)

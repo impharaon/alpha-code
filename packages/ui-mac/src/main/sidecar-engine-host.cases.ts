@@ -162,6 +162,25 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     expect(raw.status).toBe(401)
   }, 30_000)
 
+  test("上游新带来、我们不用的推送与共享值接口不开放:监听端口与进程内 fetch 都是 404,换写法也一样;别的接口照常", async () => {
+    const { engine, published } = await start("closed-routes")
+    const { UPSTREAM_ROUTES } = await import("../shared/upstream-routes")
+    const closed = UPSTREAM_ROUTES.filter((group) => group.state === "closed").flatMap((group) => group.routes)
+    expect(closed.length).toBeGreaterThan(0)
+    const ask = async (method: string, path: string) => {
+      const init = { method, headers: { "content-type": "application/json" }, ...(method === "GET" || method === "DELETE" ? {} : { body: "{}" }) }
+      const outside = await fetch(engine.url + path, { ...init, headers: { ...init.headers, authorization: engineAuthorization(PASSWORD) } })
+      return [outside.status, (await published(new Request("http://codepuppy-sidecar.invalid" + path, init))).status]
+    }
+    for (const route of closed) {
+      const [method, path] = route.split(" ") as [string, string]
+      expect({ route, status: await ask(method, path.replace(/:\w+/g, "x")) }).toEqual({ route, status: [404, 404] })
+    }
+    for (const path of ["/API/Experimental/Push", "/api//experimental/push/", "/api/experimental/%70ush?x=1"])
+      expect({ path, status: await ask("GET", path) }).toEqual({ path, status: [404, 404] })
+    expect(await ask("GET", "/api/experimental/flag")).toEqual([200, 200])
+  }, 30_000)
+
   test("配置只经选项对象进引擎:只设进环境变量 OPENCODE_CONFIG_CONTENT 的 agent 引擎看不见,放进 config.content 的看得见", async () => {
     const agent = (name: string) => JSON.stringify({ agents: { [name]: { description: name, mode: "primary" } } })
     process.env.OPENCODE_CONFIG_CONTENT = agent("cp-l5-env-only")

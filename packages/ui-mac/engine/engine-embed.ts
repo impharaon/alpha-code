@@ -18,7 +18,7 @@ import { join } from "node:path"
 //   · **不传 `lifecycle`**(N1):传了会每次启动续跑未释放执行认领的会话,启动失败还会变成永久挂起。
 //   · 选项对象由调用方构造(engine-server-options.ts),这里原样交给 `start()`,不读任何环境变量。
 import { NodeServices } from "@effect/platform-node"
-import { start } from "@opencode/server/process"
+import { start, type Transform } from "@opencode/server/process"
 import { codepuppyBootstrap, tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { CodePuppyProjectGate } from "@opencode/core/config/codepuppy-project-gate"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -26,7 +26,8 @@ import { Global } from "@opencode/util/global"
 import { AppProcess } from "@opencode/util/process"
 import { Effect, Exit, Scope } from "effect"
 import type { NativeSourceSync } from "@opencode/schema/codepuppy-project-config"
-import { HttpEffect, HttpServer } from "effect/http"
+import { HttpEffect, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { isClosedRoute } from "../src/shared/upstream-routes"
 import { installPackageManagerEnvironment, type PackageManagerEnvironment } from "../src/shared/package-manager-environment"
 
 declare const OPENCODE_VERSION: string | undefined
@@ -57,6 +58,14 @@ export type EmbeddedEngine = {
   /** 关掉 `start()` 的作用域:上游的收尾(状态转 stopping、释放应用层、关监听)全在它的 finalizer 里。 */
   readonly close: () => Promise<void>
 }
+
+/** 上游默认打开、我们不用的接口(`upstream-routes.ts` 的 `closed`):监听端口与进程内 fetch 都答 404,与不存在的路径一样。 */
+const withoutClosedRoutes: Transform = (app) =>
+  Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+    isClosedRoute(request.url)
+      ? Effect.succeed(HttpServerResponse.jsonUnsafe({ message: "Not found" }, { status: 404 }))
+      : app,
+  )
 
 const layers = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
   const paths = tryCodePuppyBootstrap()?.paths.engineStorage
@@ -99,7 +108,8 @@ export async function startEngine(
   try {
     const server = await Effect.runPromise(
       layers(
-        start(options, undefined, (app) => {
+        start(options, undefined, (served) => {
+          const app = withoutClosedRoutes(served)
           dispatch = HttpEffect.toWebHandler(app)
           hooks.onDispatch?.(dispatch)
           return app

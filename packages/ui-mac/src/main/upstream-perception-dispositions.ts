@@ -13,6 +13,7 @@
  *                      the system parts its own `context` hooks produce for one probe model per prompt family;
  *   · skill          — name, description and body (a runtime diagnostics section is per machine and left out);
  *   · tool-namespace — the namespace description and every tool's model-visible definition and options.
+ * The engine's HTTP routes have a closed list of their own, checked by the same test: `../shared/upstream-routes.ts`.
  * Upstream refresh: rerun that test, read each delta, decide its disposition here (runbook upstream-update.md).
  */
 
@@ -211,7 +212,7 @@ export const ENGINE_FLAG_HOLDS: Readonly<Record<string, UpstreamHold>> = {
   model_speeds: conflict("ADR-039#catalog", NOT_LOADED + "the models.dev catalog (I-46)."),
   full_codemode: FULL_CODEMODE,
   codemode_wait: FULL_CODEMODE,
-  subagent_join: unverified("A subagent reports only after its background work ends, over several runs; its tier binding ends with the first run (ext policy/execution.ts)."),
+  subagent_join: unverified("A subagent reports only after its background work ends, over several runs; not tried with a package agent that answers in its own call (ext plugin-package-invocation.ts)."),
   codemode_repl: FULL_CODEMODE,
   codemode_shell_timeout: usable("A command inside a script stops at its timeout and says so. Without it such a command runs until it exits."),
   codemode_agents: AGENTS,

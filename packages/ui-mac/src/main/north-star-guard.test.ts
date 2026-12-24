@@ -624,9 +624,9 @@ describe("#913 fetch 失败降级时,基准的身份与年龄必须可读", () =
 const FORMER_ROUNDTRIP_PACKAGES = ["app", "ui"]
 /**
  * alpha 自有的 workspace 包 —— `origin/dev` 里根本没有这些路径(2026-09-06 实测前三个;
- * `codepuppy-kernel` 见 ADR-052;`#1668` 的五个冻结前端落点随 ADR-056 删除,`#1912` 从清单拿掉)。
+ * `codepuppy-kernel` 见 ADR-052;`codepuppy-engine-native` 见 ADR-061;`#1668` 的五个冻结前端落点随 ADR-056 删除,`#1912` 从清单拿掉)。
  */
-const CODEPUPPY_OWNED_PACKAGES = ["ext", "ui-mac", "codepuppy-contracts-consumer", "codepuppy-kernel"]
+const CODEPUPPY_OWNED_PACKAGES = ["ext", "ui-mac", "codepuppy-contracts-consumer", "codepuppy-kernel", "codepuppy-engine-native"]
 /** `#1247` 之前的辖区,控制组用 —— 逐字来自被本票替换掉的那一行。 */
 const PRE_1247_JURISDICTION =
   "packages/opencode packages/core packages/server packages/tui packages/sdk packages/protocol packages/schema packages/client"

@@ -3,13 +3,15 @@ id: VERIFY-2026-12-22-t12-rust-ai-sdk-g9
 title: "T12：本地 Rust AI SDK 隔离验证与 G9 门禁"
 kind: verification
 scope: native
-status: active
+status: superseded
 summary: "在本机 TCP/SSE 回环端点上验证固定上游的 opencode-ai：三路单次发送与取消，以及 ADR-037#switch 六轴的隔离证明和反转对照。生产没有切换，六轴的生产缺口与切换前提单独列出。"
 owners: [owner]
 last_reviewed: 2026-12-22
 ---
 
 # T12：本地 Rust AI SDK 隔离验证与 G9 门禁
+
+> 已由 [T12：受管引擎里的 Rust AI SDK](../2026-12-24-t12-rust-ai-sdk-engine/README.md) 取代。下文描述的是接入引擎之前的独立进程探针，它的脚本已删除，见 `739420883c`。
 
 日期 2026-12-22，macOS arm64。回执针对的产品提交见其中的 `codepuppyRevision`，本次为 `alpha-code@739420883c`。规格 `alpha-work@624bdac`，固定上游 OpenCode v2.6.7 `adc701182843aa571988547015c31c3117d3b82f` 的 `opencode-ai` 0.1.1。前置探针见 [T06 / T07](../2026-12-22-t06-t07-opencode-267-probe/README.md)。机器可读回执见 [t12-evidence.json](t12-evidence.json)。
 
@@ -43,13 +45,13 @@ bun scripts/native-architecture/g9.ts                 # 只跑门禁
 ## 怎么测的
 
 - 上游源码由 `git archive` 取到仓库外，沿用上游 `Cargo.lock`。用到的 73 个包都在上游锁文件里，没有偏离。
-- 客户端 [t12-client.rs](../../../scripts/native-sdk-probe/t12-client.rs) 是独立进程，每个场景一个。它在 SDK 公开的 `Transport` 接缝上用真实 TCP 套接字收发 HTTP/1.1，只连 `127.0.0.1`，去别处的请求会被拒绝并计数，结果为 0。
-- 端点 [loopback-endpoint.ts](../../../scripts/native-sdk-probe/loopback-endpoint.ts) 在另一个进程里，请求次数、请求头和断线都由它判定，不靠 SDK 自报。
+- 客户端 `t12-client.rs` 是独立进程，每个场景一个。它在 SDK 公开的 `Transport` 接缝上用真实 TCP 套接字收发 HTTP/1.1，只连 `127.0.0.1`，去别处的请求会被拒绝并计数，结果为 0。
+- 端点 `loopback-endpoint.ts` 在另一个进程里，请求次数、请求头和断线都由它判定，不靠 SDK 自报。
 - 端点只应答当前场景应走的那一条路径（含查询串），其余一律回答 404。它记录每个请求的方法、路径和实际应答的状态码，回执里逐场景保留。
 - 端点回放的是上游测试库里真实供应商的录音，每 97 字节切一块，事件、行和 JSON 都会从中间断开。429 / 503 的正文按上游分类测试里的形状编写，不是录音。
 - 没有访问外部模型，没有费用。
-- 六轴的场景在 [switch-axes.ts](../../../scripts/native-sdk-probe/switch-axes.ts)，桥是 [rust-bridge.ts](../../../scripts/native-sdk-probe/rust-bridge.ts)：同一个客户端程序的另一种模式，一个进程跑多次调用，两边用 JSON 行通信，不是 Node-API。桥实现的是引擎 `LLMClient.stream(request, { http })` 的 `http` 中间件契约，所以引擎的钩子不用改就能接上，读写响应正文的除外（见清点）。
-- 宿主侧 [host-turn.ts](../../../scripts/native-sdk-probe/host-turn.ts) 用的是产品源码里的模块，不是仿写：钩子注册表 `PluginHooks`，平台凭据、地址改写和供应商白名单函数，事件发布与消息归并，存储消息的编解码，下一次请求的消息转换。回合循环、工具和审批决定由探针自己提供。
+- 六轴的场景在 `switch-axes.ts`，桥是 `rust-bridge.ts`：同一个客户端程序的另一种模式，一个进程跑多次调用，两边用 JSON 行通信，不是 Node-API。桥实现的是引擎 `LLMClient.stream(request, { http })` 的 `http` 中间件契约，所以引擎的钩子不用改就能接上，读写响应正文的除外（见清点）。
+- 宿主侧 `host-turn.ts` 用的是产品源码里的模块，不是仿写：钩子注册表 `PluginHooks`，平台凭据、地址改写和供应商白名单函数，事件发布与消息归并，存储消息的编解码，下一次请求的消息转换。回合循环、工具和审批决定由探针自己提供。
 - Rust 进程在 SDK 之下给每个请求加一个 `x-t12-rust-call` 头，钩子碰不到它。端点据此判定请求是不是 Rust 发的，反转对照也靠它转红。
 
 ## 场景
@@ -103,7 +105,7 @@ bun scripts/native-architecture/g9.ts                 # 只跑门禁
 | `finish.usage.cost`：只有 TypeScript 按自带目录估价。引擎只采用供应商报出的价格 | Anthropic 的已知型号 |
 | `finish.usage.native` 的 3 个字段：只有 Rust 保留 | Gemini |
 
-今天的引擎停在 2.2.5，事件形状与 2.6.7 不同，要经过 [engine-shapes.ts](../../../scripts/native-sdk-probe/engine-shapes.ts) 的转换才能读。引擎先升到固定版本的话，就不需要这层转换。
+今天的引擎停在 2.2.5，事件形状与 2.6.7 不同，要经过 `engine-shapes.ts` 的转换才能读。引擎先升到固定版本的话，就不需要这层转换。
 
 `AI.Service` 从固定提交的源码运行，依赖用的是本仓库已安装的，没有下载。唯一版本不同的是 `google-auth-library`（10.5.0，上游固定 10.9.1），只有 Vertex 会用到。
 

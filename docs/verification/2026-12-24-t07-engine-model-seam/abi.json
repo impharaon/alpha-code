@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "task": "T07",
+  "node": "24.24.0",
+  "napi": "10",
+  "module": "raw Node-API, no binding crate",
+  "askedToSend": {
+    "url": "http://provider.invalid/v1/chat/completions",
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}",
+    "events": []
+  },
+  "events": [
+    "text-start",
+    "text-delta",
+    "text-delta",
+    "text-end",
+    "finish"
+  ],
+  "text": "Hello!",
+  "answer": "packages/ai/test/fixtures/recordings/deepinfra-chat/deepinfra-llama-3-3-70b-text.json#0",
+  "httpClientsLinked": []
+}

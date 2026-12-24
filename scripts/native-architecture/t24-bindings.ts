@@ -1427,7 +1427,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     component: "Rust AI SDK",
     consumers: [
       { file: "scripts/native-sdk-probe/verify-t12.ts", contains: ["switchAxes"] },
-      { file: "scripts/native-sdk-probe/t12-client.rs", contains: ["opencode_ai"] },
+      { file: "packages/codepuppy-engine-native/src/call.rs", contains: ["opencode_ai"] },
     ],
     probes: /^scripts\/native-sdk-probe\/|\/upstream-rust-inventory\.json$/,
     facts:

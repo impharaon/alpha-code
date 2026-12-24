@@ -13,6 +13,7 @@ import runtimeTransitions from "../../../../scripts/native-architecture/baseline
 import older from "../../../../scripts/native-architecture/records-before-native.json"
 import rustWorkspaces from "../../../../scripts/native-architecture/baseline/rust-workspaces.json"
 import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
+import { readNativeModule, type NativeModule } from "../../../../scripts/native-architecture/engine-native"
 import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
@@ -746,14 +747,22 @@ function upstreamManifest(entry: UpstreamInventory["manifests"][number]) {
   return { file: entry.path, raw: entry.package ? `[package]\nname = "${entry.package}"\nversion = "0.0.0"` : "[workspace]\nmembers = []" }
 }
 
-function classify(entries: Array<{ file: string; raw: string }>, workspaces = rustWorkspaces) {
-  return () => checkRepoManifestLocations(entries, architecture.workspace, rules.layers, { inventory, rustWorkspaces: workspaces })
+/** The table with the engine-native module registered or not, whatever it says today. */
+function withModule(registered: boolean) {
+  const table = structuredClone(rustWorkspaces)
+  table.classes.engineNative.registered = registered
+  return table
+}
+const nativeModule = readNativeModule(repoRoot, architecture.workspace)
+
+function classify(entries: Array<{ file: string; raw: string }>, workspaces = withModule(true), native: NativeModule | undefined = nativeModule) {
+  return () => checkRepoManifestLocations(entries, architecture.workspace, rules.layers, { inventory, rustWorkspaces: workspaces, native })
 }
 
 const pkg = (file: string, name: string) => [{ file, raw: `[package]\nname = "${name}"\nversion = "0.0.0"` }]
 
 // One or more fixtures per rust-workspaces.json negative case; each names the manifest and the package.
-const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string }>, string]>> = {
+const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string }>, string, RustWorkspaces?]>> = {
   "unknown-manifest": [
     [pkg("rogue-rust/Cargo.toml", "innocent-helper"),
       "G4 unregistered Cargo manifest outside codepuppy-desktop: rogue-rust/Cargo.toml (package innocent-helper) is not in the pinned upstream inventory " + pinned],
@@ -779,29 +788,33 @@ const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string
   ],
   "native-name-wrong-path": [
     [pkg("crates/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"),
-      "G4 engine-native candidate crates/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered"],
+      "G4 engine-native candidate crates/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) does not match the registered pair codepuppy-engine-native @ packages/codepuppy-engine-native/Cargo.toml"],
+    [pkg("packages/codepuppy-engine-native/Cargo.toml", "engine-loader"),
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) does not match the registered pair"],
   ],
   "unregistered-loader": [
     [pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"),
-      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered: rust-workspaces.json engineNative.registered=false"],
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered: rust-workspaces.json engineNative.registered=false", withModule(false)],
     [pkg("packages/codepuppy-engine-native/Cargo.toml", "engine-loader"),
-      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) is not registered"],
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) is not registered", withModule(false)],
   ],
 }
 
 test("HC-03 / ADR-061: pinned upstream manifests pass; unknown, impersonated, escaped and engine-native manifests fail by name", () => {
   expect(classify(inventory.manifests.map(upstreamManifest))).not.toThrow()
   for (const [name, fixtures] of Object.entries(manifestNegatives)) {
-    for (const [entries, expected] of fixtures) expect(classify(entries), name).toThrow(expected)
+    for (const [entries, expected, workspaces] of fixtures) expect(classify(entries, workspaces), name).toThrow(expected)
   }
-  // Registration alone is not an exemption: the pair must match and the loader/ownership checks must exist.
-  const registered = structuredClone(rustWorkspaces)
-  registered.classes.engineNative.registered = true
-  expect(classify(pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), registered)).toThrow(
-    "registration also requires the managed-engine loader and north-star-guard self-ownership checks",
+  // The registered pair passes, and registration alone is no exemption: its loader and its owner are looked at as well.
+  const own = pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native")
+  expect(classify(own)).not.toThrow()
+  expect(() => checkRepoManifestLocations(own, architecture.workspace, rules.layers, { inventory, rustWorkspaces: withModule(true) })).toThrow(
+    "registration also requires the managed-engine loader and north-star-guard self-ownership checks, and nothing was read for them",
   )
-  expect(classify(pkg("crates/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), registered)).toThrow(
-    "does not match the registered pair codepuppy-engine-native @ packages/codepuppy-engine-native/Cargo.toml",
+  expect(classify(own, undefined, { ...nativeModule, owned: [] })).toThrow("scripts/north-star-guard.sh does not list codepuppy-engine-native as a package of ours")
+  expect(classify(own, undefined, { ...nativeModule, sources: new Map() })).toThrow("so the managed engine has no loader for it")
+  expect(classify(own, undefined, { ...nativeModule, sources: new Map(nativeModule.sources).set("packages/ui-mac/src/main/index.ts", '"codepuppy-engine-native"') })).toThrow(
+    "packages/ui-mac/src/main/index.ts names codepuppy-engine-native: only the build of the managed engine takes it in",
   )
 })
 

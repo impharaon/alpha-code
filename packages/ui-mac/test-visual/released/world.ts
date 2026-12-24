@@ -53,18 +53,18 @@ const catalog = {
   defaultPlatformModel: "deepseek-v4-flash",
   platformProvider: catalogJson.platformProvider,
   platformModels: [
-    { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", brand: "deepseek", pricing: { input: 1, output: 1 } },
-    { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", brand: "deepseek", reasoning: true, pricing: { input: 3, output: 3 } },
-  ],
+    { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", brand: "deepseek", pricing: { input: 1, output: 1 }, limit: { context: 1_048_576, output: 384_000 }, imageInput: false },
+    { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", brand: "deepseek", reasoning: true, pricing: { input: 4.4, output: 3.3 }, limit: { context: 1_048_576, output: 393_216 }, imageInput: false },
+  ].filter(() => page !== "models-failed"),
   byokProviders: catalogJson.byokCatalog.providers.flatMap((provider) => {
     const adapter = BYOK_ADAPTERS.find((candidate) => candidate.id === provider.id)
     if (!adapter) return []
     const each = <T>(of: (model: (typeof provider.models)[number]) => T) => Object.fromEntries(provider.models.map((model) => [model.id, of(model)]))
-    return [{ id: provider.id, name: provider.name, preset: provider.preset, compat: adapter.compat, baseURL: adapter.baseURL, keyEnv: adapter.keyEnv, models: provider.models.map((model) => model.id), modelMeta: each((model) => ({ name: model.name })), imageInput: each((model) => model.image_input) }]
+    return [{ id: provider.id, name: provider.name, brand: provider.brand, preset: provider.preset, compat: adapter.compat, baseURL: adapter.baseURL, keyEnv: adapter.keyEnv, models: provider.models.map((model) => model.id), modelMeta: each((model) => ({ name: model.name })), imageInput: each((model) => model.image_input) }]
   }),
   presetIds: catalogJson.byokCatalog.providers.filter((provider) => provider.preset).map((provider) => provider.id),
   liveSync: { status: "cache" },
-  pricingBasisModelId: "deepseek-v4-flash",
+  pricingBasisModelId: page === "models-failed" ? null : "deepseek-v4-flash",
   applied: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
   downloaded: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
 }
@@ -107,6 +107,14 @@ const spentOn = (ago: number) => {
   for (const [then, kind, source, amount] of usedUp ? SPENT : []) if (then === ago && kind === "usage_settled") spendBySource[source!] = (spendBySource[source!] ?? 0) - amount
   return { date: day(ago), tokens: 0, spendFen: Object.values(spendBySource).reduce((sum, fen) => sum + fen, 0), spendBySource }
 }
+/** 自带的密钥:这几页有一把 DeepSeek 的、一个自己的服务;`models-refused` 里还有一个服务的密钥丢了,DeepSeek 也不再认那把。 */
+const isKeyed = ["models-keys", "models-refused", "models-more", "models-key"].includes(page)
+const saved = (hint: string) => ({ configured: true, source: "secure-storage", hint })
+const keyStatus = Object.fromEntries(catalog.byokProviders.map((provider) => [provider.id, isKeyed && provider.id === "deepseek" ? saved("0001") : { configured: false, source: "none" }]))
+const endpoint = { id: "gateway", name: "公司内网网关", compat: "openai", baseURL: "https://llm.example.com/v1", models: ["gpt-5-mini"] }
+const customs = [...(isKeyed ? [endpoint] : []), ...(page === "models-refused" ? [{ ...endpoint, id: "lab", name: "实验室" }] : [])]
+const providerAnswers = async () =>
+  page === "models-refused" ? { ok: false, reason: 'HTTP 401 · {"error":{"message":"Incorrect API key provided"}}' } : { ok: true, ms: 12 }
 /** 账户服务的一次回答:`account-loading` 一直没有回,`account-failed` 连不上。 */
 const accountSays = <T>(value: T): Promise<T | { error: string }> =>
   page === "account-loading" ? new Promise(() => {}) : Promise.resolve(page === "account-failed" ? { error: "network" } : value)
@@ -190,7 +198,7 @@ const api = {
     transactions: () => accountSays({ transactions }),
   },
   models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
-  providers: { keyStatus: async () => Object.fromEntries(catalog.byokProviders.map((provider) => [provider.id, { configured: false, source: "none" }])), listCustom: async () => [] },
+  providers: { keyStatus: async () => ({ ...keyStatus, ...(isKeyed ? { gateway: saved("0002") } : {}) }), listCustom: async () => customs, test: providerAnswers, testSaved: providerAnswers },
   moderation: { check: async () => false },
   sessionInspector: {
     contextBreakdown: async () => ({ ok: false, code: "unavailable", message: "" }),

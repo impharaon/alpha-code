@@ -231,7 +231,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "选择器只在模型页打开，对话页既不显示也不能更换模型。"
+      "gap": "选择器只在模型页打开，模型页只有命令能到，对话页既不显示也不能更换模型。"
     },
     {
       "id": "inline.timeline",
@@ -573,73 +573,104 @@
       "id": "ipc.models",
       "family": "models/BYOK/custom-providers",
       "channels": ["models-catalog", "models-catalog-refresh", "codepuppy-catalog-failure", "codepuppy-catalog-health"],
-      "unservedChannels": ["codepuppy-catalog-failure", "codepuppy-catalog-health"],
       "nativeOwnerCrate": "codepuppy-models",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-models/src/catalog_wire.rs",
+        "codepuppy-desktop/crates/codepuppy-models/src/refresh.rs",
         "codepuppy-desktop/crates/codepuppy-models/src/resolve.rs",
-        "codepuppy-desktop/apps/desktop/src/application/models.rs"
+        "codepuppy-desktop/apps/desktop/src/application/models.rs",
+        "codepuppy-desktop/apps/desktop/src/application/models/providers.rs",
+        "codepuppy-desktop/features/models/src/providers/platform.rs"
       ],
-      "requiredSymbols": ["models_props", "fetch_platform_catalog", "decode_model_catalog_v4", "send_verdict"],
+      "requiredSymbols": [
+        "models_props",
+        "fetch_platform_catalog",
+        "decode_model_catalog_v4",
+        "send_verdict",
+        "ListRefresh",
+        "follow_lists",
+        "ListTrouble"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::a_fetched_catalog_and_the_next_cold_start_give_the_same_models",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::ac07_the_model_a_window_was_left_on_is_there_after_a_restart_before_any_engine_runs",
-        "codepuppy-desktop/tests/integration/wave1_account_routing.rs::a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_renewed_once"
+        "codepuppy-desktop/tests/integration/wave1_account_routing.rs::a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_renewed_once",
+        "codepuppy-desktop/tests/scenarios/own_providers.rs::a_list_of_the_platform_that_does_not_come_is_told_with_a_way_to_ask_again",
+        "codepuppy-desktop/tests/scenarios/own_providers.rs::a_newer_list_of_the_providers_is_taken_and_kept"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "目录在登录、恢复和刷新账号时更新。取不到或读不懂时保留旧目录，但不告诉用户，模型页也没有重试按钮。"
+      "gap": "清单每半小时更新一次。取不到时继续用旧清单，页面写明原因和旧清单的时间，可以重试，这些只走过测试平台（④）。输入框旁还没有这条提示。"
     },
     {
       "id": "ipc.byok",
       "family": "models/BYOK/custom-providers",
       "channels": ["providers-set-key", "providers-remove-key", "providers-key-status", "providers-test-saved"],
-      "unservedChannels": ["providers-test-saved"],
       "nativeOwnerCrate": "codepuppy-account",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-account/src/credentials.rs",
         "codepuppy-desktop/apps/desktop/src/application/models.rs",
-        "codepuppy-desktop/apps/desktop/src/bindings/models.rs",
-        "codepuppy-desktop/features/models/src/picker.rs"
+        "codepuppy-desktop/apps/desktop/src/application/models/providers.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/providers.rs",
+        "codepuppy-desktop/features/models/src/picker.rs",
+        "codepuppy-desktop/features/models/src/providers.rs"
       ],
-      "requiredSymbols": ["save_provider_key", "remove_provider_key", "byok_rows", "byok_section", "ByokKeyTable"],
+      "requiredSymbols": [
+        "save_provider_key",
+        "remove_provider_key",
+        "byok_section",
+        "ByokKeyTable",
+        "KeyMark",
+        "test_stored",
+        "ProviderRow"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::ep06_a_built_in_key_is_typed_on_the_page_kept_off_the_frame_and_its_models_run_at_once",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::ep06_a_running_engine_is_handed_every_change_of_a_key_and_replaced_after_its_work",
-        "codepuppy-desktop/tests/integration/wave1_account_routing.rs::ep06_a_key_saved_through_the_link_is_sealed_and_in_force_at_once_and_a_removed_one_is_not"
+        "codepuppy-desktop/tests/integration/wave1_account_routing.rs::ep06_a_key_saved_through_the_link_is_sealed_and_in_force_at_once_and_a_removed_one_is_not",
+        "codepuppy-desktop/tests/scenarios/own_providers.rs::a_key_is_tested_saved_replaced_and_removed",
+        "codepuppy-desktop/tests/scenarios/own_providers.rs::an_answer_that_comes_too_late_changes_nothing"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "密钥能存、能删，立即生效。只显示有没有密钥，不显示来源和末四位。不能测试已存的密钥，也没有用真实供应商的密钥验过。候选包上走过录入和使用，没有走过更换和删除。",
-      "absentInNative": ["test_provider", "provider_test"]
+      "gap": "密钥能存、测试、更换和删除，页面显示来源和末四位。候选包上走过录入和使用，其余只走过测试服务（④），没有用真实供应商的密钥验过。"
     },
     {
       "id": "ipc.custom-providers",
       "family": "models/BYOK/custom-providers",
       "channels": ["providers-add", "providers-list-custom", "providers-remove", "providers-test"],
-      "unservedChannels": ["providers-test"],
       "nativeOwnerCrate": "codepuppy-models",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-models/src/custom_providers.rs",
         "codepuppy-desktop/apps/desktop/src/application/models.rs",
-        "codepuppy-desktop/features/models/src/form.rs"
+        "codepuppy-desktop/apps/desktop/src/application/models/providers.rs",
+        "codepuppy-desktop/features/models/src/form.rs",
+        "codepuppy-desktop/features/models/src/providers/dialog.rs"
       ],
-      "requiredSymbols": ["save_custom_form", "edit_custom_providers", "CustomProviderForm", "CustomProvidersV1"],
+      "requiredSymbols": [
+        "save_custom_form",
+        "edit_custom_providers",
+        "CustomProviderForm",
+        "CustomProvidersV1",
+        "test_typed",
+        "ProviderDialog"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::t14_an_endpoint_is_added_chosen_and_edited_by_clicks_and_typing_and_survives_a_cold_start",
         "codepuppy-desktop/apps/desktop/src/application/models.rs::t14_an_endpoint_is_switched_and_removed_by_clicks_and_its_key_goes_with_it",
-        "codepuppy-desktop/tests/scenarios/core_desktop_journey.rs::custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_variant_is_sent"
+        "codepuppy-desktop/tests/scenarios/core_desktop_journey.rs::custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_variant_is_sent",
+        "codepuppy-desktop/tests/scenarios/own_providers.rs::an_endpoint_is_added_by_its_name_switched_off_changed_and_removed",
+        "codepuppy-desktop/tests/scenarios/own_providers.rs::an_endpoint_that_does_not_work_says_why_and_what_was_typed_stays"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "自定义端点能加、改、停用、删除。端点的启用开关不保存，模型是否收图片不能在页面上改，也不能测试连接。候选包上走过添加和使用，没有走过修改、停用和删除。",
-      "absentInNative": ["probe_provider"]
+      "gap": "自定义端点能加、改、测试、停用、删除，也能写明模型是否收图片。候选包上走过添加和使用，其余只走过测试服务（④）。局域网里的 http 地址还不能用。"
     },
     {
       "id": "ipc.session",

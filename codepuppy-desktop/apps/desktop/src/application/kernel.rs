@@ -41,12 +41,15 @@ pub(super) enum LaneName {
     /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
     /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
+    /// The list of the providers a user can bring a key of is fetched here, and a provider is asked whether it
+    /// answers: neither waits for the platform, nor keeps an engine from starting.
+    Models,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 13 + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 14 + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -60,6 +63,7 @@ impl LaneName {
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
+        Self::Models,
         Self::Request(0),
         Self::Request(1),
         Self::Request(2),
@@ -69,11 +73,11 @@ impl LaneName {
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
-    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page
-    /// or draws a screen does not, nor does a look-up, which a drive that is gone may keep for ever: no clear
+    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page,
+    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for ever: no clear
     /// waits for that. On the engine lane a clear itself is done, so nothing else is there meanwhile.
     const fn may_write(self) -> bool {
-        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Request(_))
+        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_))
     }
 
     /// What the lane is called where its load is reported.
@@ -96,6 +100,7 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
+            Self::Models => "models",
         }
     }
 
@@ -148,6 +153,8 @@ pub(super) struct Lanes {
     pub(super) connector_sign_in: HostLane,
     /// The files of the packages that are being installed, and what else a plugin needs of the outside.
     pub(super) extension_io: HostLane,
+    /// The questions to the providers of models.
+    pub(super) models: HostLane,
 }
 
 /// Work a lane did not begin, because its account had gone, comes back without a receipt.
@@ -170,6 +177,7 @@ impl Lanes {
             engine: LaneName::Engine.start(diagnostics, writes, waker),
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
+            models: LaneName::Models.start(diagnostics, writes, waker),
         }
     }
 }

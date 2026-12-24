@@ -8,7 +8,7 @@ use codepuppy_settings::{CapabilityDocument, CapabilityEditError};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
-use super::settings_writer::{DesktopCapabilities, SettingsWriter, WriteDone, WriteJob};
+use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
@@ -75,6 +75,12 @@ impl SettingsWindow {
 
     pub(crate) const fn unsaved_scheme(&self) -> Option<ThemeChoice> {
         self.unsaved_scheme
+    }
+
+    /// What the window says of its last edit when that was not made; `settings` as they are now.
+    pub(super) fn refusal(&self, settings: &SettingsSnapshot) -> Option<Message> {
+        let health = settings_binding::health(settings.state);
+        self.refused.error().map(|refused| settings_binding::last_error(refused, health))
     }
 }
 
@@ -269,7 +275,6 @@ impl HostCore {
         &self,
         state: &WindowState,
         settings: &SettingsSnapshot,
-        models: &ModelsSnapshot,
     ) -> feature_settings::ViewProps {
         let part = state.parts.settings();
         let window = WindowSettings {
@@ -285,7 +290,7 @@ impl HostCore {
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
         };
-        settings_binding::props(settings, models, window)
+        settings_binding::props(settings, window)
     }
 
     /// `window` typed `text` into `field`.
@@ -304,10 +309,31 @@ impl HostCore {
         self.windows.redraw(window);
     }
 
+    /// Hands an edit of `window` to the writer, which gives it a number. The window shows what became of it once
+    /// the host has absorbed that.
+    fn write_setting(&mut self, window: WindowId, edit: SettingsEdit) -> Result<u64, HostError> {
+        let shown = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.presented.as_ref();
+        // The window edits what it showed; one that showed none yet edits the current value.
+        let shown = shown.and_then(|presented| presented.settings.clone());
+        let base = shown.or_else(|| self.settings.shared_snapshot().ui.clone());
+        self.kernel.count_work();
+        Ok(self.own::<SettingsScope>().writer.submit(WriteJob { window, base, edit }))
+    }
+
+    /// The model new chats start on is `reference` from now on; empty: the one the platform recommends.
+    pub(super) fn set_new_chat_model(&mut self, window: WindowId, reference: String) -> Result<(), HostError> {
+        self.write_setting(window, SettingsEdit::NewChatModel(reference))?;
+        let ready = self.settings.writer.drain();
+        self.absorb(ready);
+        Ok(())
+    }
+
     /// The settings page of `window` is at `section` the next time it is shown.
     pub(super) fn go_to_section(&mut self, window: WindowId, section: SettingsSectionTab) {
-        if let Some(part) = self.own::<SettingsScope>().window(window) {
-            part.section = section;
+        let mut own = self.own::<SettingsScope>();
+        let before = own.window(window).map(|part| std::mem::replace(&mut part.section, section));
+        if before == Some(SettingsSectionTab::Models) && section != SettingsSectionTab::Models {
+            self.providers_left(window);
         }
     }
 
@@ -677,7 +703,7 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let mut props = core.settings_props(state, &settings, &core.window_models(window, &settings));
+            let mut props = core.settings_props(state, &settings);
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
             let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
             let waiting = props.memory.candidates.clone();
@@ -685,7 +711,6 @@ impl DesktopHost {
                 // The press was made on the lists as they were drawn.
                 props.saved_rules.clone_from(&drawn.props.saved_rules);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
-                props.new_chat_options.clone_from(&drawn.props.new_chat_options);
             }
             let action = feature_settings::intent_action(&props, intent);
             let action = action.filter(|action| match action {
@@ -704,7 +729,7 @@ impl DesktopHost {
         }
     }
 
-    fn is_open(&self, window: WindowId) -> Result<(), HostError> {
+    pub(super) fn is_open(&self, window: WindowId) -> Result<(), HostError> {
         let is_open = self.core.borrow().windows.contains_key(&window);
         is_open.then_some(()).ok_or(HostError::UnknownWindow)
     }
@@ -733,11 +758,6 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
-            SettingsAction::OpenAccount => {
-                self.is_open(window)?;
-                self.core.borrow_mut().open_account(window);
-                return Ok(());
-            }
             SettingsAction::ClearCredentials => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);
@@ -751,10 +771,9 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::InputReady);
-        let current = core.settings.shared_snapshot();
-        let shown = core.windows.get(&window).ok_or(HostError::UnknownWindow)?.presented.as_ref();
-        // The window edits what it showed; one that showed none yet edits the current value.
-        let base = shown.and_then(|presented| presented.settings.clone()).or_else(|| current.ui.clone());
+        if !core.windows.contains_key(&window) {
+            return Err(HostError::UnknownWindow);
+        }
         match action {
             SettingsAction::SelectSection(section) => {
                 core.go_to_section(window, section);
@@ -781,15 +800,12 @@ impl DesktopHost {
             }
             _ => {}
         }
-        // The commit runs on the writer; the window shows its result once the host absorbs it.
-        core.kernel.count_work();
         let scheme = match action {
             SettingsAction::SetTheme(scheme) => Some(scheme),
             _ => None,
         };
-        let mut own = core.own::<SettingsScope>();
-        let edit = own.writer.submit(WriteJob { window, base, action });
-        if let (Some(scheme), Some(part)) = (scheme, own.window(window)) {
+        let edit = core.write_setting(window, SettingsEdit::Page(action))?;
+        if let (Some(scheme), Some(part)) = (scheme, core.own::<SettingsScope>().window(window)) {
             part.scheme_edit = Some((edit, scheme));
         }
         let ready = core.settings.writer.drain();
@@ -1625,7 +1641,7 @@ mod tests {
         let root = Root::new("credit");
         let host = crate::desktop_host(&root.0, None).unwrap();
         let [window, other] = [(); 2].map(|()| host.open_window(Surface::Settings).window());
-        host.settings_action(window, SettingsAction::OpenAccount).unwrap();
+        host.providers_action(window, feature_models::providers::ProvidersAction::OpenAccount).unwrap();
         assert_eq!(host.window(window).unwrap().surface, Surface::Account);
         assert_eq!(host.window(other).unwrap().surface, Surface::Settings);
     }

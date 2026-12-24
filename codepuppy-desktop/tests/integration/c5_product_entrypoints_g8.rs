@@ -65,7 +65,7 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::COMPOSER;
@@ -92,7 +92,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Account);
-    assert_eq!(world.platform.state().asked, [], "nobody is asked before the user signs in");
+    assert_eq!(world.platform.asked_on_purpose(), [], "nobody is asked before the user signs in");
 
     sign_in(&world, &mut rt, "account/sign-in", "acct_a");
     let opened = world.browser.opened().pop().unwrap();
@@ -265,7 +265,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-models");
-    choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
+    pick_option(&mut rt, NEW_CHAT_MODEL, "DeepSeek V4 Pro");
     world.platform.state().models.retain(|model| model != "deepseek-v4-pro");
     world.engine.state().platform.retain(|(_, model)| model != "deepseek-v4-pro");
     // To look at the account has it asked what it may use.
@@ -277,11 +277,11 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("codepuppy/deepseek-v4-pro"));
     assert_blocked(&mut rt, gone, "say hello");
     go(&mut rt, Surface::Settings);
-    let kept = rt.elements().into_iter().any(|info| info.text.as_deref() == Some("codepuppy/deepseek-v4-pro"));
+    let kept = rt.elements().into_iter().any(|info| info.text.as_deref() == Some("deepseek-v4-pro"));
     assert!(kept, "the settings keep it for new chats too");
 
     // The same for a model whose account ran out of credit, and here there is a way out.
-    choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Flash");
+    pick_option(&mut rt, NEW_CHAT_MODEL, "DeepSeek V4 Flash");
     go(&mut rt, Surface::Models);
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
     assert_eq!(host.window_models(id_of(&rt)).send_block, None);
@@ -290,8 +290,9 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     go(&mut rt, Surface::Account);
     let credit = SelectedInvalidReason::NeedsCredit;
     go(&mut rt, Surface::Settings);
-    assert_eq!(says(&rt, "settings/models-needs-credit"), Some(Message::selected_invalid(credit).key()));
-    assert_eq!(badge(&rt, "settings/new-chat-unavailable"), Some(Message::selected_invalid(credit).key()));
+    let reason = I18nCatalog::new(Locale::EnUs).text(Message::selected_invalid(credit));
+    let said = rt.elements().into_iter().filter(|info| info.text.as_deref() == Some(reason)).count();
+    assert_eq!(said, 2, "over the page, and at the model that is saved for new chats");
     go(&mut rt, Surface::Models);
     assert_blocked(&mut rt, credit, "");
     assert_eq!(badge(&rt, "models/badge-unavailable"), Some(Message::selected_invalid(credit).key()));
@@ -596,7 +597,7 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Customization);
     press(&mut rt, "customization/tab-connectors");
-    assert_eq!(world.platform.state().asked, [], "the catalog is asked for by the user");
+    assert_eq!(world.platform.asked_on_purpose(), [], "the catalog is asked for by the user");
     press(&mut rt, "customization/refresh");
     let offered = entries(&rt, "customization/catalog");
     assert!(offered.len() > 10, "{offered:?}");
@@ -1082,7 +1083,7 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
 fn go_by_keyboard(rt: &mut Runtime<WindowShell>, surface: Surface) {
     let mode = match surface {
         Surface::Workspace => Some(Surface::Conversation),
-        Surface::Account | Surface::Models => Some(Surface::Settings),
+        Surface::Account => Some(Surface::Settings),
         _ => None,
     };
     for way in mode.into_iter().chain([surface]) {
@@ -1103,7 +1104,8 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         rt.frame(0.0);
         assert_eq!(host.presented(id_of(&rt)).unwrap().system_dark, dark);
         let mut pages = Vec::new();
-        for surface in Surface::ALL {
+        // The picker page has no entry: its command leads there.
+        for surface in Surface::ALL.into_iter().filter(|surface| *surface != Surface::Models) {
             go_by_keyboard(&mut rt, surface);
             assert!(host.shows(id_of(&rt), surface), "Tab leads to it");
             let way = a11y_node(&rt, surface.tab_key()).unwrap();

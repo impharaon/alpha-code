@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::NativeView;
+use rune::{NativeView, PasteContentHandler};
 
 use crate::components::Memory;
 use crate::render::UiIntent;
@@ -52,6 +52,11 @@ impl NativeSlots {
         if let Some(slot) = self.places.borrow().get(region) {
             slot.placed.set(Some(placed));
         }
+    }
+
+    /// What is pasted while a dialog is open goes to `handler`: only the dialog hears of it then, not the window.
+    pub fn hear_paste(&self, handler: PasteContentHandler) {
+        self.memory.hear_paste(handler);
     }
 
     pub(crate) fn memory(&self) -> Memory {

@@ -6,7 +6,7 @@ use super::*;
 use feature_conversation::SubmissionState;
 
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
-use crate::windows::PresentedWorkspace;
+use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,7 +84,10 @@ impl HostCore {
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),
-            Surface::Settings => feature_settings::view(&page?.settings()?.props),
+            Surface::Settings => match page? {
+                PresentedPage::Providers(props) => feature_models::providers::view(props),
+                page => feature_settings::view(&page.settings()?.props),
+            },
             Surface::Account => feature_account::view(&self.account_page(window)),
         })
     }
@@ -159,7 +162,9 @@ impl DesktopHost {
             Surface::Workspace => self.workspace_intent(window, intent),
             Surface::Customization => self.customization_intent(window, intent),
             Surface::Automations => self.automation_intent(window, intent),
-            Surface::Settings => self.settings_intent(window, intent),
+            Surface::Settings => {
+                self.providers_intent(window, intent).unwrap_or_else(|| self.settings_intent(window, intent))
+            }
             Surface::Account => self.account_intent(window, intent),
         }
     }

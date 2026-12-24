@@ -3,8 +3,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 
 /// Operating-system hardening the writer needs but may not implement itself: owner-only
@@ -50,6 +51,12 @@ pub fn read_raw(path: &Path) -> Result<RawReadOutcome, StorageFailure> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|error| classify(&error))?;
     Ok(RawReadOutcome::Bytes(bytes))
+}
+
+/// When `path` was written last; `None` for one that is not there or does not say.
+pub fn written_at(path: &Path) -> Option<UtcTimestamp> {
+    let since = fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok().map(UtcTimestamp::from_epoch_millis)
 }
 
 fn temp_name(target: &Path, attempt: u32) -> Option<PathBuf> {

@@ -154,6 +154,7 @@ pub(crate) use account::wallet::WalletFrame;
 pub(crate) use customization::CustomizationWindow;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
+pub(crate) use models::ServiceTest;
 pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};

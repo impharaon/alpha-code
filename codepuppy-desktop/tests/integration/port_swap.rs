@@ -60,7 +60,8 @@ fn journey(
     press(&mut settings_rt, "settings/tab-appearance");
     type_font_size(&mut settings_rt, 16);
     press(&mut settings_rt, "settings/tab-models");
-    press(&mut settings_rt, "settings/new-chat-option#2");
+    press(&mut settings_rt, "models/new-chat");
+    press(&mut settings_rt, "models/new-chat#2");
     refresh(&mut models_rt);
     press(&mut models_rt, "models/picker");
     press(&mut models_rt, "models/picker-option-byok");

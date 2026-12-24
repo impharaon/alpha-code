@@ -4,7 +4,6 @@
 //! [`FeatureAction::edit_ui`] and [`FeatureAction::edit_endpoints`] build the candidate the settings
 //! domain validates and commits, each touching only the field it names.
 
-use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{
     CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SoundSettings, TitlebarPosition,
@@ -15,7 +14,7 @@ use codepuppy_ui::{
     ActionListButton, Choice, ChoiceLabel, Command, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent,
 };
 
-use crate::{DocumentHealth, FONT_SIZES, ModelOption};
+use crate::{DocumentHealth, FONT_SIZES};
 
 /// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
@@ -25,8 +24,6 @@ const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
 const THEME_KEY: &str = "settings/theme";
-const NEW_CHAT_KEY: &str = "settings/new-chat";
-const NEW_CHAT_UNAVAILABLE_KEY: &str = "settings/new-chat-unavailable";
 const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
 const KEYBINDS_RESET: &str = "settings.keybinds.reset";
 const FONTS_RESET: &str = "settings.fonts.reset";
@@ -709,13 +706,10 @@ pub struct ViewProps {
     pub keychain: bool,
     /// A clear of stored data runs; no other can start.
     pub clearing: bool,
-    /// The model this window would send on waits for a membership or wallet balance.
-    pub needs_credit: bool,
     pub revision: Option<String>,
     pub last_error: Option<Message>,
     /// The scheme picked in this window while the document could not be read. It holds here only.
     pub unsaved_scheme: Option<ThemeChoice>,
-    pub new_chat_options: Vec<ModelOption>,
     /// Sound ids the page offers; a committed sound outside the list is shown too.
     pub sound_options: Vec<String>,
     /// The shortcut list of the platform the window runs on, built from `settings.keybinds`.
@@ -807,8 +801,6 @@ pub enum FeatureAction {
     DismissMemoryCandidate(String),
     /// The window's typed text of these single-line fields, applied together.
     ApplyText(Vec<(SettingsTextField, String)>),
-    /// `provider/model`, or empty for automatic.
-    SetNewChatModel(String),
     SetNotification(AlertKind, bool),
     SetSoundEnabled(AlertKind, bool),
     SetSound(AlertKind, String),
@@ -819,8 +811,6 @@ pub enum FeatureAction {
     SaveCapability(String),
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
-    /// Open the Code Puppy account page, where a membership or balance is topped up.
-    OpenAccount,
     /// Sign out and forget every stored credential.
     ClearCredentials,
     /// Remove everything the desktop stored on this computer.
@@ -866,7 +856,6 @@ impl FeatureAction {
                 }
                 *ui = next;
             }
-            Self::SetNewChatModel(reference) => ui.models.new_chat.clone_from(reference),
             Self::SetNotification(kind, on) => match kind {
                 AlertKind::Agent => ui.notifications.agent = *on,
                 AlertKind::Permissions => ui.notifications.permissions = *on,
@@ -892,7 +881,6 @@ impl FeatureAction {
             | Self::ResetEndpoints
             | Self::SaveCapability(_)
             | Self::RevokeRule(_)
-            | Self::OpenAccount
             | Self::ClearCredentials
             | Self::ClearData
             | Self::Repair => return false,
@@ -1339,54 +1327,6 @@ fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &Memory
     nodes
 }
 
-/// `provider/model` references of the new-chat list after "automatic", in order. A committed
-/// reference the models domain no longer lists is kept visible (and chosen) as is.
-fn new_chat_references(options: &[ModelOption], committed: &str) -> Vec<String> {
-    let listed: Vec<String> = options.iter().map(|option| option.reference.clone()).collect();
-    with_committed(&listed, committed)
-}
-
-/// Why the model of this window is paused, and the Code Puppy page that settles it.
-fn credit_notice() -> [Node; 2] {
-    [
-        Node::Alert {
-            key: "settings/models-needs-credit",
-            message: Message::selected_invalid(SelectedInvalidReason::NeedsCredit).key(),
-        },
-        Node::Button {
-            key: "settings/models-open-account",
-            message: Command::SurfaceAccount.label().key(),
-            command: Command::SurfaceAccount.id_str(),
-            enabled: true,
-        },
-    ]
-}
-
-fn models(ui: &CodePuppySettings, options: &[ModelOption]) -> Vec<Node> {
-    let committed = ui.models.new_chat.as_str();
-    let mut choices = vec![Choice::message(
-        "settings/new-chat-automatic",
-        Message::SettingsNewChatModelAutomatic.key(),
-        committed.is_empty(),
-        true,
-    )];
-    for reference in new_chat_references(options, committed) {
-        let listed = options.iter().find(|option| option.reference == reference);
-        let name = listed.map_or_else(|| reference.clone(), |option| option.name.clone());
-        choices.push(Choice::text("settings/new-chat-option", name, committed == reference, listed.is_some()));
-    }
-    let mut nodes = vec![listbox(NEW_CHAT_KEY, Message::SettingsNewChatModelLabel, choices)];
-    // The committed model stays the user's choice while it cannot be used; the page says why, in the
-    // words of the model picker.
-    let reason = options.iter().find(|option| option.reference == committed).and_then(|option| option.unavailable);
-    nodes.extend(reason.map(|reason| Node::Badge {
-        key: NEW_CHAT_UNAVAILABLE_KEY,
-        tone: Tone::Warning,
-        label: ChoiceLabel::Message(Message::selected_invalid(reason).key()),
-    }));
-    nodes
-}
-
 fn notifications(ui: &CodePuppySettings) -> Vec<Node> {
     AlertKind::ALL
         .into_iter()
@@ -1478,11 +1418,8 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
             nodes
         }
         SettingsSectionTab::Memory => memory(props, ui, &props.memory),
-        SettingsSectionTab::Models => {
-            let mut nodes: Vec<Node> = props.needs_credit.then(credit_notice).into_iter().flatten().collect();
-            nodes.extend(ui.map(|ui| models(ui, &props.new_chat_options)).unwrap_or_default());
-            nodes
-        }
+        // A page of its own, which the models feature draws (`feature_models::providers`).
+        SettingsSectionTab::Models => Vec::new(),
         SettingsSectionTab::Notifications => ui.map(notifications).unwrap_or_default(),
         SettingsSectionTab::Sounds => ui.map(|ui| sounds(ui, &props.sound_options)).unwrap_or_default(),
         SettingsSectionTab::Endpoints => {
@@ -1531,9 +1468,6 @@ const fn repairable(health: DocumentHealth) -> bool {
 fn command_action(props: &ViewProps, id: &str) -> Option<FeatureAction> {
     if Command::from_id_str(id) == Some(Command::SettingsRepair) {
         return repairable(props.health).then_some(FeatureAction::Repair);
-    }
-    if Command::from_id_str(id) == Some(Command::SurfaceAccount) {
-        return props.needs_credit.then_some(FeatureAction::OpenAccount);
     }
     match id {
         CLEAR_CREDENTIALS => return (!props.clearing).then_some(FeatureAction::ClearCredentials),
@@ -1617,16 +1551,6 @@ fn choose_action(props: &ViewProps, listbox: &str, index: usize) -> Option<Featu
             .copied()
             .filter(|limit| MEMORY_MAX_ITEMS.contains(limit))
             .map(FeatureAction::SetMemoryMaxItems),
-        NEW_CHAT_KEY if index == 0 => Some(FeatureAction::SetNewChatModel(String::new())),
-        NEW_CHAT_KEY => {
-            let reference =
-                new_chat_references(&props.new_chat_options, &ui.models.new_chat).get(index.checked_sub(1)?)?.clone();
-            props
-                .new_chat_options
-                .iter()
-                .any(|option| option.reference == reference)
-                .then_some(FeatureAction::SetNewChatModel(reference))
-        }
         _ => {
             let kind = AlertKind::ALL.into_iter().find(|kind| kind.sound_list_key() == listbox)?;
             let sound = with_committed(&props.sound_options, kind.sound(&ui.sounds)).get(index)?.clone();

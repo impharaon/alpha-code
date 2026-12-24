@@ -304,12 +304,7 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
     (
         "settings/nav-account",
         Message::SettingsGroupAccount,
-        &[
-            SidebarTarget::Page(Surface::Account),
-            SidebarTarget::Page(Surface::Models),
-            SidebarTarget::Section(SettingsSectionTab::Models),
-            SidebarTarget::Section(SettingsSectionTab::Endpoints),
-        ],
+        &[SidebarTarget::Page(Surface::Account), SidebarTarget::Section(SettingsSectionTab::Models)],
     ),
     ("settings/nav-safety", Message::SettingsGroupSafety, &[SidebarTarget::Section(SettingsSectionTab::Permissions)]),
     ("settings/nav-data", Message::SettingsGroupData, &[SidebarTarget::Section(SettingsSectionTab::Memory)]),
@@ -350,7 +345,7 @@ const fn section_icon(section: SettingsSectionTab) -> IconName {
         SettingsSectionTab::Keybinds => IconName::Keyboard,
         SettingsSectionTab::Permissions => IconName::Wrench,
         SettingsSectionTab::Memory => IconName::Notebook,
-        SettingsSectionTab::Models => IconName::Message,
+        SettingsSectionTab::Models => IconName::Cpu,
         SettingsSectionTab::Notifications => IconName::Bell,
         SettingsSectionTab::Sounds => IconName::Volume,
         SettingsSectionTab::Endpoints => IconName::Link,

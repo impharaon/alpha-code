@@ -85,7 +85,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
             "settings/tab-memory",
             "settings/memory-max-items-option#2",
         ),
-        ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-models", "settings/new-chat-option#2"),
+        ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-models", "models/new-chat#2"),
         (
             "settings/tab-general",
             "settings/show-reasoning-summaries",
@@ -96,13 +96,16 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     for (tab1, edit1, tab2, edit2) in rounds {
         press_only(&mut rt1, tab1);
         press_only(&mut rt2, tab2);
+        if edit2.starts_with(NEW_CHAT_MODEL) {
+            press_only(&mut rt2, NEW_CHAT_MODEL);
+        }
         let shown = host.presented(id2).unwrap().settings.unwrap().revision;
         press(&mut rt1, edit1);
         assert_ne!(host.settings_snapshot().ui.unwrap().revision, shown, "window 2 now shows an earlier revision");
         press(&mut rt2, edit2);
     }
     press_only(&mut rt2, "settings/tab-sounds");
-    press_only(&mut rt1, "settings/tab-endpoints");
+    host.settings_action(id1, SettingsAction::SelectSection(SettingsSectionTab::Endpoints)).unwrap();
     host.settings_action(
         id1,
         SettingsAction::SetEndpoint(EndpointKind::Cloud, Some("https://manual-cloud.test".into())),

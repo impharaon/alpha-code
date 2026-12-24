@@ -300,7 +300,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.models": {
     action: "decode_model_catalog_v4",
-    unserved: 2,
     proof: {
       in: "an_account_and_models",
       says: [
@@ -309,13 +308,12 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
       ],
     },
-    seen: ["catalog_bytes", "platform_catalog", "check_send"],
-    says: { gap: "保留旧目录" },
+    seen: ["catalog_bytes", "platform_catalog", "check_send", "PLATFORM_LIST", "PROVIDER_LIST_LINE"],
+    says: { gap: "旧清单的时间" },
     published: /^(models-.+|codepuppy-catalog-.+)$/,
   },
   "ipc.byok": {
     action: "ByokKeyTable",
-    unserved: 1,
     proof: {
       in: "an_account_and_models",
       says: [
@@ -324,14 +322,12 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the key", |rt| offers(rt, "models/byok-configured", "deepseek").is_some());',
       ],
     },
-    seen: ["models/byok-", "ByokKeyStatus"],
-    absent: ["test_provider", "provider_test"],
+    seen: ["models/byok-", "ByokKeyStatus", "TYPED_KEY"],
     says: { gap: "末四位" },
     published: /^providers-(set-key|remove-key|key-status|test-saved)$/,
   },
   "ipc.custom-providers": {
     action: "CustomProvidersV1",
-    unserved: 1,
     proof: {
       in: "an_account_and_models",
       says: [
@@ -339,8 +335,7 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the own model", |rt| offers(rt, "models/picker-option-custom", LARGE).is_some());',
       ],
     },
-    seen: ["models/custom-", "CustomProviderEdit"],
-    absent: ["probe_provider"],
+    seen: ["models/custom-", "CustomProviderEdit", "models/custom-images"],
     says: { gap: "自定义端点" },
     published: /^providers-(add|list-custom|remove|test)$/,
   },
@@ -974,7 +969,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       in: "journey",
       says: [
-        "press(&mut rt1, Surface::Models.tab_key());",
+        "show_models(&mut rt1);",
         "assert_eq!(host.window(id1).unwrap().surface, Surface::Models);",
       ],
     },

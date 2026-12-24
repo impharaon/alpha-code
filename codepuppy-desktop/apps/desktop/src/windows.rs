@@ -17,6 +17,8 @@ use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
+use feature_models::providers::PLATFORM_SEARCH_KEY;
+use feature_settings::SettingsSectionTab;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
@@ -56,6 +58,8 @@ pub struct PresentedWorkspace {
 pub enum PresentedPage {
     Settings(Box<PresentedSettings>),
     Models(Box<feature_models::ViewProps>),
+    /// The section 「模型与服务商」 of the settings.
+    Providers(Box<feature_models::providers::ProvidersProps>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
 }
@@ -67,6 +71,10 @@ impl PresentedPage {
 
     pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
         if let Self::Models(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn providers(&self) -> Option<&feature_models::providers::ProvidersProps> {
+        if let Self::Providers(page) = self { Some(page) } else { None }
     }
 
     pub(crate) fn customization(&self) -> Option<&feature_customization::ViewProps> {
@@ -152,6 +160,8 @@ pub(crate) fn dots(typed: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
+    /// The search over the models of the platform.
+    PlatformSearch,
     WorkspaceFolder,
     Attachment,
     AutomationPrompt,
@@ -177,6 +187,7 @@ impl PageTextField {
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::CustomProvider(field) => field.key(),
+            Self::PlatformSearch => PLATFORM_SEARCH_KEY,
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
             Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
@@ -285,6 +296,12 @@ impl WindowState {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Settings if self.parts.settings().section() == SettingsSectionTab::Models => {
+                if key == PLATFORM_SEARCH_KEY {
+                    return Some((PageTextField::PlatformSearch, self.parts.models().platform_query()));
+                }
+                self.text_on(Surface::Models, key)
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),

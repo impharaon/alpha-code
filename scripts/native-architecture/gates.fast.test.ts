@@ -1403,7 +1403,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: in the real tree
     ["apps/desktop/src/bindings/settings.rs", "pub fn chosen_by_the_saved_default(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    codepuppy_models::preferred_model_ref(&ui.models.new_chat)\n}"],
     [COMPOSITION, `pub fn chosen_in_the_composition(text: &str) -> Option<${KEY}> {\n    serde_json::from_str(text).ok()\n}\npub fn heard_in_the_composition(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscription().subscribe());\n}`],
     ["features/models/src/lib.rs", "pub fn chosen_on_a_page(props: &ViewProps) -> FeatureAction {\n    FeatureAction::Select(props.rows[0].key.clone())\n}"],
-    ["features/settings/src/lib.rs", "pub fn chosen_for_new_chats(options: &[ModelOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
+    ["features/models/src/providers.rs", "pub fn chosen_for_new_chats(options: &[NewChatOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
   ]
   const tree = added.reduce((current, [file, code]) => appendSource(file, code)(current), realSources())
   const found = collectG5Violations(tree, rules, moduleStandards)

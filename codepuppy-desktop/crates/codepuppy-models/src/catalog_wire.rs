@@ -648,7 +648,31 @@ pub fn packaged_byok_catalog() -> Option<ByokCatalogV2> {
     decode_byok_catalog_v2(include_str!("../assets/byok-catalog.json")).ok().map(ByokCatalogV2::with_adapters_only)
 }
 
+impl PlatformCatalogV4 {
+    /// The model that is called `id`.
+    pub fn model(&self, id: &str) -> Option<&PlatformModelV4> {
+        self.models.iter().find(|model| model.id.as_str() == id)
+    }
+}
+
+impl ByokCatalogEntryV2 {
+    /// The model that is called `id`.
+    pub fn model(&self, id: &str) -> Option<&ByokModelV2> {
+        self.models.iter().find(|model| model.id.as_str() == id)
+    }
+
+    /// The one a test of the provider asks.
+    pub fn tested(&self) -> Option<&ModelId> {
+        self.models.first().map(|model| &model.id)
+    }
+}
+
 impl ByokCatalogV2 {
+    /// The provider that is called `id`.
+    pub fn provider(&self, id: &str) -> Option<&ByokCatalogEntryV2> {
+        self.providers.iter().find(|provider| provider.id.as_str() == id)
+    }
+
     /// Without the providers this build has no adapter for: no key of theirs could go anywhere.
     fn with_adapters_only(mut self) -> Self {
         self.providers.retain(|provider| byok_adapter(provider.id.as_str()).is_some());

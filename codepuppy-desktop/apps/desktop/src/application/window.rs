@@ -22,6 +22,9 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        if before == Surface::Settings && before != surface {
+            self.providers_left(window);
+        }
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
@@ -266,6 +269,7 @@ impl DesktopHost {
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
+            CommandRoute::AddEndpoint => return self.add_endpoint(window),
             CommandRoute::Settings(action) => self.settings_action(window, action)?,
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),

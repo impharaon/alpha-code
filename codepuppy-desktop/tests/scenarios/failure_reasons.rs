@@ -235,7 +235,7 @@ fn an_address_applied_over_a_damaged_settings_file_asks_for_its_repair() {
     let path = stored(&world, LayoutKey::Settings);
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-endpoints");
+    show_addresses(&mut rt);
     fill(&mut rt, "settings/endpoint-web", "https://a.test");
     write(&path, br#"{"v":1,"ui":"#);
     press(&mut rt, "settings/endpoints-apply");
@@ -281,10 +281,15 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
     ];
     let fields = [
         ("settings/tab-general", "settings/open-files-with", "dev.zed.Zed", "settings/open-files-with-apply"),
-        ("settings/tab-endpoints", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
+        ("", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
     ];
     for (tab, field, typed, apply) in fields {
-        press(&mut rt, tab);
+        // No entry leads to the addresses.
+        if tab.is_empty() {
+            show_addresses(&mut rt)
+        } else {
+            press(&mut rt, tab)
+        }
         for (at, (reason, happens)) in ways.iter().enumerate() {
             // Each save has another value to write.
             fill(&mut rt, field, [typed, "b", "c"][at]);

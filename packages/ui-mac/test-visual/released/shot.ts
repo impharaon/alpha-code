@@ -39,6 +39,23 @@ const toTheEnd = (name: string) => async (view: Page) => {
   await view.mouse.wheel(0, 4000)
 }
 
+/** 「模型与服务商」,再依次按下这些按钮。 */
+const models = (...names: string[]) => async (view: Page) => {
+  await section("模型与服务商")(view)
+  for (const name of names) await button(name)(view)
+}
+const addsOwn = async (view: Page) => {
+  await models("添加服务商")(view)
+  await view.getByRole("alertdialog").locator("button").filter({ hasText: "DeepSeek" }).click()
+  await view.getByRole("option").last().click()
+}
+const typesKey = async (view: Page) => {
+  await models("DeepSeek 更多操作")(view)
+  await view.getByRole("menuitem").first().click()
+  await view.getByRole("alertdialog").locator("input").first().fill("sk-first-0001")
+  await view.getByRole("alertdialog").getByRole("button", { name: "测试", exact: true }).click()
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -54,6 +71,14 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "account-loading": { go: section("账户与用量"), sees: ["最近 7 日花费"] },
   "account-failed": { go: section("账户与用量"), sees: ["最近 7 日花费", "重试"] },
   "account-menu": { go: button("账户与偏好"), sees: ["退出登录", "今日用量"] },
+  models: { go: models(), sees: ["还没有接入自己的服务商", "DeepSeek V4 Pro"] },
+  "models-keys": { go: models("测试"), sees: ["可用 · 12 毫秒", "llm.example.com"] },
+  "models-refused": { go: models("测试"), sees: ["连不上", "密钥需要重新输入"] },
+  "models-more": { go: models("公司内网网关 更多操作"), sees: ["移除"] },
+  "models-add": { go: models("添加服务商"), sees: ["粘贴服务商给你的密钥"] },
+  "models-service": { go: addsOwn, sees: ["接口类型", "多个用逗号隔开"] },
+  "models-key": { go: typesKey, sees: ["DeepSeek 密钥", "连通,12 毫秒"] },
+  "models-failed": { go: models(), sees: ["暂时拿不到平台价格"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
 }

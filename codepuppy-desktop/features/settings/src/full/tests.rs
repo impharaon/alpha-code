@@ -13,7 +13,7 @@ use codepuppy_ui::{
 };
 
 use super::*;
-use crate::{DocumentHealth, ModelOption};
+use crate::DocumentHealth;
 
 fn settings() -> CodePuppySettings {
     let mut ui = CodePuppySettings::default();
@@ -88,15 +88,9 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         os_sandbox: false,
         keychain: false,
         clearing: false,
-        needs_credit: true,
         revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
         unsaved_scheme: None,
-        new_chat_options: vec![ModelOption {
-            reference: String::from("deepseek-byok/deepseek-chat"),
-            name: String::from("deepseek-chat"),
-            unavailable: None,
-        }],
         sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
         shortcuts,
         text_drafts: BTreeMap::new(),
@@ -187,7 +181,6 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         A::ResetKeybinds => "keybinds",
         A::SetMemoryInject(_) => "memory.inject",
         A::SetMemoryMaxItems(_) => "memory.max_items",
-        A::SetNewChatModel(_) => "models.new_chat",
         A::SetNotification(AlertKind::Agent, _) => "notifications.agent",
         A::SetNotification(AlertKind::Permissions, _) => "notifications.permissions",
         A::SetNotification(AlertKind::Errors, _) => "notifications.errors",
@@ -221,7 +214,6 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::ResetEndpoints
         | A::SaveCapability(_)
         | A::RevokeRule(_)
-        | A::OpenAccount
         | A::ClearCredentials
         | A::ClearData
         | A::Repair => return None,
@@ -264,26 +256,6 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     })
 }
 
-#[test]
-fn the_default_model_that_cannot_be_used_says_why_and_stays_choosable() {
-    use codepuppy_contracts::models::SelectedInvalidReason as Reason;
-
-    let badge = |unavailable| {
-        let mut props = props_for(SettingsSectionTab::Models);
-        props.new_chat_options[0].unavailable = unavailable;
-        props.settings.as_mut().unwrap().models.new_chat = props.new_chat_options[0].reference.clone();
-        assert!(intent_action(&props, UiIntent::Choose { listbox: NEW_CHAT_KEY, index: 1 }).is_some());
-        match view(&props).find(NEW_CHAT_UNAVAILABLE_KEY) {
-            Some(Node::Badge { label: ChoiceLabel::Message(message), .. }) => Some(*message),
-            _ => None,
-        }
-    };
-    assert_eq!(badge(None), None);
-    for reason in [Reason::NeedsLogin, Reason::NeedsCredit, Reason::ProviderGone] {
-        assert_eq!(badge(Some(reason)), Some(Message::selected_invalid(reason).key()));
-    }
-}
-
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
     runtime_at(node, locale, 14)
 }
@@ -306,7 +278,8 @@ const INTERACTIVE: [&str; 6] = ["button", "switch", "tab", "option", "textbox", 
 
 #[test]
 fn every_section_validates_resolves_and_renders_accessibly() {
-    for tab in SettingsSectionTab::ALL {
+    // The models have a page of their own in `feature-models`, with cases of its own.
+    for tab in SettingsSectionTab::ALL.into_iter().filter(|tab| *tab != SettingsSectionTab::Models) {
         let tree = view(&props(tab));
         assert_eq!(tree.validate(), Ok(()), "{tab:?}");
         for locale in Locale::ALL {
@@ -375,8 +348,9 @@ fn every_enabled_control_dispatches_an_action_that_edits_only_its_own_field() {
     let groups: Vec<&str> = seen_groups.iter().map(String::as_str).collect();
     assert_eq!(
         groups,
-        ["appearance", "general", "keybinds", "memory", "models", "notifications", "sounds"],
-        "every preference group but the permissions, which each chat has of its own (U-27), has a control"
+        ["appearance", "general", "keybinds", "memory", "notifications", "sounds"],
+        "every preference group has a control but the permissions, which each chat has of its own (U-27), and the \
+         models, which have a page of their own"
     );
 }
 
@@ -404,13 +378,6 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
     }
     assert_eq!(choose(&appearance, "settings/theme", 2), Some(FeatureAction::SetTheme(ThemeChoice::Dark)));
     assert_eq!(intent_action(&appearance, UiIntent::Command("settings.fonts.reset")), Some(FeatureAction::ResetFonts));
-    let models = props_for(SettingsSectionTab::Models);
-    assert_eq!(choose(&models, "settings/new-chat", 0), Some(FeatureAction::SetNewChatModel(String::new())));
-    assert_eq!(
-        choose(&models, "settings/new-chat", 1),
-        Some(FeatureAction::SetNewChatModel(String::from("deepseek-byok/deepseek-chat")))
-    );
-    assert_eq!(choose(&models, "settings/new-chat", 2), None, "an unlisted committed model cannot be chosen again");
     let sounds = props_for(SettingsSectionTab::Sounds);
     assert_eq!(
         choose(&sounds, "settings/sound-errors", 1),
@@ -846,25 +813,6 @@ fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
     rt.settle_all();
     rt.frame(0.0);
     assert_eq!(rt.state.intents, [UiIntent::Command("settings.clear.data")]);
-}
-
-#[test]
-fn a_model_without_credit_is_explained_and_leads_to_the_code_puppy_account() {
-    let mut props = props(SettingsSectionTab::Models);
-    // The reason and the way out do not depend on the preferences being readable.
-    for settings in [props.settings.clone(), None] {
-        props.settings = settings;
-        let tree = view(&props);
-        let Some(Node::Alert { message, .. }) = tree.find("settings/models-needs-credit") else { panic!("no reason") };
-        assert!(I18nCatalog::new(Locale::ZhCn).text_or_key(message).contains("Code Puppy 账户"));
-        let Some(Node::Button { command, enabled: true, .. }) = tree.find("settings/models-open-account") else {
-            panic!("no way to the account")
-        };
-        assert_eq!(intent_action(&props, UiIntent::Command(command)), Some(FeatureAction::OpenAccount));
-    }
-    props.needs_credit = false;
-    assert!(view(&props).find("settings/models-needs-credit").is_none());
-    assert_eq!(intent_action(&props, UiIntent::Command("account.open")), None);
 }
 
 #[test]

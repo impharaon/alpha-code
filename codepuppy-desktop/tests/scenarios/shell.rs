@@ -96,14 +96,18 @@ fn a_window_has_its_modes_at_the_left_then_the_sidebar_and_the_page() {
     assert!(element(&rt, "account/menu-settings").is_none(), "it closes with what was asked for");
 }
 
-/// Every section of the settings, the account and the models are entries of one sidebar.
+/// The sections of the settings and the account are entries of one sidebar. The addresses of the services
+/// and the picker page of the models are not among them, and a link and a command still lead there.
 #[test]
 fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_is() {
     let world = World::new("shell-settings");
     let host = world.start();
     let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
+    let unlisted = [SettingsSectionTab::Endpoints.tab_key(), Surface::Models.tab_key()];
     let mut ways: Vec<&str> = SettingsSectionTab::ALL.map(SettingsSectionTab::tab_key).to_vec();
-    ways.extend([Surface::Account.tab_key(), Surface::Models.tab_key()]);
+    ways.push(Surface::Account.tab_key());
+    ways.retain(|way| !unlisted.contains(way));
+    assert!(unlisted.iter().all(|way| element(&rt, way).is_none()));
     for way in &ways {
         press(&mut rt, way);
         for other in &ways {
@@ -116,6 +120,10 @@ fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_
     press(&mut rt, SettingsSectionTab::Memory.tab_key());
     assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Memory));
     assert!(host.shows(id_of(&rt), Surface::Settings), "a section is on the settings page");
+    show_addresses(&mut rt);
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Endpoints));
+    show_models(&mut rt);
+    assert!(host.shows(id_of(&rt), Surface::Models));
 }
 
 /// The workspace opens beside the chat, and both take what is typed into them. A press on the same button

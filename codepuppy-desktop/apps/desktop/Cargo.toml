@@ -114,6 +114,10 @@ name = "wallet_window"
 path = "../../tests/scenarios/wallet_window.rs"
 
 [[test]]
+name = "own_providers"
+path = "../../tests/scenarios/own_providers.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 

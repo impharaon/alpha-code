@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use rune::StateAccess;
+use rune::{PasteContentHandler, StateAccess};
 
 use super::changes::Changes;
 use super::code::Document;
@@ -46,6 +46,8 @@ struct Held {
     /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
     /// way out of a popup holds this memory.
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
+    /// What the window does with what is pasted.
+    paste: Option<PasteContentHandler>,
 }
 
 thread_local! {
@@ -57,6 +59,15 @@ impl Memory {
     /// The memory of a page drawn without a window: a test, a picture.
     pub fn loose() -> Memory {
         LOOSE.with(Memory::clone)
+    }
+
+    pub fn hear_paste(&self, handler: PasteContentHandler) {
+        self.0.borrow_mut().paste = Some(handler);
+    }
+
+    /// What the window does with what is pasted.
+    pub fn paste(&self) -> Option<PasteContentHandler> {
+        self.0.borrow().paste.clone()
     }
 
     pub fn is_open(&self, key: &str) -> bool {

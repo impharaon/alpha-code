@@ -19,10 +19,10 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
-    KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    KeyPlatform, MenuItem, Mods, PasteContentHandler, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
@@ -406,6 +406,8 @@ pub struct WindowShell {
 
 impl WindowShell {
     pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
+        let slots = NativeSlots::default();
+        slots.hear_paste(PasteContentHandler::new(window_paste));
         WindowShell {
             host,
             window,
@@ -414,7 +416,7 @@ impl WindowShell {
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
-            slots: NativeSlots::default(),
+            slots,
             has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
@@ -500,6 +502,7 @@ impl WindowShell {
         let (x, y) = TRAFFIC_LIGHTS;
         dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
+            .on_key_capture(typed_key)
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 quits(&shell.host, shell.screen.as_ref(), || finished.finish());
@@ -774,18 +777,10 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
-            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
-                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
-                    return;
-                }
-                // Everything else hears of text only.
-                let text = content.text();
-                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
-                    return;
-                }
-                shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
-            })
+            // While an input method has something open, for whichever chat, Rune asks no window but only what has
+            // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
+            .on_key_preview(typed_key)
+            .on_paste_content(window_paste)
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
@@ -954,6 +949,25 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     taken
 }
 
+/// What is pasted goes to what has the focus, on the page and in a dialog over it.
+fn window_paste(shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx) {
+    if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+        return;
+    }
+    // Everything else hears of text only.
+    let text = content.text();
+    if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+        return;
+    }
+    shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
+}
+
+/// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune
+/// makes a press of the space bar and Return on what has the focus.
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    shell.handle_key(event, tx)
+}
+
 /// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
@@ -972,10 +986,6 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
-    }
-    // A dialog keeps its keys from the page behind it, where a text would have heard them.
-    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
-        return true;
     }
     let taken = shell.host.run_key(shell.window, event);
     shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);

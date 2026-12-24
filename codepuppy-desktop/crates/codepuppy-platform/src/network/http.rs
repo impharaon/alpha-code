@@ -225,6 +225,12 @@ impl HttpRequest {
         self
     }
 
+    /// The same request for `url` in its place: for a network that answers for an address itself.
+    #[must_use]
+    pub fn answered_at(&self, url: HttpUrl) -> Self {
+        Self { url, ..self.clone() }
+    }
+
     pub const fn verb(&self) -> HttpVerb {
         self.verb
     }

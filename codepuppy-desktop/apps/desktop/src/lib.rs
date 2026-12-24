@@ -32,6 +32,7 @@ pub mod bindings {
     pub mod customization;
     pub mod dialog;
     pub mod models;
+    pub(crate) mod providers;
     pub mod review;
     pub mod settings;
     pub mod sidebar;

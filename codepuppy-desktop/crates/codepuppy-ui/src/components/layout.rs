@@ -3,7 +3,7 @@
 use rune::{El, ScrollSpec, col, el, row};
 
 use super::draw::{Draw, Mark, outlined};
-use super::{ChoiceLabel, Fact, Node, NodeKey, Part, Role};
+use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Role};
 
 use crate::theme::{Palette, Swatch, Tone, Typography};
 use crate::tokens::{leading, radius, tracking};
@@ -216,11 +216,13 @@ pub struct Glyph {
     pub ink: Ink,
     pub frame: Option<LogoSize>,
     pub is_quiet: bool,
+    pub label: Option<ChoiceLabel>,
 }
 
 impl Glyph {
     pub fn new(key: impl Into<NodeKey>, mark: impl Into<Mark>) -> Glyph {
-        Glyph { key: key.into(), mark: mark.into(), size: 16, ink: Ink::Secondary, frame: None, is_quiet: false }
+        let (key, mark, label) = (key.into(), mark.into(), None);
+        Glyph { key, mark, size: 16, ink: Ink::Secondary, frame: None, is_quiet: false, label }
     }
 
     with! {
@@ -231,6 +233,8 @@ impl Glyph {
         fn framed(size: LogoSize) => frame = Some(size);
         /// The frame is a grey ground without a line.
         fn quiet() => is_quiet = true;
+        /// What it says where no words do; it is read.
+        fn label(words: impl Into<OptionalLabel>) => label = words.into().0;
     }
 }
 
@@ -243,13 +247,23 @@ impl Part for Glyph {
         Role::Img
     }
 
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(self.label.as_ref()));
+    }
+
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
         let size = f32::from(self.size);
-        let Some(frame) = self.frame else {
-            return draw.mark(&self.mark, size, self.ink.swatch(palette)).key(&*self.key);
+        let mark = match self.frame {
+            None => draw.mark(&self.mark, size, self.ink.swatch(palette)),
+            Some(frame) => framed(draw, &self.mark, frame, self.is_quiet),
         };
-        framed(draw, &self.mark, frame, self.is_quiet).key(&*self.key)
+        match &self.label {
+            None => mark.key(&*self.key),
+            Some(label) => {
+                row().key(&*self.key).role(Role::Img.aria()).label(draw.say(label)).child(mark.a11y_hidden())
+            }
+        }
     }
 }
 

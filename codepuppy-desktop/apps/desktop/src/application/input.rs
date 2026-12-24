@@ -290,7 +290,7 @@ impl DesktopHost {
             return None;
         }
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(state, &settings, &core.window_models(window, &settings));
+        let props = core.settings_props(state, &settings);
         if !props.editable(field) {
             return None;
         }
@@ -329,6 +329,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         match field {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
+            PageTextField::PlatformSearch => core.search_platform(window, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
             PageTextField::AutomationPrompt => core.type_automation(window, text),

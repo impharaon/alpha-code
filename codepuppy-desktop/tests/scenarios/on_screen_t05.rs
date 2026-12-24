@@ -183,7 +183,14 @@ impl Slice {
     }
 
     fn go(&self, surface: Surface) {
-        self.window.click(surface.tab_key());
+        if surface == Surface::Models {
+            // No entry leads there: its command does.
+            self.window.ask(|shell, _| {
+                shell.host().run_command(shell.window(), codepuppy_ui::Command::SurfaceModels).unwrap()
+            });
+        } else {
+            self.window.click(surface.tab_key());
+        }
         self.window.until("the page", |_| {
             self.window.ask(|shell, _| shell.host().window(shell.window()).unwrap().surface) == surface
         });

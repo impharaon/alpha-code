@@ -33,10 +33,11 @@ use std::time::Duration;
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::AutomationId;
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_ui::Locale;
+use codepuppy_ui::components::menu_item_key;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
 use entrypoints::*;
@@ -46,7 +47,7 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 18] = [
+const PAGES: [&str; 26] = [
     "home",
     "chat",
     "composer",
@@ -63,6 +64,14 @@ const PAGES: [&str; 18] = [
     "wallet-loading",
     "wallet-failed",
     "wallet-sign-in",
+    "models",
+    "models-keys",
+    "models-refused",
+    "models-more",
+    "models-add",
+    "models-service",
+    "models-key",
+    "models-failed",
     "extensions",
     "automations",
 ];
@@ -93,6 +102,13 @@ const SPENT: [(i64, &str, Option<&str>, i64); 12] = [
     (6, "payment_credited", None, 10_000),
 ];
 
+/// The model services of `models-keys` and its like, with the key each takes, and the key in `models-refused`
+/// that is none of them.
+const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-first-0001");
+const GATEWAY: (&str, &str) = ("llm.example.com", "sk-own-0002");
+/// The pages with a key of the user and an endpoint of theirs.
+const KEYED: [&str; 4] = ["models-keys", "models-refused", "models-more", "models-key"];
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [page, look, out] = &words[..] else { return usage() };
@@ -109,6 +125,7 @@ fn main() {
     // The time zone of the released side.
     world.clock.move_to_offset(480);
     has_the_account_of_the_released_side(&world, page);
+    has_the_providers_of_the_released_side(&world, page);
     publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
@@ -116,7 +133,7 @@ fn main() {
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
     let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine };
 
-    app.begins(look == "dark");
+    app.begins(look == "dark", page);
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
@@ -185,6 +202,30 @@ fn has_the_account_of_the_released_side(world: &World, page: &str) {
     state.ledger["transactions"] = lines.collect();
 }
 
+/// The endpoints on the disk of `world`, still without a key, and what the model services take.
+fn has_the_providers_of_the_released_side(world: &World, page: &str) {
+    let mut state = world.platform.state();
+    if page == "models-failed" {
+        state.account_errors.insert("GET /v1/models".to_owned(), 0);
+    }
+    if !KEYED.contains(&page) {
+        return;
+    }
+    let deepseek = if page == "models-refused" { "sk-another" } else { DEEPSEEK.1 };
+    let takes = [(DEEPSEEK.0, deepseek), GATEWAY].map(|(host, key)| (host.to_owned(), vec![key.to_owned()]));
+    state.services = takes.into();
+    let endpoint = |id: &str, name: &str| {
+        let url = format!("https://{}/v1", GATEWAY.0);
+        json!({ "id": id, "name": name, "compat": "openai", "baseURL": url, "models": ["gpt-5-mini"] })
+    };
+    let mut endpoints = vec![endpoint("gateway", "公司内网网关")];
+    if page == "models-refused" {
+        endpoints.push(endpoint("lab", "实验室"));
+    }
+    let document = serde_json::to_vec(&json!({ "v": 1, "providers": endpoints })).unwrap();
+    write(&world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders)), &document);
+}
+
 /// Where an element is that says something or can be used, its role, its key and what it says.
 fn measured(info: &ElementInfo) -> Option<String> {
     let said = [&info.text, &info.label, &info.accessible_name].into_iter().flatten().find(|said| !said.is_empty())?;
@@ -224,7 +265,7 @@ impl App<'_> {
     }
 
     /// The folder, the look, the account and the model of somebody who has used the application before.
-    fn begins(&mut self, dark: bool) {
+    fn begins(&mut self, dark: bool, page: &str) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
         self.until("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
@@ -234,6 +275,10 @@ impl App<'_> {
         self.press("settings/tab-general");
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
+        if page == "models-failed" {
+            // There is none to choose.
+            return;
+        }
         go(&mut self.rt, Surface::Models);
         self.press("models/picker");
         self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
@@ -291,6 +336,7 @@ impl App<'_> {
                 self.press("customization/refresh");
                 self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
             }
+            _ if page.starts_with("models") => self.brings_providers(page),
             _ => self.automates(),
         }
     }
@@ -331,6 +377,68 @@ impl App<'_> {
     fn chats(&mut self) {
         self.asks();
         self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+    }
+
+    /// The page of the models and providers. The keys are typed in, as a user would.
+    fn brings_providers(&mut self, page: &str) {
+        go(&mut self.rt, Surface::Settings);
+        self.press("settings/tab-models");
+        if KEYED.contains(&page) {
+            self.press("models/providers-add");
+            fill(&mut self.rt, "models/custom-key", DEEPSEEK.1);
+            self.press("models/provider-save");
+            self.until("the key", |rt| element(rt, "models/provider/deepseek:test").is_some());
+            self.presses_entry("gateway", 0);
+            fill(&mut self.rt, "models/custom-key", GATEWAY.1);
+            self.press("models/provider-save");
+            self.until("the endpoint", |rt| element(rt, "models/provider/gateway:test").is_some());
+        }
+        match page {
+            "models-keys" | "models-refused" => self.is_answered("models/provider/deepseek:test"),
+            "models-more" => self.press("models/provider/gateway:more"),
+            "models-add" => self.press("models/providers-add"),
+            "models-service" => {
+                self.press("models/providers-add");
+                pick_option(&mut self.rt, "models/provider-choice", "其它服务（OpenAI / Anthropic 兼容）");
+            }
+            "models-key" => {
+                self.presses_entry("deepseek", 0);
+                fill(&mut self.rt, "models/custom-key", DEEPSEEK.1);
+                self.is_answered("models/provider-test");
+            }
+            "models-failed" => {
+                let world = &self.machine.world;
+                for (asked, wait) in [(1, 3_000), (2, 10_000), (3, 30_000)] {
+                    until(&mut self.rt, "the question", |rt| {
+                        world.platform.count("GET /v1/models") >= asked && host_of(rt).pending_background_jobs() == 0
+                    });
+                    world.clock.advance_millis(wait);
+                }
+                self.until("the failure", |rt| element(rt, "models/platform-retry").is_some());
+            }
+            _ => {}
+        }
+    }
+
+    /// Presses the entry `at` of what else can be done with `provider`.
+    fn presses_entry(&mut self, provider: &str, at: usize) {
+        let more = format!("models/provider/{provider}:more");
+        self.press(&more);
+        self.press(&menu_item_key(&more, at));
+    }
+
+    /// Presses `test`, which a model service answers after twelve milliseconds.
+    fn is_answered(&mut self, test: &str) {
+        let world = &self.machine.world;
+        let held = Arc::new(StepGate::default());
+        let asked = world.platform.state().service_asked.len();
+        world.platform.state().service_answers = Some(held.clone());
+        press_only(&mut self.rt, test);
+        until(&mut self.rt, "the question", |_| world.platform.state().service_asked.len() > asked);
+        world.clock.advance_millis(12);
+        held.release(1);
+        world.platform.state().service_answers = None;
+        self.until("the answer", |rt| host_of(rt).pending_background_jobs() == 0);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

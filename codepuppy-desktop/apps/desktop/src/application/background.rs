@@ -68,6 +68,7 @@ impl HostCore {
             LaneName::Engine => &mut self.kernel.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
+            LaneName::Models => &mut self.kernel.lanes.models,
         }
     }
 
@@ -83,9 +84,9 @@ impl HostCore {
     }
 
     /// Whether a lane has work that may write something. A look-up does not, however long it takes, nor does
-    /// what draws the screens of the terminals.
+    /// what draws the screens of the terminals or asks a provider of models.
     pub(super) fn has_writes(&mut self) -> bool {
-        let writes = |lane: &LaneName| !matches!(lane, LaneName::Request(_) | LaneName::Terminal);
+        let writes = |lane: &LaneName| !matches!(lane, LaneName::Request(_) | LaneName::Terminal | LaneName::Models);
         LaneName::ALL.into_iter().filter(writes).any(|lane| self.lane(lane).pending() > 0)
     }
 
@@ -176,6 +177,7 @@ impl DesktopHost {
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
             core.wipe_ended_epochs();
+            core.follow_lists();
             for window in core.windows.ids() {
                 if core.windows.get(&window).is_some_and(|state| state.links_ready) {
                     core.open_waiting(window);
@@ -264,6 +266,7 @@ impl DesktopHost {
             &core.kernel.lanes.terminal,
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
+            &core.kernel.lanes.models,
         ];
         let looks = &core.kernel.lanes.request;
         let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(looks).map(SerialLane::pending).sum();

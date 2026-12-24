@@ -295,6 +295,10 @@ impl DesktopHost {
         }
         false
     }
+
+    pub fn run_key(&self, window: u64, event: &KeyEvent) -> bool {
+        event.mods.cmd && self.windows.get(window).preedit.is_none()
+    }
 }
 `
 /** Each page on its own surface: what is drawn, and where a press goes. */
@@ -312,7 +316,7 @@ const shell = `impl WindowShell {
     pub fn app(self) -> App<WindowShell> {
         let mut spec = AppSpec::new(window_view);
         spec.on_key = Some(window_key);
-        spec.with_state(self).on_ime(window_ime)
+        spec.with_state(self).on_key_capture(typed_key).on_ime(window_ime)
     }
 }
 
@@ -321,17 +325,19 @@ pub fn window_view(shell: &WindowShell) -> El {
     let body = match shell.surface {
 ${Object.entries(PRODUCT_ENTRIES).map(([area, surface]) => `        Surface::${surface} => render_node(&page, |shell, intent| shell.host.${area}_intent(shell.window, intent)),`).join("\n")}
     };
-    frame(body).on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| {
-        shell.host.handle_key(shell.window, event, tx.focused())
-    })
+    frame(body)
 }
 
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     shell.host.handle_ime(shell.window, event, tx.focused())
 }
 
-fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     shell.host.handle_key(shell.window, event, tx.focused())
+}
+
+fn window_key(shell: &mut WindowShell, event: &KeyEvent, _: &mut Tx) -> bool {
+    shell.host.run_key(shell.window, event)
 }
 `
 const entryTest = (area: string, surface: string) => `#[test]
@@ -434,7 +440,7 @@ const edit = (file: string, from: string, to: string): Mutation => tree => {
   expect(raw.split(from).length, file + " holds once: " + from).toBe(2)
   return new Map(tree).set(file, raw.replace(from, () => to))
 }
-const append = (file: string, code: string): Mutation => tree => new Map(tree).set(file, tree.get(file)! + code)
+const append = (file: string, code: string): Mutation => tree => new Map(tree).set(file, (tree.get(file) ?? "") + code)
 const chain = (...steps: Mutation[]): Mutation => tree => steps.reduce((current, apply) => apply(current), tree)
 const messagesOf = (tree: Tree) => collectG8Violations(tree, rules).violations.map(item => item.message)
 const drop = (file: string, line: string) => edit(file, line, "")
@@ -541,7 +547,9 @@ test("keys and compositions have to reach the page in front, without waiting for
   const cases: Array<[Mutation, string]> = [
     [edit(APP + "/src/shell.rs", ".on_ime(window_ime)", ""), "shell.rs: input-route: the window registers no on_ime"],
     [edit(APP + "/src/shell.rs", "    shell.host.handle_ime(shell.window, event, tx.focused())", "    false"), "the on_ime of the window does not hand the event to handle_ime"],
-    [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to handle_key"],
+    [edit(APP + "/src/shell.rs", ".on_key_capture(typed_key)", ""), "shell.rs: input-route: the window registers no on_key_capture"],
+    [edit(APP + "/src/shell.rs", "on_key_capture(typed_key)", "on_key_capture(ignored)"), "the on_key_capture of the window does not hand the event to handle_key"],
+    [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to run_key"],
     [append(HOST + "/input.rs", "\nfn remember(text: &str) {\n    std::fs::write(\"draft\", text).ok();\n}\n"), "input-route: std::fs would hold up the window"],
     [append(HOST + "/input.rs", "\nuse std::{net, time};\n"), "input-route: std::net would hold up the window"],
     [append(APP + "/src/bindings/settings.rs", "\nuse std as system;\nfn load() {\n    system::fs::read(\"x\").ok();\n}\n"), "bindings/settings.rs:13: input-route: std::fs would hold up the window"],
@@ -644,6 +652,53 @@ test("each surface draws its own page and hands presses to its own use case", ()
   expect(messagesOf(typed(complete()))).toEqual([expect.stringMatching(/input\.rs:\d+: surface-route: Surface::Settings is answered with COMPOSER of feature-conversation$/)])
   const asked = edit(HOST + "/input.rs", '.surface == Surface::Models && focused == Some("models/note")', ".surface == Surface::Account && focused == Some(feature_models::LIST_KEY)")
   expect(messagesOf(asked(complete()))).toEqual([expect.stringMatching(/input\.rs:\d+: surface-route: Surface::Account is answered with LIST_KEY of feature-models$/)])
+})
+
+test("the settings draw the models' own page of them, and no other surface draws it", () => {
+  const lib = "features/models/src/lib.rs"
+  const providers = `use crate::*;
+
+pub const SEARCH_KEY: &str = "models/search";
+
+pub fn view(_: &ViewProps) -> Node {
+    Node::Button { key: "models/add", command: Command::Start.id_str() }
+}
+
+pub fn intent_action(_: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    (intent == UiIntent::Command(Command::Start.id_str())).then_some(FeatureAction::Press)
+}
+`
+  const takes = `
+impl DesktopHost {
+    fn providers_intent(&self, window: u64, intent: UiIntent) -> Result<(), HostError> {
+        match feature_models::providers::intent_action(&self.props(window), intent) {
+            Some(action) => self.models_action(window, action),
+            None => Ok(()),
+        }
+    }
+}
+`
+  const own = "feature_settings::view(&self.props(window)),"
+  const either = `match self.providers(window) {
+                Some(props) => feature_models::providers::view(props),
+                None => feature_settings::view(&self.props(window)),
+            },`
+  const place = chain(append(lib, "pub mod providers;\n"), append("features/models/src/providers.rs", providers), append(HOST + "/models.rs", takes))
+  const seated = chain(place, edit(HOST + "/frame.rs", own, either))
+  const typed = edit(HOST + "/input.rs", "            Surface::Conversation => focused ==", "            Surface::Settings => focused == Some(feature_models::providers::SEARCH_KEY),\n            Surface::Conversation => focused ==")
+  expect(messagesOf(chain(seated, typed)(complete()))).toEqual([])
+  expect(messagesOf(place(complete()))).toEqual([expect.stringMatching(/surface-route: no window draws providers of feature-models on Surface::Settings$/)])
+  // The other page of the models stays on its own surface, and this one goes on no third.
+  expect(messagesOf(edit(HOST + "/frame.rs", "feature_models::providers::view(props)", "feature_models::view(props)")(seated(complete()))))
+    .toEqual([
+      expect.stringMatching(/surface-route: Surface::Settings is answered with view of feature-models$/),
+      expect.stringMatching(/surface-route: no window draws providers of feature-models on Surface::Settings$/),
+    ])
+  const account = edit(HOST + "/frame.rs", "feature_account::view(&self.props(window)),", "feature_models::providers::view(&self.props(window)),")
+  expect(messagesOf(chain(seated, account)(complete()))).toEqual([expect.stringMatching(/surface-route: Surface::Account is answered with view of feature-models$/)])
+  // Drawn there, it is not the page of its own surface.
+  const lost = drop(HOST + "/frame.rs", "            Surface::Models => feature_models::view(&self.props(window)),\n")
+  expect(messagesOf(chain(seated, lost)(complete()))).toEqual([expect.stringMatching(/no window draws Surface::Models with the view of feature-models$/)])
 })
 
 test("each text that can be edited takes compositions, commits and typed characters", () => {

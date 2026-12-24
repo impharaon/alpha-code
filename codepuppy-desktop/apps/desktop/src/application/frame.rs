@@ -16,9 +16,12 @@ impl HostCore {
             props: self.workspace_page_props(window, state),
         });
         let page = match state.summary.surface {
+            Surface::Settings if state.parts.settings().section() == SettingsSectionTab::Models => {
+                Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
+            }
             Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                 rules: state.parts.approvals().saved_rules().cloned(),
-                props: self.settings_props(state, settings, &models),
+                props: self.settings_props(state, settings),
             }))),
             Surface::Models => {
                 Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))

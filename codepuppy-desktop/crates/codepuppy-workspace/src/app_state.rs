@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::models::ModelKey;
+use codepuppy_contracts::models::{ModelKey, ProviderId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::RawReadOutcome;
@@ -65,6 +65,10 @@ pub struct AppStateV1 {
     pub window: WindowRestoreV1,
     #[serde(default, skip_serializing_if = "SidebarLayoutV1::is_default")]
     pub sidebar: SidebarLayoutV1,
+    /// The model endpoints of the user that are switched off. The file of the endpoints is read by others too
+    /// and has no place for that.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub services_off: BTreeSet<ProviderId>,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -79,6 +83,11 @@ pub enum AppStateCommand {
     SetSurfaceDiagnostics(bool),
     SetSelectedModel(Option<ModelKey>),
     ChangeSidebar(LayoutChange),
+    /// Switches a model endpoint of the user off, or on again.
+    SetServiceOff {
+        service: ProviderId,
+        is_off: bool,
+    },
 }
 
 impl AppStateV1 {
@@ -97,6 +106,8 @@ impl AppStateV1 {
             AppStateCommand::SetSurfaceDiagnostics(opt_in) => next.surface_diagnostics_opt_in = opt_in,
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
             AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
+            AppStateCommand::SetServiceOff { service, is_off: true } => drop(next.services_off.insert(service)),
+            AppStateCommand::SetServiceOff { service, is_off: false } => drop(next.services_off.remove(&service)),
         }
         next
     }

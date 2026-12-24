@@ -7,7 +7,6 @@
 //! data; [`intent_action`] maps a rendered control to its [`FeatureAction`].
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_ui::{Message, Node};
 
 mod full;
@@ -35,16 +34,6 @@ pub enum DocumentHealth {
     UiInvalid,
     /// The document cannot be parsed.
     Corrupt,
-}
-
-/// A model the new-chat default may name, as the models domain lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModelOption {
-    /// `provider/model`, the persisted form.
-    pub reference: String,
-    pub name: String,
-    /// Why it cannot be used now, as the model picker and a refused send say it; `None` when it can.
-    pub unavailable: Option<SelectedInvalidReason>,
 }
 
 fn health_notice(health: DocumentHealth) -> Option<Node> {

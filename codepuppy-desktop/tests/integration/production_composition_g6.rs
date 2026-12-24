@@ -1101,6 +1101,8 @@ fn no_profile_starts_anything_but_the_engine_by_starting() {
         let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
         idle("after its first frame", warm);
         assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
+        // What it does send is a question anybody may ask.
+        assert!(outside.http.public.lock().unwrap().iter().all(|sent| !sent.bearer), "{profile:?}");
     }
 }
 

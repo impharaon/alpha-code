@@ -360,7 +360,7 @@ impl<'a> Run<'a> {
     fn saves_model(&mut self, name: &str) {
         go(&mut self.rt, Surface::Settings);
         press(&mut self.rt, "settings/tab-models");
-        choose(&mut self.rt, "settings/new-chat-option", name);
+        pick_option(&mut self.rt, NEW_CHAT_MODEL, name);
     }
 
     /// Opens `session` from the list of the past chats, where it is number `at` from the latest one.

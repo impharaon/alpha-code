@@ -47,6 +47,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
@@ -91,6 +92,11 @@ pub const KEYWORDS: &str = include_str!(
 
 pub const MODEL_CATALOG: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
+
+/// The providers a user can bring a key of, as the platform's own serializer writes them.
+pub const PROVIDER_LIST: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
 );
 
 /// The value of a recorded contract sample.
@@ -221,6 +227,14 @@ pub struct PlatformState {
     pub without_credit: BTreeSet<String>,
     /// The models the platform offers now, by their ids in the recorded catalog.
     pub models: Vec<String>,
+    /// What the platform says of the providers a user can bring a key of. `Null`: it has no such route.
+    pub providers: Value,
+    /// The model services by their host, each with the keys it takes.
+    pub services: BTreeMap<String, Vec<String>>,
+    /// What the model services were asked, in order: the host and path, the key, and the question.
+    pub service_asked: Vec<(String, String, Value)>,
+    /// While set, a model service waits here before it answers.
+    pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
     /// Files of the published catalog by their path below `/catalog/`.
@@ -295,6 +309,7 @@ impl Platform {
             models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
             summary: sample(ACCOUNT_SUMMARY),
             ledger: sample(LEDGER_PAGE),
+            providers: sample(PROVIDER_LIST),
             ..PlatformState::default()
         };
         let state = Arc::new(Mutex::new(state));
@@ -302,7 +317,32 @@ impl Platform {
         Platform { url: serve(move |asked| Self::answer(&held, asked)), state }
     }
 
+    /// What the model service at `place` (its host, and the path there) answers.
+    fn answer_as_service(state: &Mutex<PlatformState>, place: &str, asked: &Asked) -> Reply {
+        let key = asked.bearer.clone().or_else(|| asked.headers.get("x-api-key").cloned()).unwrap_or_default();
+        let (known, held, is_offline) = {
+            let mut state = state.lock().unwrap();
+            state.service_asked.push((place.to_owned(), key.clone(), asked.body.clone()));
+            let host = place.split('/').next().unwrap();
+            (state.services.get(host).cloned(), state.service_answers.clone(), state.offline)
+        };
+        if let Some(gate) = held {
+            gate.pass();
+        }
+        match known {
+            _ if is_offline => Reply::Lost,
+            None => Reply::Lost,
+            Some(keys) if keys.contains(&key) => {
+                Reply::Json(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
+            }
+            Some(_) => Reply::Json(401, json!({ "error": { "message": "Incorrect API key provided" } })),
+        }
+    }
+
     pub fn answer(state: &Mutex<PlatformState>, asked: &Asked) -> Reply {
+        if let Some(place) = asked.line.split_once(' ').and_then(|(_, path)| path.strip_prefix("/service/")) {
+            return Self::answer_as_service(state, place, asked);
+        }
         let subject = asked.bearer.as_deref().map(subject_of);
         let (refused, dispatches) = {
             let mut state = state.lock().unwrap();
@@ -404,7 +444,12 @@ impl Platform {
                 let html = vec![("Content-Type", String::from("text/html"))];
                 Reply::Raw(200, html, state.wallet_page.clone().into_bytes())
             }
-            "GET /v1/models" => Reply::Json(200, state.models()),
+            "GET /v1/models" => match state.account_errors.get(&asked.line).copied() {
+                None => Reply::Json(200, state.models()),
+                Some(0) => Reply::Lost,
+                Some(status) => Reply::Json(status, json!({ "error": "refused" })),
+            },
+            "GET /v1/byok-catalog" if !state.providers.is_null() => Reply::Json(200, state.providers.clone()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
             "POST /api/chat-archive/turns" => {
                 let form = String::from_utf8_lossy(&asked.bytes);
@@ -447,6 +492,12 @@ impl Platform {
         self.state().asked.iter().filter(|(asked, _)| asked == line).count()
     }
 
+    /// Every request in order but those for the list of the providers: every start asks for it, whoever is
+    /// signed in.
+    pub fn asked_on_purpose(&self) -> Vec<(String, Option<String>)> {
+        self.state().asked.iter().filter(|(line, _)| line != PROVIDER_LIST_LINE).cloned().collect()
+    }
+
     /// Whose credentials the requests for `line` carried.
     pub fn askers(&self, line: &str) -> Vec<String> {
         let state = self.state();
@@ -454,10 +505,18 @@ impl Platform {
     }
 }
 
+/// How the list of the providers a user can bring a key of is asked for.
+pub const PROVIDER_LIST_LINE: &str = "GET /v1/byok-catalog";
+
 /// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
-/// catalog, and the server of the published connector.
-pub const ELSEWHERE: [(&str, &str); 2] =
-    [("https://codepuppy.cn/catalog/", "/catalog/"), ("https://mcp.supabase.com/", "/connector/")];
+/// catalog, the server of the published connector, and the services of models.
+pub const ELSEWHERE: [(&str, &str); 5] = [
+    ("https://codepuppy.cn/catalog/", "/catalog/"),
+    ("https://mcp.supabase.com/", "/connector/"),
+    ("https://api.deepseek.com/", "/service/api.deepseek.com/"),
+    ("https://api.minimaxi.com/", "/service/api.minimaxi.com/"),
+    ("https://llm.example.com/", "/service/llm.example.com/"),
+];
 
 /// The network of Production: its own client, except that this computer is all there is.
 pub struct ThisComputer {
@@ -480,7 +539,7 @@ impl HttpExchangePort for ThisComputer {
             return Err(TransportFailure::Unreachable);
         };
         let local = HttpUrl::parse(&local).unwrap();
-        self.client.exchange(&HttpRequest::new(request.verb(), local, request.timeout()))
+        self.client.exchange(&request.answered_at(local))
     }
 }
 
@@ -1358,6 +1417,7 @@ pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::TextField(field))) => field.value,
         other => panic!("{key}: {other:?}"),
     }
 }
@@ -1366,8 +1426,10 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
 pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
     let shown = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), surface);
     match surface {
-        // Pages of the settings: their entries are in the sidebar there.
-        Surface::Models | Surface::Account if element(rt, surface.tab_key()).is_none() => {
+        // Its command leads there, and no entry.
+        Surface::Models => return show_models(rt),
+        // A page of the settings: its entry is in the sidebar there.
+        Surface::Account if element(rt, surface.tab_key()).is_none() => {
             press(rt, Surface::Settings.tab_key());
         }
         // The toggle of the rail is beside the chat, and closes it when it is open.

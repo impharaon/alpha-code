@@ -4,6 +4,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "../support/entrypoints.rs"]
@@ -36,7 +37,7 @@ use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY,
 };
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
@@ -833,6 +834,54 @@ fn an_open_search_follows_what_becomes_of_the_chats() {
     // What was chosen meanwhile stays chosen.
     key(&mut here, Key::Enter, Mods::NONE);
     until(&mut here, "the chat that was chosen", |rt| shows(rt, "About Shop 2"));
+}
+
+/// The answer to a name that was given before ends nothing that was asked since.
+#[test]
+fn a_late_answer_leaves_the_next_name_alone() {
+    for is_taken in [true, false] {
+        let (world, _, _roots) = world_with_projects("shell-late-name", 1);
+        let host = world.start();
+        let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+        until(&mut rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+        let gate = Arc::new(StepGate::default());
+        world.engine.state().renames = Some(Arc::clone(&gate));
+        world.engine.state().obstinate = !is_taken;
+        let name = |rt: &Runtime<WindowShell>| element(rt, &format!("{NAME_KEY}:text")).and_then(|info| info.text);
+        // Nothing here waits for what is on its way.
+        let types = |rt: &mut Runtime<WindowShell>, text: &str| {
+            rt.key(KeyEvent { key: Key::Text(text.to_owned()), mods: Mods::NONE });
+            rt.frame(0.0);
+        };
+        let renames = |rt: &mut Runtime<WindowShell>| {
+            press_only(rt, &actions("ses_shop0"));
+            let entry = (0..8).map(|index| menu_item_key(&actions("ses_shop0"), index));
+            let entry = entry.into_iter().find(|entry| label_of(rt, entry).as_deref() == Some("Rename")).unwrap();
+            press_only(rt, &entry);
+            assert_eq!(name(rt).as_deref(), Some("Shop 0"));
+        };
+
+        renames(&mut rt);
+        types(&mut rt, " first");
+        press_only(&mut rt, CONFIRM_KEY);
+        gate.wait_entered(1);
+        press_only(&mut rt, CANCEL_KEY);
+        renames(&mut rt);
+        types(&mut rt, " second");
+        gate.open();
+        refresh(&mut rt);
+        assert_eq!(gate.overstayed(), 0);
+        assert!(element(&rt, NAME_KEY).is_some(), "the answer to the first name closed the second dialog");
+        assert_eq!(name(&rt).as_deref(), Some("Shop 0 second"));
+        assert!(!shows_words(&rt, "The chat was not renamed. Try again."), "nobody was asked for that name yet");
+        let named = if is_taken { "Shop 0 first" } else { "Shop 0" };
+        assert_eq!(label_of(&rt, &chat("ses_shop0")).as_deref(), Some(named));
+
+        world.engine.state().obstinate = false;
+        press(&mut rt, CONFIRM_KEY);
+        assert!(element(&rt, NAME_KEY).is_none());
+        assert_eq!(label_of(&rt, &chat("ses_shop0")).as_deref(), Some("Shop 0 second"));
+    }
 }
 
 /// Whether anything drawn reads `words`.

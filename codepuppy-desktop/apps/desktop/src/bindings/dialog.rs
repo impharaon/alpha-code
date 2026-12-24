@@ -26,6 +26,8 @@ pub enum ChatQuestion {
 /// A question about one chat, with what became of the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatDialog {
+    /// Which question of its window it is. An answer ends the one it was given to, and no other.
+    pub number: u64,
     pub session: SessionId,
     pub question: ChatQuestion,
     /// The answer is on its way to the engine.
@@ -41,8 +43,8 @@ pub enum DialogPress {
 }
 
 impl ChatDialog {
-    pub const fn new(session: SessionId, question: ChatQuestion) -> ChatDialog {
-        ChatDialog { session, question, is_busy: false, has_failed: false }
+    pub const fn new(number: u64, session: SessionId, question: ChatQuestion) -> ChatDialog {
+        ChatDialog { number, session, question, is_busy: false, has_failed: false }
     }
 
     /// What is typed in its field, if it has one.
@@ -58,12 +60,6 @@ impl ChatDialog {
             *name = typed;
             self.has_failed = false;
         }
-    }
-
-    /// Whether `other` asks the same about the same chat, whatever is typed or came of it.
-    pub fn is_about(&self, other: &ChatDialog) -> bool {
-        self.session == other.session
-            && std::mem::discriminant(&self.question) == std::mem::discriminant(&other.question)
     }
 
     /// What the engine is asked to do; `None` while there is nothing to do or it is being done.
@@ -130,7 +126,7 @@ mod tests {
     #[test]
     fn a_name_without_a_word_is_none_and_one_answer_is_sent_at_a_time() {
         let session = SessionId::new("ses_1").unwrap();
-        let mut dialog = ChatDialog::new(session.clone(), ChatQuestion::Rename(String::from("  ")));
+        let mut dialog = ChatDialog::new(1, session.clone(), ChatQuestion::Rename(String::from("  ")));
         assert_eq!(dialog.control(), None);
         dialog.type_name(String::from(" 周报 "));
         let renamed = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
@@ -139,7 +135,7 @@ mod tests {
         assert_eq!(dialog.control(), None);
         let catalog = I18nCatalog::default();
         for question in [ChatQuestion::Rename(String::new()), ChatQuestion::Delete(None)] {
-            let failed = ChatDialog { has_failed: true, ..ChatDialog::new(session.clone(), question) };
+            let failed = ChatDialog { has_failed: true, ..ChatDialog::new(1, session.clone(), question) };
             let node = view(&failed, &catalog);
             node.validate().unwrap();
             assert!(catalog.missing_keys(&node).is_empty());

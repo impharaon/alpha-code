@@ -47,6 +47,8 @@ pub(crate) struct ShellWindow {
     /// The chat whose row was brought into view as the window went to it.
     revealed: Option<SessionId>,
     dialog: Option<ChatDialog>,
+    /// How many questions it asked in one.
+    asked: u64,
     /// What the window says of something that went well, and since when.
     toast: Option<(Message, MonotonicInstant)>,
     /// Where the window was before it went to the settings.
@@ -432,13 +434,13 @@ impl HostCore {
     /// Asks in `window` what the chat `session` is to be called.
     pub(super) fn ask_for_name(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
         let name = self.conversation.snapshot().chat_name(&session).unwrap_or_default();
-        self.change_frame(window, |part| part.dialog = Some(ChatDialog::new(session, ChatQuestion::Rename(name))))
+        self.change_frame(window, |part| part.ask(session, ChatQuestion::Rename(name)))
     }
 
     /// Asks in `window` whether the chat `session` is to be deleted.
     pub(super) fn ask_to_delete(&mut self, window: WindowId, session: SessionId) -> Result<(), HostError> {
         let name = self.conversation.snapshot().chat_name(&session);
-        self.change_frame(window, |part| part.dialog = Some(ChatDialog::new(session, ChatQuestion::Delete(name))))
+        self.change_frame(window, |part| part.ask(session, ChatQuestion::Delete(name)))
     }
 
     /// Types `name` in the dialog of `window`.
@@ -464,16 +466,16 @@ impl HostCore {
             (None, control) => control.cloned(),
         };
         let Some(engine) = engine else {
-            return self.change_frame(window, |part| part.dialog_ended(&asked, false));
+            return self.change_frame(window, |part| part.dialog_ended(asked.number, false));
         };
-        let (session, lost) = (asked.session.clone(), asked.clone());
+        let (session, asked) = (asked.session.clone(), asked.number);
         let work = move || -> Settle<ShellScope> {
             let done = engine.control(&control);
             Box::new(move |own, _, effects| {
                 // The chat is gone also when the engine did not have it any more.
                 let is_done = done.is_ok();
                 if let Some(part) = own.window(window) {
-                    part.dialog_ended(&asked, is_done);
+                    part.dialog_ended(asked, is_done);
                 }
                 if is_done {
                     effects.look_again(match control {
@@ -486,7 +488,7 @@ impl HostCore {
         };
         let work = Job::on(LaneName::Engine, work).asked_in(window).lost_untold().if_lost(move |own, _, _| {
             if let Some(part) = own.window(window) {
-                part.dialog_ended(&lost, false);
+                part.dialog_ended(asked, false);
             }
         });
         let queued = self.submit(work).is_ok();
@@ -519,9 +521,14 @@ impl HostCore {
 }
 
 impl ShellWindow {
-    /// What `asked` was about is done, or not: another question that was asked since stays.
-    fn dialog_ended(&mut self, asked: &ChatDialog, is_done: bool) {
-        let Some(dialog) = self.dialog.as_mut().filter(|dialog| dialog.is_about(asked)) else { return };
+    fn ask(&mut self, session: SessionId, question: ChatQuestion) {
+        self.asked += 1;
+        self.dialog = Some(ChatDialog::new(self.asked, session, question));
+    }
+
+    /// What the question `asked` was about is done, or not: another that was asked since stays.
+    fn dialog_ended(&mut self, asked: u64, is_done: bool) {
+        let Some(dialog) = self.dialog.as_mut().filter(|dialog| dialog.number == asked) else { return };
         (dialog.is_busy, dialog.has_failed) = (false, !is_done);
         if is_done {
             self.dialog = None;

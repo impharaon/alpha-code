@@ -756,8 +756,8 @@ messages! {
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
     ConversationEngineStuck = "conversation.engine-stuck" {
-        zh: "上一个引擎还没有退出，没有发送，请复制草稿后重新打开应用",
-        en: "The previous engine hasn’t quit, so nothing was sent. Copy your draft, then reopen the app."
+        zh: "上一个引擎还没有退出，没有发送，请重新打开应用，文字会保留",
+        en: "The previous engine hasn’t quit, so nothing was sent. Reopen the app; your text is kept."
     }
     ConversationAttachmentUnusable = "conversation.attachment.unusable" {
         zh: "这不是可以添加的文件，请选择其他文件",

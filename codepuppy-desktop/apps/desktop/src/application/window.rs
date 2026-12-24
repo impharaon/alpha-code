@@ -63,6 +63,7 @@ impl DesktopHost {
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(Opening::Folder));
         core.windows.insert(window, state);
+        core.show_unsent(window);
         core.kernel.redraw();
         core.observe_memory(Some(window));
         let workspace =

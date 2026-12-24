@@ -94,7 +94,7 @@ impl HostCore {
         self.finish_jobs();
         self.show_answered();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
-        while self.finish_waiting_sends() || self.has_work() {
+        while self.finish_waiting_sends() || self.store_unsent() || self.has_work() {
             for lane in LaneName::ALL {
                 let ended = self.lane(lane).finish();
                 self.absorb_jobs(ended);
@@ -174,6 +174,7 @@ impl DesktopHost {
         changed |= core.show_answered();
         changed |= core.follow_engine();
         core.follow_preview_views();
+        core.store_unsent();
         changed
     }
 

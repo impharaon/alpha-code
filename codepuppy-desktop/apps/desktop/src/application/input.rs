@@ -684,6 +684,8 @@ pub(super) mod tests {
         paths: Vec<PathBuf>,
         meanwhile: impl FnOnce(&DesktopHost, WindowId),
     ) {
+        // What was typed before is written, so the paths are all that waits.
+        host.flush_background();
         let release = host.core.borrow_mut().hold_lane(LaneName::Folder);
         // What the host changed since the last frame is drawn before anything is dropped on it.
         rt.frame(0.0);

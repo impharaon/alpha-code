@@ -1090,6 +1090,7 @@ impl HostCore {
             if let Some(state) = self.windows.get_mut(&window) {
                 state.chat = Some(ChatSlot { workspace, directory, session });
             }
+            self.show_unsent(window);
             return;
         }
         let previewed = self.file_shown_in(window).map(|key| key.path);
@@ -1101,6 +1102,7 @@ impl HostCore {
         self.workspace.show_only(window, workspace.clone());
         let Some(state) = self.windows.get_mut(&window) else { return };
         state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
+        self.show_unsent(window);
         // What was opened, selected and typed is of the folder it was done in, and is there again when
         // the window is.
         let mut own = self.own::<WorkspaceScope>();

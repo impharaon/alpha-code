@@ -15,6 +15,7 @@ pub mod recovery;
 pub mod service;
 pub mod timeline;
 pub mod tool_display;
+pub mod unsent;
 
 use std::collections::BTreeMap;
 
@@ -45,6 +46,7 @@ pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
 pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use unsent::UnsentTexts;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.
@@ -155,6 +157,8 @@ pub struct StartedChat {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
+    /// What was typed in each chat and is not sent, as it outlives the application.
+    pub unsent: UnsentTexts,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
@@ -273,7 +277,16 @@ pub enum Command {
         key: DraftKey,
         pick: ModelPick,
     },
+    /// The window of this draft closed. Its text is still the unsent one of its chat.
     DiscardDraft {
+        key: DraftKey,
+    },
+    /// The unsent texts earlier runs kept on this computer.
+    UnsentRead {
+        texts: UnsentTexts,
+    },
+    /// A window shows the chat of this draft: what was typed there and not sent is there again.
+    ChatShown {
         key: DraftKey,
     },
     /// An admission outcome learned outside a submit call (event stream); replays are idempotent.

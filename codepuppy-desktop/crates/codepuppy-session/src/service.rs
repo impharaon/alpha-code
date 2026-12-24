@@ -35,6 +35,7 @@ use crate::timeline::{
     HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
+use crate::unsent::ShownChats;
 use crate::{
     AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, Ports, PromptReconcilePort,
     ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -140,6 +141,7 @@ pub struct SessionService {
     trusted: TrustedBindingSet,
     effects: Vec<SessionEffect>,
     started: Vec<StartedChat>,
+    shown: ShownChats,
 }
 
 impl SessionService {
@@ -182,6 +184,12 @@ impl SessionService {
             Command::DiscardDraft { key } => {
                 self.snapshot.drafts.remove(&key);
                 self.release_attachments(&key);
+            }
+            Command::UnsentRead { texts } => self.snapshot.unsent_read(texts, &mut self.shown),
+            Command::ChatShown { key } => {
+                if let Some(text) = self.snapshot.unsent_for(&key, &mut self.shown) {
+                    self.edit_draft(key, |draft| draft.text = text);
+                }
             }
             Command::AdmissionSettled { message_id, admission } => self.settle(&message_id, admission)?,
             Command::AttachToDraft { key, attachment, content } => self.attach(key, attachment, content),
@@ -421,16 +429,19 @@ impl SessionService {
                 self.snapshot.last_models.entry(session.clone()).or_insert(started);
             }
         }
-        let record = SubmissionRecord { key, submission, confirmed, state: SubmissionState::Sending };
+        let record = SubmissionRecord { key: key.clone(), submission, confirmed, state: SubmissionState::Sending };
         self.snapshot.submissions.insert(message_id, record);
+        self.snapshot.keep_unsent(&key);
     }
 
     /// The prompt `message_id` was never handed to the engine and never will be: it is no submission, and
     /// its draft is as it was. Anything already known of it stays.
     pub fn prompt_not_sent(&mut self, message_id: &MessageId) {
         let is_sending = |record: &SubmissionRecord| record.state == SubmissionState::Sending;
-        if self.snapshot.submissions.get(message_id).is_some_and(is_sending) {
-            self.snapshot.submissions.remove(message_id);
+        if self.snapshot.submissions.get(message_id).is_some_and(is_sending)
+            && let Some(record) = self.snapshot.submissions.remove(message_id)
+        {
+            self.snapshot.keep_unsent(&record.key);
         }
     }
 
@@ -460,16 +471,19 @@ impl SessionService {
                 record.state = SubmissionState::Unconfirmed { cause };
                 // The files may have reached the engine.
                 let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
+                self.snapshot.keep_unsent(&key);
                 self.mark_files_sent(&key, &message_id, &confirmed);
                 return Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) });
             }
         };
         record.state = SubmissionState::Rejected { error };
+        let key = record.key.clone();
         // One the user already replaced has nothing left to correct or reconcile and is dropped; the
         // caller still learns of the refusal.
-        if self.snapshot.latest.get(&record.key) != Some(&message_id) {
+        if self.snapshot.latest.get(&key) != Some(&message_id) {
             self.snapshot.submissions.remove(&message_id);
         }
+        self.snapshot.keep_unsent(&key);
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }
 
@@ -544,15 +558,23 @@ impl SessionService {
             && let Some(draft) = self.snapshot.drafts.remove(slot)
         {
             self.snapshot.media.rebind(slot, &bound);
-            self.snapshot.drafts.insert(bound, draft);
+            self.snapshot.drafts.insert(bound.clone(), draft);
         }
+        self.snapshot.keep_unsent(slot);
+        self.snapshot.keep_unsent(&bound);
     }
 
     fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {
         let mut draft = self.snapshot.drafts.remove(&key).unwrap_or_default();
+        let before = draft.text.clone();
         edit(&mut draft);
+        let is_typed = draft.text != before;
         if draft != Draft::default() {
             self.snapshot.drafts.insert(key.clone(), draft);
+        }
+        // A file that comes or goes says nothing about what another window typed in this chat.
+        if is_typed {
+            self.snapshot.keep_unsent(&key);
         }
         self.release_attachments(&key);
     }
@@ -681,6 +703,8 @@ impl SessionService {
             PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
                 let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
                 record.state = SubmissionState::Rejected { error };
+                let key = record.key.clone();
+                self.snapshot.keep_unsent(&key);
             }
             PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } } => {
                 if !self.snapshot.submissions.contains_key(message_id) {
@@ -792,6 +816,7 @@ impl SessionService {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);
         }
+        self.snapshot.keep_unsent(key);
         if let Some(session) = submission.session_id.as_ref().filter(|_| key.session.is_none()) {
             self.bind_chat(key, session);
             self.started.push(StartedChat { slot: key.clone(), session: session.clone() });

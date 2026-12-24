@@ -565,7 +565,7 @@ impl EngineActivatorPort for Lingering {
 }
 
 /// While an engine of before may still run no other one starts, however often it is asked for. The window
-/// says so instead of "not connected yet", keeps the draft to be copied, and the reopened app sends it.
+/// says so instead of "not connected yet", and the reopened app has the text again and sends it.
 #[test]
 fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
     let world = World::new("reasons-stuck");
@@ -596,6 +596,7 @@ fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
     until(&mut rt, "the models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
     go(&mut rt, Surface::Conversation);
-    send(&world, &mut rt, "整理会议记录");
-    assert_eq!(world.engine.prompts_of("整理会议记录"), 1);
+    assert_eq!(value(&rt, COMPOSER), "整理会议记录", "the text is there again");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the turn", |_| world.engine.prompts_of("整理会议记录") == 1);
 }

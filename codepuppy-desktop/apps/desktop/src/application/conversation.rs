@@ -9,10 +9,13 @@ use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_session::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, classify_attachment};
+use codepuppy_session::{
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, UnsentTexts, classify_attachment,
+};
 use codepuppy_ui::Message;
 
 use self::sending::WaitingSend;
+use self::unsent::KeptTexts;
 use super::engine_events::{EngineEffect, TurnChange, Wanted};
 use super::use_cases::HostEffect;
 use super::*;
@@ -21,11 +24,13 @@ use crate::shell::DropTarget;
 use crate::windows::PageTextField;
 
 mod sending;
+mod unsent;
 
 /// The conversations: drafts, timelines and submissions keyed by window, workspace and session.
-#[derive(Default)]
 pub(super) struct ConversationScope {
     session: SessionService,
+    /// What was typed and not sent, as this computer keeps it.
+    kept: KeptTexts,
     /// The tool bindings the host last verified; they outlive a data clear.
     trusted: Option<TrustedBindingSet>,
     /// What the engine was asked about running turns, with what it answered.
@@ -81,6 +86,8 @@ pub(super) enum ConversationEffect {
     Drain,
     /// `text` belongs to the draft of `key` again, unless something was typed there since.
     GiveBack { key: DraftKey, text: String },
+    /// What an earlier run kept of what was typed and not sent.
+    UnsentRead(UnsentTexts),
 }
 
 /// A file that was attached and is being read.
@@ -137,6 +144,7 @@ impl ConversationScope {
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
         }
+        self.unsent_known(UnsentTexts::default());
         let SessionSnapshot { drafts, picked_models, chosen_tiers, .. } = before.snapshot().clone();
         let mut keep = |key: &DraftKey, command| {
             if written_since && key.session.is_none() {
@@ -162,6 +170,7 @@ impl ConversationScope {
     /// since is in their drafts behind what they had.
     pub(super) fn returned(&mut self, before: SessionService) {
         let since = std::mem::replace(&mut self.session, before);
+        self.kept.is_uncertain();
         for (key, draft) in &since.snapshot().drafts {
             let had = self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.trim());
             let text = if had.is_empty() { draft.text.clone() } else { format!("{had}\n\n{}", draft.text) };
@@ -292,6 +301,7 @@ impl HostCore {
                     self.write_draft(key, text)?;
                 }
             }
+            ConversationEffect::UnsentRead(texts) => self.unsent_read(texts),
         }
         Ok(())
     }

@@ -59,6 +59,7 @@ pub(super) struct StagedStart {
     /// The sign-in is restored; the cloud runs are read under its epoch.
     account_known: bool,
     cloud_due: bool,
+    unsent_due: bool,
     /// Why the parts are restored: a drawn frame, or a resumed schedule.
     trigger: (ActivationPolicy, ActivationReason),
     /// The latest revision of each background plan that was resumed.
@@ -76,6 +77,7 @@ impl StagedStart {
             account_due: staged.then_some(credentials),
             account_known: !staged,
             cloud_due: staged,
+            unsent_due: staged,
             trigger: (ActivationPolicy::AfterFirstFrame, ActivationReason::FirstFrameReady),
             resumed: BTreeMap::new(),
         }
@@ -92,7 +94,7 @@ impl StagedStart {
 
     /// Whether a part is still to be read. The cloud runs follow the sign-in by themselves.
     const fn is_due(&self) -> bool {
-        self.models_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
+        self.models_due || self.schedule_due || self.extensions_due || self.unsent_due || self.account_due.is_some()
     }
 
     /// Whether it was read who is signed in.
@@ -157,6 +159,15 @@ impl HostCore {
         self.read_stored_endpoints()?;
         self.start.models_due = false;
         self.note_restore("model-catalog");
+        Ok(())
+    }
+
+    /// Reads what was typed and not sent before, on the host lane.
+    fn restore_unsent(&mut self) -> Result<(), TaskSubmitError> {
+        if self.start.unsent_due {
+            self.read_unsent()?;
+            self.start.unsent_due = false;
+        }
         Ok(())
     }
 
@@ -229,7 +240,8 @@ impl HostCore {
             return;
         }
         if self.start.is_due() {
-            // A part a lane refuses stays due. The models go first: a page is waiting for them.
+            // A part a lane refuses stays due. What a page is waiting for goes first: its text and the models.
+            self.restore_unsent().ok();
             self.restore_models().ok();
             self.restore_account().ok();
             self.restore_schedule().ok();
@@ -294,6 +306,7 @@ impl HostCore {
         if !self.start.is_staged() {
             return;
         }
+        self.restore_unsent().ok();
         self.finish_models().ok();
         self.finish_jobs();
         self.restore_account().ok();
@@ -404,6 +417,7 @@ impl DesktopHost {
         // Nothing due starts any more.
         core.kernel.ticker = None;
         core.take_back_sends(|_| true);
+        core.store_unsent();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core
@@ -414,6 +428,7 @@ impl DesktopHost {
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
+        core.finish_unsent(deadline);
         let unwiped = core.finish_epoch_wipe(deadline);
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.

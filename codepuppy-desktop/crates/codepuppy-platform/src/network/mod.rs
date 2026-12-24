@@ -2,7 +2,8 @@
 //! domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
 //! cloud domain's direct HTTP transport ([`cloud`]) with its file uploads ([`upload`]), and
 //! the platform's model catalog ([`catalog`]). URLs and
-//! paths are this layer's; the domains name routes and editions only.
+//! paths are this layer's; the domains name routes and editions only. [`user_proxy`] is the proxy the
+//! user has set up.
 
 pub mod account;
 pub mod browser;
@@ -12,6 +13,7 @@ pub mod http;
 #[cfg(test)]
 pub(crate) mod test_server;
 pub mod upload;
+pub mod user_proxy;
 
 use codepuppy_contracts::primitives::AmbiguousCause;
 
@@ -29,6 +31,7 @@ pub use http::{
     LoopbackHttpClient, RequestError, SystemHttpClient, TransportFailure,
 };
 pub use upload::UploadSourcePort;
+pub use user_proxy::{UserProxy, user_proxy};
 
 /// Why the outcome of a request that may have reached the server is not known.
 pub(crate) const fn ambiguity(failure: TransportFailure) -> AmbiguousCause {

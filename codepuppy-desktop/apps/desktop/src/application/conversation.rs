@@ -737,8 +737,9 @@ impl HostCore {
     /// The question a press in `window` is about: the one it shows, unless its last frame drew another.
     fn pressed_elicitation(&self, window: WindowId) -> Option<ElicitationRequestId> {
         let shown = self.elicitation_in(window)?.prompt.id.clone();
-        let drawn = self.windows.get(&window)?.presented.as_ref();
-        drawn.is_none_or(|drawn| drawn.elicitation.as_ref() == Some(&shown)).then_some(shown)
+        let state = self.windows.get(&window)?;
+        let is_pressed = state.presented.is_none() || state.pressed(|drawn| drawn.elicitation.as_ref()) == Some(&shown);
+        is_pressed.then_some(shown)
     }
 
     /// Tells the engine what the user made of the question `window` shows, once and off this thread. The
@@ -802,9 +803,9 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let mut props = core.conversation_props(window, state);
-            if let Some(drawn) = &state.presented {
+            if state.presented.is_some() {
                 // The press was made on the list as it was drawn.
-                props.chats.clone_from(&drawn.chats);
+                props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
             }
             let scroll = feature_conversation::scroll_intent(&props, intent);
             (scroll, feature_conversation::intent_action(&props, intent))

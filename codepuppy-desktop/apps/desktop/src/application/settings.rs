@@ -630,16 +630,32 @@ impl DesktopHost {
 
     /// A press on the settings page.
     pub fn settings_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = {
+        let (action, listed) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            feature_settings::intent_action(
-                &core.settings_props(state, &settings, &core.window_models(window, &settings)),
-                intent,
-            )
+            let mut props = core.settings_props(state, &settings, &core.window_models(window, &settings));
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
+            let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
+            let waiting = props.memory.candidates.clone();
+            if let Some(drawn) = drawn {
+                // The press was made on the lists as they were drawn.
+                props.saved_rules.clone_from(&drawn.props.saved_rules);
+                props.memory.candidates.clone_from(&drawn.props.memory.candidates);
+                props.new_chat_options.clone_from(&drawn.props.new_chat_options);
+            }
+            let action = feature_settings::intent_action(&props, intent);
+            let action = action.filter(|action| match action {
+                // One that was kept or dropped since does not wait any more.
+                SettingsAction::ConfirmMemoryCandidate(id) | SettingsAction::DismissMemoryCandidate(id) => {
+                    waiting.iter().any(|candidate| candidate.id == *id)
+                }
+                _ => true,
+            });
+            (action, drawn.and_then(|drawn| drawn.rules.clone()))
         };
         match action {
+            Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }
@@ -672,7 +688,7 @@ impl DesktopHost {
             }
             SettingsAction::RevokeRule(rule) => {
                 self.is_open(window)?;
-                return self.core.borrow_mut().revoke_rule(window, rule);
+                return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
             SettingsAction::OpenAccount => {
                 self.is_open(window)?;

@@ -1845,12 +1845,12 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
   ]) {
     expect(g6Of(apply(realSources())).map(item => item.message)).toContainEqual(expect.stringContaining("production_host composes a profile other than Production"))
   }
-  const headless = edit(BOOTSTRAP, "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;", "let host = desktop_host(&run()?, None)?;")
+  const headless = edit(BOOTSTRAP, "let host = production_host(options.workspace.as_deref(), instance)?;", "let host = desktop_host(&run()?, None)?;")
   expect(g6Of(headless(realSources())).map(item => item.message)).toEqual([expect.stringContaining("the window of the application is not opened on production_host")])
 }, 20_000)
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
-  const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;"
+  const built = "let host = production_host(options.workspace.as_deref(), instance)?;"
   const shown = "let mut window = host.open_window(Surface::Models);"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
@@ -1874,7 +1874,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     expect(found[0]!.message, name).toMatch(/^G6 apps\/desktop\/src\/bootstrap\.rs:\d+: the window of the application is not opened on production_host/)
   }
   const renamed = chain(
-    edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;\n    let kept = app;`),
+    edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
     edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)

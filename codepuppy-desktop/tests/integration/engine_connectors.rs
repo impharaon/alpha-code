@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner,
-    SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
+    ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{IdMintPort, ManualClock, SequentialIdMint};
@@ -35,7 +36,8 @@ use codepuppy_desktop::application::extensions_host::{
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart, LazyEngine,
+    EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
+    LazyEngine,
 };
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, ResourceKey, ScopeField};
 use codepuppy_desktop::runtime::{
@@ -223,15 +225,27 @@ struct Engine {
     said: Mutex<Said>,
     connections: EngineConnections,
     pages: Mutex<Vec<String>>,
+    /// How often it was started.
+    starts: AtomicU64,
+    /// The starts whose fence still has a folder open that was taken back.
+    stale: AtomicU64,
+    /// How often somebody who can wait for a later one asked for it.
+    looks: AtomicU64,
 }
 
 impl Engine {
     fn start(said: Said) -> Arc<Engine> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let engine =
-            Engine { url, said: Mutex::new(said), connections: EngineConnections::new(), pages: Mutex::default() };
-        let engine = Arc::new(engine);
+        let engine = Arc::new(Engine {
+            url,
+            said: Mutex::new(said),
+            connections: EngineConnections::new(),
+            pages: Mutex::default(),
+            starts: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
+        });
         let served = Arc::downgrade(&engine);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -308,7 +322,7 @@ impl EngineActivatorPort for Engine {
         let handle = self.connections.open(ConnectionSpec::new(identity, None)).unwrap();
         let port = Arc::new(handle.clone());
         Ok(EngineRuntimePorts {
-            instance: EngineInstanceId(1),
+            instance: EngineInstanceId(self.starts.fetch_add(1, Ordering::SeqCst) + 1),
             generation: start.generation,
             prompts: port.clone(),
             control: port.clone(),
@@ -324,6 +338,19 @@ impl EngineActivatorPort for Engine {
     }
 
     fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        !self.has_a_folder_taken_back(instance)
+    }
+
+    fn folder_taken_back(&self) {
+        self.stale.store(self.starts.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        instance.0 <= self.stale.load(Ordering::SeqCst)
+    }
 }
 
 impl BrowserOpener for Engine {
@@ -335,6 +362,7 @@ impl BrowserOpener for Engine {
 
 /// The connectors of `engine` over a data root whose one package has the connector `notes`.
 struct Desk {
+    engine: Arc<LazyEngine>,
     connectors: Arc<EngineConnectors>,
     root: PathBuf,
 }
@@ -369,8 +397,8 @@ fn desk(name: &str, engine: &Arc<Engine>) -> Desk {
     let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)));
     let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
     let lazy = Arc::new(LazyEngine::new(engine.clone(), site, clock, ids, diagnostics));
-    let connectors = EngineConnectors::new(lazy, engine.clone(), composition.runtime_snapshot.clone());
-    Desk { connectors: Arc::new(connectors), root }
+    let connectors = EngineConnectors::new(lazy.clone(), engine.clone(), composition.runtime_snapshot.clone());
+    Desk { engine: lazy, connectors: Arc::new(connectors), root }
 }
 
 fn request() -> AuthorizationRequest {
@@ -964,4 +992,66 @@ fn a_connector_nobody_waits_for_any_more_is_not_left_connecting() {
     until("it does not connect", CONNECT);
     assert!(registry.cancel_waiter(waiter));
     until("it goes on connecting", DISCONNECT);
+}
+
+/// A process of the engine's works inside the fence the engine was started with. One with a folder open that
+/// the user took back starts none, whoever wants it: a package, a folder, or the user who tests it.
+#[test]
+fn a_connector_that_is_a_process_starts_in_the_engine_without_the_folder_that_was_taken_back() {
+    let site = CanonicalDirectory::new("/work/site").unwrap();
+    let runs = Runs { folders: vec!["/work/site"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("taken-back", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let notes = process("local:1", "notes", RuntimeScope::Global, Some("FAKE-1"));
+    let chat = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    desk.engine.folder_taken_back();
+
+    let turned = [turn_of(&notes, true)];
+    let on = std::slice::from_ref(&notes);
+    assert_eq!((launcher.follow(&turned, on), engine.done()), (turned.to_vec(), Vec::new()), "it is told again");
+    let left = launcher.opened(std::slice::from_ref(&site), on);
+    assert_eq!((left, engine.done()), (Vec::from_iter(notes.turned_on()), Vec::new()));
+
+    let used = ConnectorLaunch { directory: Some(site.clone()), ..notes.clone() };
+    let (_, context) = launch_of(&desk);
+    let instance = thread::scope(|scope| {
+        engine.looks.store(0, Ordering::SeqCst);
+        let test = scope.spawn(|| launcher.launch(&used, &context));
+        // Asked for the second time it waits.
+        while engine.looks.load(Ordering::SeqCst) < 2 && !test.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(engine.done(), Vec::<String>::new(), "it writes where the chat still may");
+        desk.engine.give_back(chat);
+        test.join().unwrap().unwrap()
+    });
+    assert!(instance.answers());
+    assert_eq!((engine.done(), engine.starts.load(Ordering::SeqCst)), (vec!["PUT notes in /work/site".into()], 2));
+}
+
+/// A service elsewhere writes in no folder of this computer: nobody waits to use it.
+#[test]
+fn a_connector_that_is_a_service_is_tested_on_the_engine_that_works() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", ..Said::default() });
+    let desk = desk("taken-back-service", &engine);
+    let _chat = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    desk.engine.folder_taken_back();
+    let (launch, context) = launch_of(&desk);
+    let instance = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context).unwrap();
+    assert!(instance.answers() && engine.starts.load(Ordering::SeqCst) == 1);
+}
+
+/// What runs in its fence ends with it, and nobody has to send something first.
+#[test]
+fn an_engine_that_nothing_needs_ends_as_a_folder_is_taken_back() {
+    let engine = Engine::start(Said { state: "connected", ..Said::default() });
+    let desk = desk("taken-back-idle", &engine);
+    let runs = || desk.engine.is_running(EnginePurpose::Interactive);
+    let chat = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
+    desk.engine.folder_taken_back();
+    assert!(runs(), "a chat goes on with what it began with");
+    desk.engine.give_back(chat);
+    desk.engine.folder_taken_back();
+    assert!(!runs(), "it still has the folder open");
 }

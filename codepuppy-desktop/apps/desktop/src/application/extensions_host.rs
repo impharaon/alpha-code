@@ -2239,6 +2239,15 @@ impl ExtensionsHost {
         self.running.iter().find(same).map(|run| run.install.clone())
     }
 
+    /// How many hold the only install that has not ended, its own side among them.
+    #[cfg(test)]
+    pub(super) fn who_hold_the_install(&self) -> usize {
+        let mut running = self.running.iter().filter(|run| run.install.end().is_none());
+        let (install, other) = (running.next(), running.next());
+        assert!(other.is_none(), "two installs are on their way");
+        install.map_or(0, |run| Arc::strong_count(&run.install.0))
+    }
+
     /// Takes back the question the user was asked about `subject`, in a window or for a chat: who asks for it
     /// now goes on with the answer whoever asked first waits for.
     fn take_question(&mut self, subject: &InstallSubject) -> InstallAnswer {

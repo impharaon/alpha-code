@@ -54,6 +54,7 @@ impl HostCore {
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
         match name {
             LaneName::Host => &mut self.kernel.lanes.host,
+            LaneName::Request => &mut self.kernel.lanes.request,
             LaneName::Decision => &mut self.kernel.lanes.decision,
             LaneName::Automation => &mut self.kernel.lanes.automation,
             LaneName::Prompt => &mut self.kernel.lanes.prompt,
@@ -152,6 +153,7 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
+        core.windows.values_mut().for_each(WindowState::frame_begins);
         // What nobody asks for just now waits while a clear removes what is stored: it may write there.
         if !core.data_clear.is_running() {
             core.restore_after_frame();
@@ -224,6 +226,7 @@ impl DesktopHost {
         let core = self.core.borrow();
         let kept = [
             &core.kernel.lanes.host,
+            &core.kernel.lanes.request,
             &core.kernel.lanes.decision,
             &core.kernel.lanes.automation,
             &core.kernel.lanes.account,

@@ -35,14 +35,14 @@ use codepuppy_engine::managed::{PushedRevision, RevisionDelivery};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, CredentialsTable, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime,
-    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply,
-    HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
-    NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult, PlatformBootstrap, ProjectConfigSections,
-    ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
-    WriteScopeUnavailable,
+    CredentialsSnapshot, CredentialsTable, EgressProxyEnv, EngineSessionRef, ExtPluginPaths, FenceRevision,
+    FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal,
+    HubInstallReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen,
+    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult,
+    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply,
+    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply,
+    WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
@@ -62,7 +62,7 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, xdg_environment,
+    prepare_channel_root, user_proxy, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
@@ -523,6 +523,13 @@ impl KnownEngine {
         connection.session_lineage(&SessionId::new(session.session_id.as_str()).ok()?, &session.directory)
     }
 
+    /// Tells the engine the proxy of the user as it is now, for the call that is about to leave the fence.
+    fn tell_user_proxy(&self) {
+        let Some((process, _)) = self.running.get() else { return };
+        let proxy = user_proxy().and_then(|proxy| EgressProxyEnv::new(proxy.url, proxy.bypass).ok());
+        process.notify(&HostNotice::EgressProxy(proxy.unwrap_or_default())).ok();
+    }
+
     /// Takes what its extension says is running. Nothing is made of it but whether it speaks of this
     /// engine: the cards of its connections name no tool yet.
     fn confirm(&self, report: &NetworkActivityReport) -> NetworkActivityReply {
@@ -585,6 +592,9 @@ impl Question {
                 let lineage = || engine.lineage(&asked.session);
                 let sessions = || lock(&engine.sessions).clone();
                 let decided = answers.unfence(admitted, &engine.asking(), asked, lineage, sessions);
+                if decided.0.is_ok() {
+                    engine.tell_user_proxy();
+                }
                 // Later than that nobody waits for it.
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
@@ -1116,6 +1126,11 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 }
 
 impl ManagedEngineActivator {
+    /// Whether the fence of `engine` still has a folder open the user took back.
+    fn keeps_a_folder(&self, engine: &KnownEngine) -> bool {
+        self.taken_back.load(Ordering::SeqCst) != engine.taken_back
+    }
+
     /// The activator of the installation this application was packaged with. A program that is part of no
     /// application runs the one its data root carries. The switches of the operator come from
     /// `read_variable`.
@@ -1674,8 +1689,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
-        let has_its_folders = self.taken_back.load(Ordering::SeqCst) == engine.taken_back;
-        if !has_its_folders || sources.policy_account(engine.account_epoch) != engine.policy_account {
+        if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
             return false;
         }
         let same_keys = told_apart(&models) == engine.provider_keys;
@@ -1698,6 +1712,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn folder_taken_back(&self) {
         self.taken_back.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
     }
 }
 

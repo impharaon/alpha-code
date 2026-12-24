@@ -1066,8 +1066,7 @@ impl HostCore {
             // Without a first frame there is no drawn page: the call itself is about the live one.
             return Ok(Some((self.workspace_page_props(window, state), true)));
         }
-        let presented = || state.presented.as_ref().and_then(|presented| presented.workspace.as_ref());
-        let Some(drawn) = state.workspace_on_screen.as_ref().or_else(presented) else { return Ok(None) };
+        let Some(drawn) = state.pressed(|drawn| drawn.workspace.as_ref()) else { return Ok(None) };
         let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
         // Typed text is the window's alone, up to the last key.
         let typed = state.parts.workspace().typed.clone();
@@ -1507,9 +1506,6 @@ impl HostCore {
     /// Takes what the terminals wrote since the last frame and looks at the folder of every window
     /// that shows the workspace page for the first time. Returns whether a page changed.
     pub(super) fn poll_workspaces(&mut self) -> bool {
-        for state in self.windows.values_mut() {
-            state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
-        }
         // While a clear removes what is stored this waits: nobody asked for it.
         if !self.data_clear.is_running() {
             self.restore_last_folder();

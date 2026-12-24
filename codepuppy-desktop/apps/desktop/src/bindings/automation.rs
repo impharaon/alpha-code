@@ -47,7 +47,8 @@ pub fn props(
     let runs = chosen.as_ref().map(|id| service.history(id)).unwrap_or_default();
     let cloud_jobs = runs.last().map_or(&[][..], |run| &run.cloud_jobs);
     let cloud_jobs = cloud_jobs.iter().rev().map(|linked| cloud_view(linked, &followed)).collect();
-    let history = runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run, locale), label: slot_label(run) });
+    let history =
+        runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run, locale), label: when(run, locale) });
     let history = history.collect();
     let new_task = NewTaskView {
         typed: new.typed,
@@ -84,15 +85,42 @@ fn cloud_view(linked: &LinkedCloudJob, followed: impl Fn(&CloudJobId) -> bool) -
 
 fn run_view(run: &RunRecord, locale: Locale) -> RunView {
     let badge = match &run.phase {
-        RunPhase::PendingStage | RunPhase::Staged => RunBadge::Pending,
+        RunPhase::WaitsForEngine | RunPhase::PendingStage | RunPhase::Staged => RunBadge::Pending,
         RunPhase::Running { .. } => RunBadge::Running,
         RunPhase::Succeeded { .. } => RunBadge::Succeeded,
         RunPhase::Cancelled => RunBadge::Cancelled,
         RunPhase::Failed { reason: RunFailureReason::BlockedByModeration } => RunBadge::BlockedByModeration,
         RunPhase::Failed { .. } => RunBadge::Failed,
     };
-    let refused = run.phase == RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
-    RunView { run_id: run.run_id.clone(), badge, note: refused.then(|| unsandboxed_note(locale).to_owned()) }
+    let note = match &run.phase {
+        RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused } => Some(unsandboxed_note(locale)),
+        RunPhase::WaitsForEngine => Some(waiting_note(locale)),
+        RunPhase::Cancelled => None,
+        _ => run.waited_for_engine.then(|| waited_note(locale)),
+    };
+    RunView { run_id: run.run_id.clone(), badge, note: note.map(str::to_owned) }
+}
+
+/// Why a run that is due has not begun.
+const fn waiting_note(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始。",
+        Locale::EnUs => {
+            "You took back access to a folder. This run starts with the new permissions once the work in progress \
+             has ended."
+        }
+    }
+}
+
+/// Why a run began later than it was due.
+const fn waited_note(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "这次运行比计划时间晚开始：你收回了一个文件夹权限，它等到能按新的权限运行时才开始。",
+        Locale::EnUs => {
+            "This run started later than planned: you had taken back access to a folder, and it waited until it \
+             could run with the new permissions."
+        }
+    }
 }
 
 /// Why a run without a sandbox did not start, and what to do about it.
@@ -128,9 +156,17 @@ fn utc_label(at: codepuppy_contracts::primitives::UtcTimestamp, with_year: bool)
     }
 }
 
-/// `MM-DD HH:MM` of the run's slot, in UTC.
-fn slot_label(run: &RunRecord) -> String {
-    utc_label(run.slot, false)
+/// `MM-DD HH:MM` of the run's slot, in UTC, and when it began if it had to wait first.
+fn when(run: &RunRecord, locale: Locale) -> String {
+    let slot = utc_label(run.slot, false);
+    if !run.waited_for_engine || matches!(run.phase, RunPhase::WaitsForEngine | RunPhase::Cancelled) {
+        return slot;
+    }
+    let began = utc_label(run.started_at, false);
+    match locale {
+        Locale::ZhCn => format!("{slot} · 等新权限生效，{began} 开始"),
+        Locale::EnUs => format!("{slot} · waited for new permissions, started {began}"),
+    }
 }
 
 fn utc_offset(minutes: i16) -> String {

@@ -61,7 +61,6 @@ pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
-use crate::composition::local::EngineProjects;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -84,6 +83,9 @@ pub struct ApprovalOrigin {
     pub project: ProjectId,
     pub workspace: WorkspaceId,
     pub directory: CanonicalDirectory,
+    /// What the engine calls the project, looked up before the desk had the request; `None` where it has none
+    /// of its own.
+    pub engines: Option<ProjectId>,
 }
 
 /// One approval request the engine asked for, with the facts the card shows.
@@ -158,14 +160,12 @@ pub struct DecisionContext {
 }
 
 /// Where one decision writes: the policy documents, the engine's replies, the directory-write
-/// re-check with its fence, the locations no directory approval may reach, and what the engine calls the
-/// project a decision is kept for.
+/// re-check with its fence, and the locations no directory approval may reach.
 pub struct DecisionStores<'a> {
     pub policy: &'a PolicyJsonStores,
     pub replies: Option<&'a Arc<dyn ApprovalReplyPort>>,
     pub directory: &'a dyn DirectoryApprovalPorts,
     pub protected: &'a ProtectedRoots,
-    pub projects: &'a EngineProjects,
 }
 
 /// The decision states of this data root: in memory, and on disk in the approval journal while a
@@ -455,19 +455,18 @@ impl ApprovalDesk {
     }
 
     /// Looks up whether `account` allowed the pending `request` for good in the project it came from. A
-    /// document that cannot be read allows nothing: the user is asked. Reads the disk and may ask the engine.
+    /// document that cannot be read allows nothing: the user is asked. Reads that document and nothing else.
     pub fn look_up_rule(
         &mut self,
         request: &ApprovalRequestId,
         account: Option<&AccountId>,
         policy: &PolicyJsonStores,
-        projects: &EngineProjects,
     ) {
         let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) else { return };
         let Some(origin) = &pending.origin else { return };
         let workspace_key = origin.workspace.as_str().to_owned();
         let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key };
-        let partitions = partitions_of(&scope, account, projects.name(&origin.directory));
+        let partitions = partitions_of(&scope, account, origin.engines.clone());
         pending.remembered = policy.rules().is_ok_and(|rules| rules.remembers_in(&partitions, &pending.facts));
     }
 
@@ -510,7 +509,7 @@ impl ApprovalDesk {
         }
         if choice == ApprovalChoice::UnderRule {
             // The rule may have been taken back since it was looked up. The card then waits for the user.
-            self.look_up_rule(&pending.request, context.account.as_ref(), stores.policy, stores.projects);
+            self.look_up_rule(&pending.request, context.account.as_ref(), stores.policy);
             if !self.get(&pending.request).is_some_and(|pending| pending.remembered) {
                 return Err(ApprovalError::RuleGone);
             }
@@ -520,8 +519,7 @@ impl ApprovalDesk {
         let ports = DeskPorts {
             stores: stores.policy,
             facts: pending.facts.clone(),
-            directory: pending.origin.as_ref().map(|origin| origin.directory.clone()),
-            projects: stores.projects,
+            engines: pending.origin.as_ref().and_then(|origin| origin.engines.clone()),
             fingerprint: pending.fingerprint,
             account: context.account.clone(),
             saved_at: SavedAt::from_utc(clock.now_utc()),
@@ -630,9 +628,8 @@ pub(super) const CLOUD_DISPATCH: &str = "plugin:codepuppy-cloud:cloud_dispatch";
 struct DeskPorts<'a> {
     stores: &'a PolicyJsonStores,
     facts: ApprovalFacts,
-    /// The open workspace the call came from.
-    directory: Option<CanonicalDirectory>,
-    projects: &'a EngineProjects,
+    /// What the engine calls the project the call came from.
+    engines: Option<ProjectId>,
     fingerprint: PermissionFingerprint,
     account: Option<AccountId>,
     saved_at: SavedAt,
@@ -656,9 +653,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
             return egress.remember(destination, self.saved_at.clone());
         }
-        let directory = self.directory.as_ref().filter(|_| matches!(scope, ApprovalScope::Project { .. }));
-        let engines = directory.and_then(|directory| self.projects.name(directory));
-        let partitions = partitions_of(scope, self.account.as_ref(), engines);
+        let partitions = partitions_of(scope, self.account.as_ref(), self.engines.clone());
         if partitions.is_empty() {
             return Ok(());
         }
@@ -1543,9 +1538,7 @@ mod tests {
     ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
         let directory = crate::composition::local::LocalDirectoryApprovals { stores: policy, account: None };
         let protected = ProtectedRoots::default();
-        let projects = EngineProjects::default();
-        let stores =
-            DecisionStores { policy, replies, directory: &directory, protected: &protected, projects: &projects };
+        let stores = DecisionStores { policy, replies, directory: &directory, protected: &protected };
         desk.decide(card, choice, &DecisionContext { account: None }, &stores, clock, &*IDS)
     }
 
@@ -1751,6 +1744,7 @@ mod tests {
             project: ProjectId::new("prj_1").unwrap(),
             workspace: WorkspaceId::new("wsp_1").unwrap(),
             directory: CanonicalDirectory::new("/nowhere/at/all").unwrap(),
+            engines: Some(ProjectId::new("engine-1").unwrap()),
         };
         let ask = |desk: &mut ApprovalDesk, name: &str| {
             let facts = ApprovalFacts {
@@ -1766,7 +1760,7 @@ mod tests {
             let request = ApprovalRequestId::new(name).unwrap();
             desk.ask(request.clone(), session("ses_a"), facts, name.to_owned(), host_fence(), &clock).unwrap();
             desk.bind_origin(&request, Some(origin.clone()));
-            desk.look_up_rule(&request, None, &policy, &EngineProjects::default());
+            desk.look_up_rule(&request, None, &policy);
             desk.pending().last().unwrap().presented()
         };
         let card = ask(&mut desk, "per_1");
@@ -1782,7 +1776,7 @@ mod tests {
         let card = ask(&mut desk, "per_3");
         assert_eq!(desk.answered_before(&clock), Some((card.clone(), ApprovalChoice::UnderRule)));
         let scope = ApprovalScope::Project { project_id: origin.project, workspace_key: "wsp_1".to_owned() };
-        let partitions = partitions_of(&scope, None, EngineProjects::default().name(&origin.directory));
+        let partitions = partitions_of(&scope, None, origin.engines);
         policy.take_back_rule(&partitions, "shell", "cargo test").unwrap();
         let late = decide(&mut desk, &card, ApprovalChoice::UnderRule, &policy, Some(&port), &clock);
         assert_eq!((late, lock(&replies.sent).len()), (Err(ApprovalError::RuleGone), 2), "nothing is allowed");

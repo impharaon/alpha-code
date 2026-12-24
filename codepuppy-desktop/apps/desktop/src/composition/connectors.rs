@@ -27,7 +27,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
 use codepuppy_engine::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnectionHandle, EngineConnector, EngineReadError,
-    LocalConnector, SignInState, prepare_engine_directory,
+    ExchangeFailure, LocalConnector, NotSentReason, SignInState, prepare_engine_directory,
 };
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
@@ -124,6 +124,11 @@ struct Held {
 /// (`packages/ext/host/main/codepuppy-config-injection.ts`).
 fn is_free(listed: Option<&EngineConnector>) -> bool {
     listed.is_none_or(|listed| listed.state == ConnectorState::Disabled && !listed.signs_in())
+}
+
+/// Whether the connector of `launch` is a service elsewhere, and no process of the engine's.
+const fn is_remote(launch: &ConnectorLaunch) -> bool {
+    matches!(launch.connector.endpoint, ConnectorEndpoint::Http { .. })
 }
 
 /// What the engine calls the connector of `launch`.
@@ -242,6 +247,14 @@ impl EngineConnectors {
         self.engine.on_connection(EngineDemand::user("customization.connector"), call)
     }
 
+    /// The same where `call` uses the connector of `launch`. A process works inside the fence of its engine.
+    fn on_engine_for<T>(&self, launch: &ConnectorLaunch, call: impl FnOnce(&EngineConnectionHandle) -> T) -> Option<T> {
+        if is_remote(launch) {
+            return self.on_engine(call);
+        }
+        self.engine.on_connection_inside_the_fence(EngineDemand::user("customization.connector"), call)
+    }
+
     fn switched_on(&self) -> MutexGuard<'_, Vec<SwitchedOn>> {
         self.switched_on.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -333,17 +346,20 @@ impl EngineConnectors {
         if !is_free && before.is_none() {
             return Ok(());
         }
-        let is_remote = matches!(launch.connector.endpoint, ConnectorEndpoint::Http { .. });
-        let address = plain_address(launch).filter(|_| is_remote);
+        let address = plain_address(launch);
         let now = Held { project: launch.project(), address: address.map(str::to_owned), is_off: false };
         if let Some(address) = address {
             if !is_free && before.as_ref() == Some(&now) {
                 return Ok(());
             }
             engine.add_remote_connector(name, address, Some(folder))?;
-        } else if is_remote {
+        } else if is_remote(launch) {
             return Ok(());
         } else if let Some(process) = process_of(launch, folder) {
+            if self.engine.has_a_folder_taken_back_in(engine.generation()) {
+                // It could still write there. The engine that follows is told of it.
+                return Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(NotSentReason::Closed)));
+            }
             engine.add_local_connector(name, &process, folder)?;
         } else {
             let is_process = before.is_some_and(|before| before.address.is_none());
@@ -663,7 +679,7 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         let out_of_reach = || StartFailure::clean(CONNECTOR_OUT_OF_REACH);
         let name = name_of(launch).ok_or_else(out_of_reach)?.to_owned();
         let listing = Listing { name, project: launch.project().or_else(|| launch.directory.clone()) };
-        let ended = self.0.on_engine(|engine| {
+        let ended = self.0.on_engine_for(launch, |engine| {
             let listed = engine.connector(&listing.name, listing.project.as_ref())?;
             let folder = listing.project.as_ref().or(engine.default_directory());
             if let Some(folder) = folder.filter(|_| is_free(listed.as_ref())) {

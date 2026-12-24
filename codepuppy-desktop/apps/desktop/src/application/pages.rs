@@ -35,6 +35,8 @@ pub(super) struct Drawing<'a> {
     pub(super) models: &'a ModelsSnapshot,
     /// What the rail is drawn from, while it is open.
     pub(super) workspace: Option<&'a PresentedWorkspace>,
+    /// What the page in the middle is drawn from, where its presses go by it.
+    pub(super) page: Option<&'a PresentedPage>,
     /// Where the sidebar leads.
     pub(super) sidebar: &'a Sidebar,
 }
@@ -57,14 +59,14 @@ impl HostCore {
 
     /// The page `surface`.
     fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
-        let Drawing { window, state, settings, models, .. } = *drawing;
+        let Drawing { window, state, settings, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
-            Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
+            Surface::Models => feature_models::view(page?.models()?),
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
-            Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
-            Surface::Automations => feature_automation::view(&self.automation_props(state)),
-            Surface::Settings => feature_settings::view(&self.settings_props(state, settings, models)),
+            Surface::Customization => feature_customization::view(page?.customization()?),
+            Surface::Automations => feature_automation::view(page?.automations()?),
+            Surface::Settings => feature_settings::view(&page?.settings()?.props),
             Surface::Account => feature_account::view(&self.account_page(window, settings)),
         })
     }

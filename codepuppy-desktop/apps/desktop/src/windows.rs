@@ -17,6 +17,7 @@ use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
 
 use crate::application::approval_desk::PresentedApproval;
+use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
 use crate::application::{HostError, WindowParts};
 use crate::bindings::sidebar::Sidebar;
@@ -45,6 +46,42 @@ pub struct PresentedWorkspace {
     pub props: feature_workspace::ViewProps,
 }
 
+/// What the page of a window was drawn from, where a press finds what it is about by a row or by what is
+/// shown in detail. It means the entry drawn there, whatever another window changed since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentedPage {
+    Settings(Box<PresentedSettings>),
+    Models(Box<feature_models::ViewProps>),
+    Customization(Box<feature_customization::ViewProps>),
+    Automations(Box<feature_automation::ViewProps>),
+}
+
+impl PresentedPage {
+    pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
+        if let Self::Settings(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
+        if let Self::Models(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn customization(&self) -> Option<&feature_customization::ViewProps> {
+        if let Self::Customization(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn automations(&self) -> Option<&feature_automation::ViewProps> {
+        if let Self::Automations(page) = self { Some(page) } else { None }
+    }
+}
+
+/// The settings page a window drew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentedSettings {
+    /// The rules it listed, with where they are saved; `None` until they were read.
+    pub(crate) rules: Option<SavedRules>,
+    pub props: feature_settings::ViewProps,
+}
+
 /// What a window showed in its last frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Presented {
@@ -69,7 +106,9 @@ pub struct Presented {
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
     /// What the rail beside the chat was drawn from while it was open.
-    pub workspace: Option<Arc<PresentedWorkspace>>,
+    pub workspace: Option<PresentedWorkspace>,
+    /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.
+    pub page: Option<PresentedPage>,
 }
 
 impl Presented {
@@ -160,11 +199,9 @@ pub(crate) struct WindowState {
     pub(crate) opening: VecDeque<Opening>,
     /// The folder of the first of them is being looked up; the others wait for it.
     pub(crate) looking_up: bool,
-    pub(crate) presented: Option<Presented>,
-    /// The workspace page on the screen when the window's frame began. What the frame's poll brings
-    /// is drawn, and so presented, before the frame hands on the press that waits: the press was
-    /// made on this page and finds its row by position.
-    pub(crate) workspace_on_screen: Option<Arc<PresentedWorkspace>>,
+    pub(crate) presented: Option<Arc<Presented>>,
+    /// What was on the screen when the window's frame began ([`Self::pressed`]).
+    on_screen: Option<Arc<Presented>>,
     /// The shared generation of the host its last frame showed.
     pub(crate) rendered_generation: u64,
     /// Something this window shows and not every window does changed since its last frame.
@@ -187,12 +224,24 @@ impl WindowState {
             opening: VecDeque::new(),
             looking_up: false,
             presented: None,
-            workspace_on_screen: None,
+            on_screen: None,
             rendered_generation: 0,
             is_changed: false,
             job_error: None,
             parts: WindowParts::default(),
         }
+    }
+
+    /// A frame of the window begins, or the host looks after itself between two of them.
+    pub(crate) fn frame_begins(&mut self) {
+        self.on_screen.clone_from(&self.presented);
+    }
+
+    /// The part `of` the picture a press was made on. What a frame's poll brings is drawn, and so presented,
+    /// before the frame hands on the press that waits: that one was made on what was there before, and a row
+    /// or a card in its place may be another one by now. `None` before that part was ever drawn.
+    pub(crate) fn pressed<T: ?Sized>(&self, of: impl Fn(&Presented) -> Option<&T>) -> Option<&T> {
+        self.on_screen.as_deref().and_then(&of).or_else(|| self.presented.as_deref().and_then(&of))
     }
 
     /// Whether the window shows the page `surface` now: in the middle, or beside the chat.
@@ -255,7 +304,7 @@ impl WindowState {
         };
         self.page_composing = None;
         self.presented = None;
-        self.workspace_on_screen = None;
+        self.on_screen = None;
         self.job_error = None;
         self.leave_session();
         left
@@ -374,7 +423,7 @@ impl WindowManager {
     /// `window` shows the settings `shown`: its next edit is based on them.
     pub(crate) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
         if let Some(presented) = self.windows.get_mut(&window).and_then(|state| state.presented.as_mut()) {
-            presented.settings.clone_from(shown);
+            Arc::make_mut(presented).settings.clone_from(shown);
         }
     }
 

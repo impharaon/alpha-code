@@ -88,7 +88,7 @@ use crate::runtime::{
     CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError,
 };
 use crate::shell::WindowShell;
-use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};
+use crate::windows::{ChatSlot, Opening, Presented, PresentedPage, WindowManager, WindowState, WindowSummary};
 
 use self::account::{AccountEffect, AccountScope, AccountStart};
 use self::approval_desk::{
@@ -117,7 +117,7 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
 pub mod approval_desk;
-mod approvals;
+pub(crate) mod approvals;
 mod automation;
 pub mod automation_host;
 pub(crate) mod background;

@@ -908,7 +908,13 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_customization::intent_action(&core.customization_props(window, state), intent)
+            let mut props = core.customization_props(window, state);
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.customization());
+            if let Some(drawn) = drawn {
+                // What was typed counts as it is now.
+                props = feature_customization::ViewProps { import_path: props.import_path, ..drawn.clone() };
+            }
+            feature_customization::intent_action(&props, intent)
         };
         match action {
             Some(action) => self.customization_action(window, action),
@@ -2827,6 +2833,9 @@ mod tests {
                     }
                 }
                 until(&mut rt, &case, |_| desk.web.times(&offer.address()) > fetched);
+                // Its files do not come yet, so whoever holds it from now on came to wait for it.
+                let holds = |rt: &Runtime<WindowShell>| host(rt).core.borrow().extensions_host().who_hold_the_install();
+                let before = holds(&rt);
                 match then {
                     Page(window) => press_install(&rt, window),
                     Chat => {
@@ -2835,10 +2844,9 @@ mod tests {
                         chats.push(std::thread::spawn(move || answers.answer(&engine(), &request)));
                     }
                 }
-                let asked = std::time::Instant::now();
                 until(&mut rt, &case, |rt| {
                     assert!(page(rt).find("customization/request").is_none(), "{case}: nobody is asked again");
-                    asked.elapsed() > Duration::from_millis(150)
+                    holds(rt) > before
                 });
                 desk.web.stall(None);
                 settle(&mut rt);

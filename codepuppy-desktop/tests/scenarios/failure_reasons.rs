@@ -37,6 +37,7 @@ use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
+use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
 use packages::pid;
 use support::*;
 use wave2::{RecordingReplies, Reply, start_host};
@@ -281,7 +282,8 @@ fn endpoints_that_cannot_be_read_are_named_and_kept() {
     assert_eq!(value(&rt, "models/custom-url"), "https://lab.example.test/v1");
 }
 
-/// Another window removed the endpoint first. Pressing again would never work; choosing again does.
+/// Another window removed the endpoint first. Pressing again would never work; choosing again does. The one
+/// that has its place by then is not meant.
 #[test]
 fn an_endpoint_another_window_removed_is_not_there_to_be_removed() {
     let world = World::new("reasons-removed");
@@ -289,16 +291,24 @@ fn an_endpoint_another_window_removed_is_not_there_to_be_removed() {
     let mut rt = window(&host, Surface::Models);
     type_endpoint(&mut rt);
     press(&mut rt, "models/custom-save");
-    until(&mut rt, "the endpoint", |rt| !entries(rt, "models/custom-enabled").is_empty());
+    until(&mut rt, "the endpoint", |rt| entries(rt, "models/custom-enabled") == ["Lab"]);
+    press(&mut rt, "models/custom-add");
+    for (field, text) in [("id", "my-shop"), ("name", "Shop"), ("url", "https://shop.example.test"), ("model", "till")]
+    {
+        fill(&mut rt, &format!("models/custom-{field}"), text);
+    }
+    press(&mut rt, "models/custom-save");
+    until(&mut rt, "the other endpoint", |rt| entries(rt, "models/custom-enabled") == ["Lab", "Shop"]);
     let mut other = window(&host, Surface::Models);
     press(&mut other, "models/picker");
     let remove = action_list_key("models/custom-enabled", 0, "remove");
     press_only(&mut rt, &remove);
-    press_only(&mut other, &remove);
     settle_writes(&mut rt);
+    // The picture this window shows has them both.
+    press_only(&mut other, &remove);
     settle_writes(&mut other);
     assert_eq!((failure(&rt), failure(&other)), (None, Some(Message::AppItemChanged)));
-    assert_eq!(entries(&other, "models/custom-enabled"), [""; 0]);
+    assert_eq!(entries(&other, "models/custom-enabled"), ["Shop"]);
 }
 
 // ── extensions ──────────────────────────────────────────────────────────────────────────────
@@ -331,8 +341,10 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     press(&mut other, "customization/tab-connectors");
     choose(&mut other, "customization/installed-item", video.as_str());
     press_only(&mut rt, "customization/detail-uninstall");
-    press_only(&mut other, "customization/detail-uninstall");
     settle_writes(&mut rt);
+    // This window was pressed before it drew that.
+    let item = ItemRef { id: video.clone(), scope: InstallScope::Global };
+    host.customization_action(id_of(&other), CustomizationAction::Uninstall(item)).unwrap();
     settle_writes(&mut other);
     assert_eq!((failure(&rt), failure(&other)), (None, Some(Message::AppItemChanged)));
     assert_eq!(host.package_state(&video, &InstallScope::Global), None);

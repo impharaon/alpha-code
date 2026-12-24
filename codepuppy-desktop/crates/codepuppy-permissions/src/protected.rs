@@ -60,6 +60,10 @@ const CONFIGURATION_IN_HOME: [(Kind, &str); 6] = [
     (ProtectedLocation::NamePrefix, ".zcompdump"),
 ];
 
+/// The command that opens this application from a terminal, where the application installs it: the user runs
+/// it outside of every fence.
+const COMMAND_IN_HOME: &str = ".local/bin/codepuppy";
+
 /// The folder of an engine's data the extension reads the tool policy from (`defaultPolicyBaseDir`).
 pub const TOOL_POLICY_FOLDER: &str = "codepuppy-tool-policy";
 
@@ -107,6 +111,16 @@ impl ProtectedRoots {
     #[must_use]
     pub fn with_credentials(mut self, folder: &CanonicalDirectory) -> Self {
         self.credentials.push(ProtectedLocation::Subtree(folder.as_str().to_owned()));
+        self
+    }
+
+    /// The same with the command of this application in the user's `home`, where it `is_there`. A fence keeps
+    /// the folders above what it protects from being made as well, and other programs of the user are
+    /// installed in this one.
+    #[must_use]
+    pub fn with_command(mut self, home: &CanonicalDirectory, is_there: impl FnOnce(&str) -> bool) -> Self {
+        self.configuration
+            .extend(Some(below(home, COMMAND_IN_HOME)).filter(|path| is_there(path)).map(ProtectedLocation::Entry));
         self
     }
 

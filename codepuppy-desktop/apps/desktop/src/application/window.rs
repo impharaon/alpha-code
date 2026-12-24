@@ -139,7 +139,7 @@ impl DesktopHost {
 
     /// What `window` showed in its last frame.
     pub fn presented(&self, window: WindowId) -> Option<Presented> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.presented.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.presented.as_deref().cloned())
     }
 
     /// Whether `window` has not yet shown the current state of the services, or of what is its own. Another

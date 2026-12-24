@@ -1278,8 +1278,14 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let props = core.models_props(window, state, &settings, &core.window_models(window, &settings));
-            feature_models::intent_action(&props, intent)
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.models());
+            match drawn {
+                Some(drawn) => feature_models::intent_action(drawn, intent),
+                None => {
+                    let models = core.window_models(window, &settings);
+                    feature_models::intent_action(&core.models_props(window, state, &settings, &models), intent)
+                }
+            }
         };
         if let Some(action) = action {
             return self.models_action(window, action);

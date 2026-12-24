@@ -871,6 +871,15 @@ impl CapabilityRulesDocument {
             .map_or(&[], |grants| grants.grants.as_slice())
     }
 
+    /// Every workspace the document keeps grants of `account` for.
+    pub(crate) fn workspaces_of<'a>(
+        &'a self,
+        account: &AccountPartition,
+    ) -> impl Iterator<Item = &'a WorkspacePartition> {
+        let own = self.accounts.iter().find(|entry| entry.account == *account);
+        own.into_iter().flat_map(|entry| &entry.workspaces).map(|entry| &entry.workspace)
+    }
+
     /// Every grant of `account`, whichever workspace it is of.
     pub(crate) fn grants_of<'a>(&'a self, account: &AccountPartition) -> impl Iterator<Item = &'a CapabilityGrant> {
         let own = self.accounts.iter().find(|entry| entry.account == *account);

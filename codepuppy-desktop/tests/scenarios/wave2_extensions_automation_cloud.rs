@@ -751,7 +751,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     use codepuppy_desktop::application::approval_desk::{
         ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, DecisionContext, DecisionStores,
     };
-    use codepuppy_desktop::composition::local::{EngineProjects, LocalDirectoryApprovals};
+    use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
     use codepuppy_permissions::DomainError;
     use codepuppy_permissions::directory_fence::ProtectedRoots;
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -762,13 +762,12 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let replies = RecordingReplies::new(&composition);
     let port: Arc<dyn ApprovalReplyPort> = replies.clone();
     let directory = LocalDirectoryApprovals { stores: &composition.policy, account: None };
-    let (protected, projects) = (ProtectedRoots::default(), EngineProjects::default());
+    let protected = ProtectedRoots::default();
     let stores = DecisionStores {
         policy: &composition.policy,
         replies: Some(&port),
         directory: &directory,
         protected: &protected,
-        projects: &projects,
     };
     let fence = EpochFence {
         account_epoch: codepuppy_contracts::entities::AccountEpoch::new(1),

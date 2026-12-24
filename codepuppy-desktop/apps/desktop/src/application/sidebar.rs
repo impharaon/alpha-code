@@ -32,8 +32,7 @@ impl DesktopHost {
         let target = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let drawn = state.presented.as_ref().and_then(|presented| presented.sidebar.target(listbox, index));
-            drawn.cloned()
+            state.pressed(|drawn| drawn.sidebar.target(listbox, index)).cloned()
         };
         match target {
             Some(SidebarTarget::Page(surface)) => {

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs"
 import { cpus, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { homeVariables } from "../test-isolation/home"
 import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
 import { manifestProblems, type BuildId, type SdkMode } from "./builds"
 import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
@@ -176,7 +177,7 @@ export function detachedEnvironment(folder: string) {
     mkdirSync(join(folder, name), { recursive: true })
     return join(folder, name)
   }
-  return { HOME: at("home"), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp") }
+  return { ...homeVariables(at("home")), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp") }
 }
 
 /** The computer of a run. Its name and its user are nobody's business. */

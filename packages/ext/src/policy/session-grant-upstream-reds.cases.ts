@@ -112,6 +112,15 @@ const KNOWN_RED: Record<string, readonly string[]> = {
   "packages/server/test/permission-saved.test.ts": ["edits saved permissions through PATCH"],
 }
 
+/** The cases of `file` that are red by design, by the decision of the registry that has them so. */
+export function redByDesign(file: string): { decision: string; cases: string[] }[] {
+  const ignored = I13_SAVED_APPROVALS_IGNORED[file] ?? []
+  return [
+    { decision: "engine-db-records-not-honoured", cases: [...ignored] },
+    { decision: "permission-session-grant", cases: (KNOWN_RED[file] ?? []).filter((name) => !ignored.includes(name)) },
+  ].filter(({ cases }) => cases.length > 0)
+}
+
 type Case = { file: string; name: string; failed: boolean }
 
 const unescape = (text: string) =>

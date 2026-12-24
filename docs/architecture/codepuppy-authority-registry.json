@@ -1276,7 +1276,7 @@
         },
         {
           "file": "packages/ext/src/plugin-host.test.ts",
-          "name": "联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch 照常放行(ADR-046 D1)"
+          "name": "联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch 照常放行(ADR-046#search)"
         },
         {
           "file": "packages/ext/src/plugin-host.test.ts",

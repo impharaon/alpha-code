@@ -10,6 +10,8 @@
 
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/processes.rs"]
 mod processes;
 #[path = "../support/production.rs"]
@@ -470,8 +472,7 @@ fn without_a_window(root: &Path, mode: &str) -> Output {
     let home = TempRoot::new("ownership-home", BuildChannel::Dev);
     std::fs::create_dir_all(&home.path).unwrap();
     let mut command = Command::new(PROGRAM);
-    command.env("HOME", &home.path).arg(mode).arg("--data-root").arg(root);
-    command.output().unwrap()
+    home::live_in(&mut command, &home.path).arg(mode).arg("--data-root").arg(root).output().unwrap()
 }
 
 /// Puts an engine into `root` that answers the engine's protocol. Each one notes, when it starts, which of

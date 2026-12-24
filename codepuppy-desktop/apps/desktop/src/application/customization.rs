@@ -397,6 +397,12 @@ impl HostCore {
         Ok(self.submit_lane_work_or(Some(window), lane, abort, work)?)
     }
 
+    /// The lane for what a plugin needs of the outside besides its files: theirs, or `beside` while those of
+    /// some package are on their way, which can take minutes.
+    const fn outside_lane(&self, beside: LaneName) -> LaneName {
+        if self.extensions.fetching == 0 { LaneName::ExtensionIo } else { beside }
+    }
+
     /// Fetches the published catalog and offers what it lists once it verified.
     fn refresh_catalog(&mut self, window: WindowId) -> Result<(), HostError> {
         self.extensions_step(
@@ -406,7 +412,7 @@ impl HostCore {
                 let clock = Arc::clone(&core.clock);
                 core.outside_step(
                     window,
-                    LaneName::ExtensionIo,
+                    core.outside_lane(LaneName::Cloud),
                     move || fetch.run(clock.as_ref()),
                     move |core, candidate, _| {
                         core.extensions_step(
@@ -452,9 +458,11 @@ impl HostCore {
         lane: LaneName,
         step: impl FnOnce() -> (InstallReceipt, Option<ExtensionsView>) + Send + 'static,
     ) -> Result<(), HostError> {
+        let fetching = usize::from(lane == LaneName::ExtensionIo);
         let work = move || -> HostApply {
             let (receipt, view) = step();
             Box::new(move |core, _, current| {
+                core.extensions.fetching -= fetching;
                 // What changed the identity publishes the view of its own.
                 view.filter(|_| current).into_iter().for_each(|view| core.show_extensions(view));
                 let effect = receipt.settle(core.customization_window(window));
@@ -464,9 +472,12 @@ impl HostCore {
             })
         };
         let abort = move |core: &mut HostCore, _: &ReceiptTag| {
+            core.extensions.fetching -= fetching;
             InstallReceipt::Lost.settle(core.customization_window(window)).ok();
         };
-        Ok(self.submit_lane_work_or(Some(window), lane, abort, work)?)
+        self.submit_lane_work_or(Some(window), lane, abort, work)?;
+        self.extensions.fetching += fetching;
+        Ok(())
     }
 
     fn raise(&mut self, window: WindowId, effect: InstallEffect) -> Result<(), HostError> {
@@ -520,7 +531,7 @@ impl HostCore {
             move |core, test| {
                 core.outside_step(
                     window,
-                    LaneName::ExtensionIo,
+                    core.outside_lane(LaneName::Cloud),
                     move || Ok(test.run()),
                     move |core, outcome, _| {
                         core.extensions_step(
@@ -631,7 +642,7 @@ impl HostCore {
         }
         self.outside_step(
             window,
-            LaneName::ExtensionIo,
+            self.outside_lane(LaneName::Folder),
             move || read_import(&path),
             move |core, plugin, _| {
                 let open = core.windows.ids().into_iter().collect();
@@ -2541,6 +2552,15 @@ mod tests {
         desk.web.stall(None);
         settle(&mut rt);
         assert_eq!((error(&rt), generation(&desk, &offer.key())), (None, Some(1)));
+
+        // With the package there, the lane is free again for what else the page reads.
+        let read = desk.web.times(&published);
+        desk.web.stall(Some(published.clone()));
+        host(&rt).customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+        until(&mut rt, "the catalog is not read again", |_| desk.web.times(&published) > read);
+        assert_eq!(host(&rt).runtime_diagnostics().lane_loads()["extension-io"].running, 1);
+        desk.web.stall(None);
+        settle(&mut rt);
     }
 
     /// Whoever holds the extensions host, an engine that asks or a decision, waits for no file.

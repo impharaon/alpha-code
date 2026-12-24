@@ -365,8 +365,8 @@ pub(super) enum LaneName {
     /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
     /// may wait with it.
     ConnectorSignIn,
-    /// Packages are fetched, checked and unpacked here, however long that takes, and what else a plugin
-    /// needs of the outside is done here. Its ledger is written on the host lane, afterwards.
+    /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
+    /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
 }
 
@@ -653,6 +653,8 @@ struct ExtensionsScope {
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
     /// When idle connectors were last looked for.
     swept: Option<MonotonicInstant>,
+    /// The packages whose files are on their way.
+    fetching: usize,
 }
 
 /// The automation domain; page presses change it on the background lane.
@@ -1046,6 +1048,7 @@ impl DesktopHost {
                 source: packages_source,
                 runtime_snapshot,
                 swept: None,
+                fetching: 0,
             },
             automation: AutomationScope {
                 host: Arc::new(Mutex::new(automations)),

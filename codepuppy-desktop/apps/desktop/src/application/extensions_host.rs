@@ -2001,6 +2001,27 @@ impl ExtensionsHost {
         self.settle(committed, at)
     }
 
+    /// Takes back every credential the packages were given and every sign-in of their connectors the ledger
+    /// knows of. A sign-in that still waits for the user ends as cancelled.
+    pub(super) fn forget_credentials(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        if self.signing_in.take().is_some()
+            && let Some(authorizer) = &self.services.authorizer
+        {
+            authorizer.take_turn();
+        }
+        // Whatever was observed of a connector was observed with them.
+        self.connectors.clear();
+        self.reported.clear();
+        self.instances.clear();
+        if let Some(runtime) = &self.runtime {
+            runtime.retire(|_| true);
+        }
+        let Some(db) = self.existing()? else { return Ok(()) };
+        let committed = db.forget_credentials_tx(at)?;
+        self.settle(committed, at)
+    }
+
     /// Uninstalls a package; a preinstalled one leaves a tombstone so it is never reinstalled
     /// behind the user's back.
     pub fn uninstall(&mut self, key: &PackageKey, at: UtcTimestamp) -> Result<(), CustomizationError> {

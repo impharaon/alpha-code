@@ -141,6 +141,7 @@ impl HostCore {
                     }
                     drop(running);
                 }
+                ClearEffect::ShowExtensions(look) => self.extensions_cleared(look),
                 ClearEffect::Show { domains, running } => {
                     self.show_what_is_left(domains);
                     drop(running);
@@ -181,13 +182,16 @@ impl HostCore {
     }
 
     /// Does on this thread what `leave` allows, once nothing could write any more. `is_done` is whether the
-    /// clear is over with that: whether the credentials went, and nobody lost sight of it before. Waits for
-    /// nobody: what is still written stays, and the clear is not done. Off the frame only, or without a worker
-    /// to do it.
+    /// clear is over with that: whether the credentials went that are not removed here, those of the account and
+    /// the sign-ins engines keep, and nobody lost sight of it before. Waits for nobody: what is still written
+    /// stays, and the clear is not done. Off the frame only, or without a worker to do it.
     fn clear_here(&mut self, leave: WipeAuthorization, is_done: bool) -> Result<ClearPhase, HostError> {
         let writes = Arc::clone(&self.kernel.writes);
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
-            (is_done, None)
+            let root = self.cleared_root();
+            let forgotten = root.forget_keys(&leave);
+            self.extensions_cleared(root.look());
+            (forgotten && is_done, None)
         } else if let Some(_alone) = writes.shut(Instant::now()) {
             // What was begun since the windows forgot the rest.
             self.leave_data_root(true);
@@ -255,6 +259,7 @@ impl HostCore {
     fn cleared_root(&self) -> ClearedRoot {
         ClearedRoot {
             wiper: self.data_clear.wiper.clone(),
+            engine_database: self.data_clear.engine_database.clone(),
             settings: self.settings.store(),
             registration: Arc::clone(self.models.registration()),
             custom: self.models.endpoint_store().clone(),
@@ -352,8 +357,8 @@ impl DesktopHost {
     }
 
     /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
-    /// every credential in memory and on disk and starts a new account epoch. A data clear also
-    /// removes everything inside the data root, and nothing outside it, then shows every window
+    /// every credential in memory and on disk, those of the connectors too, and starts a new account epoch. A
+    /// data clear also removes everything inside the data root, and nothing outside it, then shows every window
     /// the first-run state: default settings, no memory, no typed drafts. Nothing goes while an engine or a
     /// terminal still runs.
     pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
@@ -369,15 +374,22 @@ impl DesktopHost {
             core.finish_settings();
             core.finish_all();
         }
+        let level = authorization.level();
+        // An engine starts for whoever is signed in, so before that account goes.
+        let signed_out = match level {
+            ClearLevel::Credentials => {
+                core.cleared_root().sign_out_of_connectors(core.server.engine().map(AsRef::as_ref))
+            }
+            ClearLevel::Data => None,
+        };
         // Whatever runs by now ends first, or nothing goes.
-        if !core.running(authorization.level()).end(Instant::now() + TERMINALS_WITHIN) {
+        if !core.running(level).end(Instant::now() + TERMINALS_WITHIN) {
             let stopped = core.data_clear.clear.coordinator.stopped(authorization, ClearSubsystem::EngineSidecars);
             let phase = stopped.cloned();
             core.data_clear.clear.answer_again();
             core.kernel.redraw();
             return Ok(phase?);
         }
-        let level = authorization.level();
         let credentials_gone = core.account.service().is_some_and(|account| forget_account(account, level));
         if authorization.level() == ClearLevel::Data {
             if let Some(shut) = &core.data_clear.clear.answers_shut {
@@ -385,6 +397,6 @@ impl DesktopHost {
             }
             core.leave_data_root(false);
         }
-        core.clear_here(authorization, credentials_gone)
+        core.clear_here(authorization, credentials_gone && signed_out.unwrap_or(true))
     }
 }

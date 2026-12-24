@@ -536,6 +536,12 @@ pub struct EngineState {
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
     pub local: BTreeSet<String>,
+    /// Where an engine keeps its sign-ins. Those of this one are below, and the file only says that it has some.
+    pub database: PathBuf,
+    /// The sign-ins it keeps, each with the connector it is for.
+    pub sign_ins: BTreeMap<String, String>,
+    /// It does not let go of a sign-in.
+    pub clings: bool,
     /// The engine does not come up.
     pub broken: bool,
     /// The repositories it knows, as it lists them.
@@ -618,7 +624,9 @@ impl Engine {
         let document = |key| data_root.join(codepuppy_storage::relative_path(key));
         let platform = ["deepseek-v4-flash", "deepseek-v4-pro"].map(|model| (PLATFORM.to_owned(), model.to_owned()));
         let rules = document(LayoutKey::PolicyCapabilityRules);
-        let state = EngineState { platform: platform.to_vec(), rules, ..EngineState::default() };
+        let root = TempRoot::borrowed(data_root.to_path_buf(), BuildChannel::Dev);
+        let database = root.compose().engine_storage.database;
+        let state = EngineState { platform: platform.to_vec(), rules, database, ..EngineState::default() };
         let state = Arc::new(Mutex::new(state));
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
@@ -717,7 +725,23 @@ impl Engine {
             ("GET", ["integration", id, "connect", "oauth", _]) => {
                 // The user agreed on the page: the engine holds the token from now on.
                 state.connectors.insert((*id).to_owned(), "disabled");
+                state.sign_ins.insert(format!("cred_{id}"), (*id).to_owned());
+                write(&state.database, b"");
                 data(json!({ "status": "complete" }))
+            }
+            ("GET", ["credential"]) => {
+                let row = |(id, of): (&String, &String)| {
+                    let value = json!({ "type": "oauth", "methodID": "oauth", "access": "FAKE-access" });
+                    json!({ "id": id, "integrationID": of, "label": "default", "value": value, "active": true })
+                };
+                data(state.sign_ins.iter().map(row).collect())
+            }
+            ("DELETE", ["credential", _]) if state.clings => refused(500, "UnknownError"),
+            ("DELETE", ["credential", id]) => {
+                if let Some(of) = state.sign_ins.remove(*id) {
+                    state.connectors.insert(of, "needs_auth");
+                }
+                Reply::Json(204, Value::Null)
             }
             (_, ["session", id, rest @ ..]) | (_, ["experimental", "session", id, rest @ ..]) => {
                 if !state.chats.contains_key(*id) {

@@ -423,8 +423,8 @@ messages! {
     }
     SettingsClearCredentialsTitle = "settings.clear.credentials.title" { zh: "清除凭证", en: "Clear credentials" }
     SettingsClearCredentialsDetail = "settings.clear.credentials.detail" {
-        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥与登录仍会保留。",
-        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys and sign-ins of connectors (MCP) stay."
+        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥将一并删除,再次使用需在定制中心重新填写;连接器的登录也将清除,需重新授权。",
+        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys of connectors (MCP) go too, and you enter them again in Customize to use them. Their sign-ins are cleared as well, so sign in to them again."
     }
     SettingsClearCredentialsConfirm = "settings.clear.credentials.confirm" { zh: "清除并登出", en: "Clear and sign out" }
     SettingsClearDataTitle = "settings.clear.data.title" { zh: "永久删除全部数据?", en: "Permanently delete all data?" }
@@ -444,6 +444,10 @@ messages! {
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."
+    }
+    SettingsClearConnectorsStay = "settings.clear.connectors-stay" {
+        zh: "连接器的密钥或登录没有清完，还在这台电脑上，请再清一次",
+        en: "Some keys or sign-ins of connectors are still on this computer. Clear again."
     }
     SettingsCapabilityLabel = "settings.capability.label" {
         zh: "引擎与扩展能力配置",

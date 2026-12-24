@@ -8,7 +8,7 @@
 //! the data root.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
@@ -320,6 +320,7 @@ impl Composition {
             memory: Box::new(self.memory.clone()),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
+            engine_database: self.engine_storage.database.clone(),
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -591,6 +592,8 @@ pub(crate) struct HostParts {
     pub memory: Box<dyn MemoryPorts>,
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
+    /// What engines keep, once one ran on the data root.
+    pub engine_database: PathBuf,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub wallet_page: Option<Arc<dyn WalletPagePort>>,
     pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,

@@ -473,8 +473,15 @@ messages! {
     }
     WorkspaceFilesShown = "workspace.files.shown" { zh: "显示哪些文件", en: "Files to show" }
     WorkspaceFilesAll = "workspace.files.all" { zh: "全部", en: "All" }
+    WorkspaceFilesFailed = "workspace.files.failed" { zh: "没能读取这个目录。", en: "Couldn't read this folder." }
+    WorkspaceFilesEmpty = "workspace.files.empty" { zh: "这个目录是空的", en: "This folder is empty" }
+    WorkspaceFolderMenu = "workspace.folder.menu" { zh: "文件夹操作", en: "Folder actions" }
+    WorkspaceReviewLabel = "workspace.review.label" { zh: "审查", en: "Review" }
+    WorkspaceReviewShown = "workspace.review.shown" { zh: "显示哪些改动", en: "Changes to show" }
+    WorkspaceReviewAll = "workspace.review.all" { zh: "全部改动", en: "All changes" }
+    WorkspaceReviewNone = "workspace.review.none" { zh: "没有改动", en: "No changes" }
     WorkspaceFilesProduced = "workspace.files.produced" { zh: "本次产出", en: "From this chat" }
-    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成的文件", en: "Files written on this Mac" }
+    WorkspaceProducedLabel = "workspace.produced.label" { zh: "本机写成", en: "Written on this Mac" }
     WorkspaceProducedEmpty = "workspace.produced.empty" { zh: "这次对话还没有产出文件", en: "This chat hasn’t written any files yet" }
     WorkspaceProducedFailed = "workspace.produced.failed" {
         zh: "读不到本次对话写成的文件",

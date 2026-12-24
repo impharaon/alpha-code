@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::terminal::TerminalRange;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_ui::components::close_key;
 use codepuppy_ui::host::{Env, Ime, Key, Mods, PhysicalInput, Runtime, WheelEvent};
 use codepuppy_ui::{Node, terminal_foot_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
@@ -35,7 +36,7 @@ fn page(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
     composed.environment.pty = Some(Arc::new(PlainShells(terminals)));
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = opened(host.open_window(Surface::Workspace).headless((1280.0, 1800.0), Env::new(false, 2.0)));
-    until(&mut rt, "the folder", |rt| element(rt, "workspace/terminal-new").is_some());
+    until(&mut rt, "the folder", |rt| element(rt, "workspace/tab-terminal").is_some());
     (host, rt)
 }
 
@@ -217,7 +218,7 @@ fn a_killed_shell_says_so_and_the_next_one_works() {
 
     assert_ne!(terminal(&mut rt), process);
     assert!(element(&rt, "workspace/terminal-ended").is_none());
-    press(&mut rt, "workspace/terminal-close");
+    press(&mut rt, &close_key(feature_workspace::TERMINALS_KEY, 1));
     until(&mut rt, "the ended one", |rt| element(rt, "workspace/terminal-ended").is_some());
     assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
     world.nothing_left_this_computer();

@@ -45,6 +45,8 @@ mod packages;
 
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1583,7 +1585,7 @@ mod with_the_engine_of_this_repository {
         std::fs::create_dir(&other).unwrap();
         let other = CanonicalDirectory::new(other.to_str().unwrap()).unwrap();
         go(&mut rt, Surface::Workspace);
-        press(&mut rt, "workspace/switch");
+        crate::rail::of_folder(&mut rt, codepuppy_ui::Message::WorkspaceSwitchFolder);
         fill(&mut rt, "workspace/folder-input", other.as_str());
         press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the other folder", |rt| host_of(rt).chat(id_of(rt)).is_some_and(|chat| chat.directory == other));

@@ -156,7 +156,7 @@ pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 pub(crate) use use_cases::WindowParts;
 pub(crate) use workspace::WorkspaceWindow;
-pub use workspace::{PreviewViewsPort, UserFiles, WorkspaceFacts};
+pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.

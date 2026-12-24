@@ -21,6 +21,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -65,7 +67,7 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
+use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key, list_item_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::COMPOSER;
@@ -455,23 +457,28 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let data_root = world.root.path.to_str().unwrap();
     assert_eq!(host.chat(id), None, "no folder was chosen");
     assert!(host.workspaces_snapshot().open.is_empty());
-    assert!(element(&rt, "workspace/directory").is_none() && element(&rt, "workspace/terminal-new").is_none());
+    assert!(element(&rt, feature_workspace::WAY_KEY).is_none() && element(&rt, "workspace/tab-terminal").is_none());
     assert!(!drawn(&rt).iter().any(|(_, text)| text.contains(data_root)), "the data root is never offered");
 
     assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
-    assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));
-    choose(&mut rt, "workspace/file", "▸ src");
-    until(&mut rt, "the folder below", |rt| offers(rt, "workspace/file", "  ▸ inner").is_some());
-    choose(&mut rt, "workspace/file", "  ▸ inner");
-    until(&mut rt, "the file below", |rt| offers(rt, "workspace/file", "    main.rs").is_some());
+    until(&mut rt, "the folder", |rt| rail::lists(rt, "src"));
+    let name = world.folder.path.file_name().unwrap().to_str().unwrap();
+    let way = |rt: &Runtime<WindowShell>, at| label_of(rt, &list_item_key(feature_workspace::WAY_KEY, at));
+    let is_in =
+        |rt: &Runtime<WindowShell>, folder| rt.elements().iter().any(|info| info.text.as_deref() == Some(folder));
+    assert!(is_in(&rt, name), "the open folder has its name");
+    rail::enter(&mut rt, "src");
+    rail::enter(&mut rt, "inner");
+    rail::finds(&mut rt, "main.rs");
+    assert_eq!([way(&rt, 0), way(&rt, 1)].map(Option::unwrap), [name, "src"]);
+    assert!(is_in(&rt, "inner"));
 
     // What git says: seen line by line, put back, staged.
     std::fs::write(world.folder.path.join("src/inner/main.rs"), "two\n").unwrap();
     std::fs::write(world.folder.path.join("src/lib.rs"), "library\n").unwrap();
-    press(&mut rt, "workspace/tab-changes");
+    rail::of_folder(&mut rt, Message::WorkspaceReviewAll);
     let change = |entry, part| action_list_key("workspace/changes", entry, part);
     until(&mut rt, "both changes", |rt| element(rt, &change(1, "open")).is_some());
     press(&mut rt, &change(0, "open"));
@@ -482,7 +489,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     until(&mut rt, "the change to go", |rt| element(rt, &change(1, "open")).is_none());
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/inner/main.rs")).unwrap(), "one\n");
     press(&mut rt, &change(0, "stage"));
-    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes").is_none());
+    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes-none").is_some());
     let staged = Command::new("git").args(["diff", "--name-only"]).current_dir(&world.folder.path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&staged.stdout), "", "git has it staged");
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/lib.rs")).unwrap(), "library\n");
@@ -498,17 +505,17 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let mut rt = other;
 
     // A preview belongs to its folder: opening another one takes it away.
-    choose(&mut rt, "workspace/file", "README.md");
+    rail::enter(&mut rt, "README.md");
     until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(value(&rt, "workspace/preview-text"), "# read me\n");
     let second = TempRoot::new("g8-workspace-second", BuildChannel::Dev);
     std::fs::create_dir_all(&second.path).unwrap();
-    press(&mut rt, "workspace/close");
+    rail::of_folder(&mut rt, Message::WorkspaceClose);
     until(&mut rt, "the closed folder", |rt| element(rt, "workspace/choose").is_some());
     until(&mut rt, "the end of the shell", |_| !runs(theirs));
     fill(&mut rt, "workspace/folder-input", second.path.to_str().unwrap());
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the second folder", |rt| element(rt, "workspace/directory").is_some());
+    until(&mut rt, "the second folder", |rt| element(rt, feature_workspace::WAY_KEY).is_some());
     let page = format!("{:?}", host.page(id_of(&rt)).unwrap());
     assert!(!page.contains("read me") && !page.contains(&folder), "nothing of the first folder is left: {page}");
     assert_eq!(host.job_error(id_of(&rt)), None);
@@ -561,14 +568,13 @@ fn the_preview_refuses_a_file_that_is_not_the_recorded_one() {
     composed.environment.preview_authority = Some(Arc::new(recorded));
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the file", |rt| offers(rt, "workspace/file", "report.md").is_some());
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(value(&rt, "workspace/preview-text"), "the report");
 
     // The same length, one byte changed.
     std::fs::write(&report, "the rep0rt").unwrap();
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the refusal", |rt| element(rt, "workspace/preview-blocked").is_some());
     assert_eq!(says(&rt, "workspace/preview-blocked"), Some(Message::WorkspaceIntegrityMismatch.key()));
     assert!(!format!("{:?}", host.page(id_of(&rt)).unwrap()).contains("rep0rt"));

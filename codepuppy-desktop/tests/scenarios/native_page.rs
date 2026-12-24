@@ -21,6 +21,8 @@ mod packages;
 mod picture;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -35,17 +37,35 @@ use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_ui::Locale;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
+use codepuppy_ui::{DiffPress, Locale, diff_part_key};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_workspace::{TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 9] =
-    ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", "automations"];
+const PAGES: [&str; 14] = [
+    "home",
+    "chat",
+    "composer",
+    "model-picker",
+    "approval",
+    "settings",
+    "account",
+    "extensions",
+    "automations",
+    "files",
+    "changes",
+    "terminal",
+    "preview",
+    "code",
+];
+
+/// The pages of the rail, beside a chat whose model changed two files.
+const RAIL_PAGES: [&str; 5] = ["files", "changes", "terminal", "preview", "code"];
 
 /// The size of a new window of the released client.
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -58,6 +78,62 @@ const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说�
 const WRITTEN: [&str; 2] = ["把三件事改成一段话，语气平实一点，", "最后补一句下周要做什么。"];
 const DAILY: &str = "每天汇总周报";
 
+/// What the model changed in `src/summary.ts`: a line begins with ` `, `-` or `+`. It and the files are those of
+/// `packages/ui-mac/test-visual/released/rail.ts`.
+const SUMMARY: &str = r#" import { readFileSync } from "node:fs"
+ 
+ const FILES = ["notes.txt", "todo.txt"]
+ 
+ /** 一份文件里的每一行,空行不算。 */
+ function linesOf(name: string) {
+   return readFileSync(name, "utf8")
+     .split("\n")
+     .map((line) => line.trim())
+     .filter((line) => line !== "")
+ }
+ 
+ /** 把几份文件合成一段话。 */
+-export function summary() {
+-  return FILES.flatMap(linesOf).join(",")
++export function summary(names = FILES) {
++  const said = names.flatMap(linesOf)
++  return `这周做了 ${said.length} 件事:${said.join(";")}。`
+ }
+ 
+ if (import.meta.main) {
+   console.log(summary())
+ }
+"#;
+const REPORT: &str = r##"# 本周周报
+
+这周做了**三件事**：
+
+- 原生窗口已经画出来
+- 输入法可以组字
+- 明暗两种外观都看过
+
+## 下周
+
+| 事情 | 谁 | 哪天 |
+| --- | --- | --- |
+| 右栏照正式版改 | 小王 | 周三 |
+| 写验收记录 | 小李 | 周五 |
+
+> 数字以周五下班前为准。
+
+```ts
+import { summary } from "./src/summary"
+```
+"##;
+const REPORT_NAME: &str = "周报.md";
+const LONG_NAME: &str = "2026-12-第四周-产品与研发联合周报-终稿-已核对-请勿修改.md";
+
+/// The lines of [`SUMMARY`] that were there before (`-`) or are there now (`+`).
+fn summary(side: char) -> String {
+    let lines = SUMMARY.lines().filter(|line| line.starts_with([' ', side]));
+    lines.map(|line| format!("{}\n", &line[1..])).collect()
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [page, look, out] = &words[..] else { return usage() };
@@ -68,7 +144,12 @@ fn main() {
     let home = TempRoot::new("page", BuildChannel::Dev);
     std::fs::create_dir_all(home.path.join("data")).unwrap();
     let folder = home.path.canonicalize().unwrap();
+    let is_of_rail = RAIL_PAGES.contains(&page.as_str());
     write(&folder.join("weekly-report/notes.txt"), "原生窗口\n".as_bytes());
+    if is_of_rail {
+        let files = [("docs/模板.md", "# 模板\n"), ("src/summary.ts", &summary('-')), (LONG_NAME, "# 联合周报\n")];
+        repository(&folder.join("weekly-report"), &files);
+    }
     let at = |name: &str| TempRoot::borrowed(folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
     publish_catalog(&world.platform);
@@ -132,7 +213,7 @@ impl App<'_> {
     fn begins(&mut self, dark: bool) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
-        self.until("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.until("the folder", |rt| rail::lists(rt, "notes.txt"));
         go(&mut self.rt, Surface::Settings);
         self.press("settings/tab-appearance");
         self.press(if dark { "settings/theme-option#2" } else { "settings/theme-option#1" });
@@ -175,8 +256,42 @@ impl App<'_> {
                 self.press("customization/refresh");
                 self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
             }
-            _ => self.automates(),
+            "automations" => self.automates(),
+            _ => self.looks_beside(page),
         }
+    }
+
+    /// One of [`RAIL_PAGES`].
+    fn looks_beside(&mut self, page: &str) {
+        let folder = self.machine.world.directory();
+        for (id, name, text) in [("call_2", "src/summary.ts", &*summary('+')), ("call_3", REPORT_NAME, REPORT)] {
+            let input = json!({ "path": format!("{}/{name}", folder.as_str()), "content": text });
+            self.machine.gateway.calls_next(id, "write", &input);
+        }
+        self.machine.gateway.says_next(ANSWER);
+        fill(&mut self.rt, COMPOSER, ASKED);
+        self.press("conversation/send");
+        self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+        go(&mut self.rt, Surface::Workspace);
+        match page {
+            "changes" => {
+                rail::turn_to(&mut self.rt, WorkspaceTab::Review);
+                self.until("the changes", |rt| says(rt, "summary.ts"));
+                self.press(&diff_part_key(TURN_KEY, 0, DiffPress::Open));
+            }
+            "terminal" => {
+                terminal(&mut self.rt);
+                told(&mut self.rt, "clear && git status --short", |line| line.contains(REPORT_NAME));
+                told(&mut self.rt, "ls", |line| line.starts_with("notes.txt"));
+            }
+            "preview" => rail::enter(&mut self.rt, REPORT_NAME),
+            "code" => {
+                rail::enter(&mut self.rt, "src");
+                rail::enter(&mut self.rt, "summary.ts");
+            }
+            _ => rail::finds(&mut self.rt, REPORT_NAME),
+        }
+        settle_writes(&mut self.rt);
     }
 
     /// The question of the user, for which the model wants to run a command first.

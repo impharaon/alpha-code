@@ -56,7 +56,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert_eq!(review.directory.as_str(), "/tmp/cp-t05-other");',
       ],
     },
-    seen: ["codepuppy://", "workspace/directory"],
+    seen: ["codepuppy://", "workspace/open-folder"],
   },
   "route.session-admission": {
     action: "SessionService",
@@ -474,10 +474,10 @@ export const IPC: Record<string, Binding> = {
       in: "a_project_is_opened_and_looked_at",
       says: [
         'press(&mut run.rt, "workspace/open-folder");',
-        'run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());',
+        'run.wait("the folder", |rt| rail::lists(rt, "chart.png"));',
       ],
     },
-    seen: ["workspace/directory", "workspace/open-project", "drop_paths", "OpenDirectory", "last_active_workspace"],
+    seen: ["workspace/open-folder", "workspace/open-project", "drop_paths", "OpenDirectory", "last_active_workspace"],
     absent: ["install_wsl"],
     says: { gap: "WSL" },
     published:
@@ -488,12 +488,12 @@ export const IPC: Record<string, Binding> = {
     unserved: 4,
     proof: {
       says: [
-        'choose(&mut rt, "workspace/file", "main.rs");',
-        'assert_eq!(taken(&mut rt, "workspace/file-open-with"), [by("main.rs", EDITOR)]);',
+        'rail::enter(&mut rt, "main.rs");',
+        'assert_eq!(taken(&mut rt, Message::WorkspaceFileOpenWith), [by("main.rs", EDITOR)]);',
         "assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));",
       ],
     },
-    seen: ["FILES_KEY", "SaveFile", "workspace/file", "link_key"],
+    seen: ["FILES_KEY", "PRODUCED_KEY", "SaveFile", "rail::enter", "link_key"],
     absent: ["installed_editors"],
     says: { gap: "编辑器" },
     published:
@@ -503,7 +503,7 @@ export const IPC: Record<string, Binding> = {
     action: "WorkspaceGit",
     proof: {
       says: [
-        'press(&mut rt, "workspace/tab-changes");',
+        'rail::of_folder(&mut rt, Message::WorkspaceReviewAll);',
         '["-one", "+two"]',
         'press(&mut rt, &change(0, "stage"));',
         '"git has it staged"',
@@ -544,7 +544,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'choose(&mut run.rt, "workspace/file", "chart.png");',
+        'rail::enter(&mut run.rt, "chart.png");',
         'run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());',
       ],
     },
@@ -558,7 +558,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'choose(&mut run.rt, "workspace/file", "contract.docx");',
+        'rail::enter(&mut run.rt, "contract.docx");',
         'assert!(text.contains("First bold & plain text")',
       ],
     },

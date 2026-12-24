@@ -290,6 +290,7 @@ impl HostCore {
         let mut own = self.own::<WorkspaceScope>();
         let (scope, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
         part.view.selected_terminal = Some(lease.lease_id);
+        part.view.tab = WorkspaceTab::Terminal;
         let size = part.room.unwrap_or(TERMINAL_SIZE);
         let spec = interactive_shell(&folder, size);
         let taken = |number: &usize| {
@@ -534,8 +535,7 @@ impl HostCore {
 
     /// The terminal that hears what is typed in `window` while `focused` has the keyboard.
     fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
-        let state = self.windows.get(&window)?;
-        let is_there = focused == Some(TERMINAL_SCREEN_KEY) && state.shows(Surface::Workspace);
+        let is_there = focused == Some(TERMINAL_SCREEN_KEY) && self.rail_page(window) == Some(WorkspaceTab::Terminal);
         let lease = self.shown_terminal(window).filter(|_| is_there)?;
         (self.workspace.terminals.get(&lease)?.program != Program::Ended).then_some(lease)
     }

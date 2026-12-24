@@ -229,8 +229,7 @@ impl HostCore {
             LinkTarget::File(path) => {
                 let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
                 self.switch_surface(window, Surface::Workspace);
-                self.own::<WorkspaceScope>().view(window)?.selected_file = Some(path.clone());
-                self.open_file(window, workspace, path)?;
+                self.show_file(window, workspace, path)?;
             }
             LinkTarget::Outside => {
                 return Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceLinkOutside));

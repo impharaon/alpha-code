@@ -74,6 +74,7 @@ impl DesktopHost {
     /// Has the pages `window` shows drawn in its `slots`. Called by its poll, on the thread that draws.
     pub(crate) fn draw_web_views(&self, window: WindowId, slots: &NativeSlots) {
         application_draws();
+        self.core.borrow_mut().cover_page(window, slots.has_popup());
         let (views, wallet, on_account) = {
             let core = self.core.borrow();
             let Some(state) = core.windows.get(&window) else { return };

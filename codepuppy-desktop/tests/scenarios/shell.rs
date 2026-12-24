@@ -14,6 +14,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -29,6 +31,7 @@ use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
+use codepuppy_ui::Message;
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY, TITLE_BAR_KEY,
     TITLE_KEY,
@@ -126,7 +129,7 @@ fn the_workspace_stands_beside_the_chat() {
     assert!(page[2] - page[0] >= 480.0, "the chat keeps its room");
     assert_eq!(value(&rt, COMPOSER), "beside");
     fill(&mut rt, COMPOSER, " the files");
-    press(&mut rt, "workspace/switch");
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, "/typed");
     assert_eq!(value(&rt, COMPOSER), "beside the files");
     assert!(value(&rt, feature_workspace::FOLDER_INPUT_KEY).ends_with("/typed"));

@@ -13,6 +13,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -611,7 +613,7 @@ fn a_new_chat_goes_along_to_another_folder() {
     let other = std::fs::canonicalize(&world.root.path).unwrap().join("other");
     std::fs::create_dir_all(&other).unwrap();
     go(&mut rt, Surface::Workspace);
-    press(&mut rt, "workspace/switch");
+    rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     fill(&mut rt, "workspace/folder-input", other.to_str().unwrap());
     press(&mut rt, "workspace/open-folder");
     let window = id_of(&rt);

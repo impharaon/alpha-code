@@ -586,13 +586,13 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);
     let diff = WorkspaceFacts {
-        files: Vec::new(),
-        changes: vec![ChangedFileView {
+        changes: Some(vec![ChangedFileView {
             path: String::from("src/report.rs"),
             kind: ChangeKind::Modified,
             additions: 1,
             deletions: 1,
-        }],
+        }]),
+        is_git_asked: true,
         hunks: [(
             String::from("src/report.rs"),
             vec![UnifiedDiffHunkView {
@@ -604,13 +604,16 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             }],
         )]
         .into(),
+        ..WorkspaceFacts::default()
     };
     host.report_workspace(chat.workspace.clone(), diff);
     let file_chunks =
         previews.serve_file(&chat.workspace, &chat.directory, "src/report.rs", b"fn report() -> Csv {}\n");
     host.set_surface(window, Surface::Workspace);
     refresh(&mut rt);
-    press(&mut rt, "workspace/tab-changes");
+    let all = feature_workspace::FeatureAction::ShowReview(feature_workspace::ReviewShown::All);
+    host_of(&rt).workspace_action(window, all).unwrap();
+    refresh(&mut rt);
     press(&mut rt, &codepuppy_ui::action_list_key("workspace/changes", 0, "open"));
     assert!(element(&rt, "workspace/hunks").is_some(), "the selected change's hunks are drawn");
     let hunks = text_of(&rt, &codepuppy_ui::action_list_key("workspace/hunks", 2, "text"));

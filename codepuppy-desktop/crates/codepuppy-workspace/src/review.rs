@@ -109,10 +109,6 @@ impl ReviewView {
         }
     }
 
-    pub fn open(&mut self, file: &ReviewFile) {
-        self.open.insert(file.path.clone());
-    }
-
     /// Opens every one of `files`, or closes them once all are open.
     pub fn toggle_all(&mut self, files: &[ReviewFile]) {
         if self.is_all_open(files) {

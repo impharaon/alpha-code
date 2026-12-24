@@ -25,8 +25,19 @@ pub enum TurnState {
     Changed(TurnChangesView),
 }
 
+impl TurnState {
+    /// How many files it changed, if any.
+    pub(crate) const fn changed_files(&self) -> Option<usize> {
+        match self {
+            Self::Changed(changes) => Some(changes.files),
+            Self::Reading | Self::NoRepository | Self::Clean | Self::Failed => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnChangesView {
+    pub files: usize,
     /// How many files, and how many lines came and went.
     pub summary: String,
     /// The two sides stand beside each other.
@@ -57,10 +68,6 @@ pub enum TurnAction {
     /// Open every file, or close them all.
     ToggleAll,
     ToggleFile {
-        path: Arc<str>,
-    },
-    /// Go to this file and open it.
-    ShowFile {
         path: Arc<str>,
     },
     /// Show more of an unchanged run.

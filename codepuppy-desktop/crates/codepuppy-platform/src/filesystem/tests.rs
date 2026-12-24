@@ -199,6 +199,7 @@ fn tree(scratch: &Scratch, expanded: &[&str]) -> Vec<String> {
         TreeRowKind::Folder => format!("{} {}/", row.depth, row.path),
         TreeRowKind::File => format!("{} {}", row.depth, row.path),
         TreeRowKind::Omitted { count, .. } => format!("{} … +{count}", row.depth),
+        TreeRowKind::Unreadable => format!("{} {} unreadable", row.depth, row.path),
     };
     rows.into_iter().map(row).collect()
 }

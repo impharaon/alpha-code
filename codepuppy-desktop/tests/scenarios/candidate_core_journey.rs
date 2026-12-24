@@ -28,6 +28,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/sockets.rs"]
 mod sockets;
 #[path = "../support/desktop.rs"]
@@ -408,8 +410,8 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     go(&mut run.rt, Surface::Workspace);
     fill(&mut run.rt, "workspace/folder-input", run.machine.world.directory().as_str());
     press(&mut run.rt, "workspace/open-folder");
-    run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
-    choose(&mut run.rt, "workspace/file", "chart.png");
+    run.wait("the folder", |rt| rail::lists(rt, "chart.png"));
+    rail::enter(&mut run.rt, "chart.png");
     run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());
     let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture") else {
         panic!("no picture")
@@ -417,7 +419,7 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     assert_eq!(rgba.len(), usize::try_from(width * height * 4).unwrap());
     assert!(rgba.chunks(4).any(|pixel| pixel[..3] != [0; 3] && pixel[3] != 0), "it is not black");
 
-    choose(&mut run.rt, "workspace/file", "contract.docx");
+    rail::enter(&mut run.rt, "contract.docx");
     run.wait("the document", |rt| node(rt, "workspace/preview-pages").is_some());
     let pages = a11y_node(&run.rt, "workspace/preview-pages").unwrap();
     let text = pages.value().unwrap();
@@ -801,7 +803,7 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
         assert!(known.is_some(), "{name}: {:?}", models.choices);
     }
     go(&mut run.rt, Surface::Workspace);
-    run.wait("the last folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());
+    run.wait("the last folder", |rt| rail::lists(rt, "chart.png"));
     let folder: CanonicalDirectory = run.host.chat(id_of(&run.rt)).unwrap().directory;
     assert_eq!(folder, machine.world.directory());
     let asked = engine_asked_for(&run.host);

@@ -489,7 +489,7 @@ impl HostCore {
     /// Opens `report` in the preview pane of `window` and goes to the page that has the pane. A window
     /// that went elsewhere while the report was read stays there.
     fn show_report(&mut self, window: WindowId, report: PreviewResourceRef) -> Result<(), HostError> {
-        self.preview(codepuppy_preview::Command::Open { window, resource: report })?;
+        self.show_preview(window, report)?;
         if self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Automations) {
             self.switch_surface(window, Surface::Workspace);
         }

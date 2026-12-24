@@ -5,27 +5,19 @@
 //! when the lane is drained. A window without a folder stays without one: nothing here ever names
 //! the data root, or any other folder, in its place.
 
-use std::io;
 use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
-use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
-use codepuppy_platform::filesystem::{
-    FOLDER_ENTRIES, GitChange, GitError, GitHunk, TREE_ROWS, TreeRow, WorkspaceGit, list_tree_with_limits,
-    read_pinned_file,
-};
-use codepuppy_platform::pty::{interactive_shell, keep_permissions};
+use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_platform::pty::interactive_shell;
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
 use codepuppy_platform::{
-    ContainmentError, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize,
-    WebSurfaceError, resolve_contained_file, sync_directory,
+    NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize, WebSurfaceError,
 };
-use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::{WriteHardening, write_durable};
-use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    CommandOutcome, DomainError, DraftKey, FileDraft, FolderChange, IdentityError, ParkedPage, SaveState, TypedLine,
+    ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
+    FolderDisk, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits, TypedLine,
     WindowWork,
 };
 use feature_workspace::{ChangeAction, WorkspaceTab};
@@ -34,6 +26,8 @@ use super::*;
 use crate::composition::local::protected_for_user;
 use crate::windows::WorkspaceWindow;
 
+/// The window shows no file that it could edit, or not any more.
+const NOTHING_TO_EDIT: HostError = HostError::Workspace(DomainError::File(FileError::NoText));
 /// Size a terminal starts with. The page wraps what it shows, so this is only what programs are told.
 const TERMINAL_SIZE: PtySize = PtySize { columns: 120, rows: 30 };
 /// How long what runs in a terminal may take to end once the host gives the terminal back itself.
@@ -44,135 +38,38 @@ const STORE_ATTEMPTS: usize = 3;
 /// Names what nobody writes, as it is at the time.
 type Protected = Arc<dyn Fn() -> ProtectedRoots + Send + Sync>;
 
+/// Whether the fence keeps a place closed now. It looks at the disk. Off the frame only.
+fn closes(protected: &Protected) -> impl Fn(&CanonicalDirectory) -> bool + use<> {
+    let roots = protected_for_user(protected());
+    move |place| roots.closes(place)
+}
+
 /// One look at a workspace's folder: its tree, or its changes with the diff of those its windows chose.
-enum Look {
+struct Look {
+    disk: FolderDisk,
+    at: LookAt,
+}
+
+enum LookAt {
     Tree { expanded: BTreeSet<String>, limits: TreeLimits, protected: Protected },
     Changes { selected: BTreeSet<String> },
 }
 
-/// How much of a workspace's tree its windows asked for: entries of long folders, and rows of all.
-struct TreeLimits {
-    folders: BTreeMap<String, usize>,
-    rows: usize,
-}
-
 /// What a look found; a part that could not be read leaves what the page already shows.
 enum Found {
-    /// The rows, and the paths of those that are protected.
-    Tree(Result<(Vec<TreeRow>, BTreeSet<String>), ContainmentError>),
-    Changes(Result<ChangesFound, GitError>),
-}
-
-/// The changed files, and the diffs of those asked for while they are among them.
-#[derive(Default)]
-struct ChangesFound {
-    changes: Vec<GitChange>,
-    shown: BTreeMap<String, Vec<GitHunk>>,
+    Tree(Result<TreeFound, DomainError>),
+    Changes(Result<ChangesFound, DomainError>),
 }
 
 impl Look {
     fn run(self, root: &CanonicalDirectory) -> Found {
-        match self {
-            Self::Tree { expanded, limits, protected } => {
-                let listed = list_tree_with_limits(root, &expanded, &limits.folders, limits.rows);
-                Found::Tree(listed.map(|rows| {
-                    let roots = protected_for_user(protected());
-                    let closed = |row: &&TreeRow| is_protected(root, &row.path, &roots);
-                    let closed = rows.iter().filter(closed).map(|row| row.path.clone()).collect();
-                    (rows, closed)
-                }))
+        match self.at {
+            LookAt::Tree { expanded, limits, protected } => {
+                Found::Tree(self.disk.tree(root, &expanded, &limits, &closes(&protected)))
             }
-            Self::Changes { selected } => Found::Changes(Self::changes(root, &selected)),
+            LookAt::Changes { selected } => Found::Changes(self.disk.changes(root, &selected)),
         }
     }
-
-    fn changes(root: &CanonicalDirectory, selected: &BTreeSet<String>) -> Result<ChangesFound, GitError> {
-        let git = match WorkspaceGit::new(root.clone()) {
-            // A folder without version control has no changes to show.
-            Err(GitError::Missing) => return Ok(ChangesFound::default()),
-            git => git?,
-        };
-        let changes = match git.changes() {
-            Err(GitError::NoRepository) => return Ok(ChangesFound::default()),
-            changes => changes?,
-        };
-        let chosen = changes.iter().map(|change| &change.path).filter(|path| selected.contains(*path));
-        let shown = chosen.map(|path| git.hunks(path).map(|hunks| (path.clone(), hunks))).collect::<Result<_, _>>()?;
-        Ok(ChangesFound { changes, shown })
-    }
-}
-
-/// A folder that cannot be listed: the user may lack access to it, or it has gone and another one has
-/// to be chosen.
-fn unlisted(error: ContainmentError) -> HostError {
-    match error {
-        ContainmentError::Io(std::io::ErrorKind::PermissionDenied) => {
-            HostError::OperationRefused(Message::WorkspaceAuthorizationRequired)
-        }
-        _ => HostError::NoWorkspace,
-    }
-}
-
-/// The catalogue has no text of its own for git or a terminal; these say what happened to the press.
-const NOT_DONE: HostError = HostError::OperationRefused(Message::AutomationRunFailed);
-const NOT_SAVED: HostError = HostError::OperationRefused(Message::SettingsErrorWriteFailed);
-const PROTECTED: HostError = HostError::OperationRefused(Message::WorkspaceFileProtected);
-
-/// Whether the file or folder at `path` below `root` is nobody's to write: it belongs to version
-/// control, or is what the fence of every terminal and engine keeps closed too.
-fn is_protected(root: &CanonicalDirectory, path: &str, roots: &ProtectedRoots) -> bool {
-    let below = CanonicalDirectory::new(format!("{}/{path}", root.as_str().trim_end_matches(['/', '\\'])));
-    path.split(['/', '\\']).any(|name| name.eq_ignore_ascii_case(".git"))
-        || below.is_ok_and(|below| roots.closes(&below))
-}
-
-/// The bytes of the file of `key` as it is now, however many: an edit needs all of them.
-fn read_whole(key: &DraftKey) -> Result<Vec<u8>, PreviewReadError> {
-    read_pinned_file(&key.directory, &key.path, u64::MAX)
-}
-
-/// What the file of `key` holds now, for an edit. Off the frame only.
-fn read_draft(key: &DraftKey, roots: &ProtectedRoots) -> Result<FileDraft, HostError> {
-    if is_protected(&key.directory, &key.path, roots) {
-        return Err(PROTECTED);
-    }
-    let bytes = read_whole(key).map_err(|_| NOT_DONE)?;
-    FileDraft::open(bytes).ok_or(NOT_DONE)
-}
-
-/// Lets a file that is written anew keep the permissions of the one it takes the place of.
-struct InPlaceOf<'a>(&'a Path);
-
-impl WriteHardening for InPlaceOf<'_> {
-    fn restrict_to_owner(&self, path: &Path) -> io::Result<()> {
-        keep_permissions(self.0, path)
-    }
-
-    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
-        sync_directory(directory)
-    }
-}
-
-/// Puts `bytes` in the file of `key` as one step, while it still holds `base`: what somebody else wrote
-/// since is never lost. It has to lie really inside its folder, and links are followed first. Off the
-/// frame only.
-fn write_file(key: &DraftKey, base: &[u8], bytes: &[u8], roots: &ProtectedRoots) -> Result<(), HostError> {
-    if is_protected(&key.directory, &key.path, roots) {
-        return Err(PROTECTED);
-    }
-    let root = Path::new(key.directory.as_str());
-    let file = resolve_contained_file(root, Path::new(&key.path)).map_err(|_| NOT_SAVED)?;
-    let real = file.file.strip_prefix(&file.root).ok().and_then(Path::to_str).ok_or(NOT_SAVED)?;
-    if is_protected(&key.directory, real, roots) {
-        return Err(PROTECTED);
-    }
-    if read_whole(key).map_err(|_| NOT_SAVED)? != base {
-        return Err(NOT_SAVED);
-    }
-    // `OwnerOnly` hands the new file over before anything is in it; it then gets what the old one had.
-    let written = write_durable(&file.file, bytes, Confidentiality::OwnerOnly, &InPlaceOf(&file.file));
-    // Nobody could confirm that it survives a power cut, but it is there.
-    written.or_else(|_| if read_whole(key).is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
 }
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
@@ -496,7 +393,8 @@ impl HostCore {
         props
     }
 
-    /// The file of its own folder that the preview of `window` is on, unless it may not be shown.
+    /// The file of its own folder that the preview of `window` is on, unless it may not be shown. What the
+    /// user typed and is not in it is shown whatever became of the file.
     fn shown_file(&self, window: WindowId) -> Option<DraftKey> {
         use codepuppy_preview::PreviewStatus::{BlockedNotAuthorised, IntegrityMismatch};
         let chat = self.windows.get(&window)?.chat.as_ref()?;
@@ -504,9 +402,12 @@ impl HostCore {
         let PreviewResourceRef::WorkspaceFile { workspace_id, relative_path } = &pane.current()?.resource else {
             return None;
         };
-        let may_be_shown = !matches!(pane.status, BlockedNotAuthorised | IntegrityMismatch);
-        let key = || DraftKey { directory: chat.directory.clone(), path: relative_path.clone() };
-        (may_be_shown && *workspace_id == chat.workspace).then(key)
+        let key = DraftKey { directory: chat.directory.clone(), path: relative_path.clone() };
+        let may_be_shown = || {
+            !matches!(pane.status, BlockedNotAuthorised | IntegrityMismatch)
+                || self.workspace.service.with_work(window, |work| work.is_changed(&key))
+        };
+        (*workspace_id == chat.workspace && may_be_shown()).then_some(key)
     }
 
     /// Brings the edited line up to what is `typed` now.
@@ -792,12 +693,15 @@ impl HostCore {
     fn look_at_tree(&self, workspace: &WorkspaceId) -> Look {
         let opened = self.views_of(workspace).flat_map(|view| &view.expanded_folders);
         let expanded = opened.cloned().collect();
-        Look::Tree { expanded, limits: self.tree_limits(workspace), protected: Arc::clone(&self.approvals.protected) }
+        let protected = Arc::clone(&self.approvals.protected);
+        let at = LookAt::Tree { expanded, limits: self.tree_limits(workspace), protected };
+        Look { disk: self.workspace.disk.clone(), at }
     }
 
     /// The same for the diffs each window chose.
     fn look_at_changes(&self, workspace: &WorkspaceId) -> Look {
-        Look::Changes { selected: self.views_of(workspace).filter_map(|view| view.selected_change.clone()).collect() }
+        let selected = self.views_of(workspace).filter_map(|view| view.selected_change.clone()).collect();
+        Look { disk: self.workspace.disk.clone(), at: LookAt::Changes { selected } }
     }
 
     /// Looks at the files and the changes of `workspace` after something else than this desktop changed
@@ -862,15 +766,16 @@ impl HostCore {
         self.views_of(workspace).next()?;
         let facts = self.workspace.facts.entry(workspace.clone()).or_default();
         match found {
-            Found::Tree(Ok((rows, closed))) => facts.files = workspace_binding::tree_items(rows, &closed),
-            Found::Tree(Err(error)) => return Some(unlisted(error)),
+            Found::Tree(Ok(TreeFound { rows, protected })) => {
+                facts.files = workspace_binding::tree_items(rows, &protected);
+            }
             Found::Changes(Ok(ChangesFound { changes, shown })) => {
                 facts.changes = workspace_binding::change_items(changes);
                 // A diff kept for a file that changed since would show what is no longer there.
                 let hunks = |(path, hunks)| (path, workspace_binding::hunk_items(hunks));
                 facts.hunks = shown.into_iter().map(hunks).collect();
             }
-            Found::Changes(Err(_)) => return Some(NOT_DONE),
+            Found::Tree(Err(error)) | Found::Changes(Err(error)) => return Some(error.into()),
         }
         None
     }
@@ -900,19 +805,19 @@ impl HostCore {
             };
             return Ok(self.submit_lane_work(Some(window), LaneName::Folder, read)?);
         }
+        let git = Arc::clone(&self.workspace.disk.git);
         let change = move || -> HostApply {
-            let git = WorkspaceGit::new(chat.directory.clone());
-            let done = git.and_then(|git| match action {
-                ChangeAction::Stage | ChangeAction::Open => git.stage(&path),
-                ChangeAction::Revert => git.revert(&path),
-            });
+            let done = match action {
+                ChangeAction::Stage | ChangeAction::Open => git.stage(&chat.directory, &path),
+                ChangeAction::Revert => git.revert(&chat.directory, &path),
+            };
             let found = look.run(&chat.directory);
             Box::new(move |core, _, _| {
                 let shown = core.show_found(&chat.workspace, found);
                 if done.is_ok() && action == ChangeAction::Revert {
                     core.read_file_again(&chat.workspace, &path);
                 }
-                done.err().map(|_| NOT_SAVED).or(shown)
+                done.err().map(|error| DomainError::from(error).into()).or(shown)
             })
         };
         Ok(self.submit_lane_work(Some(window), LaneName::Folder, change)?)
@@ -951,22 +856,25 @@ impl HostCore {
 
     /// Starts to edit the file the preview of `window` shows, or goes on where the window left it.
     fn edit_file(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
+        let key = self.shown_file(window).ok_or(NOTHING_TO_EDIT)?;
         if self.edit_line(window, key.clone(), |_| ()) {
             return Ok(());
         }
-        let protected = Arc::clone(&self.approvals.protected);
+        let (disk, protected) = (self.workspace.disk.clone(), Arc::clone(&self.approvals.protected));
         let read = move || -> HostApply {
-            let draft = read_draft(&key, &protected_for_user(protected()));
+            let draft = disk.open(&key, &closes(&protected));
             Box::new(move |core, _, _| {
                 let draft = match draft {
                     Ok(draft) => draft,
-                    Err(refused) => return Some(refused),
+                    Err(refused) => return Some(DomainError::from(refused).into()),
                 };
                 // The window went on to something else meanwhile, or has the draft already.
                 if core.shown_file(window).as_ref() == Some(&key) {
                     core.workspace.service.with_work(window, |work| {
-                        work.save = SaveState::None;
+                        // The save of another file may still be on its way.
+                        if work.save != SaveState::Saving {
+                            work.save = SaveState::None;
+                        }
                         work.drafts.entry(key.clone()).or_insert(draft);
                     });
                     core.edit_line(window, key, |_| ());
@@ -994,68 +902,71 @@ impl HostCore {
 
     /// [`Self::edit_line`] in the draft of the file the window shows.
     fn change_draft(&mut self, window: WindowId, change: impl FnOnce(&mut FileDraft)) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
-        if self.edit_line(window, key, change) { Ok(()) } else { Err(NOT_DONE) }
+        let key = self.shown_file(window).ok_or(NOTHING_TO_EDIT)?;
+        if self.edit_line(window, key, change) { Ok(()) } else { Err(NOTHING_TO_EDIT) }
     }
 
-    /// Writes the edited file, then looks at what git says about it. The edit ends with it, unless more
-    /// was typed meanwhile or the file could not be written.
-    fn save_file(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
+    /// Saves the edited file, then looks at what git says about it. The edit ends with it, unless more was
+    /// typed meanwhile or it is not in the file; `knowingly` writes over what somebody else wrote there and
+    /// the user has seen.
+    fn save_file(&mut self, window: WindowId, knowingly: bool) -> Result<(), HostError> {
+        let key = self.shown_file(window).ok_or(NOTHING_TO_EDIT)?;
         let chat = self.chat_of(window)?;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let texts = self.workspace.service.with_work(window, |work| {
+        let save = self.workspace.service.with_work(window, |work| {
             Self::follow_typing(work, &state.workspace_folder_input);
-            let draft = work.drafts.get(&key).filter(|_| work.save != SaveState::Saving)?;
-            work.save = SaveState::Saving;
-            Some((draft.base().to_vec(), draft.bytes()))
+            work.start_save(&key, knowingly)
         });
-        let Some((base, bytes)) = texts else { return Ok(()) };
+        let Some(save) = save else { return Ok(()) };
         // The diff of what was saved is the one that is looked for next.
         self.workspace_window(window)?.selected_change = Some(key.path.clone());
         let look = self.look_at_changes(&chat.workspace);
-        let protected = Arc::clone(&self.approvals.protected);
-        let failed =
-            move |core: &HostCore| core.workspace.service.with_work(window, |work| work.save = SaveState::Failed);
+        let (disk, protected) = (self.workspace.disk.clone(), Arc::clone(&self.approvals.protected));
+        let (of, sent) = (chat.workspace.clone(), save.clone());
+        // The worker ended with it: it may have written the file before.
+        let unheard = move |core: &mut HostCore, _: &ReceiptTag| {
+            core.save_settled(window, &of, sent, SaveOutcome::Unconfirmed);
+        };
         let write = move || -> HostApply {
-            let written = write_file(&key, &base, &bytes, &protected_for_user(protected()));
+            let outcome = disk.save(&save, &closes(&protected));
             let found = look.run(&chat.directory);
             Box::new(move |core, _, _| {
                 let shown = core.show_found(&chat.workspace, found);
-                match written {
-                    Ok(()) => {
-                        core.file_saved(window, &key, bytes);
-                        core.read_file_again(&chat.workspace, &key.path);
-                        shown
-                    }
-                    Err(refused) => {
-                        failed(core);
-                        Some(refused)
-                    }
-                }
+                core.save_settled(window, &chat.workspace, save, outcome).or(shown)
             })
         };
-        let submitted = self.submit_lane_work_or(Some(window), LaneName::Folder, move |core, _| failed(core), write);
+        let submitted = self.submit_lane_work_or(Some(window), LaneName::Folder, unheard, write);
         if submitted.is_err() {
-            failed(self);
+            self.workspace.service.with_work(window, |work| work.save_not_sent(&key));
         }
         Ok(submitted?)
     }
 
-    /// The file of `key` holds `saved` now.
-    fn file_saved(&mut self, window: WindowId, key: &DraftKey, saved: Vec<u8>) {
-        let Some(state) = self.windows.get(&window) else { return };
-        let done = self.workspace.service.with_work(window, |work| {
+    /// `save`, of a file of `workspace`, ended. The editor says why something is not in its file; the window
+    /// does while it shows something else.
+    fn save_settled(
+        &mut self,
+        window: WindowId,
+        workspace: &WorkspaceId,
+        save: FileSave,
+        outcome: SaveOutcome,
+    ) -> Option<HostError> {
+        let state = self.windows.get(&window)?;
+        let in_view = state.summary.surface == Surface::Workspace;
+        let key = save.file().clone();
+        let (error, done) = self.workspace.service.with_work(window, |work| {
             Self::follow_typing(work, &state.workspace_folder_input);
-            work.save = SaveState::Saved;
-            if let Some(draft) = work.drafts.get_mut(key) {
-                draft.rebase(saved);
-            }
-            !work.is_changed(key)
+            (work.settle_save(save, outcome), !work.is_changed(&key))
         });
-        if done {
-            self.end_edit(window, key);
+        if let Some(error) = error {
+            let is_said = in_view && self.shown_file(window).as_ref() == Some(&key);
+            return (!is_said).then(|| DomainError::from(error).into());
         }
+        if done {
+            self.end_edit(window, &key);
+        }
+        self.read_file_again(workspace, &key.path);
+        None
     }
 
     /// Takes the draft of `key` away; its file stays as it is.
@@ -1068,9 +979,14 @@ impl HostCore {
 
     /// Gives the edit of the shown file up, and shows what the file holds now.
     fn discard_file(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
+        let key = self.shown_file(window).ok_or(NOTHING_TO_EDIT)?;
+        let error = self.workspace.service.with_work(window, |work| work.drafts.get(&key).and_then(FileDraft::error));
         self.end_edit(window, &key);
         self.workspace.service.with_work(window, |work| work.save = SaveState::None);
+        if error == Some(FileError::Gone) {
+            // There is nothing to show of it any more.
+            return self.preview(codepuppy_preview::Command::Close { window }).map(drop);
+        }
         let workspace = self.chat_of(window)?.workspace;
         self.open_file(window, workspace, key.path)
     }
@@ -1124,7 +1040,7 @@ impl HostCore {
             }
             (Err(_), true) => {
                 self.release_terminal(workspace, lease).ok();
-                Some(NOT_DONE)
+                Some(DomainError::TerminalNotStarted.into())
             }
             (Err(_), false) => None,
         }
@@ -1162,8 +1078,8 @@ impl HostCore {
 
     fn type_in_terminal(&mut self, window: WindowId, lease: &ResourceLease, input: &str) -> Result<(), HostError> {
         self.usable_terminal(window, lease)?;
-        let pty = self.workspace.pty.clone().ok_or(NOT_DONE)?;
-        pty.write(PtySessionHandle::from(lease), input.as_bytes()).map_err(|_| NOT_DONE)?;
+        let pty = self.workspace.pty.clone().ok_or(DomainError::TerminalEnded)?;
+        pty.write(PtySessionHandle::from(lease), input.as_bytes()).map_err(|_| DomainError::TerminalEnded)?;
         // An interrupt leaves the line that is being typed.
         if input.ends_with('\r')
             && let Some(state) = self.windows.get_mut(&window)
@@ -1491,7 +1407,8 @@ impl DesktopHost {
             WorkspaceAction::ListLines { from } => core.change_draft(window, |draft| draft.list_from(from))?,
             WorkspaceAction::InsertLine => core.change_draft(window, FileDraft::insert_below)?,
             WorkspaceAction::RemoveLine => core.change_draft(window, FileDraft::remove_line)?,
-            WorkspaceAction::SaveFile => core.save_file(window)?,
+            WorkspaceAction::SaveFile => core.save_file(window, false)?,
+            WorkspaceAction::OverwriteFile => core.save_file(window, true)?,
             WorkspaceAction::DiscardFile => core.discard_file(window)?,
             WorkspaceAction::SelectTerminal { lease } => {
                 view.selected_terminal = Some(lease);
@@ -1554,12 +1471,15 @@ mod tests {
     use std::ffi::OsString;
     use std::io::Read;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk, PtySessionSpec};
+    use codepuppy_ui::Message;
     use codepuppy_ui::host::{Mods, Runtime};
+    use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
     use super::*;
@@ -1880,7 +1800,8 @@ mod tests {
         folder.put("new.txt", "mine\n");
         press(&mut rt, "workspace/tab-changes");
         press(&mut rt, &button(0, "revert"));
-        assert_eq!((host.job_error(window), folder.read("new.txt").as_str()), (Some(NOT_SAVED), "mine\n"));
+        let refused = Some(HostError::Workspace(DomainError::Git(GitError::Refused)));
+        assert_eq!((host.job_error(window), folder.read("new.txt").as_str()), (refused, "mine\n"));
 
         // A deleted file has a diff and no preview.
         folder.remove("README.md");
@@ -2064,7 +1985,7 @@ mod tests {
                 path: format!("src/{index}"),
                 name: String::new(),
                 depth: 1,
-                kind: codepuppy_platform::filesystem::TreeRowKind::File,
+                kind: codepuppy_workspace::TreeRowKind::File,
             };
             let files = workspace_binding::tree_items((0..rows).map(row).collect(), &BTreeSet::new());
             host.report_workspace(workspace.clone(), WorkspaceFacts { files, ..Default::default() });
@@ -2423,8 +2344,9 @@ mod tests {
         type_line("mine");
         folder.put("a.txt", "theirs\n");
         act(WorkspaceAction::SaveFile);
-        assert_eq!((folder.read("a.txt").as_str(), host.job_error(window)), ("theirs\n", Some(NOT_SAVED)));
+        assert_eq!(folder.read("a.txt"), "theirs\n");
         let page = props(&host, window);
+        assert_eq!(page.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileChangedOutside);
         assert_eq!((page.typed.as_str(), page.auto_save), ("mine", feature_workspace::AutoSaveStatus::Failed));
 
         act(WorkspaceAction::DiscardFile);
@@ -2449,6 +2371,383 @@ mod tests {
         act(WorkspaceAction::OpenFile { path: String::from("a.txt") });
         act(WorkspaceAction::EditFile);
         assert_eq!((props(&host, window).typed.as_str(), folder.read("a.txt").as_str()), ("kept", "ours\n"));
+    }
+
+    /// What went wrong as `window` drew it last: on its page and in its status bar.
+    fn said(host: &DesktopHost, window: WindowId) -> Vec<&'static str> {
+        fn alerts(node: &Node, found: &mut Vec<&'static str>) {
+            match node {
+                Node::Alert { message, .. } => found.push(message),
+                Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
+                    children.iter().for_each(|child| alerts(child, found));
+                }
+                _ => {}
+            }
+        }
+        let (shown, mut found) = (host.presented(window).unwrap(), Vec::new());
+        [&shown.page, &shown.status].into_iter().for_each(|node| alerts(node, &mut found));
+        found
+    }
+
+    /// The disk of this computer, except for the next write and what it reads meanwhile.
+    struct Faulty {
+        disk: FolderDisk,
+        writes: AtomicUsize,
+        /// How the next write goes wrong.
+        write: Mutex<Option<Fault>>,
+        unreadable: AtomicBool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        /// Nothing is written.
+        Refused(FileFailure),
+        /// Nobody can say whether it was written; `true` when it was.
+        Unheard(bool),
+        /// The thread ends after it was written.
+        Died,
+    }
+
+    impl Faulty {
+        fn new() -> Arc<Self> {
+            let (writes, write, unreadable) = Default::default();
+            Arc::new(Self { disk: crate::composition::system_disk(), writes, write, unreadable })
+        }
+
+        fn disk(self: &Arc<Self>) -> FolderDisk {
+            FolderDisk { files: self.clone(), store: self.clone(), git: Arc::clone(&self.disk.git) }
+        }
+
+        fn next_write(&self, fault: Fault) {
+            *self.write.lock().unwrap() = Some(fault);
+        }
+    }
+
+    impl FolderFilesPort for Faulty {
+        fn list(
+            &self,
+            root: &CanonicalDirectory,
+            expanded: &BTreeSet<String>,
+            limits: &TreeLimits,
+        ) -> Result<Vec<TreeRow>, FileFailure> {
+            self.disk.files.list(root, expanded, limits)
+        }
+
+        fn place(&self, root: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
+            self.disk.files.place(root, path)
+        }
+
+        fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
+            let unreadable = self.unreadable.load(Ordering::SeqCst);
+            if unreadable { Err(FileFailure::Device) } else { self.disk.files.read(root, path) }
+        }
+    }
+
+    impl FileReplacePort for Faulty {
+        fn replace(
+            &self,
+            root: &CanonicalDirectory,
+            place: &str,
+            bytes: &[u8],
+        ) -> Result<(), MutationFailure<FileFailure>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let written = || self.disk.store.replace(root, place, bytes);
+            let fault = self.write.lock().unwrap().take();
+            match fault {
+                None => written(),
+                Some(Fault::Refused(failure)) => Err(MutationFailure::definite(failure)),
+                Some(Fault::Unheard(arrives)) => {
+                    arrives.then(written).transpose()?;
+                    self.unreadable.store(true, Ordering::SeqCst);
+                    let cause = AmbiguousCause::DurabilityUnconfirmed;
+                    Err(MutationFailure::Ambiguous { correlation_id: place.to_owned(), cause })
+                }
+                Some(Fault::Died) => {
+                    written()?;
+                    panic!("the worker ends here");
+                }
+            }
+        }
+    }
+
+    /// A window on `folder` that is driven by what it draws, and types in a file of it.
+    struct Editing<'a> {
+        folder: &'a Folder,
+        host: DesktopHost,
+        window: WindowId,
+        rt: Runtime<WindowShell>,
+    }
+
+    impl<'a> Editing<'a> {
+        fn new(folder: &'a Folder, disk: Option<FolderDisk>) -> Self {
+            let host = real_host(Some(folder), |environment| environment.workspace_disk = disk);
+            let shell = host.open_window(Surface::Workspace);
+            let window = shell.window();
+            let mut rt = shell.headless((1280.0, 3200.0), Env::new(false, 2.0));
+            draw(&mut rt);
+            Self { folder, host, window, rt }
+        }
+
+        fn open(&mut self, path: &str) {
+            let index = files(&self.host, self.window).iter().position(|file| file == path).unwrap();
+            choose(&mut self.rt, self.window, feature_workspace::FILES_KEY, index);
+        }
+
+        /// Opens `path` and adds " mine" to its first line.
+        fn edit(&mut self, path: &str) {
+            self.open(path);
+            self.press("workspace/file-edit");
+            type_text(&mut self.rt, " mine");
+        }
+
+        fn press(&mut self, key: &str) {
+            press(&mut self.rt, key);
+        }
+
+        /// Somebody else does something in the folder.
+        fn outside(&self, script: &str) {
+            run_tool("/bin/sh", &["-c", script], &self.folder.0);
+        }
+
+        /// The one reason that is drawn, with the text of the edit that is still there.
+        #[track_caller]
+        fn stays_for(
+            &self,
+            reason: Message,
+            status: feature_workspace::AutoSaveStatus,
+        ) -> feature_workspace::DraftView {
+            assert_eq!(said(&self.host, self.window), [reason.key()]);
+            let page = props(&self.host, self.window);
+            assert_eq!((page.typed.as_str(), page.auto_save), ("one mine", status), "what was typed is still there");
+            page.draft.unwrap()
+        }
+
+        /// The edit ended and the file holds `text`, which the preview shows.
+        #[track_caller]
+        fn holds(&self, path: &str, text: &str) {
+            let page = props(&self.host, self.window);
+            assert_eq!((said(&self.host, self.window), page.draft), (Vec::new(), None));
+            assert_eq!((self.folder.read(path).as_str(), page.typed.as_str()), (text, ""));
+            assert_eq!(shown_text(&self.host, self.window).as_deref(), Some(text));
+        }
+    }
+
+    const FAILED: feature_workspace::AutoSaveStatus = feature_workspace::AutoSaveStatus::Failed;
+
+    #[test]
+    fn a_file_changed_elsewhere_shows_both_versions_and_the_user_takes_one_knowingly() {
+        let folder = Folder::new("changed", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("printf 'theirs\\n' >a.txt");
+        page.press("workspace/file-save");
+        let changed = Message::WorkspaceFileChangedOutside;
+        let versions = |draft: feature_workspace::DraftView| -> Vec<String> {
+            draft.diff.into_iter().map(|line| line.text).collect()
+        };
+        assert_eq!(versions(page.stays_for(changed, FAILED)), ["theirs", "one mine"], "both are there to compare");
+        assert_eq!(folder.read("a.txt"), "theirs\n");
+        assert_eq!(page.rt.find("workspace/file-save"), None, "nothing offers what was refused");
+
+        // Only the version the page showed is written over, not one that came after it.
+        page.outside("printf 'theirs again\\n' >a.txt");
+        page.press("workspace/file-overwrite");
+        assert_eq!(versions(page.stays_for(changed, FAILED)), ["theirs again", "one mine"]);
+        assert_eq!(folder.read("a.txt"), "theirs again\n");
+        page.press("workspace/file-overwrite");
+        page.holds("a.txt", "one mine\n");
+
+        // The other way out: the version on the disk.
+        page.edit("b.txt");
+        page.outside("printf 'theirs\\n' >b.txt");
+        page.press("workspace/file-save");
+        page.stays_for(changed, FAILED);
+        page.press("workspace/file-discard");
+        page.holds("b.txt", "theirs\n");
+    }
+
+    #[test]
+    fn a_file_nobody_may_write_keeps_the_edit_until_it_may_be_written() {
+        let folder = Folder::new("closed", &[("a.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("chmod 444 a.txt");
+        page.press("workspace/file-save");
+        page.stays_for(Message::WorkspaceFileNoPermission, FAILED);
+        assert_eq!(folder.read("a.txt"), "one\n");
+        page.outside("chmod 640 a.txt");
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        assert_eq!(run_tool("/usr/bin/stat", &["-f", "%Lp", "a.txt"], &folder.0).trim(), "640");
+
+        // One that cannot be read says the same and is not opened.
+        page.outside("chmod 000 a.txt");
+        page.press("workspace/file-edit");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileNoPermission.key()]);
+        page.outside("chmod 640 a.txt");
+        page.press("workspace/file-edit");
+        assert!(props(&page.host, page.window).draft.is_some() && said(&page.host, page.window).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_created_again_or_let_go_and_its_edit_is_found_again() {
+        let folder = Folder::new("gone", &[("sub/a.txt", "one\n"), ("b.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        choose(&mut page.rt, page.window, feature_workspace::FILES_KEY, 0);
+        page.edit("sub/a.txt");
+        page.outside("rm -r sub");
+        // The engine reports it before the user saves: the edit stays where it is.
+        let file = folder.0.join("sub/a.txt").to_string_lossy().into_owned();
+        let report = FolderChange { event: String::from("evt_1"), directory: folder.directory(), file };
+        assert!(page.host.folder_changed(&report));
+        draw(&mut page.rt);
+        assert_eq!(props(&page.host, page.window).typed, "one mine");
+        page.press("workspace/file-save");
+        let gone = Message::WorkspaceFileGone;
+        page.stays_for(gone, FAILED);
+        assert!(!folder.0.join("sub").exists(), "nothing is created unasked");
+
+        // The user looks at something else and comes back to it.
+        page.open("b.txt");
+        assert_eq!((props(&page.host, page.window).draft, props(&page.host, page.window).typed.as_str()), (None, ""));
+        page.press("workspace/preview-back");
+        let row = line_row(&page.host, page.window, "one mine");
+        choose(&mut page.rt, page.window, feature_workspace::DRAFT_KEY, row);
+        page.stays_for(gone, FAILED);
+        page.press("workspace/file-overwrite");
+        page.holds("sub/a.txt", "one mine\n");
+
+        page.edit("b.txt");
+        page.outside("rm b.txt");
+        page.press("workspace/file-save");
+        page.stays_for(gone, FAILED);
+        page.press("workspace/file-discard");
+        assert_eq!(
+            (said(&page.host, page.window), page_state(&page.host, page.window)),
+            (Vec::new(), PreviewPaneState::Empty)
+        );
+        assert!(!folder.0.join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_disk_that_refuses_a_save_says_what_is_in_the_way_and_the_next_one_works() {
+        let folder = Folder::new("refused", &[("a.txt", "one\n")]);
+        let faulty = Faulty::new();
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        page.edit("a.txt");
+        for (failure, reason) in
+            [(FileFailure::Full, Message::WorkspaceDiskFull), (FileFailure::Device, Message::WorkspaceDiskFailed)]
+        {
+            faulty.next_write(Fault::Refused(failure));
+            page.press("workspace/file-save");
+            page.stays_for(reason, FAILED);
+            assert_eq!(folder.read("a.txt"), "one\n");
+        }
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        assert_eq!(faulty.writes.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_save_nobody_confirmed_is_looked_up_and_never_written_twice() {
+        for arrives in [true, false] {
+            let folder = Folder::new("unheard", &[("a.txt", "one\n")]);
+            let faulty = Faulty::new();
+            let mut page = Editing::new(&folder, Some(faulty.disk()));
+            page.edit("a.txt");
+            faulty.next_write(Fault::Unheard(arrives));
+            page.press("workspace/file-save");
+            let unconfirmed = feature_workspace::AutoSaveStatus::Unconfirmed;
+            for _ in 0..2 {
+                let draft = page.stays_for(Message::WorkspaceFileUnconfirmed, unconfirmed);
+                assert_eq!(draft.problem.unwrap().step, feature_workspace::DraftStep::LookUp);
+                assert_eq!(faulty.writes.load(Ordering::SeqCst), 1);
+                page.press("workspace/file-save");
+            }
+            faulty.unreadable.store(false, Ordering::SeqCst);
+            page.press("workspace/file-save");
+            assert_eq!(faulty.writes.load(Ordering::SeqCst), 1, "looking it up writes nothing");
+            if !arrives {
+                // It is known now that it never arrived, so it may be sent again.
+                page.stays_for(Message::WorkspaceDiskFailed, FAILED);
+                assert_eq!(folder.read("a.txt"), "one\n");
+                page.press("workspace/file-save");
+                assert_eq!(faulty.writes.load(Ordering::SeqCst), 2);
+            }
+            page.holds("a.txt", "one mine\n");
+        }
+    }
+
+    #[test]
+    fn a_save_whose_worker_ended_is_not_said_to_have_failed() {
+        let folder = Folder::new("died", &[("a.txt", "one\n")]);
+        let faulty = Faulty::new();
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        page.edit("a.txt");
+        faulty.next_write(Fault::Died);
+        page.press("workspace/file-save");
+        let shown = props(&page.host, page.window);
+        assert_eq!(shown.typed, "one mine");
+        assert_eq!(shown.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileUnconfirmed);
+        assert_eq!(folder.read("a.txt"), "one mine\n", "it was written before");
+        page.press("workspace/file-save");
+        assert_eq!(faulty.writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_save_that_fails_while_the_window_shows_something_else_is_said_there() {
+        let folder = Folder::new("elsewhere", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("printf 'theirs\\n' >a.txt");
+        let (host, window) = (page.host.clone(), page.window);
+        host.workspace_action(window, WorkspaceAction::SaveFile).unwrap();
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("b.txt") }).unwrap();
+        draw(&mut page.rt);
+        assert_eq!(said(&host, window), [Message::WorkspaceFileChangedOutside.key()], "in the status bar");
+        page.press("workspace/preview-back");
+        let row = line_row(&host, window, "one mine");
+        choose(&mut page.rt, window, feature_workspace::DRAFT_KEY, row);
+        page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
+    }
+
+    #[test]
+    fn a_save_that_ends_after_its_window_went_elsewhere_is_seen_by_the_others_that_show_the_file() {
+        let folder = Folder::new("left", &[("a.txt", "one\n")]);
+        let next = Folder::new("left-for", &[("b.txt", "b\n")]);
+        let mut page = Editing::new(&folder, None);
+        let (host, window) = (page.host.clone(), page.window);
+        let other = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        host.workspace_action(other, WorkspaceAction::OpenFile { path: String::from("a.txt") }).unwrap();
+        page.edit("a.txt");
+        host.workspace_action(window, WorkspaceAction::SaveFile).unwrap();
+        {
+            let mut core = host.core.borrow_mut();
+            let (workspace, directory) = core.attach(&next.directory(), window).unwrap();
+            core.enter_chat(window, workspace, directory, None);
+        }
+        settle(&host);
+        assert_eq!(host.chat(window).unwrap().directory, next.directory());
+        assert_eq!(folder.read("a.txt"), "one mine\n");
+        assert_eq!(shown_text(&host, other).as_deref(), Some("one mine\n"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_says_whether_it_is_gone_or_closed_to_the_user() {
+        let folder = Folder::new("unlisted", &[("a.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.outside("chmod 000 .");
+        page.press("workspace/tab-files");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceAuthorizationRequired.key()]);
+        run_tool("/bin/chmod", &["755", folder.0.to_str().unwrap()], Path::new("/"));
+        let moved = folder.0.with_extension("moved");
+        run_tool("/bin/mv", &[folder.0.to_str().unwrap(), moved.to_str().unwrap()], Path::new("/"));
+        page.press("workspace/tab-files");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFolderMissing.key()]);
+        run_tool("/bin/mv", &[moved.to_str().unwrap(), folder.0.to_str().unwrap()], Path::new("/"));
+        page.press("workspace/tab-files");
+        assert_eq!((said(&page.host, page.window), files(&page.host, page.window)), (Vec::new(), vec!["a.txt".into()]));
     }
 
     #[test]
@@ -2483,25 +2782,31 @@ mod tests {
         let folder = Folder::repository("inside", &[("a.txt", "a\n")]);
         let target = outside.0.join("secret.txt");
         run_tool("/bin/ln", &["-s", target.to_str().unwrap(), "link.txt"], &folder.0);
+        // A name that says nothing of it, inside the folder.
+        run_tool("/bin/ln", &["-s", ".git/config", "settings.txt"], &folder.0);
         let directory = folder.directory();
+        let disk = crate::composition::system_disk();
         let refused = |path: &str, base: &str, protected: &ProtectedRoots| {
             let key = DraftKey { directory: directory.clone(), path: path.to_owned() };
-            write_file(&key, base.as_bytes(), b"changed\n", protected).unwrap_err()
+            let draft = FileDraft::open(base.as_bytes().to_vec()).unwrap();
+            let mut work = WindowWork { drafts: [(key.clone(), draft)].into(), ..WindowWork::default() };
+            work.drafts.get_mut(&key).unwrap().type_line("changed");
+            let closes = |place: &CanonicalDirectory| protected.closes(place);
+            match disk.save(&work.start_save(&key, true).unwrap(), &closes) {
+                SaveOutcome::Refused(error) => error,
+                other => panic!("{path}: {other:?}"),
+            }
         };
         let open = ProtectedRoots::new(Vec::new());
         let config = folder.read(".git/config");
-        for path in [".git/config", ".git/HEAD", ".GIT/config", "src/../.git/config"] {
-            refused(path, &folder.read(path), &open);
+        for path in [".git/config", ".git/HEAD", ".GIT/config", "src/../.git/config", "settings.txt"] {
+            assert_eq!(refused(path, &folder.read(path), &open), FileError::Protected, "{path}");
         }
-        assert_eq!(
-            refused(".git/config", &config, &open),
-            HostError::OperationRefused(Message::WorkspaceFileProtected)
-        );
         for path in ["link.txt", "../outside", "/etc/hosts", ""] {
-            assert_eq!(refused(path, "outside\n", &open), NOT_SAVED, "{path}");
+            assert_eq!(refused(path, "outside\n", &open), FileError::NotInFolder, "{path}");
         }
         let data_root = ProtectedRoots::new(vec![directory.clone()]);
-        assert_eq!(refused("a.txt", "a\n", &data_root), HostError::OperationRefused(Message::WorkspaceFileProtected));
+        assert_eq!(refused("a.txt", "a\n", &data_root), FileError::Protected);
         assert_eq!((outside.read("secret.txt").as_str(), folder.read("a.txt").as_str()), ("outside\n", "a\n"));
         assert_eq!(folder.read(".git/config"), config);
     }
@@ -3342,6 +3647,10 @@ mod tests {
         let (window, _) = terminal(&host);
         host.flush_background();
         assert!(host.window_leases(window).is_empty() && props(&host, window).terminals.is_empty());
-        assert_eq!(host.job_error(window), Some(NOT_DONE));
+        assert_eq!(host.job_error(window), Some(DomainError::TerminalNotStarted.into()));
+        // One whose program ended, or that runs without one, says that a new one is needed.
+        let (window, lease) = terminal(&host);
+        let typed = WorkspaceAction::TypeInTerminal { lease, input: String::from("ls\r") };
+        assert_eq!(host.workspace_action(window, typed), Err(DomainError::TerminalEnded.into()));
     }
 }

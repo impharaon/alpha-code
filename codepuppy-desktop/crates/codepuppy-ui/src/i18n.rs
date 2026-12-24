@@ -100,6 +100,24 @@ messages! {
     NavLabel = "nav.label" { zh: "主导航", en: "Main navigation" }
     CommonLoading = "common.loading" { zh: "正在载入…", en: "Loading…" }
     StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
+    AppOperationFailed = "app.operation.failed" { zh: "操作没有完成，请重试", en: "That didn’t work. Try again." }
+    AppOperationUnconfirmed = "app.operation.unconfirmed" {
+        zh: "操作可能已生效但未确认，请先核对再继续",
+        en: "This may have taken effect but isn’t confirmed. Check before you go on."
+    }
+    AppBusy = "app.busy" { zh: "前面的操作还没完成，请稍后重试", en: "Earlier work is still running. Try again shortly." }
+    AppWorkerStopped = "app.worker-stopped" {
+        zh: "后台处理已停止，请重新打开应用",
+        en: "Background work has stopped. Reopen the app."
+    }
+    AppItemChanged = "app.item-changed" {
+        zh: "这一项已变化或不存在，请重新选择",
+        en: "This item changed or no longer exists. Choose it again."
+    }
+    AppRecordUnreadable = "app.record-unreadable" {
+        zh: "本地记录读不出来，原文件没有改动",
+        en: "The local records can’t be read. The file was left as it is."
+    }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",
         en: "Sending while answering: queue"
@@ -328,6 +346,10 @@ messages! {
     WorkspaceSwitchFolder = "workspace.switch-folder" { zh: "切换文件夹", en: "Switch folder" }
     WorkspacePathLabel = "workspace.path.label" { zh: "工作目录路径", en: "Workspace folder path" }
     WorkspaceOpenPath = "workspace.open-path" { zh: "打开目录", en: "Open folder" }
+    WorkspaceFolderMissing = "workspace.folder.missing" {
+        zh: "找不到这个文件夹，请检查后重试，或选择其他文件夹",
+        en: "This folder can’t be found. Check it and try again, or choose another folder."
+    }
     WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
@@ -355,6 +377,10 @@ messages! {
         en: "This kind of file can’t be previewed yet."
     }
     WorkspacePreviewFailed = "workspace.preview.failed" { zh: "预览没有载入，请重试", en: "The preview didn’t load. Try again." }
+    WorkspacePreviewTooLarge = "workspace.preview.too-large" {
+        zh: "文件太大，请用其他应用打开",
+        en: "This file is too large to preview. Open it in another app."
+    }
     WorkspacePreviewVerified = "workspace.preview.verified" { zh: "内容已核验", en: "Verified" }
     WorkspacePreviewUnverified = "workspace.preview.unverified" { zh: "内容未核验", en: "Not verified" }
     WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
@@ -367,10 +393,66 @@ messages! {
     WorkspaceFileEdit = "workspace.file.edit" { zh: "编辑文件", en: "Edit file" }
     WorkspaceFileSave = "workspace.file.save" { zh: "保存文件", en: "Save file" }
     WorkspaceFileDiscard = "workspace.file.discard" { zh: "放弃修改", en: "Discard changes" }
+    WorkspaceFileOverwrite = "workspace.file.overwrite" { zh: "覆盖保存", en: "Save over it" }
+    WorkspaceFileTakeDisk = "workspace.file.take-disk" { zh: "使用磁盘版本", en: "Use the version on disk" }
+    WorkspaceFileRecreate = "workspace.file.recreate" { zh: "重新创建", en: "Create it again" }
+    WorkspaceFileLookUp = "workspace.file.look-up" { zh: "核对保存结果", en: "Check whether it was saved" }
+    WorkspaceFileChangedOutside = "workspace.file.changed-outside" {
+        zh: "文件已在别处改动，没有覆盖，请比较两个版本",
+        en: "This file was changed elsewhere, so it wasn’t overwritten. Compare the two versions."
+    }
+    WorkspaceFileGone = "workspace.file.gone" { zh: "文件已被删除或移走", en: "This file was deleted or moved." }
+    WorkspaceFileNoPermission = "workspace.file.no-permission" {
+        zh: "没有权限读写这个文件，改好权限后再试",
+        en: "You don’t have permission for this file. Change its permissions and try again."
+    }
+    WorkspaceFileUnconfirmed = "workspace.file.unconfirmed" {
+        zh: "文件可能已保存但未确认，请核对",
+        en: "The file may be saved but isn’t confirmed. Check it."
+    }
+    WorkspaceFileNoText = "workspace.file.no-text" {
+        zh: "这里没有可编辑的文本，请打开文本文件",
+        en: "There’s no text to edit here. Open a text file."
+    }
+    WorkspaceFileOutside = "workspace.file.outside" {
+        zh: "这个文件不在工作目录内，不能编辑",
+        en: "This file is outside the open folder and can’t be edited."
+    }
+    WorkspaceDiskFull = "workspace.disk.full" {
+        zh: "磁盘空间不足，腾出空间后再试",
+        en: "The disk is full. Free some space and try again."
+    }
+    WorkspaceDiskFailed = "workspace.disk.failed" {
+        zh: "磁盘没有读写成功，请重试",
+        en: "The disk couldn’t be read or written. Try again."
+    }
+    WorkspaceGitMissing = "workspace.git.missing" { zh: "没有找到 Git，请先安装", en: "Git wasn’t found. Install it first." }
+    WorkspaceGitRefused = "workspace.git.refused" { zh: "Git 没有执行这次操作，文件没有改动", en: "Git didn’t do this. Nothing was changed." }
+    WorkspaceGitTimedOut = "workspace.git.timed-out" {
+        zh: "Git 没有及时完成，请先核对改动列表",
+        en: "Git didn’t finish in time. Check the list of changes first."
+    }
+    WorkspaceGitTooLarge = "workspace.git.too-large" {
+        zh: "改动太多，列不全，请在终端用 Git 查看",
+        en: "There are too many changes to list. Use Git in a terminal."
+    }
+    WorkspaceTerminalNotStarted = "workspace.terminal.not-started" {
+        zh: "终端没有启动，请重试",
+        en: "The terminal didn’t start. Try again."
+    }
+    WorkspaceTerminalEnded = "workspace.terminal.ended" {
+        zh: "这个终端已结束，请新建终端",
+        en: "This terminal has ended. Open a new one."
+    }
+    WorkspaceTerminalLeftRunning = "workspace.terminal.left-running" {
+        zh: "终端已关闭，其中的程序可能还在运行",
+        en: "The terminal is closed, but its program may still be running."
+    }
     WorkspaceAutoSaveOff = "workspace.auto-save.off" { zh: "自动保存已关闭", en: "Auto-save is off" }
     WorkspaceAutoSaveSaving = "workspace.auto-save.saving" { zh: "正在保存…", en: "Saving…" }
     WorkspaceAutoSaveSaved = "workspace.auto-save.saved" { zh: "已保存", en: "Saved" }
     WorkspaceAutoSaveFailed = "workspace.auto-save.failed" { zh: "没有保存下来", en: "Couldn’t save" }
+    WorkspaceAutoSaveUnconfirmed = "workspace.auto-save.unconfirmed" { zh: "保存结果未确认", en: "Not sure it was saved" }
     AccountSignIn = "account.sign-in" { zh: "登录 Code Puppy", en: "Sign in to Code Puppy" }
     AccountTitle = "account.title" { zh: "Code Puppy 账户", en: "Code Puppy account" }
     AccountSignedOutPrompt = "account.signed-out.prompt" {
@@ -402,6 +484,19 @@ messages! {
         zh: "登录已失效，请重新登录",
         en: "Your sign-in has expired. Sign in again."
     }
+    AccountUnreachable = "account.unreachable" {
+        zh: "账户服务暂时连不上，请检查网络后重试",
+        en: "The account service can’t be reached. Check your connection and try again."
+    }
+    AccountBrowserFailed = "account.browser-failed" { zh: "没有打开浏览器，请重试", en: "The browser didn’t open. Try again." }
+    AccountSignInIncomplete = "account.sign-in.incomplete" {
+        zh: "这次登录没有完成，请重新登录",
+        en: "This sign-in wasn’t completed. Sign in again."
+    }
+    AccountChanged = "account.changed" {
+        zh: "账户已切换，这次操作没有执行，请重试",
+        en: "The account changed, so this wasn’t done. Try again."
+    }
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
     AccountRefresh = "account.refresh" { zh: "刷新账户状态", en: "Refresh account" }
     AccountWalletOpen = "account.wallet.open" { zh: "打开钱包", en: "Open wallet" }
@@ -411,6 +506,16 @@ messages! {
     }
     AccountCloudTasksLabel = "account.cloud-tasks.label" { zh: "云端任务", en: "Cloud tasks" }
     AccountCloudEmpty = "account.cloud-tasks.empty" { zh: "暂无运行中的云端任务", en: "No active cloud tasks" }
+    CloudUnreachable = "cloud.unreachable" {
+        zh: "云服务暂时连不上，请检查网络后重试",
+        en: "The cloud can’t be reached. Check your connection and try again."
+    }
+    CloudRateLimited = "cloud.rate-limited" { zh: "请求太频繁，请稍后重试", en: "Too many requests. Try again shortly." }
+    CloudOverLimit = "cloud.over-limit" {
+        zh: "内容超出云端上限，请缩小后重试",
+        en: "This is over the cloud limit. Make it smaller and try again."
+    }
+    CloudRefused = "cloud.refused" { zh: "云服务没有接受这次请求", en: "The cloud didn’t accept this request." }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
@@ -484,6 +589,12 @@ messages! {
     AutomationEdit = "automation.edit" { zh: "编辑任务", en: "Edit task" }
     AutomationSave = "automation.save" { zh: "保存任务", en: "Save task" }
     AutomationDelete = "automation.delete" { zh: "删除任务", en: "Delete task" }
+    AutomationAlreadyRunning = "automation.already-running" {
+        zh: "这个任务正在运行，结束后再试",
+        en: "This task is running. Try again when it ends."
+    }
+    AutomationNotStarted = "automation.not-started" { zh: "任务没有启动，请重试", en: "The task didn’t start. Try again." }
+    AutomationTaskBlank = "automation.task-blank" { zh: "请填写任务名称和内容", en: "Give the task a name and instructions." }
     AutomationReportNoRerun = "automation.report.no-rerun" {
         zh: "查看报告不会重新运行任务",
         en: "Viewing a report doesn’t run the task again."
@@ -570,6 +681,7 @@ messages! {
     ConversationQueuedCancel = "conversation.queued.cancel" { zh: "取消排队", en: "Remove from queue" }
     ConversationTurnError = "conversation.turn-error" { zh: "本轮回答出错", en: "This answer ran into an error" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
+    ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
     ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
     ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }

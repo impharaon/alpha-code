@@ -1,6 +1,6 @@
 //! File-system adapters of the workspace, preview and permission domains: the workspace's real-path
-//! resolution ([`WorkspaceFsPorts`]), its bounded file tree ([`list_tree`]) and git changes
-//! ([`WorkspaceGit`]), the preview's bounded read of a granted workspace file ([`PreviewReadPort`]),
+//! resolution ([`WorkspaceFsPorts`]), its bounded file tree and the files an edit reads
+//! ([`FolderFilesPort`]) and git changes ([`WorkspaceGit`]), the preview's bounded read of a granted workspace file ([`PreviewReadPort`]),
 //! the read of a file pinned to a prompt ([`read_pinned_file`]), of a file or folder the user names to
 //! import it ([`read_named_file`], [`read_folder`]) and the permission domain's re-stat of a
 //! directory-write target. All of them wait for the disk: none belongs on the thread that draws.
@@ -23,7 +23,10 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
 use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
-use codepuppy_workspace::WorkspaceFsPorts;
+use codepuppy_workspace::{
+    FOLDER_ENTRIES, FileFailure, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
+    GitLineKind, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind, WorkspaceFsPorts,
+};
 
 use crate::fs_identity::{
     ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
@@ -59,6 +62,71 @@ impl WorkspaceFsPorts for PlatformWorkspaceFs {
             _ => StorageFailure::Other,
         })?;
         canonical_directory(&identity.canonical).ok_or(StorageFailure::Other)
+    }
+}
+
+const fn failure_of(kind: ErrorKind) -> FileFailure {
+    match kind {
+        ErrorKind::NotFound => FileFailure::Missing,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => FileFailure::NoPermission,
+        ErrorKind::NotADirectory | ErrorKind::IsADirectory => FileFailure::NotAFile,
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => FileFailure::Full,
+        _ => FileFailure::Device,
+    }
+}
+
+const fn file_failure(refusal: ContainmentError) -> FileFailure {
+    match refusal {
+        ContainmentError::Missing => FileFailure::Missing,
+        ContainmentError::Outside => FileFailure::Outside,
+        ContainmentError::NotAFile => FileFailure::NotAFile,
+        ContainmentError::Io(kind) => failure_of(kind),
+    }
+}
+
+impl FolderFilesPort for PlatformWorkspaceFs {
+    fn list(
+        &self,
+        root: &CanonicalDirectory,
+        expanded: &BTreeSet<String>,
+        limits: &TreeLimits,
+    ) -> Result<Vec<TreeRow>, FileFailure> {
+        list_tree_with_limits(root, expanded, &limits.folders, limits.rows).map_err(file_failure)
+    }
+
+    fn place(&self, root: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
+        place_below(root, path).map_err(file_failure)?.to_str().map(str::to_owned).ok_or(FileFailure::Outside)
+    }
+
+    fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
+        let (mut file, _) =
+            open_contained_file(&pinned_file(root, path).map_err(file_failure)?).map_err(file_failure)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| failure_of(error.kind()))?;
+        Ok(bytes)
+    }
+}
+
+/// Where `relative` really lies below the workspace `root`. What is not there yet, or not any more, lies
+/// below the nearest folder that is.
+fn place_below(root: &CanonicalDirectory, relative: &str) -> Result<PathBuf, ContainmentError> {
+    let names = contained_names(relative).filter(|names| names.file_name().is_some());
+    let names = names.ok_or(ContainmentError::Outside)?;
+    let root = contained_folder(root, "")?;
+    let mut there = names.as_path();
+    loop {
+        match canonical_path(&root.join(there)) {
+            Ok(real) => {
+                let below = real.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?;
+                let missing = names.strip_prefix(there).map_err(|_| ContainmentError::Outside)?;
+                // Joining nothing would end the path with a separator.
+                return Ok(if missing.as_os_str().is_empty() { below.to_path_buf() } else { below.join(missing) });
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                there = there.parent().ok_or(ContainmentError::Missing)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -169,35 +237,8 @@ impl PreviewReadPort for PlatformPreviewReader {
     }
 }
 
-/// Entries of one folder that are listed until more are asked for, and how many each further batch
-/// holds; the rest is counted.
-pub const FOLDER_ENTRIES: usize = 2_000;
-/// Rows of one tree over all its expanded folders, first and with each further batch.
-pub const TREE_ROWS: usize = 20_000;
 /// Names no tree shows: version control's own storage and what the Finder leaves behind.
 const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TreeRowKind {
-    Folder,
-    File,
-    /// Stands for `count` entries of the folder that are not listed. A larger limit lists more of
-    /// them, unless all that is left are names the contracts cannot carry.
-    Omitted {
-        count: usize,
-        more: bool,
-    },
-}
-
-/// One row of a workspace's file tree, in display order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TreeRow {
-    /// Workspace-relative, `/` between names on every system.
-    pub path: String,
-    pub name: String,
-    pub depth: u16,
-    pub kind: TreeRowKind,
-}
 
 /// `relative` as names below a root; `None` when it could lead anywhere else.
 fn contained_names(relative: &str) -> Option<PathBuf> {
@@ -319,13 +360,16 @@ impl TreeListing<'_> {
 /// The bytes of the regular file `relative` of the workspace `root`, as a prompt that names it with
 /// `@` delivers them. More than `ceiling` bytes are refused, never cut.
 pub fn read_pinned_file(root: &CanonicalDirectory, relative: &str, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
-    let names = contained_names(relative).ok_or(PreviewReadError::NotContained)?;
+    read_up_to(&pinned_file(root, relative).map_err(read_refusal)?, ceiling)
+}
+
+/// The regular file `relative` of the workspace `root`, resolved to where it really lies inside it.
+fn pinned_file(root: &CanonicalDirectory, relative: &str) -> Result<ContainedFile, ContainmentError> {
+    let names = contained_names(relative).ok_or(ContainmentError::Outside)?;
     let base = Path::new(root.as_str());
-    let contained = resolve_contained_file(base, &names).map_err(read_refusal)?;
-    if contained.root != base {
-        return Err(PreviewReadError::NotContained);
-    }
-    read_up_to(&contained, ceiling)
+    let contained = resolve_contained_file(base, &names)?;
+    // A root that now leads elsewhere is not the workspace that was opened.
+    if contained.root == base { Ok(contained) } else { Err(ContainmentError::Outside) }
 }
 
 fn read_up_to(contained: &ContainedFile, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
@@ -384,56 +428,6 @@ const DIFF_LINES: usize = 2_000;
 const DIFF_LINE_CHARS: usize = 2_000;
 /// Bytes of new files read to count their lines, over one listing.
 const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Why git gave no answer or made no change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum GitError {
-    #[error("git is not installed")]
-    Missing,
-    #[error("the workspace is not in a git repository")]
-    NoRepository,
-    #[error("the path is not inside the workspace")]
-    Outside,
-    #[error("git refused the request")]
-    Refused,
-    #[error("git did not finish in time")]
-    TimedOut,
-    #[error("the answer of git is too large")]
-    TooLarge,
-    #[error("git could not be run: {0}")]
-    Io(ErrorKind),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GitChangeKind {
-    Added,
-    Modified,
-    Deleted,
-}
-
-/// A file whose content differs from what is staged, or that git does not know yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitChange {
-    /// Workspace-relative.
-    pub path: String,
-    pub kind: GitChangeKind,
-    pub additions: u32,
-    pub deletions: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GitLineKind {
-    Context,
-    Added,
-    Removed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GitHunk {
-    /// The `@@` line, or `… +N` for the lines a long diff leaves out.
-    pub header: String,
-    pub lines: Vec<(GitLineKind, String)>,
-}
 
 /// The git changes of one workspace: what the working tree holds against what is staged.
 ///
@@ -525,7 +519,7 @@ impl WorkspaceGit {
                 Ok(_) => return Ok(relative.to_owned()),
                 // The folder was deleted with the file.
                 Err(ContainmentError::Missing) if parent != Path::new("") => folder = parent.parent(),
-                Err(ContainmentError::Io(kind)) => return Err(GitError::Io(kind)),
+                Err(ContainmentError::Io(kind)) => return Err(GitError::NotRun(failure_of(kind))),
                 Err(_) => return Err(GitError::Outside),
             }
         }
@@ -570,7 +564,7 @@ impl WorkspaceGit {
             .env("GIT_OPTIONAL_LOCKS", "0");
         let options = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"];
         let spec = options.iter().chain(args).fold(base, |spec, arg| spec.arg(*arg));
-        let failed = |error: std::io::Error| GitError::Io(error.kind());
+        let failed = |error: std::io::Error| GitError::NotRun(failure_of(error.kind()));
         let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
         drop(child.take_stdin());
         let answer = child.take_stdout().map(|pipe| thread::spawn(move || read_at_most(pipe, GIT_OUTPUT_BYTES)));
@@ -592,6 +586,28 @@ impl WorkspaceGit {
         }
         let (printed, whole) = answer.and_then(|answer| answer.join().ok()).unwrap_or_default();
         if whole { Ok((status, printed)) } else { Err(GitError::TooLarge) }
+    }
+}
+
+/// The git the user installed, run in the folder it is asked about.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlatformFolderGit;
+
+impl FolderGitPort for PlatformFolderGit {
+    fn changes(&self, root: &CanonicalDirectory) -> Result<Vec<GitChange>, GitError> {
+        WorkspaceGit::new(root.clone())?.changes()
+    }
+
+    fn hunks(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<GitHunk>, GitError> {
+        WorkspaceGit::new(root.clone())?.hunks(path)
+    }
+
+    fn stage(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
+        WorkspaceGit::new(root.clone())?.stage(path)
+    }
+
+    fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
+        WorkspaceGit::new(root.clone())?.revert(path)
     }
 }
 

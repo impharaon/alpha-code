@@ -43,7 +43,9 @@ pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
-pub use filesystem::{DEFAULT_PREVIEW_CHUNK_BYTES, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory};
+pub use filesystem::{
+    DEFAULT_PREVIEW_CHUNK_BYTES, PlatformFolderGit, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory,
+};
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
     resolve_contained_file,

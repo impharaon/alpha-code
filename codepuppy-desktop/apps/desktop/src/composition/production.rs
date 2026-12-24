@@ -362,6 +362,7 @@ impl HostEnvironment {
                 let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };
                 Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
             }),
+            workspace_disk: None,
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),

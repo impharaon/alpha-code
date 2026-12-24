@@ -5,15 +5,74 @@ use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::ResourceLease;
-use codepuppy_platform::filesystem::{GitChange, GitChangeKind, GitHunk, GitLineKind, TreeRow, TreeRowKind};
-use codepuppy_workspace::{DraftKey, SaveState, TypedLine, WindowWork};
+use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_ui::Message;
+use codepuppy_workspace::{
+    DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError, GitHunk,
+    GitLineKind, IdentityError, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
+};
 use feature_workspace::{
-    AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftView, FileNodeKind, FileTreeItemView,
-    UnifiedDiffHunkView,
+    AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
+    FileNodeKind, FileTreeItemView, UnifiedDiffHunkView,
 };
 
 use crate::application::WorkspaceFacts;
 use crate::windows::WorkspaceWindow;
+
+/// Why something of an open folder did not work, in words that name what to do next.
+pub const fn error_message(error: &DomainError) -> Message {
+    match error {
+        DomainError::File(error) => file_message(*error),
+        DomainError::NotListed(FileFailure::NoPermission)
+        | DomainError::Identity(IdentityError::Unresolvable(StorageFailure::PermissionDenied)) => {
+            Message::WorkspaceAuthorizationRequired
+        }
+        DomainError::NotListed(FileFailure::Full | FileFailure::Device) => Message::WorkspaceDiskFailed,
+        DomainError::NotListed(FileFailure::Missing | FileFailure::Outside | FileFailure::NotAFile)
+        | DomainError::Identity(_) => Message::WorkspaceFolderMissing,
+        DomainError::Git(GitError::Missing) => Message::WorkspaceGitMissing,
+        DomainError::Git(GitError::TimedOut) => Message::WorkspaceGitTimedOut,
+        DomainError::Git(GitError::TooLarge) => Message::WorkspaceGitTooLarge,
+        DomainError::Git(GitError::NoRepository | GitError::Outside | GitError::Refused | GitError::NotRun(_)) => {
+            Message::WorkspaceGitRefused
+        }
+        DomainError::TerminalNotStarted => Message::WorkspaceTerminalNotStarted,
+        DomainError::TerminalEnded | DomainError::UnknownLease | DomainError::StaleLease => {
+            Message::WorkspaceTerminalEnded
+        }
+        DomainError::ReleaseFailed => Message::WorkspaceTerminalLeftRunning,
+        DomainError::NotOpen
+        | DomainError::NotAttached
+        | DomainError::DuplicateLease
+        | DomainError::ForeignLeaseOwner => Message::AppItemChanged,
+    }
+}
+
+const fn file_message(error: FileError) -> Message {
+    match error {
+        FileError::Protected => Message::WorkspaceFileProtected,
+        FileError::NotInFolder => Message::WorkspaceFileOutside,
+        FileError::NoText => Message::WorkspaceFileNoText,
+        FileError::ChangedOutside => Message::WorkspaceFileChangedOutside,
+        FileError::Gone => Message::WorkspaceFileGone,
+        FileError::FolderGone => Message::WorkspaceFolderMissing,
+        FileError::NoPermission => Message::WorkspaceFileNoPermission,
+        FileError::Full => Message::WorkspaceDiskFull,
+        FileError::Device => Message::WorkspaceDiskFailed,
+        FileError::Unconfirmed => Message::WorkspaceFileUnconfirmed,
+    }
+}
+
+/// Why an edit is not in its file, with the button of the way out its domain names.
+const fn draft_problem(error: FileError) -> DraftProblemView {
+    let step = match error.recovery() {
+        FileRecoveryAction::CompareVersions => DraftStep::Overwrite,
+        FileRecoveryAction::WriteAnew => DraftStep::Recreate,
+        FileRecoveryAction::LookUpSave => DraftStep::LookUp,
+        FileRecoveryAction::RetryKeepEdit | FileRecoveryAction::ChooseAnotherFile => DraftStep::Save,
+    };
+    DraftProblemView { message: file_message(error), step }
+}
 
 const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_workspace::PreviewFormat {
     use codepuppy_preview::{ContentKind, OfficeFormat};
@@ -61,7 +120,7 @@ fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace:
 
 /// The preview pane of one window, from the preview domain's pane.
 pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
-    use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewStatus};
+    use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewFailure, PreviewStatus};
     use feature_workspace::{IntegrityBadge, PreviewBodyView, PreviewPaneState, PreviewPaneView};
     let Some(pane) = pane else { return PreviewPaneView::default() };
     let state = match &pane.status {
@@ -96,7 +155,10 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::BlockedNotAuthorised => PreviewPaneState::NotAuthorised,
         PreviewStatus::IntegrityMismatch => PreviewPaneState::IntegrityMismatch,
         PreviewStatus::Unsupported => PreviewPaneState::Unsupported,
-        PreviewStatus::Failed(_) => PreviewPaneState::Failed,
+        PreviewStatus::Failed(PreviewFailure::TooLarge) => PreviewPaneState::TooLarge,
+        PreviewStatus::Failed(
+            PreviewFailure::FetchFailed | PreviewFailure::ConversionFailed | PreviewFailure::Cancelled,
+        ) => PreviewPaneState::Failed,
     };
     PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
 }
@@ -242,6 +304,7 @@ pub fn show_work(
         SaveState::Saving => AutoSaveStatus::Saving,
         SaveState::Saved => AutoSaveStatus::Saved,
         SaveState::Failed => AutoSaveStatus::Failed,
+        SaveState::Unconfirmed => AutoSaveStatus::Unconfirmed,
     };
     let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
     let changed: BTreeSet<&str> = of_folder.map(|(key, _)| key.path.as_str()).collect();
@@ -258,6 +321,7 @@ pub fn show_work(
             selected: (work.line == TypedLine::File(key.clone())).then(|| draft.selected()),
             changed: draft.is_changed(),
             saving: work.save == SaveState::Saving,
+            problem: draft.error().map(draft_problem),
             diff: gone
                 .into_iter()
                 .map(line(DiffLineKind::Removed))

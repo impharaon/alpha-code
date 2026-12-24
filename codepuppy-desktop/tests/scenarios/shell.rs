@@ -283,8 +283,14 @@ fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
 fn what_takes_the_focus_is_named_in_the_language_of_its_window() {
     let world = World::new("shell-names");
     let host = world.start();
-    let zh = ["左栏", "调整左栏宽度", "右栏", "调整右栏宽度", "未登录"];
-    let en = ["Left sidebar", "Resize the left sidebar", "Right sidebar", "Resize the right sidebar", "Not signed in"];
+    let zh = ["左栏", "调整左栏宽度", "右栏", "调整右栏宽度", "账户与偏好"];
+    let en = [
+        "Left sidebar",
+        "Resize the left sidebar",
+        "Right sidebar",
+        "Resize the right sidebar",
+        "Account and preferences",
+    ];
     for (locale, names) in [(Locale::EnUs, en), (Locale::ZhCn, zh)] {
         let opened_in = host.open_window_with(Surface::Conversation, locale, None);
         let mut rt = opened(opened_in.headless(WINDOW_SIZE, Env::new(false, 2.0)));

@@ -75,7 +75,7 @@ use codepuppy_platform::web_surface::{
     SurfaceSpec, WalletOwner, preview_document_url,
 };
 use codepuppy_platform::{
-    EgressProxyHost, EgressTarget, HostTarget, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
+    EgressProxyHost, EgressTarget, HostTarget, HttpResponse, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
     PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, WebSurfaceHandle, directory_identity,
     host_target,
 };
@@ -555,6 +555,8 @@ fn app_binding() -> McpAppBinding {
         proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
         connect_origins: vec!["https://api.example.com".to_owned()],
         resource_origins: Vec::new(),
+        document: Arc::from(*b"<p>app"),
+        proxy: None,
     }
 }
 
@@ -712,6 +714,66 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
     step(&mut rt);
     assert!(carrier.backend().surface(page).is_none(), "closed with its folder");
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
+}
+
+/// T18: the wallet of an account is drawn in the window that opened it, where the layout has its region,
+/// and in no other window. Its button closes it, and so does the end of that window.
+#[test]
+fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_window() {
+    let root = TempRoot::new("g6-wallet-page", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let (_, mut other) = open_drawn(&host, Surface::Account);
+    poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
+    let step = |rt: &mut Runtime<WindowShell>| {
+        for _ in 0..2 {
+            host.flush_background();
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+        }
+    };
+    let open = |rt: &mut Runtime<WindowShell>, wallet: WebSurfaceHandle| {
+        let cookie = ("Set-Cookie".to_owned(), "alpha_session=ticket; Path=/; HttpOnly".to_owned());
+        let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
+        let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
+        outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
+        press(rt, "account/wallet");
+        poll_until(&host, "the wallet", |_| carrier.backend().surface(wallet).is_some());
+        step(rt);
+    };
+    let address = |rt: &Runtime<WindowShell>| text_of(rt, "account/wallet-address");
+
+    step(&mut rt);
+    let used = host.runtime_diagnostics().frame().blocking_io();
+    let first = WebSurfaceHandle(1);
+    open(&mut rt, first);
+    step(&mut other);
+    let [x, y, width, height] = element(&rt, feature_account::WALLET_VIEW_KEY).unwrap().rect.map(f32::round);
+    let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
+    let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
+    assert_eq!(carrier.placement(first), placed);
+    assert!(address(&rt).is_some_and(|address| address.ends_with("/wallet")));
+    assert_eq!(address(&other), None, "the other window shows no wallet");
+
+    host.set_surface(window, Surface::Settings);
+    step(&mut rt);
+    step(&mut other);
+    assert_eq!(carrier.placement(first), Some(SurfacePlacement::Detached), "it covers no other page");
+    host.set_surface(window, Surface::Account);
+    step(&mut rt);
+    assert_eq!(carrier.placement(first), placed);
+
+    press(&mut rt, "account/wallet-close");
+    step(&mut rt);
+    assert!(carrier.backend().surface(first).is_none());
+    assert_eq!(address(&rt), None);
+    let second = WebSurfaceHandle(2);
+    open(&mut rt, second);
+    host.close_window(window);
+    assert!(carrier.backend().surface(second).is_none(), "closed with its window");
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 

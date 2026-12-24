@@ -52,7 +52,8 @@ use codepuppy_cloud::{
     UploadIntent, VideoAnswer, VideoSource,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WorkspaceId,
+    AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, ProviderId, SendBlockReason};
@@ -509,7 +510,7 @@ struct Website {
 }
 
 impl WalletPagePort for Website {
-    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+    fn open_wallet_page(&self, _: WindowId) -> Result<(), GatewayError> {
         let mut pages = self.pages.lock().unwrap();
         *pages = Some(pages.ok_or(GatewayError::Unreachable)? + 1);
         Ok(())

@@ -293,8 +293,11 @@ pub struct ScriptedHttp {
 
 impl ScriptedHttp {
     pub fn answer(&self, status: u16, body: &Value) {
-        let body = body.to_string().into_bytes();
-        self.answers.lock().unwrap().push_back(Ok(HttpResponse { status, headers: Vec::new(), body }));
+        self.answer_with(HttpResponse { status, headers: Vec::new(), body: body.to_string().into_bytes() });
+    }
+
+    pub fn answer_with(&self, response: HttpResponse) {
+        self.answers.lock().unwrap().push_back(Ok(response));
     }
 
     pub fn hold(&self) -> Arc<StepGate> {

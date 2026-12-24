@@ -202,6 +202,8 @@ pub struct PlatformState {
     pub jobs: BTreeMap<String, Value>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
+    /// The page of the wallet, as HTML. Empty: there is none.
+    pub wallet_page: String,
     /// Every connection ends without an answer.
     pub offline: bool,
 }
@@ -335,6 +337,10 @@ impl Platform {
                 Reply::Json(200, status)
             }
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
+            "GET /wallet" if !state.wallet_page.is_empty() => {
+                let html = vec![("Content-Type", String::from("text/html"))];
+                Reply::Raw(200, html, state.wallet_page.clone().into_bytes())
+            }
             "GET /v1/models" => Reply::Json(200, state.models()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
             "POST /api/chat-archive/turns" => {

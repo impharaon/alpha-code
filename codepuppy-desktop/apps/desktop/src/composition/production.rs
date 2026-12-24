@@ -6,7 +6,9 @@
 //! Those happen when a capability is first used, off the UI thread.
 
 use std::any::type_name;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 use codepuppy_account::{EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
@@ -20,14 +22,16 @@ use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::proxy::DirectDialer;
-use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, PreviewSurfaces, WebsiteSession};
+use codepuppy_platform::web_surface::{
+    BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
+};
 use codepuppy_platform::{
     BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, Ed25519Verifier, EgressProxyHost,
     EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
     MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
     PreviewDocumentSource, ProxyFence, PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock,
-    SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceError, WebSurfaceHandle,
+    SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle,
 };
 use codepuppy_preview::{PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
@@ -227,6 +231,8 @@ pub struct ProductionPorts {
     pub account_link: Arc<AccountLink>,
     /// The isolated web surfaces, on the storage partitions of this data root.
     pub web_surfaces: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
+    /// Where the wallet sends the user for a page of another website.
+    pub browser: Arc<dyn BrowserOpener>,
     pub catalog_feed: Arc<dyn CatalogFeedPort>,
     pub uploads: Arc<UploadShelf>,
     pub egress: Arc<EngineEgress>,
@@ -332,7 +338,9 @@ impl HostEnvironment {
             surfaces: PreviewSurfaces::new(Arc::clone(&ports.web_surfaces)),
         };
         let website = SignInEndpoints(Arc::clone(&ports.account_link));
-        let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, open: Mutex::default() });
+        let pages = Arc::new(WalletPages { browser: ports.browser, open: Mutex::default(), changed: false.into() });
+        ports.web_surfaces.backend().report_to(pages.clone());
+        let wallet = Arc::new(WalletSurface { carrier: ports.web_surfaces, website, pages });
         Ok(HostEnvironment {
             clock: ports.clock,
             ids: ports.ids,
@@ -387,8 +395,15 @@ impl PreviewViewsPort for PaneViews {
     }
 
     fn follow_panes(&self, panes: &Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
-        // Nothing in this build runs the proxy of an MCP application, so none is bound and none opens.
+        // Nothing in this build reads the document of an MCP application from its server or answers what
+        // it asks, so none is bound and none opens.
         self.surfaces.follow_panes(panes, |_| None)
+    }
+
+    fn draw_in(&self, window: WindowId, container: &dyn ViewContainer) {
+        if let Some(view) = self.surfaces.shown_in(window) {
+            self.carrier.host(view, container).ok();
+        }
     }
 }
 
@@ -399,14 +414,53 @@ const WALLET_PATH: &str = "/wallet";
 
 /// The wallet of the account that is signed in: an isolated surface with a partition of its own, signed
 /// in with the session the website answered with for that very account. The user's browser takes no part
-/// in it: it may be signed in as somebody else. Nothing in this build draws the surface yet, so what the
-/// user sees of an open wallet is that it is, and where.
+/// in that: it may be signed in as somebody else.
 struct WalletSurface {
     carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
     /// Which website the account signed in to: the one that answers with its session.
     website: SignInEndpoints,
+    pages: Arc<WalletPages>,
+}
+
+/// The wallet that is open, as its pages and the windows see it.
+struct WalletPages {
+    browser: Arc<dyn BrowserOpener>,
     /// The surface that was opened last. The carrier closes it when its account goes.
-    open: Mutex<Option<WebSurfaceHandle>>,
+    open: Mutex<Option<OpenWallet>>,
+    /// Whether a page of the wallet was loaded, or the wallet closed, since a window last asked.
+    changed: AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct OpenWallet {
+    surface: WebSurfaceHandle,
+    /// The window that shows it; `None` until that asked for it.
+    window: Option<WindowId>,
+}
+
+impl WalletPages {
+    fn open(&self) -> MutexGuard<'_, Option<OpenWallet>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl PageEvents for WalletPages {
+    fn loaded(&self, handle: WebSurfaceHandle) {
+        if self.open().is_some_and(|open| open.surface == handle) {
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Another website's page opens in the user's browser. The launcher may take its time, and this is the
+    /// thread that draws.
+    fn leaves(&self, _: WebSurfaceHandle, url: &str) {
+        if let Ok(url) = HttpUrl::parse(url) {
+            let browser = Arc::clone(&self.browser);
+            // Without a browser, or a thread to start one, the wallet stays where it is.
+            let open = move || browser.open(&url).ok();
+            thread::Builder::new().name(String::from("codepuppy-wallet-link")).spawn(open).ok();
+        }
+    }
 }
 
 impl WalletSurface {
@@ -416,7 +470,7 @@ impl WalletSurface {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
         let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
         let opened = self.carrier.open_wallet(epoch, &url, session);
-        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = opened.as_ref().ok().copied();
+        *self.pages.open() = opened.as_ref().ok().map(|surface| OpenWallet { surface: *surface, window: None });
         let failure = match opened {
             Ok(_) => return EpochWipeReport { wallet: Some(url), ..EpochWipeReport::default() },
             Err(WebSurfaceError::StaleAccountEpoch) => return EpochWipeReport::default(),
@@ -443,10 +497,36 @@ impl AccountEpochSink for WalletSurface {
 impl WalletPagePort for WalletSurface {
     /// The page is the one the session was handed over for. Without one there is no page of the account
     /// to show, here or anywhere else.
-    fn open_wallet_page(&self) -> Result<(), GatewayError> {
-        let open = *self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let shown = open.and_then(|open| self.carrier.policy(open));
-        shown.map(drop).ok_or(GatewayError::Unavailable)
+    fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError> {
+        let mut open = self.pages.open();
+        let open = open.as_mut().filter(|open| self.carrier.policy(open.surface).is_some());
+        open.ok_or(GatewayError::Unavailable)?.window = Some(window);
+        Ok(())
+    }
+
+    fn is_shown_in(&self, window: WindowId) -> bool {
+        self.pages.open().is_some_and(|open| open.window == Some(window))
+    }
+
+    fn draw_in(&self, window: WindowId, place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
+        // Not held for the carrier: it asks the web view, which may say at once that a page was loaded.
+        let open = *self.pages.open();
+        if let Some(OpenWallet { surface, .. }) = open.filter(|open| open.window == Some(window)) {
+            // An account that went took its wallet along, and nothing is drawn any more.
+            self.carrier.set_bounds(surface, place.map(|(_, bounds)| bounds)).ok();
+            if let Some((container, _)) = place {
+                self.carrier.host(surface, container).ok();
+            }
+        }
+        self.pages.changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn close_wallet_page(&self, window: WindowId) {
+        let closed = self.pages.open().take_if(|open| open.window == Some(window));
+        if let Some(OpenWallet { surface, .. }) = closed {
+            self.carrier.close(surface).ok();
+            self.pages.changed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -540,9 +620,9 @@ pub fn production_ports(
     let web = HostEnvironment::registry()
         .and_then(|registry| Some(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str().to_owned()));
     let wallet = web.as_deref().and_then(|origin| WebOrigin::parse(origin).ok());
-    let connectors = engine
-        .clone()
-        .map(|engine| Arc::new(EngineConnectors::new(engine, browser, composition.runtime_snapshot.clone())));
+    let connectors = engine.clone().map(|engine| {
+        Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), composition.runtime_snapshot.clone()))
+    });
     let customization = CustomizationServices {
         http,
         catalog: web.and_then(|origin| {
@@ -564,6 +644,7 @@ pub fn production_ports(
         process_endpoints,
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
+        browser,
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
         account_link: link,
         uploads,

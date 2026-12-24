@@ -11,10 +11,12 @@
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
+//! - [`native_slot`]: where a window has the views the operating system draws.
 #![forbid(unsafe_code)]
 
 pub mod commands;
 pub mod i18n;
+pub mod native_slot;
 pub mod render;
 pub mod theme;
 pub mod timeline;
@@ -38,9 +40,10 @@ pub use commands::{
     name_menus,
 };
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
-    RenderContext, UiIntent, action_list_key, approval_part_key, choice_text, list_item_key, option_key, render_node,
-    render_node_selecting, section_title_key,
+    RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
+    render_node, render_node_in, section_title_key,
 };
 pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};

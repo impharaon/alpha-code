@@ -31,7 +31,7 @@ use codepuppy_models::{
     AccountFacts, CatalogError, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError,
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
-use codepuppy_platform::web_surface::EpochWipeReport;
+use codepuppy_platform::web_surface::{EpochWipeReport, ViewContainer};
 use codepuppy_platform::{
     PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, WebSurfaceError,
 };
@@ -128,6 +128,7 @@ mod settings;
 pub(crate) mod settings_writer;
 mod sidecar_answers;
 pub mod startup;
+mod web_views;
 mod window;
 mod workspace;
 
@@ -640,6 +641,8 @@ pub trait PreviewViewsPort: Send + Sync {
     /// Opens, places, hides and closes the view of every window as its pane in `panes` says. Returns the
     /// views that could not be shown.
     fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
+    /// Has the view of `window`, if it has one, drawn in `container`. Called on the thread that draws.
+    fn draw_in(&self, window: WindowId, container: &dyn ViewContainer);
 }
 
 /// The custom endpoint document and the saves queued for it.

@@ -220,7 +220,7 @@ impl HostCore {
                     let session = WebsiteSession { account, ticket: session.ticket, expires_at: session.expires_at };
                     let vouched = WalletOwner::Vouched(session);
                     let opened = surfaces.map(|surfaces| surfaces.account_epoch_changed(epoch, vouched));
-                    (opened, page.open_wallet_page().err().map(|_| unavailable()))
+                    (opened, page.open_wallet_page(window).err().map(|_| unavailable()))
                 }
                 Err(AccountError::StaleEpoch) => (None, None),
                 Err(AccountError::Gateway(GatewayError::Refused)) => {
@@ -484,9 +484,10 @@ impl DesktopHost {
                 AccountAction::Reauthenticate { .. } => AccountAction::Reauthenticate { epoch: shown },
                 AccountAction::RefreshAccount { .. } => AccountAction::RefreshAccount { epoch: shown },
                 AccountAction::OpenWallet { .. } => AccountAction::OpenWallet { epoch: shown },
-                other @ (AccountAction::ChooseEdition(_) | AccountAction::SignIn(_) | AccountAction::CancelSignIn) => {
-                    other
-                }
+                other @ (AccountAction::ChooseEdition(_)
+                | AccountAction::SignIn(_)
+                | AccountAction::CancelSignIn
+                | AccountAction::CloseWallet) => other,
             })
         };
         match action {
@@ -527,6 +528,10 @@ impl DesktopHost {
                 }
                 AccountAction::RefreshAccount { .. } => return core.refresh_account(window),
                 AccountAction::OpenWallet { .. } => return core.open_wallet(window),
+                AccountAction::CloseWallet => {
+                    core.close_wallet(window);
+                    return Ok(());
+                }
                 AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
                 AccountAction::SwitchAccount { .. } | AccountAction::Reauthenticate { .. } => {
                     AccountChange::Start(account.edition)

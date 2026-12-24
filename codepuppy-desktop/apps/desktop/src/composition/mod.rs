@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
@@ -24,7 +24,9 @@ use codepuppy_engine::{
     project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
-use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, WalletOwner};
+use codepuppy_platform::web_surface::{
+    EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfaceBounds, ViewContainer, WalletOwner,
+};
 use codepuppy_platform::{
     OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
 };
@@ -361,12 +363,24 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
 
 /// Shows the wallet page of the signed-in account's website.
 pub trait WalletPagePort: Send + Sync {
-    /// Opens it in the user's browser. Never called from a frame.
-    fn open_wallet_page(&self) -> Result<(), GatewayError>;
+    /// Opens it for `window`. Never called from a frame.
+    fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError>;
+    /// Whether the open page is one `window` shows.
+    fn is_shown_in(&self, _window: WindowId) -> bool {
+        true
+    }
+    /// Draws the page of `window` in `place`, or nowhere while the window shows no place for it. Called on
+    /// the thread that draws. Returns whether a page of it was loaded or closed since: the account may have
+    /// changed there.
+    fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
+        false
+    }
+    /// Closes the page of `window`, if it has one.
+    fn close_wallet_page(&self, _window: WindowId) {}
 }
 
 impl WalletPagePort for PlatformAccountGateway {
-    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+    fn open_wallet_page(&self, _window: WindowId) -> Result<(), GatewayError> {
         Self::open_wallet_page(self)
     }
 }

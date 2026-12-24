@@ -113,6 +113,12 @@ path = "../../tests/integration/runtime_lifecycle_g7.rs"
 name = "c5_product_entrypoints_g8"
 path = "../../tests/integration/c5_product_entrypoints_g8.rs"
 
+# It runs in a real window, which the main thread of a process does.
+[[test]]
+name = "native_web_view_shell"
+path = "../../tests/integration/native_web_view_shell.rs"
+harness = false
+
 [[test]]
 name = "candidate_packaging_and_backup"
 path = "../../tests/integration/candidate_packaging_and_backup.rs"

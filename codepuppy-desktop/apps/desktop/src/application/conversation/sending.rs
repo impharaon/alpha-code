@@ -392,10 +392,15 @@ impl HostCore {
         self.kernel.redraw();
         self.capabilities_for_send(window);
         let submission = prepared.submission().clone();
-        let job = send_job(window, submission.message_id.clone(), move || call(&submission));
+        let message = submission.message_id.clone();
+        let job = send_job(window, message.clone(), move || call(&submission));
         let queued = self.submit(job);
         match queued {
-            Ok(()) => self.conversation.session.begin_prompt_submission(prepared),
+            Ok(()) => {
+                self.conversation.session.begin_prompt_submission(prepared);
+                // The engine may have it before the host looks again.
+                self.note_send(&message);
+            }
             Err(_) => self.give_back(window, prepared),
         }
         Ok(queued?)

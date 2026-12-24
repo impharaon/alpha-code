@@ -1,14 +1,15 @@
 //! The pages of the gallery that show the patterns: what a page is put together from.
 
+use codepuppy_contracts::entities::RiskClassification;
 use codepuppy_ui::components::{
     ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, BadgeLook, Banner, Breadcrumb,
-    Button, CatalogCard, Checkbox, CollapsibleGroup, DirectoryRow, EmptyState, EntityDetailHeader, Fieldset, FilterBar,
-    FilterChip, Form, FormField, Glyph, IconButton, Ink, InlineNotice, Justify, KeyHints, KeyValueCard, KeyValueList,
-    LogoSize, Mark, PageScaffold, Pending, Phase, Place, Popover, ProcessStep, Risk, SaveStatus, SearchField,
-    Segmented, Select, SettingGroup, SettingRow, Stack, Status, StatusMark, StepProcessRow, StepState, Switch, Text,
-    TextArea, TextField, TextSize, async_boundary,
+    Button, CatalogCard, Checkbox, CollapsibleGroup, DataCell, DataColumn, DataTable, DirectoryRow, EmptyState,
+    EntityDetailHeader, Fieldset, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, Ink, InlineNotice,
+    Justify, KeyHints, KeyValueCard, KeyValueList, LogoSize, Mark, PageScaffold, Pending, Phase, Place, Popover,
+    ProcessStep, Risk, SaveStatus, SearchField, Segmented, Select, SettingGroup, SettingRow, Stack, Status, StatusMark,
+    StepProcessRow, StepState, Switch, Text, TextArea, TextField, TextSize, async_boundary,
 };
-use codepuppy_ui::{BrandName, IconName, Message, Node, Tone, UiIntent, nodes};
+use codepuppy_ui::{ActionListButton, BrandName, Choice, ChoiceLabel, IconName, Message, Node, Tone, UiIntent, nodes};
 
 const PRESS: &str = "gallery.press";
 
@@ -332,5 +333,170 @@ pub fn page(is_on: bool) -> Vec<Node> {
         PageScaffold::new("gallery/general", "通用".to_owned()).centered().children(nodes![
             Text::new("gallery/general-text", "这一页在中间，720 点宽。".to_owned()).ink(Ink::Secondary),
         ]),
+    ]
+}
+
+pub fn table() -> Vec<Node> {
+    let runs = [
+        DataColumn::new("时间".to_owned()).sortable(),
+        DataColumn::new("结果".to_owned()),
+        DataColumn::new("用时".to_owned()).end().sortable(),
+        DataColumn::new(String::new()).end(),
+    ];
+    let again = |key: &'static str| {
+        DataCell::nodes(nodes![IconButton::new(key, IconName::Refresh, "再运行一次".to_owned()).sm().press(PRESS)])
+    };
+    let state = |key: &'static str, status| DataCell::nodes(nodes![StatusMark::new(key, status)]);
+    let bills = [
+        DataColumn::new("时间".to_owned()).sortable().muted(),
+        DataColumn::new("说明".to_owned()).sortable(),
+        DataColumn::new("模型".to_owned()),
+        DataColumn::new("金额".to_owned()).end().sortable(),
+    ];
+    let bill = |time: &str, what: &str, model: &str, amount: &str, cents: i64| {
+        let words = [time, what, model].map(|words| DataCell::new(words.to_owned()));
+        words.into_iter().chain([DataCell::new(amount.to_owned()).sort_by(cents)])
+    };
+    let mark = |key: &'static str, name: &str| {
+        DataCell::new(name.to_owned()).then(nodes![Badge::new(key, "连接器".to_owned()).square()])
+    };
+    let tools = [DataColumn::new("工具".to_owned()), DataColumn::new("权限".to_owned()).end()];
+    let rule = |key: &'static str| {
+        DataCell::nodes(nodes![
+            Select::new(key, "权限".to_owned(), ["每次询问".to_owned(), "始终允许".to_owned()], 0)
+                .sm()
+                .label_hidden()
+                .width(120)
+        ])
+    };
+    nodes![
+        DataTable::new("gallery/runs", "运行记录".to_owned(), runs)
+            .row([
+                DataCell::new("今天 09:00".to_owned()),
+                state("gallery/run-a", Status::Running),
+                "".to_owned().into(),
+                again("gallery/run-a-again")
+            ])
+            .row([
+                DataCell::new("昨天 09:00".to_owned()),
+                state("gallery/run-b", Status::Success),
+                DataCell::new("1 分 20 秒".to_owned()).sort_by(80),
+                again("gallery/run-b-again")
+            ])
+            .row([
+                DataCell::new("12 月 22 日 09:00".to_owned()),
+                state("gallery/run-c", Status::Error),
+                DataCell::new("4 秒".to_owned()).sort_by(4),
+                again("gallery/run-c-again")
+            ])
+            .footer("共 128 次，成功 126 次".to_owned())
+            .footer_actions(nodes![Button::ghost("gallery/runs-all", "查看全部".to_owned()).xs().press(PRESS)]),
+        DataTable::new("gallery/bills", "账单".to_owned(), bills)
+            .dense()
+            .title(nodes![Text::new("gallery/bills-title", "账单".to_owned()).medium()])
+            .actions(nodes![
+                IconButton::new("gallery/bills-save", IconName::Download, "导出".to_owned()).sm().press(PRESS)
+            ])
+            .row(bill("12-24 09:12", "对话", "GPT", "-¥ 0.42", -42))
+            .row(bill("12-23 18:40", "微信支付充值", "", "¥ 100.00", 10_000))
+            .row(bill("12-23 11:05", "自动化：每日摘要", "DeepSeek", "-¥ 0.03", -3)),
+        DataTable::new("gallery/tools", "工具".to_owned(), tools)
+            .dense()
+            .title(nodes![SearchField::new("gallery/tools-search", "搜索工具".to_owned(), "".to_owned())])
+            .group([mark("gallery/tools-group", "GitHub")])
+            .row([DataCell::new("读取议题".to_owned()), rule("gallery/rule-a")])
+            .row([DataCell::new("合并请求".to_owned()), rule("gallery/rule-b")])
+            .footer("2 / 12 项".to_owned()),
+    ]
+}
+
+/// The nodes of a page that says no more than what it is about: they look like the components.
+pub fn plain(chosen: usize, is_on: bool) -> Vec<Node> {
+    let choice = |key, words: &str, index: usize| Choice::text(key, words, index == chosen, index != 2);
+    vec![
+        Node::Heading { key: "gallery/plain-title", message: Message::NavSettings.key() },
+        Node::Tabs {
+            key: "gallery/plain-tabs",
+            label_message: Message::NavSettings.key(),
+            tabs: vec![
+                choice("gallery/plain-tab-a", "常规", 0),
+                choice("gallery/plain-tab-b", "模型", 1),
+                choice("gallery/plain-tab-c", "账户", 2),
+            ],
+        },
+        Node::Text {
+            key: "gallery/plain-text", text: "一段普通的文字，一行放不下时换行。".to_owned()
+        },
+        Node::Notice { key: "gallery/plain-notice", message: Message::ConversationReconciling.key() },
+        Node::Alert { key: "gallery/plain-alert", message: Message::ModelsPreflightNotReady.key() },
+        Node::Section {
+            key: "gallery/plain-section",
+            title_message: Message::SettingsTabGeneral.key(),
+            children: vec![
+                Node::Switch {
+                    key: "gallery/plain-switch",
+                    message: Message::SettingsAutoSaveLabel.key(),
+                    on: is_on,
+                    command: PRESS,
+                },
+                Node::Row {
+                    key: "gallery/plain-row",
+                    children: vec![
+                        Node::TextInput {
+                            key: "gallery/plain-input",
+                            label_message: Message::SettingsMemoryText.key(),
+                            value: "偏好简洁的中文回答".to_owned(),
+                            placeholder_message: Message::SettingsMemoryTextPlaceholder.key(),
+                            editable: true,
+                        },
+                        Node::Button {
+                            key: "gallery/plain-button",
+                            message: Message::CommonRetry.key(),
+                            command: PRESS,
+                            enabled: true,
+                        },
+                        Node::Button {
+                            key: "gallery/plain-button-off",
+                            message: Message::CommonRetry.key(),
+                            command: PRESS,
+                            enabled: false,
+                        },
+                        Node::Badge {
+                            key: "gallery/plain-badge",
+                            tone: Tone::Success,
+                            label: ChoiceLabel::Text("已连接".to_owned()),
+                        },
+                    ],
+                },
+                Node::Listbox {
+                    key: "gallery/plain-list",
+                    message: Message::ModelsListLabel.key(),
+                    choices: vec![
+                        choice("gallery/plain-option-a", "DeepSeek", 0),
+                        choice("gallery/plain-option-b", "GPT", 1),
+                        choice("gallery/plain-option-c", "一个还不能用的模型", 2),
+                    ],
+                },
+                Node::ActionList {
+                    key: "gallery/plain-actions",
+                    label_message: Message::SettingsMemoryCandidates.key(),
+                    buttons: vec![
+                        ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
+                        ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+                    ],
+                    entries: vec!["用两个空格缩进".to_owned(), "提交前先跑测试".to_owned()],
+                    enabled: true,
+                },
+            ],
+        },
+        Node::ApprovalBanner {
+            key: "gallery/plain-approval",
+            title: "运行命令：cargo test".to_owned(),
+            scope_detail: "在当前工作区内执行".to_owned(),
+            risk: RiskClassification::Mid,
+            allow_once_cmd: "approval.allow-once",
+            allow_always_cmd: Some("approval.allow-always"),
+            deny_cmd: "approval.deny",
+        },
     ]
 }

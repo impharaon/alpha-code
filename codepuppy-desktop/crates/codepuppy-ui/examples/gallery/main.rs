@@ -39,11 +39,12 @@ fn main() {
     let spec = AppSpec {
         scenes: scenes![
             "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet",
-            "notices", "settings", "form", "catalog", "process", "approval", "page",
+            "notices", "settings", "form", "catalog", "process", "approval", "page", "table", "nodes",
         ],
         ..AppSpec::new("Code Puppy", (760.0, 720.0), window, view)
     };
     // Without the feature rune does not look at the flags of the process and would open a window. Flags it is
     // given it refuses.
+
     dress_app(App::new(spec)).args(std::env::args().skip(1)).run();
 }

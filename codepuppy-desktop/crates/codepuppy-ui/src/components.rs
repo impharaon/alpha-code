@@ -96,6 +96,7 @@ mod range;
 mod select;
 mod settings;
 mod status;
+mod table;
 mod tabs;
 mod toast;
 mod toggle;
@@ -122,6 +123,7 @@ pub use settings::{SaveStatus, SettingGroup, SettingGroupBody, SettingRow};
 pub use status::{
     Figure, Loader, Meter, MeterLook, MeterPart, Skeleton, StackedMeter, Status, StatusLook, StatusMark, UploadRing,
 };
+pub use table::{DataCell, DataColumn, DataTable, SortBy};
 pub use tabs::{Segmented, Tabs, close_key};
 pub use toast::{Toast, ToastLook, Toasts};
 pub use toggle::{Checkbox, Checked, RadioGroup, RadioLook, Switch};
@@ -330,7 +332,7 @@ pub struct OtherNode;
 
 components! {
     AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
-    Checkbox, CollapsibleGroup, ConsentDialog, ContextMenu, Dialog, DirectoryRow, Divider, EmptyState,
+    Checkbox, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, EmptyState,
     EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit,
     InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Menu, Meter, NumberStepper, PageScaffold, Popover,
     Pressable, RadioGroup, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,

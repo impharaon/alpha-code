@@ -14,9 +14,9 @@ use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 mod patterns;
 
 /// The names of the pages.
-pub const SCENES: [&str; 17] = [
+pub const SCENES: [&str; 19] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
-    "settings", "form", "catalog", "process", "approval", "page",
+    "settings", "form", "catalog", "process", "approval", "page", "table", "nodes",
 ];
 
 pub struct Gallery {
@@ -58,6 +58,8 @@ impl Gallery {
             "process" => patterns::process(),
             "approval" => patterns::approval(),
             "page" => patterns::page(self.is_on),
+            "table" => patterns::table(),
+            "nodes" => patterns::plain(self.chosen, self.is_on),
             _ => Vec::new(),
         };
         Stack::column("gallery/page").gap(16).padding([24, 24, 24, 24]).children(rows).into()

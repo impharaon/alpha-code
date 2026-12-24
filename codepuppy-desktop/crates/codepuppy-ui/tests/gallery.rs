@@ -6,7 +6,7 @@
 mod scenes;
 
 use codepuppy_ui::components::overlay_layer;
-use codepuppy_ui::host::{Cx, El, Env, Runtime};
+use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{
     DesktopTheme, I18nCatalog, Locale, NativeSlots, RenderContext, ThemeChoice, WindowParts, render_node_in,
 };
@@ -60,8 +60,14 @@ fn nothing_leaves_the_window_at_any_size_of_text() {
         for locale in Locale::ALL {
             for font_size in [8, 14, 28, 72] {
                 let rt = drawn(scene, locale, font_size);
-                // What has neither a key nor words is paint, cut off at the edge of what it is on.
-                let shown = rt.elements().into_iter().filter(|info| info.key.is_some() || info.text.is_some());
+                // What has neither a key nor words is paint, cut off at the edge of what it is on. The rows of
+                // a table scroll sideways in their place.
+                let all = rt.elements();
+                let in_a_table = |info: &ElementInfo| {
+                    let mut above = std::iter::successors(info.parent, |at| all[*at].parent);
+                    above.any(|at| all[at].key.as_deref().is_some_and(|key| key.ends_with(":rows")))
+                };
+                let shown = all.iter().filter(|info| (info.key.is_some() || info.text.is_some()) && !in_a_table(info));
                 outside.extend(
                     shown.filter(|info| info.rect[0] < -0.5 || info.rect[0] + info.rect[2] > WINDOW.0 + 0.5).map(
                         |info| {

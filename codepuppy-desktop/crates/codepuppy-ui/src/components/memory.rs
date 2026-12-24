@@ -20,8 +20,10 @@ struct Held {
     dragged: BTreeMap<String, i32>,
     /// What is typed into a number and not yet given to the page.
     typed: BTreeMap<String, String>,
-    /// How wide the controls are that open a list as wide as they are.
+    /// How wide things were laid out: a control whose list is as wide as it is, the cells of a table.
     widths: BTreeMap<String, f32>,
+    /// The column a table is sorted by, and whether from the last to the first.
+    sorted: BTreeMap<String, (usize, bool)>,
 }
 
 thread_local! {
@@ -52,11 +54,12 @@ impl Memory {
         self.0.borrow_mut().open.remove(key);
     }
 
-    pub fn measure(&self, key: &str, width: f32) {
-        self.0.borrow_mut().widths.insert(key.to_owned(), width);
+    /// `key` was laid out so wide. Whether that is news.
+    pub fn measure(&self, key: &str, width: f32) -> bool {
+        self.0.borrow_mut().widths.insert(key.to_owned(), width) != Some(width)
     }
 
-    /// How wide the control `key` was laid out.
+    /// How wide `key` was laid out; 0 before it was.
     pub fn width_of(&self, key: &str) -> f32 {
         self.0.borrow().widths.get(key).copied().unwrap_or_default()
     }
@@ -68,6 +71,19 @@ impl Memory {
 
     pub fn unfold(&self, key: &str, is_unfolded: bool) {
         self.0.borrow_mut().unfolded.insert(key.to_owned(), is_unfolded);
+    }
+
+    /// The column the table `key` is sorted by, and whether from the last to the first.
+    pub fn sorted(&self, key: &str) -> Option<(usize, bool)> {
+        self.0.borrow().sorted.get(key).copied()
+    }
+
+    pub fn sort(&self, key: &str, by: Option<(usize, bool)>) {
+        let mut held = self.0.borrow_mut();
+        match by {
+            Some(by) => held.sorted.insert(key.to_owned(), by),
+            None => held.sorted.remove(key),
+        };
     }
 
     pub fn dragged(&self, key: &str) -> Option<i32> {

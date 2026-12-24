@@ -14,6 +14,7 @@ mod fields;
 mod overlays;
 mod patterns;
 mod ranges;
+mod tables;
 
 const WINDOW: (f32, f32) = (800.0, 900.0);
 

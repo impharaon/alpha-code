@@ -36,12 +36,15 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
+pub use self::cloud::{CloudPlace, CloudRun, GONE};
 use crate::local_time::LocalZone;
 use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
 use crate::{
     AutomationContext, AutomationStoragePort, Command, DomainError, Snapshot, StageRequest, StagedProbe, TurnOutcome,
     UnattendedRun,
 };
+
+mod cloud;
 
 /// Version of the automation state document.
 pub const AUTOMATIONS_SCHEMA_VERSION: u32 = 1;
@@ -162,6 +165,9 @@ pub struct TaskEntry {
     pub workspace_directory: Option<CanonicalDirectory>,
     #[serde(default)]
     pub options: TaskOptions,
+    /// Where the cloud starts it; `None` for one this machine starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudPlace>,
 }
 
 impl TaskEntry {
@@ -325,11 +331,20 @@ pub struct AutomationsDocument {
     pub paused: bool,
     pub tasks: Vec<TaskEntry>,
     pub runs: Vec<RunRecord>,
+    /// The runs the cloud made by itself, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_runs: Vec<CloudRun>,
 }
 
 impl Default for AutomationsDocument {
     fn default() -> Self {
-        Self { schema_version: AUTOMATIONS_SCHEMA_VERSION, paused: false, tasks: Vec::new(), runs: Vec::new() }
+        Self {
+            schema_version: AUTOMATIONS_SCHEMA_VERSION,
+            paused: false,
+            tasks: Vec::new(),
+            runs: Vec::new(),
+            cloud_runs: Vec::new(),
+        }
     }
 }
 
@@ -536,15 +551,16 @@ impl AutomationService {
     /// handled as `options` say.
     pub fn upsert_task_in(
         &mut self,
-        mut task: AutomationTask,
+        task: AutomationTask,
         project: Option<CanonicalDirectory>,
         options: TaskOptions,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         task.schedule.validate()?;
-        task.next_due = task.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused);
-        task.queued = None;
-        let entry = TaskEntry { task, agent: None, workspace_directory: project, options };
+        let cloud = self.cloud_place(&task.id).cloned();
+        let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud };
+        entry.task.next_due = entry.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused);
+        entry.task.queued = None;
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
             Some(existing) => *existing = entry,
             None => self.document.tasks.push(entry),
@@ -574,7 +590,7 @@ impl AutomationService {
         task.prompt = prompt.unwrap_or_else(|| std::mem::take(&mut task.prompt));
         if let Some(schedule) = schedule.filter(|schedule| *schedule != task.schedule) {
             (task.schedule, task.anchor, task.queued) = (schedule, now, None);
-            task.next_due = task.next_from(now, ctx.zone, paused);
+            entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         }
         entry.workspace_directory = project.or_else(|| entry.workspace_directory.take());
         entry.options = options.unwrap_or(entry.options);
@@ -595,6 +611,7 @@ impl AutomationService {
         let before = self.document.clone();
         self.document.tasks.retain(|entry| &entry.task.id != id);
         self.document.runs.retain(|run| &run.automation != id || !run.phase.is_terminal());
+        self.document.cloud_runs.retain(|run| &run.automation != id);
         let written = self.persist(ctx);
         if written.is_err() {
             self.document = before;
@@ -622,10 +639,10 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
-        let task = self.task_mut(id).ok_or(DomainError::UnknownAutomation)?;
-        task.enabled = enabled;
-        task.next_due = task.next_from(now, ctx.zone, paused);
-        task.queued = None;
+        let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
+        entry.task.enabled = enabled;
+        entry.task.next_due = entry.next_from(now, ctx.zone, paused);
+        entry.task.queued = None;
         self.persist(ctx)
     }
 
@@ -639,8 +656,8 @@ impl AutomationService {
         let before = self.document.clone();
         let now = ctx.clock.now_utc();
         self.document.paused = paused;
-        for TaskEntry { task, .. } in &mut self.document.tasks {
-            (task.next_due, task.queued) = (task.next_from(now, ctx.zone, paused), None);
+        for entry in &mut self.document.tasks {
+            (entry.task.next_due, entry.task.queued) = (entry.next_from(now, ctx.zone, paused), None);
         }
         let written = self.persist(ctx);
         if written.is_err() {

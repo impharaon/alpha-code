@@ -9,6 +9,7 @@
 //!   so a billable request is charged at most once (AC-13).
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
+//! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
 //! - [`activity`]: what the cloud reports about a job, and how a run is shown.
 //! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
 //!   cursor, moderation keywords and the wallet session ticket.
@@ -24,6 +25,7 @@ pub mod envelope;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
+pub mod schedules;
 pub mod tools;
 pub mod video_archive;
 
@@ -36,6 +38,7 @@ pub use jobs::{
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
+pub use schedules::{FiredJob, JobFile, KeptSchedule, ScheduleForm};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,

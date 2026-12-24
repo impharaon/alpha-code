@@ -1,0 +1,264 @@
+//! The schedules the cloud keeps for an account (`/v1/cloud/schedules`): what is due there starts there, also
+//! while every computer is off. The jobs that ran since are read later, with the files they made.
+//!
+//! A schedule goes on by itself once it is made. So one whose answer was lost is looked for by the key it was
+//! made with before anyone makes another.
+
+use codepuppy_contracts::entities::{CloudAuthMode, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::DomainError;
+use crate::artifact::ArtifactRef;
+use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
+use crate::tools::{CloudRequestPlanner, CloudRoute, IdempotencyKey, RequestSpec};
+
+/// What the cloud does by itself, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleForm {
+    pub name: String,
+    /// A cron expression of five fields.
+    pub cron: String,
+    pub question: String,
+}
+
+/// A schedule as the cloud has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptSchedule {
+    pub id: CloudScheduleId,
+    pub enabled: bool,
+    pub next_fire_at: Option<UtcTimestamp>,
+    /// Why the cloud switched it off by itself (`consecutive_failures`).
+    pub stopped_by: Option<String>,
+    /// What it was made with.
+    key: Option<String>,
+}
+
+/// A job that a schedule started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FiredJob {
+    pub schedule: CloudScheduleId,
+    pub job: CloudJobId,
+    pub at: UtcTimestamp,
+}
+
+/// A file a job made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFile {
+    /// What the cloud calls it; nothing that may be used as a path.
+    pub name: String,
+    pub artifact: ArtifactRef,
+}
+
+/// `CloudScheduleView`, as far as this build uses it.
+#[derive(Deserialize)]
+struct ScheduleWire {
+    id: String,
+    enabled: bool,
+    next_fire_at: Option<i64>,
+    disabled_reason: Option<String>,
+    envelope: Option<Value>,
+}
+
+impl ScheduleWire {
+    fn kept(self) -> Result<KeptSchedule, DomainError> {
+        let key = self.envelope.as_ref().and_then(|envelope| envelope.get("idempotency_key")).and_then(Value::as_str);
+        Ok(KeptSchedule {
+            id: CloudScheduleId::new(self.id)?,
+            enabled: self.enabled,
+            next_fire_at: self.next_fire_at.map(UtcTimestamp::from_epoch_millis),
+            stopped_by: self.disabled_reason,
+            key: key.map(str::to_owned),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ListWire {
+    schedules: Vec<ScheduleWire>,
+}
+
+#[derive(Deserialize)]
+struct FiredWire {
+    jobs: Vec<FiredJobWire>,
+}
+
+#[derive(Deserialize)]
+struct FiredJobWire {
+    schedule_id: String,
+    job_id: String,
+    fired_at: i64,
+}
+
+fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, DomainError> {
+    serde_json::from_slice(body).map_err(|_| DomainError::ContractIncompatible)
+}
+
+/// The document the cloud takes: the task it dispatches each time, under `key`.
+fn document(form: &ScheduleForm, key: &IdempotencyKey) -> Value {
+    let envelope = json!({
+        "schema_version": 1,
+        "idempotency_key": key.as_str(),
+        "autonomy": "pipeline",
+        "kind": "research",
+        "input": { "question": form.question },
+    });
+    json!({ "name": form.name, "cron": form.cron, "envelope": envelope })
+}
+
+/// What one request about schedules is about.
+#[derive(Default)]
+struct About<'a> {
+    schedule: Option<&'a CloudScheduleId>,
+    job: Option<&'a CloudJobId>,
+    query: Vec<(&'static str, String)>,
+    body: Option<Value>,
+}
+
+impl CloudJobService {
+    /// Sends one request that charges nothing and returns the answer to it.
+    fn ask_free(
+        &self,
+        route: CloudRoute,
+        about: About<'_>,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<u8>, DomainError> {
+        let epoch = ctx.account.current_epoch();
+        let body = about.body.map(|body| serde_json::to_vec(&body)).transpose();
+        let mut request = planner.plan(RequestSpec {
+            epoch,
+            request_id: ctx.ids.mint_request_id()?,
+            route,
+            auth: CloudAuthMode::PlatformAccess,
+            tool: None,
+            job: about.job.cloned(),
+            query: about.query,
+            body: body.map_err(|_| DomainError::InvalidCall)?.unwrap_or_default(),
+            uploads: Vec::new(),
+        })?;
+        if let Some(schedule) = about.schedule {
+            request = request.about(schedule.clone());
+        }
+        let answer = ctx.transport.send(&request);
+        if ctx.account.current_epoch() != epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        match answer {
+            Ok(CloudAnswer::Body(body)) => Ok(body),
+            Ok(CloudAnswer::Accepted { .. }) => Err(DomainError::ContractIncompatible),
+            Err(MutationFailure::Definite { error }) => Err(DomainError::Refused(error)),
+            Err(MutationFailure::Ambiguous { .. }) => Err(DomainError::Unreachable),
+        }
+    }
+
+    /// Has the cloud do what `form` says from now on.
+    pub fn make_schedule(
+        &self,
+        form: &ScheduleForm,
+        enabled: bool,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<KeptSchedule, DomainError> {
+        let key = IdempotencyKey::for_request(&ctx.ids.mint_request_id()?);
+        let mut body = document(form, &key);
+        body["enabled"] = json!(enabled);
+        let made =
+            self.ask_free(CloudRoute::ScheduleMake, About { body: Some(body), ..About::default() }, planner, ctx);
+        match made {
+            // It may run there by now, and nobody here would know of it.
+            Err(DomainError::Unreachable) => {
+                let kept = self.schedules(planner, ctx)?;
+                let made = kept.into_iter().find(|kept| kept.key.as_deref() == Some(key.as_str()));
+                made.ok_or(DomainError::Unreachable)
+            }
+            made => read::<ScheduleWire>(&made?)?.kept(),
+        }
+    }
+
+    /// Has the schedule `id` do what `form` says. One the cloud switched off stays off.
+    pub fn change_schedule(
+        &self,
+        id: &CloudScheduleId,
+        form: &ScheduleForm,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<KeptSchedule, DomainError> {
+        let key = IdempotencyKey::for_request(&ctx.ids.mint_request_id()?);
+        let about = About { schedule: Some(id), body: Some(document(form, &key)), ..About::default() };
+        read::<ScheduleWire>(&self.ask_free(CloudRoute::ScheduleChange, about, planner, ctx)?)?.kept()
+    }
+
+    /// Switches the schedule `id` on or off. On also clears why the cloud had switched it off.
+    pub fn turn_schedule(
+        &self,
+        id: &CloudScheduleId,
+        on: bool,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<KeptSchedule, DomainError> {
+        let about = About { schedule: Some(id), body: Some(json!({ "enabled": on })), ..About::default() };
+        read::<ScheduleWire>(&self.ask_free(CloudRoute::ScheduleChange, about, planner, ctx)?)?.kept()
+    }
+
+    /// Ends the schedule `id`. One the cloud does not have has ended.
+    pub fn end_schedule(
+        &self,
+        id: &CloudScheduleId,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<(), DomainError> {
+        let about = About { schedule: Some(id), ..About::default() };
+        match self.ask_free(CloudRoute::ScheduleEnd, about, planner, ctx) {
+            Ok(_) | Err(DomainError::Refused(CloudFailure::NotFound)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Every schedule of the account.
+    pub fn schedules(
+        &self,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<KeptSchedule>, DomainError> {
+        let body = self.ask_free(CloudRoute::Schedules, About::default(), planner, ctx)?;
+        read::<ListWire>(&body)?.schedules.into_iter().map(ScheduleWire::kept).collect()
+    }
+
+    /// The jobs schedules started from `since` on, oldest first.
+    pub fn fired_jobs(
+        &self,
+        since: UtcTimestamp,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<FiredJob>, DomainError> {
+        let query = vec![("since", since.epoch_millis().to_string()), ("origin", String::from("schedule"))];
+        let body = self.ask_free(CloudRoute::FiredJobs, About { query, ..About::default() }, planner, ctx)?;
+        let fired = |wire: FiredJobWire| {
+            Ok(FiredJob {
+                schedule: CloudScheduleId::new(wire.schedule_id)?,
+                job: CloudJobId::new(wire.job_id)?,
+                at: UtcTimestamp::from_epoch_millis(wire.fired_at),
+            })
+        };
+        read::<FiredWire>(&body)?.jobs.into_iter().map(fired).collect()
+    }
+
+    /// The files `job` made. One whose description says nothing its bytes could be checked by is left out.
+    pub fn job_files(
+        &self,
+        job: &CloudJobId,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<Vec<JobFile>, DomainError> {
+        let body = self.ask_free(CloudRoute::JobFiles, About { job: Some(job), ..About::default() }, planner, ctx)?;
+        let listed: Value = read(&body)?;
+        let files = listed.get("artifacts").and_then(Value::as_array).ok_or(DomainError::ContractIncompatible)?;
+        let file = |file: &Value| {
+            let name = file.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+            Some(JobFile { name, artifact: ArtifactRef::decode(file)? })
+        };
+        Ok(files.iter().filter_map(file).collect())
+    }
+}

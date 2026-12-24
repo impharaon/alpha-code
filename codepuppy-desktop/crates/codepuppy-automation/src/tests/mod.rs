@@ -2,6 +2,7 @@
 //! manual clock and sequential ids.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod cloud;
 mod runner;
 mod schedule;
 

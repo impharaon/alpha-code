@@ -27,9 +27,9 @@ pub mod words;
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, EndedRun, LinkedCloudJob,
-    MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport,
-    run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, CloudPlace, CloudRun, DueWork,
+    EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit,
+    TaskOptions, TickReport, run_id_for,
 };
 pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
 pub use words::{Said, SaidTime, read_schedule};

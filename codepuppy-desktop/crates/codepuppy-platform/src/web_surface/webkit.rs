@@ -382,12 +382,12 @@ fn leave(stored: StoreId, store: Object, deadline: Instant) {
 
 /// Has the cookies a page set in `store` written to the disk now. The system does that by itself ten seconds
 /// after the last one, its process for the network lives until then, and it would write them where the storage
-/// was removed meanwhile. A system without the method takes its ten seconds.
+/// was removed meanwhile. Nobody waits for the answer, and nothing keeps the storage for it: a process that is
+/// stuck would hold up the removal. A system without the method takes its ten seconds.
 fn write_cookies(store: &Object) {
-    let kept = store.clone();
-    let written = RcBlock::<dyn Fn()>::new(move || drop(kept.clone()));
+    let written = RcBlock::<dyn Fn()>::new(|| ());
     // SAFETY: the cookie store is the data store's and is asked for the private method before it gets it. It
-    // keeps the block, and the block the storage, until it called it.
+    // keeps the block until it called it.
     unsafe {
         let cookies: *mut AnyObject = msg_send![store.as_ptr(), httpCookieStore];
         if msg_send![cookies, respondsToSelector: sel!(_flushCookiesToDiskWithCompletionHandler:)] {

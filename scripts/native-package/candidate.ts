@@ -37,6 +37,7 @@ export const ENGINE_FILES = {
   engine: "engine.mjs",
   fileWorker: "execution-file-worker.js",
   fence: "codepuppy-fence/codepuppy_fence.node",
+  packages: "codepuppy-fence/codepuppy-package-manager",
   ext: "codepuppy-ext/server.js",
   extManifest: "codepuppy-ext/bundled-tools.json",
   office: "office-mcp/tools.json",
@@ -68,7 +69,7 @@ export function bundleDigest(files: readonly BundleFile[]) {
 
 const PROGRAM = new RegExp(`^Contents/MacOS/(${Object.values(PRODUCT_NAMES).join("|")})$`)
 /** What macOS has to run or load of a candidate. The rest is read by these. */
-const RUNS = [PROGRAM, new RegExp(`^${ENGINE_DIRECTORY}/(${[ENGINE_FILES.node, ENGINE_FILES.fence, RUST_SDK_MODULE].join("|").replaceAll(".", "\\.")})$`)]
+const RUNS = [PROGRAM, new RegExp(`^${ENGINE_DIRECTORY}/(${[ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, RUST_SDK_MODULE].join("|").replaceAll(".", "\\.")})$`)]
 
 const ARM64 = 0x0100000c
 const PROCESSORS: Readonly<Record<number, string>> = { [ARM64]: "arm64", 0x01000007: "x86_64", 7: "i386" }

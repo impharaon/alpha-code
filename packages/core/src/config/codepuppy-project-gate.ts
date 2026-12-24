@@ -30,6 +30,7 @@ import { ConfigAgent } from "@opencode/schema/config/agent"
 import { ConfigCommand } from "@opencode/schema/config/command"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import type { ConfigPlugin } from "@opencode/schema/config/plugin"
+import { ConfigProvider } from "@opencode/schema/config/provider"
 import { Mcp } from "@opencode/schema/mcp"
 import {
   WITHHELD_KINDS,
@@ -401,6 +402,8 @@ export interface Filter {
 export interface Sources {
   readonly owned: readonly Entry[]
   readonly managed: readonly Entry[]
+  /** 内联注入:平台与自定义供应商的地址和 Key 在这份文档里。 */
+  readonly inline?: readonly Entry[]
 }
 export interface Generation {
   /** 向上遍历找到的 `opencode.json(c)`;用户全局的那几份交回 undefined。 */
@@ -416,6 +419,30 @@ export interface Generation {
    * 装了 R-m 的钩子时交回原生来源视图(关闭项按入口过滤),否则交回同一份条目。
    */
   readonly finish: (entries: Entry[], sources?: Sources) => Effect.Effect<Entry[]>
+}
+
+/**
+ * 2.6.7 起供应商可以写 `identity`(另一种登录方式)。上游按文档叠加,后面的文档没有办法把它去掉:用户或项目文件给平台供应商写了
+ * `identity`,平台自己的 Key 就不再发出。内联注入给出 Key 的供应商只按这把 Key 登录,排在它前面的文档里的 `identity` 不作用;
+ * 没有给 Key 的供应商、排在后面的托管文档照旧。
+ */
+function withOwnKeys(entries: Entry[], inline: readonly Entry[]): Entry[] {
+  const keyed = new Set(inline.flatMap((entry) => entry.type === "document" ? Object.entries(entry.info.providers ?? {}).flatMap(([id, provider]) => provider.settings?.apiKey === undefined ? [] : [id]) : []))
+  const at = entries.findIndex((entry) => inline.includes(entry))
+  return entries.map((entry, index) => {
+    if (index >= at || entry.type !== "document") return entry
+    const providers = Object.entries(entry.info.providers ?? {})
+    if (!providers.some(([id, provider]) => keyed.has(id) && provider.identity !== undefined)) return entry
+    const replaced = new Document({
+      ...entry,
+      info: new Info({
+        ...entry.info,
+        providers: Object.fromEntries(providers.map(([id, provider]) => [id, keyed.has(id) ? new ConfigProvider.Info({ ...provider, identity: undefined }) : provider])),
+      }),
+    })
+    if (projectEntries.has(entry)) projectEntries.add(replaced)
+    return replaced
+  })
 }
 
 const passThrough: Generation = {
@@ -635,7 +662,7 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
         yield* Effect.logWarning("project removal directives for built-in plugins are ignored", { directory, count: removedDirectives })
       if (!trusted && withheld.length)
         yield* Effect.logWarning("project config withheld until the project is allowed", { directory, kinds: countKinds(withheld) })
-      const view = hook.nativeSources ? yield* nativeView(entries, sources) : entries
+      const view = withOwnKeys(hook.nativeSources ? yield* nativeView(entries, sources) : entries, sources.inline ?? [])
       const plugins = runtimePluginTargets({ directory, trusted })
       return plugins.length ? [...view, new Document({ type: "document", info: new Info({ plugins }) })] : view
     }),

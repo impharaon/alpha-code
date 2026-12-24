@@ -415,6 +415,7 @@ export const layer = (options?: Options) =>
           configs: yield* gate.finish([...managedPolicies, ...gate.documents(), ...below, ...overlaid, ...above], {
             owned: [...globalSupplementary, ...explicit, ...content, ...managedSettings],
             managed: managedPolicies,
+            inline: content,
           }),
           // codepuppy ── end
           sources: effective,

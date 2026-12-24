@@ -1067,6 +1067,11 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 }
 
 impl ManagedEngineActivator {
+    /// Whether the fence of `engine` still has a folder open the user took back.
+    fn keeps_a_folder(&self, engine: &KnownEngine) -> bool {
+        self.taken_back.load(Ordering::SeqCst) != engine.taken_back
+    }
+
     /// The activator of the installation the data root carries, or else of the one this application was
     /// packaged with. The switches of the operator come from `read_variable`.
     pub fn bundled(
@@ -1620,8 +1625,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
-        let has_its_folders = self.taken_back.load(Ordering::SeqCst) == engine.taken_back;
-        if !has_its_folders || sources.policy_account(engine.account_epoch) != engine.policy_account {
+        if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
             return false;
         }
         let same_keys = told_apart(&models) == engine.provider_keys;
@@ -1644,6 +1648,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn folder_taken_back(&self) {
         self.taken_back.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
     }
 }
 

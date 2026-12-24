@@ -1321,6 +1321,8 @@ mod tests {
         stops: usize,
         held: bool,
         fails: bool,
+        /// How many had started when the user last took a folder back.
+        taken_back_from: usize,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
@@ -1392,6 +1394,19 @@ mod tests {
 
         fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
             self.state.lock().unwrap().watcher = Some(watcher);
+        }
+
+        fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+            !self.has_a_folder_taken_back(instance)
+        }
+
+        fn folder_taken_back(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.taken_back_from = state.starts.len();
+        }
+
+        fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+            instance.0 <= self.state.lock().unwrap().taken_back_from as u64
         }
     }
 
@@ -2111,6 +2126,55 @@ mod tests {
         rest(&host);
         assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
 
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.
+    #[test]
+    fn a_run_waits_for_the_engine_without_a_folder_that_was_taken_back_and_its_page_says_so() {
+        let world = World::new("taken-back").with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let (engine, generation) = chat_turn(&host, "ses_chat");
+        world.engines.folder_taken_back();
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        for _ in 0..3 {
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+        }
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::WaitsForEngine, (0, 0, 0)));
+        assert_eq!((engine.running_generation(), host.job_error(window)), (Some(generation), None));
+        let waits = drawn(&mut rt, "automation/last-run-note").unwrap();
+        assert!(waits.contains("结束后") && !drawn(&mut rt, "automation/run-0-label").unwrap().contains("开始"));
+
+        engine.turn_ended_in(&session("ses_chat"), generation);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        let waited = drawn(&mut rt, "automation/last-run-note").unwrap();
+        assert!(waited.contains("晚开始") && drawn(&mut rt, "automation/run-0-label").unwrap().contains("开始"));
+    }
+
+    /// It was sent before the folder was taken back and has not begun: it keeps no engine it is not to run on.
+    #[test]
+    fn a_staged_run_begins_on_the_engine_that_follows_the_one_a_folder_was_taken_back_from() {
+        let world = World::new("taken-back-staged").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::StageReceipt);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", |host| !runs(host).is_empty());
+        rest(&host);
+        world.inbox().unreachable.store(0, Ordering::SeqCst);
+        world.engines.folder_taken_back();
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
         world.pass(FOLLOW_EVERY);
         drive(&host, "the turn", runs_now);
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));

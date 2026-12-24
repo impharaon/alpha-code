@@ -1,6 +1,7 @@
 //! The write-ahead run ledger and the two-phase executor (AC-11).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, WorkspaceId};
 use codepuppy_contracts::ports::ClockPort;
@@ -11,7 +12,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use super::{Harness, StageScript, at, automation};
 use crate::runner::{
     AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob, RunFailureReason, RunPhase,
-    TaskEdit, run_id_for,
+    TaskEdit, TickReport, run_id_for,
 };
 use crate::schedule::{CatchUpPolicy, DueSlot, OverlapPolicy, ScheduleSpec};
 use crate::{AutomationService, Command, DomainError, TurnOutcome};
@@ -681,6 +682,95 @@ fn an_engine_that_does_not_confirm_a_run_as_unattended_gets_none_and_the_slot_st
 
     assert_eq!(service.tick(&harness.ctx()).unwrap().started.len(), 1);
     assert_eq!((service.snapshot().runs.len(), harness.engine.execution_count()), (1, 1));
+}
+
+/// The engine is at work and still has a permission the user took back. A slot that comes due is not lost,
+/// however long that takes, and its run is on record while it waits.
+#[test]
+fn a_run_waits_on_record_until_an_engine_without_what_was_taken_back_takes_it() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    harness.engine.has_taken_back.store(true, Ordering::SeqCst);
+    harness.clock.advance_millis(HOUR);
+    assert_eq!(service.due_at(harness.clock.now_utc()), DueWork::Start);
+    let report = service.tick(&harness.ctx()).unwrap();
+    let [begun] = report.started.as_slice() else { panic!("{report:?}") };
+    let (run_id, phase) = started(begun);
+    assert_eq!((phase, service.due_at(harness.clock.now_utc())), (&RunPhase::WaitsForEngine, DueWork::Waits));
+    let due_at = harness.clock.now_utc();
+
+    // A slot that comes due meanwhile starts no second run, and asking again writes nothing.
+    harness.clock.advance_millis(HOUR);
+    assert_eq!(service.due_at(harness.clock.now_utc()), DueWork::Waits);
+    assert_eq!(service.tick(&harness.ctx()), Ok(TickReport { queued: 1, ..TickReport::default() }));
+    harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    assert_eq!(service.tick(&harness.ctx()), Ok(TickReport::default()));
+    assert!(harness.storage.was_left_alone());
+    assert_eq!(service.run_now(&brief().id, &harness.ctx()), Err(DomainError::AlreadyRunning));
+    assert_eq!(service.follow(&BTreeSet::new(), &harness.ctx()), []);
+    assert_eq!((harness.engine.calls(), harness.engine.unattended()), ((0, 0, 0, 0), Vec::new()));
+
+    // The application was closed and opened again as well.
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(service.recover_on_startup(&harness.ctx()), []);
+    harness.engine.restart();
+    let report = service.tick(&harness.ctx()).unwrap();
+    assert_eq!(started(&report.started[0]).0, run_id);
+    let run = service.run(run_id).unwrap();
+    assert!(matches!(run.phase, RunPhase::Running { .. }) && run.waited_for_engine, "{run:?}");
+    assert_eq!((run.slot, run.started_at), (due_at, harness.clock.now_utc()));
+    assert_eq!((harness.engine.execution_count(), service.snapshot().runs.len()), (1, 1));
+    assert_eq!(harness.engine.unattended(), [run.staged.clone()]);
+}
+
+#[test]
+fn a_run_that_waits_can_be_cancelled_and_one_nobody_confirms_goes_on_waiting() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    harness.engine.has_taken_back.store(true, Ordering::SeqCst);
+    let begin = |service: &mut AutomationService| {
+        harness.clock.advance_millis(60_000);
+        started(&service.run_now(&brief().id, &harness.ctx()).unwrap()).0.clone()
+    };
+    let run = begin(&mut service);
+    assert_eq!(service.cancel(&run, &harness.ctx()), Ok(RunPhase::Cancelled));
+    // It waited for its turn, like a queued slot, and neither outlives the switch.
+    let run = begin(&mut service);
+    service.set_enabled(&brief().id, false, &harness.ctx()).unwrap();
+    assert_eq!(service.run(&run).unwrap().phase, RunPhase::Cancelled);
+    let run = begin(&mut service);
+    harness.engine.restart();
+    harness.engine.confirm_none_of_the_next(1);
+    assert_eq!(service.tick(&harness.ctx()), Err(DomainError::UnattendedUnconfirmed));
+    assert_eq!(service.run(&run).unwrap().phase, RunPhase::WaitsForEngine);
+    assert_eq!(harness.engine.calls(), (0, 0, 0, 0), "nobody was asked about any");
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!(harness.engine.execution_count(), 1);
+
+    harness.engine.finish(&service.run(&run).unwrap().staged.clone(), TurnOutcome::Cancelled);
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    harness.engine.has_taken_back.store(true, Ordering::SeqCst);
+    begin(&mut service);
+    service.delete_task(&brief().id, &harness.ctx()).unwrap();
+    assert_eq!(service.snapshot().runs, [], "nothing is left to stop");
+}
+
+/// It was sent before the user took the permission back, and its turn has not begun.
+#[test]
+fn a_staged_run_is_steered_on_no_engine_that_has_what_was_taken_back() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    let ctx = harness.ctx();
+    let slot = slot("auto_brief", START + 1);
+    harness.engine.end_before_next_steer(1);
+    let run = started(&service.begin(&slot, &ctx).unwrap()).0.clone();
+    assert_eq!(service.run(&run).unwrap().phase, RunPhase::Staged);
+    harness.engine.has_taken_back.store(true, Ordering::SeqCst);
+    service.follow(&BTreeSet::new(), &ctx);
+    assert_eq!((service.run(&run).unwrap().phase.clone(), harness.engine.execution_count()), (RunPhase::Staged, 0));
+    harness.engine.restart();
+    service.follow(&BTreeSet::new(), &ctx);
+    assert_eq!(harness.engine.execution_count(), 1);
 }
 
 #[test]

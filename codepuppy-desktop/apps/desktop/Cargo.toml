@@ -110,6 +110,10 @@ name = "runtime_lifecycle_g7"
 path = "../../tests/integration/runtime_lifecycle_g7.rs"
 
 [[test]]
+name = "data_root_ownership"
+path = "../../tests/integration/data_root_ownership.rs"
+
+[[test]]
 name = "c5_product_entrypoints_g8"
 path = "../../tests/integration/c5_product_entrypoints_g8.rs"
 

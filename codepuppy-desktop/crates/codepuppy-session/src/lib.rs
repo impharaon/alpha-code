@@ -122,6 +122,8 @@ pub struct SubmissionRecord {
     pub unconfirmed: Option<AmbiguousSendCause>,
     /// The command that may have run, to be looked for.
     pub command: Option<SentCommand>,
+    /// Which text of the chat it was sent from.
+    typed: Option<u64>,
 }
 
 impl SubmissionRecord {

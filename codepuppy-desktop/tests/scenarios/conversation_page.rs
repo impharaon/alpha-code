@@ -160,6 +160,29 @@ fn a_message_that_did_not_go_out_is_a_text_that_was_not_sent() {
     quit(host, vec![rt]);
 }
 
+/// The end of the application does not wait for a disk that takes nothing.
+#[test]
+fn a_text_that_could_not_be_written_is_written_later() {
+    let world = World::new("chat-drafts-disk");
+    let kept = kept_texts(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    // A folder in its place takes no file.
+    std::fs::create_dir_all(&kept).unwrap();
+    fill(&mut rt, COMPOSER, "a new idea");
+    until(&mut rt, "the end of the write", |rt| host_of(rt).pending_background_jobs() == 0);
+    std::fs::remove_dir(&kept).unwrap();
+    world.clock.advance_millis(60_000);
+    let has = |text: &str| std::fs::read_to_string(&kept).is_ok_and(|kept| kept.contains(text));
+    until(&mut rt, "the text on the disk", |_| has("a new idea"));
+
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir_all(&kept).unwrap();
+    fill(&mut rt, COMPOSER, " more");
+    quit(host, vec![rt]);
+    assert!(kept.is_dir());
+}
+
 /// What cannot be read there is none, and typing goes on; a data clear leaves nothing of it.
 #[test]
 fn damaged_and_cleared_texts_are_none() {

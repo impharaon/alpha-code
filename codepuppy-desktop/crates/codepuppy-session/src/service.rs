@@ -37,7 +37,7 @@ use crate::timeline::{
     HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
-use crate::unsent::ShownChats;
+use crate::unsent::{ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
     PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -75,6 +75,8 @@ pub struct PreparedPrompt {
     starts_chat: bool,
     /// It went out as this command before, and nobody knows what became of that.
     command: Option<SentCommand>,
+    /// Which text of the chat it was made from.
+    typed: Option<u64>,
 }
 
 impl PreparedPrompt {
@@ -219,6 +221,7 @@ pub struct SessionService {
     effects: Vec<SessionEffect>,
     started: Vec<StartedChat>,
     shown: ShownChats,
+    typed: TypedTexts,
 }
 
 impl SessionService {
@@ -261,12 +264,15 @@ impl SessionService {
             }
             Command::DiscardDraft { key } => {
                 self.snapshot.drafts.remove(&key);
+                self.typed.discarded(&key);
                 self.release_attachments(&key);
             }
             Command::UnsentRead { texts } => self.snapshot.unsent_read(texts, &mut self.shown),
             Command::ChatShown { key } => {
                 if let Some(text) = self.snapshot.unsent_for(&key, &mut self.shown) {
-                    self.edit_draft(key, |draft| draft.text = text);
+                    // It is the text that was typed there, and no newer one.
+                    self.snapshot.drafts.entry(key.clone()).or_default().text = text;
+                    self.typed.given(key);
                 }
             }
             Command::NewChatMoved { from, to } => self.move_new_chat(&from, &to),
@@ -454,7 +460,8 @@ impl SessionService {
         }
         let command = latest.filter(|record| is_same(&record.submission)).and_then(|record| record.command.clone());
         let starts_chat = key.session.is_none();
-        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command })
+        let typed = self.typed.of(key);
+        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command, typed })
     }
 
     /// `prepared` runs on `model`, which was not known yet as it was prepared. The draft it is of says so too
@@ -501,7 +508,7 @@ impl SessionService {
 
     /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, submission, confirmed, starts_chat, command } = prepared;
+        let PreparedPrompt { key, submission, confirmed, starts_chat, command, typed } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
@@ -524,9 +531,17 @@ impl SessionService {
             SubmissionState::Rejected { .. } => None,
         });
         let state = SubmissionState::Sending;
-        let record = SubmissionRecord { key: key.clone(), submission, confirmed, state, unconfirmed, command };
+        let chat = key.session.clone();
+        let record = SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed };
         self.snapshot.submissions.insert(message_id, record);
-        self.snapshot.keep_unsent(&key);
+        self.snapshot.keep_text(&chat, typed, "", &mut self.typed);
+    }
+
+    /// The text of a message sent from the draft of `key` that did not arrive, as far as anybody knows, is unsent
+    /// again.
+    fn keep_unsent_again(&mut self, key: &DraftKey, text: &str, typed: Option<u64>) {
+        self.snapshot.keep_text(&key.session, typed, text, &mut self.typed);
+        self.snapshot.keep_unsent(key, &mut self.typed);
     }
 
     /// The prompt `message_id` was not handed to the engine this time and will not be: it is no submission, and
@@ -537,12 +552,12 @@ impl SessionService {
         if record.state != SubmissionState::Sending {
             return;
         }
-        let key = record.key.clone();
+        let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
         match record.unconfirmed {
             Some(cause) => record.state = SubmissionState::Unconfirmed { cause },
             None => drop(self.snapshot.submissions.remove(message_id)),
         }
-        self.snapshot.keep_unsent(&key);
+        self.keep_unsent_again(&key, &text, typed);
     }
 
     /// Applies what a send came back with to the submission it was for. The event stream may have
@@ -566,27 +581,26 @@ impl SessionService {
         };
         let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
         let message_id = message_id.clone();
+        let (key, confirmed, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
         let error = match (failure, record.state) {
             (SendFailure::Definite { error }, _) | (_, SubmissionState::Rejected { error }) => error,
             (SendFailure::Ambiguous { cause, .. }, _) => {
                 record.state = SubmissionState::Unconfirmed { cause };
                 record.command = command.or(record.command.take());
                 // The files may have reached the engine.
-                let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
-                self.snapshot.keep_unsent(&key);
+                self.keep_unsent_again(&key, &confirmed.text, typed);
                 self.mark_files_sent(&key, &message_id, &confirmed);
                 return Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) });
             }
         };
         record.state = SubmissionState::Rejected { error };
         record.command = None;
-        let key = record.key.clone();
         // One the user already replaced has nothing left to correct or reconcile and is dropped; the
         // caller still learns of the refusal.
         if self.snapshot.latest.get(&key) != Some(&message_id) {
             self.snapshot.submissions.remove(&message_id);
         }
-        self.snapshot.keep_unsent(&key);
+        self.keep_unsent_again(&key, &confirmed.text, typed);
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }
 
@@ -685,9 +699,10 @@ impl SessionService {
         {
             self.snapshot.media.rebind(from, to);
             self.snapshot.drafts.insert(to.clone(), draft);
+            self.typed.moved(from, to);
         }
-        self.snapshot.keep_unsent(from);
-        self.snapshot.keep_unsent(to);
+        self.snapshot.keep_unsent(from, &mut self.typed);
+        self.snapshot.keep_unsent(to, &mut self.typed);
     }
 
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
@@ -735,7 +750,8 @@ impl SessionService {
         }
         // A file that comes or goes says nothing about what another window typed in this chat.
         if is_typed {
-            self.snapshot.keep_unsent(&key);
+            self.typed.typed(&key);
+            self.snapshot.keep_unsent(&key, &mut self.typed);
         }
         self.release_attachments(&key);
     }
@@ -869,7 +885,7 @@ impl SessionService {
             return;
         }
         if let Some(record) = self.snapshot.submissions.remove(message_id) {
-            self.record_admitted(&record.key, &record.submission, &record.confirmed);
+            self.record_admitted(&record);
         }
     }
 
@@ -885,8 +901,8 @@ impl SessionService {
             PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
                 let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
                 record.state = SubmissionState::Rejected { error };
-                let key = record.key.clone();
-                self.snapshot.keep_unsent(&key);
+                let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
+                self.keep_unsent_again(&key, &text, typed);
             }
             PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } } => {
                 if !self.snapshot.submissions.contains_key(message_id) {
@@ -918,7 +934,7 @@ impl SessionService {
             return Ok(SubmitOutcome::Admitted { session_id, message_id, draft_cleared: false });
         }
         let record = self.snapshot.submissions.remove(message_id).ok_or(DomainError::UnknownSubmission)?;
-        let draft_cleared = self.record_admitted(&record.key, &record.submission, &record.confirmed);
+        let draft_cleared = self.record_admitted(&record);
         let PromptSubmissionSnapshot { session_id, message_id, .. } = record.submission;
         Ok(SubmitOutcome::Admitted { session_id, message_id, draft_cleared })
     }
@@ -965,10 +981,11 @@ impl SessionService {
         }
     }
 
-    /// Records the admitted message once in the session projection and clears the draft of
-    /// `key` only if it still equals the submitted draft. Other windows are never touched. The first
-    /// message of a new chat makes it a session.
-    fn record_admitted(&mut self, key: &DraftKey, submission: &PromptSubmissionSnapshot, confirmed: &Draft) -> bool {
+    /// Records the admitted message once in the session projection and clears the draft it was sent
+    /// from only if that still equals it. Other windows are never touched. The first message of a new
+    /// chat makes it a session.
+    fn record_admitted(&mut self, admitted: &SubmissionRecord) -> bool {
+        let SubmissionRecord { key, submission, confirmed, typed, .. } = admitted;
         let message_id = &submission.message_id;
         if let Some(session) = &submission.session_id {
             let admitted = self.snapshot.admitted.entry(session.clone()).or_default();
@@ -993,12 +1010,13 @@ impl SessionService {
             self.snapshot.latest.remove(key);
         }
         self.mark_files_sent(key, message_id, confirmed);
+        self.snapshot.keep_text(&key.session, *typed, "", &mut self.typed);
         let cleared = self.snapshot.drafts.get(key) == Some(confirmed);
         if cleared {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);
         }
-        self.snapshot.keep_unsent(key);
+        self.snapshot.keep_unsent(key, &mut self.typed);
         if let Some(session) = submission.session_id.as_ref().filter(|_| key.session.is_none()) {
             self.bind_chat(key, session);
             self.started.push(StartedChat { slot: key.clone(), session: session.clone() });

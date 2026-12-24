@@ -102,6 +102,7 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
+        self.unsent_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
         while self.finish_waiting_sends() || self.store_unsent() || self.has_work() {
             for lane in LaneName::ALL {

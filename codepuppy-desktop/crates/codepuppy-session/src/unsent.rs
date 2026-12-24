@@ -3,7 +3,8 @@
 //! window. Only words: a mention or a file is chosen again.
 //!
 //! A text is kept until it is on its way to the engine and again when the engine did not take it, so what
-//! was sent never comes back. The last window that typed in a chat has the say.
+//! was sent never comes back. The last window that typed in a chat has the say: what becomes of a message
+//! counts for the text it was sent from and for nothing that was typed later.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,14 +71,72 @@ pub(crate) struct ShownChats {
     shown: BTreeSet<DraftKey>,
 }
 
+/// Which text of a chat is the newest. Every text that is typed gets a number; the draft it is in, the message
+/// sent from it and what is kept of its chat go by that.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TypedTexts {
+    last: u64,
+    /// The text in each draft.
+    drafts: BTreeMap<DraftKey, u64>,
+    /// The text each chat was left with, also when there is nothing of it any more. One of an earlier run has no
+    /// number yet and is older than all.
+    chats: BTreeMap<Option<SessionId>, u64>,
+}
+
+impl TypedTexts {
+    /// The user typed what is in the draft of `key`.
+    pub(crate) fn typed(&mut self, key: &DraftKey) {
+        self.last += 1;
+        self.drafts.insert(key.clone(), self.last);
+    }
+
+    /// The draft of `key` was given what is kept of its chat.
+    pub(crate) fn given(&mut self, key: DraftKey) {
+        let kept = self.chats.get(&key.session).copied().unwrap_or_default();
+        self.drafts.insert(key, kept);
+    }
+
+    /// The draft of `from` is that of `to` now.
+    pub(crate) fn moved(&mut self, from: &DraftKey, to: &DraftKey) {
+        if let Some(text) = self.of(from) {
+            self.drafts.insert(to.clone(), text);
+        }
+    }
+
+    pub(crate) fn discarded(&mut self, key: &DraftKey) {
+        self.drafts.remove(key);
+    }
+
+    /// The number of the text in the draft of `key`, if one was ever typed there.
+    pub(crate) fn of(&self, key: &DraftKey) -> Option<u64> {
+        self.drafts.get(key).copied()
+    }
+}
+
 impl Snapshot {
     /// Keeps what is typed and not on its way in the draft of `key` as the unsent text of its chat.
-    pub(crate) fn keep_unsent(&mut self, key: &DraftKey) {
+    pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
         let text = self.drafts.get(key).map_or("", |draft| draft.text.as_str());
         let is_sending = self
             .latest_submission(key)
             .is_some_and(|sent| sent.state == SubmissionState::Sending && sent.confirmed.text == text);
-        self.unsent.keep(key.session.clone(), if is_sending { "" } else { text });
+        let text = if is_sending { String::new() } else { text.to_owned() };
+        self.keep_text(&key.session, typed.of(key), &text, typed);
+    }
+
+    /// The text `number` of `chat` is `text` now, unless a newer one is kept there.
+    pub(crate) fn keep_text(
+        &mut self,
+        chat: &Option<SessionId>,
+        number: Option<u64>,
+        text: &str,
+        typed: &mut TypedTexts,
+    ) {
+        let Some(number) = number.filter(|number| typed.chats.get(chat).is_none_or(|kept| kept <= number)) else {
+            return;
+        };
+        typed.chats.insert(chat.clone(), number);
+        self.unsent.keep(chat.clone(), text);
     }
 
     /// `texts` were kept by an earlier run. What was typed in a chat since goes first.

@@ -86,6 +86,7 @@ impl DesktopHost {
                 let before = self.core.borrow().before_settings(window);
                 self.set_surface(window, before);
             }
+            SidebarTarget::NewChat(None) => return self.go_home(window),
             SidebarTarget::NewChat(folder) => return self.go_to_chat_in(window, folder, None),
             SidebarTarget::Chat(session) => {
                 let folder = self.core.borrow().conversation.snapshot().chat_folder(&session).cloned();
@@ -103,8 +104,18 @@ impl DesktopHost {
         Ok(())
     }
 
+    /// Shows a new chat in `window` that is of no project: in the default folder, where there is one.
+    pub(super) fn go_home(&self, window: WindowId) -> Result<(), HostError> {
+        let folder = self.core.borrow().workspace.default_folder().cloned();
+        self.set_surface(window, Surface::Conversation);
+        self.go_to_chat_in(window, folder, None)
+    }
+
     /// Shows a new chat in `window`, in the folder it is in.
     pub(super) fn go_to_new_chat(&self, window: WindowId) -> Result<(), HostError> {
+        if self.chat(window).is_none() {
+            return self.go_home(window);
+        }
         self.set_surface(window, Surface::Conversation);
         self.go_to_chat_in(window, None, None)
     }
@@ -119,7 +130,8 @@ impl DesktopHost {
     /// Takes a press on the page that stands for a chat that is gone.
     pub(super) fn gone_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         match intent {
-            UiIntent::Command(gone::HOME | gone::NEW_CHAT) => self.go_to_new_chat(window),
+            UiIntent::Command(gone::HOME) => self.go_home(window),
+            UiIntent::Command(gone::NEW_CHAT) => self.go_to_new_chat(window),
             _ => Ok(()),
         }
     }

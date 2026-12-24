@@ -32,14 +32,16 @@ use codepuppy_desktop::bindings::sidebar::{
 use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
-use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
+use codepuppy_desktop::{
+    DesktopHost, HostError, Place, Surface, UserFiles, WindowShell, headless_smoke, parse_arguments,
+};
 use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
     TITLE_BAR_KEY, TITLE_KEY,
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
-use codepuppy_ui::{Command, Locale};
+use codepuppy_ui::{Command, Locale, Message};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
@@ -1109,4 +1111,96 @@ fn a_new_chat_is_one_shortcut_away_on_every_page() {
         assert_eq!(label_of(&rt, &chat_key(&session)).as_deref(), Some(text));
         assert_eq!(host.open_windows().len(), 1, "it is the same window");
     }
+}
+
+/// The folder for whoever is in no project, which nobody made yet.
+fn default_folder(home: &TempRoot) -> CanonicalDirectory {
+    std::fs::create_dir_all(&home.path).unwrap();
+    let place = std::fs::canonicalize(&home.path).unwrap().join("code-puppy");
+    CanonicalDirectory::new(place.to_str().unwrap()).unwrap()
+}
+
+/// The application as it starts by itself: nobody named a folder, and `default` is the one for that.
+fn start_by_itself(world: &World, default: &CanonicalDirectory) -> DesktopHost {
+    let mut composed = world.compose();
+    let default_folder = Some(default.as_str().into());
+    composed.environment.user_files = UserFiles { system: None, default_folder };
+    composed.desktop_host(world.config(None))
+}
+
+/// Nobody chooses a folder before their first message: a start, a new window and the new chat of the sidebar are
+/// in the default one, which is made then, whatever project the user was in last. In a project ⌘N stays there.
+#[test]
+fn a_chat_needs_no_folder_to_be_chosen_first() {
+    let (world, (shop, _), _roots) = world_with_projects("shell-default", 1);
+    let home = TempRoot::new("shell-default-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    let host = start_by_itself(&world, &default);
+    let is_in = |rt: &Runtime<WindowShell>, folder: &CanonicalDirectory, id: Option<&str>| {
+        let shown = host_of(rt).chat(id_of(rt));
+        shown.is_some_and(|shown| (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (folder, id))
+    };
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
+    assert!(Path::new(default.as_str()).is_dir());
+    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, WINDOW_ERROR_KEY).is_none());
+    ready_to_chat(&world, &mut rt, "sam");
+    let first = send(&world, &mut rt, "A first question");
+    assert_eq!(world.engine.state().chats[&first].location["directory"], default.as_str());
+
+    // What was begun in a project stays there.
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    key(&mut rt, Key::Command('n'), Mods::CMD);
+    assert!(is_in(&rt, &shop, None), "in a project a new chat is one of it");
+    fill(&mut rt, COMPOSER, "for the shop");
+    press(&mut rt, NEW_CHAT_KEY);
+    until(&mut rt, "a chat of no project", |rt| is_in(rt, &default, None));
+    assert_eq!(value(&rt, COMPOSER), "");
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    until(&mut rt, "the project again", |rt| is_in(rt, &shop, None));
+    assert_eq!(value(&rt, COMPOSER), "for the shop");
+
+    // The page of a chat that is gone leads home, or to a new chat where that one was.
+    let gone = format!("codepuppy://chat?directory={}&session=ses_none", shop.as_str().replace('/', "%2F"));
+    for (way, folder) in [(HOME_KEY, &default), (NEW_KEY, &shop)] {
+        host.ingest_deep_link(&gone).unwrap();
+        until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+        press(&mut rt, way);
+        until(&mut rt, way, |rt| is_in(rt, folder, None) && element(rt, GREETING_KEY).is_some());
+    }
+
+    let mut beside = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut beside, "the default folder", |rt| is_in(rt, &default, None));
+    host.workspace_action(id_of(&rt), WorkspaceAction::CloseWorkspace).unwrap();
+    until(&mut rt, "it is in no project", |rt| is_in(rt, &default, None));
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    drop((beside, rt, host));
+    let mut rt = window(&start_by_itself(&world, &default), FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
+    world.nothing_left_this_computer();
+}
+
+/// Where the default folder cannot be made, the window says so and goes on in the project of the last run.
+#[test]
+fn a_start_without_the_default_folder_goes_on_in_the_last_project() {
+    let world = World::new("shell-no-default");
+    let home = TempRoot::new("shell-no-default-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    std::fs::write(default.as_str(), "a file").unwrap();
+    drop(window(&world.start(), FIRST_PAGE, WINDOW_SIZE.0));
+
+    let host = start_by_itself(&world, &default);
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the last project", |rt| {
+        host.chat(id_of(rt)).is_some_and(|chat| chat.directory == world.directory())
+    });
+    let told = Some(HostError::OperationRefused(Message::WorkspaceDefaultFolderFailed));
+    assert_eq!(host.job_error(id_of(&rt)), told);
+    fill(&mut rt, COMPOSER, "typed there");
+    press(&mut rt, NEW_CHAT_KEY);
+    refresh(&mut rt);
+    assert_eq!(value(&rt, COMPOSER), "typed there", "it stays where it is");
+    assert_eq!(std::fs::read_to_string(default.as_str()).unwrap(), "a file");
 }

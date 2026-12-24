@@ -13,12 +13,13 @@
       "requiredSymbols": ["FIRST_PAGE", "GREETING_KEY", "greeted"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。首页没有工作区标签和配置损坏提示，没选文件夹时还不能直接发消息。"
+      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。首页没有工作区标签和配置损坏提示。"
     },
     {
       "id": "route.directory",
@@ -64,13 +65,14 @@
       "requiredSymbols": ["NEW_CHAT", "ChatSlot"],
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_new_chat_and_every_past_one_is_a_press_away"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "要先打开文件夹才能新建对话。输入框里不能切换目录，也没有草稿标签页。"
+      "gap": "输入框里不能切换目录，也没有草稿标签页。"
     },
     {
       "id": "route.session",

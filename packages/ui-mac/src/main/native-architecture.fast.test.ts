@@ -18,11 +18,12 @@ import { checkFoundation, type FoundationInputs } from "../../../../scripts/nati
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
 import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/native-architecture/g8"
-// The suites of G3's wire vectors, G8, G9, G10, T24 and what they stand on live beside their gates and run here, which is where the test gate looks.
+// The suites of G3's wire vectors, G8, G9, G10, T08, T24 and what they stand on live beside their gates and run here, which is where the test gate looks.
 import "../../../../scripts/native-architecture/wire.cases"
 import "../../../../scripts/native-architecture/g8.test"
 import "../../../../scripts/native-architecture/g9.cases"
 import "../../../../scripts/native-architecture/g10.cases"
+import "../../../../scripts/native-architecture/t08-consumers.cases"
 import "../../../../scripts/native-architecture/t24-parity.cases"
 import "../../../../scripts/native-package/benchmarks.cases"
 import "../../../../scripts/native-package/detached.cases"

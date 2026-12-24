@@ -2,7 +2,8 @@
 // their own words: a test program built by rustc 1.100.1, and `bun test --reporter=junit` of bun 1.4.4, each over a file with one case of
 // every kind. `scripts/native-architecture/gates.fast.test.ts` runs this; `verify-cases.ts` runs the cases themselves.
 import { expect, test } from "bun:test"
-import { fullName, saidByBun, saidByRust, targetOf } from "./verify-cases"
+import { redByDesign } from "../../packages/ext/src/policy/session-grant-upstream-reds.cases"
+import { endedBy, fullName, redWithoutReason, saidByBun, saidByRust, targetOf } from "./verify-cases"
 
 const LISTED = ["holds", "inner::tests::goes_wrong", "inner::tests::has_to_panic", "inner::tests::holds", "inner::tests::left_out"]
 const RUST = `
@@ -91,4 +92,42 @@ test("a Rust source is in the program of its own name or in that of its library"
   expect(targetOf(metadata, "/work", "crates/engine/src/sse/mod.rs")).toEqual({ package: "engine", chosen: ["--lib"], module: "sse" })
   expect(targetOf(metadata, "/work", "crates/engine/src/lib.rs")).toEqual({ package: "engine", chosen: ["--lib"], module: "" })
   expect(targetOf(metadata, "/work", "tests/scenarios/another.rs")).toBeUndefined()
+})
+
+// What `scripts/bun-test-floor.sh` prints last, of a file that ran to its end and of one whose runner a signal ended.
+const ENDED = `scripts/bun-test-floor.sh: line 117: 94082 Trace/BPT trap: 5       bun test --timeout "$CODEPUPPY_TEST_TIMEOUT_MS" "$@"
+── bun exit=133 · 实际通过 0 条 · 下界 1 · (packages/ext: ./src/plugin-host.test.ts)
+::error::packages/ext ./src/plugin-host.test.ts —— 测试失败
+`
+const RED = `
+ 3 pass
+ 2 skip
+ 1 fail
+ 2 expect() calls
+Ran 6 tests across 1 file. [44.00ms]
+── bun exit=1 · 实际通过 3 条 · 下界 1 · (packages/core: ./sample.test.ts)
+::error::packages/core ./sample.test.ts —— 测试失败
+`
+test("a signal that ended the runner is told from a file with a case that failed", () => {
+  expect(endedBy(ENDED)).toBe("SIGTRAP")
+  expect(endedBy(ENDED.replace("exit=133", "exit=139"))).toBe("SIGSEGV")
+  expect(endedBy(RED)).toBeUndefined()
+  // What a case printed of a runner of its own comes before.
+  expect(endedBy(ENDED + RED)).toBeUndefined()
+  expect(endedBy("")).toBeUndefined()
+})
+
+test("a file holds without the cases that are red by design, and with nothing else that failed", () => {
+  expect(redWithoutReason(RED, BUN, ["goes wrong"])).toEqual([])
+  expect(redWithoutReason(RED, BUN, ["another"])).toEqual(["goes wrong"])
+  expect(redWithoutReason(` 0 pass\n 9 fail\n${RED}`, BUN, ["goes wrong"])).toEqual([])
+  expect(redWithoutReason(RED.replace(" 1 fail\n", " 1 fail\n 1 error\n"), BUN, ["goes wrong"])).toEqual(["1 errors outside of a case"])
+  expect(redWithoutReason(RED.replace(" 1 fail\n", " 2 fail\n"), BUN, ["goes wrong"])).toEqual(["2 failures, of which the report has 1"])
+  expect(redWithoutReason("", "", ["goes wrong"])).toEqual(["nothing says why"])
+})
+
+test("the cases of OpenCode that are red by design have the decision that takes their place", () => {
+  const known = redByDesign("packages/core/test/tool-shell.test.ts")
+  expect(known.map(({ decision, cases }) => [decision, cases.length])).toEqual([["engine-db-records-not-honoured", 9], ["permission-session-grant", 1]])
+  expect(redByDesign("packages/ext/src/plugin-host.test.ts")).toEqual([])
 })

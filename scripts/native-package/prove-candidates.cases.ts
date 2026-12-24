@@ -58,6 +58,15 @@ test("a page has the decisions as the list and the registry have them, and what 
   expect(decisionsText(decisions, failed)).toContain(`${proofs - 1} 条通过`)
 })
 
+test("a page names what is red by design with its reason, and says of a file that ran twice why", () => {
+  const byDesign = { "a.test.ts": [{ decision: "permission-session-grant", cases: ["one | two", "three"] }] }
+  const lines = decisionsText([], {}, { byDesign, repeated: { "b.test.ts": ["SIGTRAP", "exit 0"] } }).split("\n")
+  expect(lines.find((line) => line.includes("不是缺陷"))).toStartWith("这些证明文件里另有 2 条 OpenCode 自带的用例不通过。")
+  expect(lines.find((line) => line.startsWith("| `a.test.ts`"))).toBe("| `a.test.ts` | `permission-session-grant` | 「始终允许」不写成项目级的已存批准；这条用例期待它写进去 | one \\| two；three |")
+  expect(lines.find((line) => line.startsWith("`b.test.ts`"))).toContain("第一次 bun 自己被 SIGTRAP 结束，那不是任何用例的结果；第二次跑完并通过")
+  expect(decisionsText([], {})).not.toMatch(/不是缺陷|跑了两次/)
+})
+
 test("a page counts the list and the criteria itself", () => {
   const entry = (id: string, status: string, evidenceLevel: string, more = {}) => ({ id, status, evidenceLevel, ...more })
   const surfaces = [entry("a", "verified", "⑥"), entry("b", "partial-with-gap", "②", { nativeCounterpart: "none" }), entry("c", "justified-not-applicable", "③")]

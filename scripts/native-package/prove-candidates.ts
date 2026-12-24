@@ -96,7 +96,7 @@ export function filled(page: string, block: string, text: string) {
  */
 export function keepRecords(evidence: string, summary: Summary) {
   const found = (name: string) => JSON.parse(readFileSync(join(evidence, name), "utf8"))
-  const [matrix, journey, { cases }] = [found(REPORT_FILE), found(JOURNEY_FILE), found(CASES_FILE)]
+  const [matrix, journey, { cases, byDesign, repeated }] = [found(REPORT_FILE), found(JOURNEY_FILE), found(CASES_FILE)]
   const readiness = join(repository, READINESS)
   const report = JSON.parse(readFileSync(readiness, "utf8"))
   const { sourceCommit, productTrees, changedInputs, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node } = matrix.candidate
@@ -128,7 +128,7 @@ export function keepRecords(evidence: string, summary: Summary) {
   const [milestones, observed] = numbersTables(numbers.cells)
   const blocks = {
     journey: journeyText(journey), milestones: milestones!, observed: observed!, parity: parityText(T24_MANIFEST, T24_MUTATIONS.length),
-    criteria: criteriaText(report.acceptance), capabilities: capabilitiesText(report.capabilities), decisions: decisionsText(report.authorities, cases),
+    criteria: criteriaText(report.acceptance), capabilities: capabilitiesText(report.capabilities), decisions: decisionsText(report.authorities, cases, { byDesign, repeated }),
   }
   const measured = join(dirname(readiness), "README.md")
   writeFileSync(measured, Object.entries(blocks).reduce((text, [block, inside]) => filled(text, block, inside), readFileSync(measured, "utf8")))

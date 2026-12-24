@@ -127,8 +127,8 @@ impl DesktopHost {
             UiIntent::Placed { region: feature_workspace::TURN_KEY, width, .. } => {
                 return self.place_changes(window, width);
             }
-            UiIntent::Placed { x, y, width, height, .. } => {
-                if place == Place::Rail {
+            UiIntent::Placed { region, x, y, width, height } => {
+                if place == Place::Rail && region == feature_workspace::PREVIEW_SURFACE_KEY {
                     self.place_preview(window, NativeBounds { x, y, width, height });
                 }
                 return;

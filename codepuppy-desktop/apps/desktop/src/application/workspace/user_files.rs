@@ -243,8 +243,23 @@ impl HostCore {
 
     /// Opens what the link in a chat of `window` names: the browser, the preview or nothing.
     pub(in crate::application) fn follow_link(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
+        self.follow_link_from(window, link, "")
+    }
+
+    /// [`Self::follow_link`] in the file the preview of `window` shows.
+    pub(super) fn follow_link_of_file(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
+        let shown = self.shown_resource(window);
+        let folder = match &shown {
+            Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) => relative_path.rsplit_once('/'),
+            _ => None,
+        };
+        self.follow_link_from(window, link, folder.map_or("", |(folder, _)| folder))
+    }
+
+    /// Opens what a link names that is relative to `folder` of the open one.
+    fn follow_link_from(&mut self, window: WindowId, link: &str, folder: &str) -> Result<(), HostError> {
         let chat = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.chat.clone();
-        match link_target(link, chat.as_ref().map(|chat| &chat.directory)) {
+        match link_target(link, chat.as_ref().map(|chat| &chat.directory), folder) {
             LinkTarget::Address(address) => self.windows.ask_system(window, SystemAsk::OpenLink(address)),
             LinkTarget::Place => {}
             LinkTarget::File(path) => {

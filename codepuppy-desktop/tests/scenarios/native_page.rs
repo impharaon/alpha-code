@@ -149,6 +149,13 @@ fn main() {
     if is_of_rail {
         let files = [("docs/模板.md", "# 模板\n"), ("src/summary.ts", &summary('-')), (LONG_NAME, "# 联合周报\n")];
         repository(&folder.join("weekly-report"), &files);
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git").args(args).current_dir(folder.join("weekly-report")).status();
+            assert!(ran.unwrap().success(), "{args:?}");
+        };
+        git(&["-c", "user.name=page", "-c", "user.email=page@localhost", "commit", "-qm", "before"]);
+        git(&["config", "core.quotepath", "off"]);
+        git(&["config", "color.ui", "never"]);
     }
     let at = |name: &str| TempRoot::borrowed(folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
@@ -161,7 +168,11 @@ fn main() {
 
     app.begins(look == "dark");
     app.shows(page);
+    // The pointer is where the last press was, and what turns there has ended.
+    app.rt.pointer_move(1.0, 1.0);
     refresh(&mut app.rt);
+    app.rt.settle_all();
+    app.rt.frame(1.0);
     let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
     write_png(Path::new(out), width, height, &rgba).unwrap();
     let drawn: Vec<String> = app.rt.elements().iter().filter_map(measured).collect();
@@ -281,7 +292,10 @@ impl App<'_> {
             }
             "terminal" => {
                 terminal(&mut self.rt);
-                told(&mut self.rt, "clear && git status --short", |line| line.contains(REPORT_NAME));
+                told(&mut self.rt, "PS1='$ '; echo begun", |line| line == "begun");
+                told(&mut self.rt, "clear", |line| line == "$");
+                self.until("the empty screen", |rt| screen(rt).trim() == "$");
+                told(&mut self.rt, "git status --short", |line| line.contains(REPORT_NAME));
                 told(&mut self.rt, "ls", |line| line.starts_with("notes.txt"));
             }
             "preview" => rail::enter(&mut self.rt, REPORT_NAME),

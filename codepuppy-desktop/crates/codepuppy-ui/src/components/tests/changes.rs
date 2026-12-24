@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use rune::clipboard;
+use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
 use super::*;
 use crate::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_part_key, list_item_key};
@@ -115,12 +116,22 @@ fn a_file_its_blocks_and_its_lines_stand_as_in_the_released_client() {
 
 #[test]
 fn the_arrow_of_an_open_file_points_down() {
-    let rt = window(page(some(), 700));
-    let turned = |index: usize| {
-        let arrow = rt.presented_pose(&format!("{}:arrow", row(index))).expect("the arrow");
-        (arrow.rotation(), arrow.moving())
-    };
-    assert_eq!([turned(0), turned(8)], [(std::f32::consts::FRAC_PI_2, false), (0.0, false)]);
+    let mut rt = window(page(some(), 700));
+    let places = [0, 8].map(|index| element(&rt, &format!("{}:arrow", row(index))).rect);
+    let (gpu, [width, height]) = (Gpu::headless(), [WINDOW.0, WINDOW.1].map(|length| (length * 2.0) as u32));
+    let target = Offscreen::new(&gpu.device, width, height);
+    Renderer::new(&gpu.device, OFFSCREEN_FORMAT).render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let pixels = target.read(&gpu.device);
+    // Where the lowest point of an arrow is, from its left to its right.
+    let lowest = places.map(|[x, y, size, _]| {
+        let [left, top, size] = [x, y, size].map(|length| (length * 2.0).round() as usize);
+        let at = |x: usize, y: usize| i32::from(pixels[(y * width as usize + x) * 4]);
+        let ground = at(left, top);
+        let inked = |y: usize| (left..left + size).filter(move |x| (at(*x, y) - ground).abs() > 40).collect::<Vec<_>>();
+        let row = (top..top + size).rev().map(inked).find(|row| !row.is_empty()).expect("an arrow");
+        (row[0] + row[row.len() - 1] - 2 * left) as f32 / (2 * size) as f32
+    });
+    assert!((lowest[0] - 0.5).abs() < 0.1 && lowest[1] < 0.45, "{lowest:?}");
 }
 
 #[test]

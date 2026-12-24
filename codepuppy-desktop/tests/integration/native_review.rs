@@ -22,9 +22,10 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_ui::components::{ChangesHead, all_files_key};
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{DiffPress, Message, diff_part_key, list_item_key};
-use feature_workspace::{TURN_KEY, WorkspaceTab};
+use feature_workspace::{TURN_KEY, TURN_LAYOUT_KEY, WorkspaceTab};
 use serde_json::{Value, json};
 
 use crate::entrypoints::*;
@@ -132,7 +133,9 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     world.engine.state().chats.get_mut(&session).unwrap().changed = changed();
     world.engine.end_turn(&session);
     until(&mut rt, "the files", |rt| !rows(rt).is_empty());
-    assert_eq!(text_of(&rt, "workspace/turn-summary").as_deref(), Some("Files: 5 · +5 −4"));
+    let head = node(&rt, "workspace/turn-head").unwrap();
+    let head = <&ChangesHead>::try_from(&head).unwrap();
+    assert_eq!((head.files, head.additions, head.deletions), (5, 5, 4));
     assert_eq!(texts(&rt), FILES);
     refresh(&mut rt);
     let asked = world.engine.asked(&format!("GET /api/session/{session}/diff"));
@@ -183,21 +186,22 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     assert_eq!(texts(&rt)[..9], opened);
 
     // Two sides, as long as there is room for them.
-    press(&mut rt, "workspace/turn-split");
+    let sides = |split: usize| list_item_key(TURN_LAYOUT_KEY, split);
+    press(&mut rt, &sides(1));
     assert_eq!(texts(&rt)[3..5], ["2 two 2 zwei", "3 drei"]);
     rt.set_viewport(NARROW, 2.0);
     refresh(&mut rt);
     refresh(&mut rt);
-    assert!(element(&rt, "workspace/turn-split").unwrap().disabled);
+    assert!(element(&rt, &sides(1)).unwrap().disabled);
     assert_eq!(texts(&rt)[3..5], ["2 − two", "2 + zwei"]);
     rt.set_viewport(WIDE, 2.0);
     refresh(&mut rt);
     refresh(&mut rt);
     assert_eq!(texts(&rt)[3], "2 two 2 zwei");
-    press(&mut rt, "workspace/turn-unified");
+    press(&mut rt, &sides(0));
 
     // All of them at once: the picture has no lines.
-    press(&mut rt, "workspace/turn-all");
+    press(&mut rt, &all_files_key("workspace/turn-head"));
     let all = texts(&rt);
     assert_eq!(
         all[9..],
@@ -217,9 +221,9 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     let whole: Vec<usize> = (0..18).filter(|row| element(&rt, &part(*row, DiffPress::Whole)).is_some()).collect();
     assert_eq!(whole, [0, 9, 13]);
     press(&mut rt, &part(9, DiffPress::Whole));
-    until(&mut rt, "the file", |rt| text_of(rt, "workspace/preview-text").as_deref() == Some("# 新\n"));
+    until(&mut rt, "the file", |rt| rail::reads(rt).as_deref() == Some("# 新\n"));
     rail::turn_to(&mut rt, WorkspaceTab::Review);
-    press(&mut rt, "workspace/turn-all");
+    press(&mut rt, &all_files_key("workspace/turn-head"));
     assert_eq!(texts(&rt), FILES);
 
     // The next turn has changes of its own.
@@ -263,7 +267,6 @@ fn what_keeps_the_changes_from_the_page_is_said_and_read_again_works() {
     until(&mut rt, "that there is no repository", |rt| {
         says(rt, "workspace/turn-state") == Some(Message::WorkspaceTurnNoRepository.key())
     });
-    assert_eq!(says(&rt, "workspace/turn-next"), Some(Message::WorkspaceTurnNoRepositoryNext.key()));
 
     repository(&world.folder.path, &[("a.rs", "b\n")]);
     world.engine.state().compares_nothing = true;

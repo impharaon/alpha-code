@@ -19,7 +19,7 @@ mod view;
 
 pub(crate) use tokens::{Token, tokens};
 pub use view::CodeView;
-pub(crate) use view::{Document, coloured_line, columns_of, pages};
+pub(crate) use view::{Document, Lines, coloured_line, columns_of, look, pages};
 
 /// How many seconds the copy button says that it copied.
 const COPIED_FOR: f32 = 1.5;

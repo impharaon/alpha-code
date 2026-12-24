@@ -15,7 +15,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::DomainError;
-use crate::content::OfficeFormat;
+use crate::content::PageFormat;
 
 /// Placement rectangle in logical pixels of the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -30,8 +30,8 @@ pub struct NativeBounds {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NativeTarget {
     /// Verified document bytes served to the preview sandbox by digest: HTML, a rich block or, with its
-    /// `format`, a document that is laid out there.
-    Document { resource: PreviewResourceRef, digest: Sha256Digest, format: Option<OfficeFormat> },
+    /// `format`, a document that is laid out or played there.
+    Document { resource: PreviewResourceRef, digest: Sha256Digest, format: Option<PageFormat> },
     /// A live MCP application view.
     McpApp { view_id: McpAppViewId },
 }

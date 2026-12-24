@@ -84,6 +84,7 @@ mod button;
 mod catalog;
 mod changes;
 mod code;
+mod data;
 mod dialog;
 mod field;
 mod form;
@@ -113,6 +114,7 @@ pub use button::{Button, ButtonLook, IconButton, Pressable, Size};
 pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, open_key};
 pub use changes::{ChangesHead, all_files_key};
 pub use code::CodeView;
+pub use data::{JsonRow, JsonView, JsonWords, TableView, json_row_key};
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
@@ -350,10 +352,10 @@ components! {
     AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, Banner, Breadcrumb, Button, CatalogCard,
     ChangesHead, Checkbox, CodeView, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow,
     Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph,
-    IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter,
+    IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter,
     NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture,
     RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet, ShortcutField,
-    Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, TabbedPage, Tabs, TerminalTabs, Text, TextArea, TextField,
+    Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, TabbedPage, TableView, Tabs, TerminalTabs, Text, TextArea, TextField,
     Toasts, Tooltip, Tree, UploadRing,
 }
 

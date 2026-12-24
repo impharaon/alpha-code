@@ -36,8 +36,10 @@ use codepuppy_ui::Message;
 use codepuppy_ui::host::Ime;
 use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
+use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
-use feature_models::FeatureAction as ModelsAction;
+use feature_customization::FeatureAction as CustomizationAction;
+use feature_models::{CustomProviderField, FeatureAction as ModelsAction, PickerAction};
 use feature_settings::{FeatureAction as SettingsAction, FontSlot};
 use feature_workspace::FeatureAction as WorkspaceAction;
 use production::*;
@@ -696,4 +698,119 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     host.set_surface(other, Surface::Workspace);
     let shows_it = |host: &DesktopHost| format!("{:?}", host.page(other).unwrap()).contains("inner.md");
     poll_until(&host, "the folder it had open there", shows_it);
+}
+
+/// Has another window do `act`, on the lane `lane`, once the clear has begun to remove, and has the clear go on.
+/// Nothing of it is there then, in the windows or on the disk, nor in the next run.
+fn goes_with_the_clear(
+    name: &str,
+    lane: &str,
+    before: impl FnOnce(&DesktopHost, WindowId),
+    act: impl FnOnce(&DesktopHost, WindowId),
+    is_there: impl Fn(&DesktopHost) -> bool,
+) {
+    let root = TempRoot::new(&format!("clear-{name}"), BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, rt) = start(&outside, &root, &terminals);
+    let (other, drawn) = window_beside(&host, &outside, "other", Surface::Conversation);
+    before(&host, other);
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    act(&host, other);
+    if !lane.is_empty() {
+        poll_until(&host, "the lane gets to it", |host| {
+            let load = host.runtime_diagnostics().lane_loads()[lane];
+            load.is_held || load.held() == 0
+        });
+    }
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{name}: {:?}", host.clear_phase());
+    host.run_due_work();
+    host.flush_background();
+    assert!(!is_there(&host), "{name}: a window still shows it");
+    assert!(is_empty(&root), "{name}: {:?}", files(&root.path).keys());
+    drop((rt, drawn, host));
+    let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
+    assert!(!is_there(&reopened), "{name}: the next run has it");
+}
+
+#[test]
+fn an_automation_made_while_a_clear_removes_goes_with_it() {
+    let make = AutomationAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
+    goes_with_the_clear(
+        "automation",
+        "automation",
+        |_, _| {},
+        |host, window| host.automation_action(window, make).unwrap(),
+        |host| host.automation_snapshot().is_some_and(|automations| !automations.tasks.is_empty()),
+    );
+}
+
+/// What a project's connectors may be started on: the user's trust in it, which the ledger keeps.
+#[test]
+fn the_trust_that_starts_connectors_given_while_a_clear_removes_goes_with_it() {
+    let project = |host: &DesktopHost, window| {
+        let chat = host.chat(window).unwrap();
+        let open = host.workspaces_snapshot().open.into_iter().find(|open| open.id == chat.workspace).unwrap();
+        open.project
+    };
+    goes_with_the_clear(
+        "connector",
+        "host",
+        |_, _| {},
+        |host, window| {
+            let trust = CustomizationAction::GrantProjectTrust(project(host, window));
+            host.customization_action(window, trust).unwrap();
+        },
+        // The ledger is its only place: that there is none is what the caller looks at.
+        |_| false,
+    );
+}
+
+#[test]
+fn the_last_folder_opened_while_a_clear_removes_goes_with_it() {
+    let (first, elsewhere) = (std::cell::Cell::new(true), "elsewhere");
+    let outside = Outside::new(CountingEngine::managed());
+    let place = fs::canonicalize(&outside.folder.path).unwrap().join(elsewhere);
+    fs::create_dir_all(&place).unwrap();
+    let path = place.to_str().unwrap().to_owned();
+    goes_with_the_clear(
+        "folder",
+        "",
+        |_, _| {},
+        |host, window| {
+            host.workspace_action(window, WorkspaceAction::OpenDirectory { path: path.clone() }).unwrap();
+            poll_until(host, elsewhere, |host| host.chat(window).is_some_and(|chat| chat.directory.as_str() == path));
+        },
+        // A window that is in it stays there; the next run has none.
+        |host| {
+            let is_open = host.workspaces_snapshot().open.iter().any(|open| open.directory.as_str() == path);
+            !first.replace(false) && is_open
+        },
+    );
+}
+
+#[test]
+fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
+    let fields = [
+        (CustomProviderField::Id, "acme"),
+        (CustomProviderField::Name, "Acme"),
+        (CustomProviderField::BaseUrl, "https://api.acme.test/v1"),
+        (CustomProviderField::Model, "acme-large"),
+    ];
+    goes_with_the_clear(
+        "endpoint",
+        "host",
+        |_, _| {},
+        |host, window| {
+            host.set_surface(window, Surface::Models);
+            host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+            for (field, text) in fields {
+                type_into(host, window, field.key(), text);
+            }
+            host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
+        },
+        |host| host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty()),
+    );
 }

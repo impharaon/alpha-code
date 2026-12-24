@@ -506,12 +506,13 @@ export const IPC: Record<string, Binding> = {
     action: "SystemPtySupervisor",
     proof: {
       says: [
-        "let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));",
-        'assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);',
+        "rt.set_viewport((900.0, 1800.0), 2.0);",
+        'run(&mut rt, ":wq", has_shell);',
+        'assert_eq!(written, "你好 vim\\n\\tpasted\\n  as it is\\n");',
       ],
     },
-    seen: ["WayOut", "PtySize"],
-    says: { gap: "真实 shell" },
+    seen: ["WayOut", "PtySize", "terminal(&mut rt)"],
+    says: { gap: "macOS 的规定" },
     published: /\/terminal-rail-panel\.tsx$/,
   },
   "ipc.memory": {

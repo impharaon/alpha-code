@@ -14,13 +14,16 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
-use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, Tone, UiIntent};
+use codepuppy_contracts::terminal::TerminalView;
+use codepuppy_ui::{
+    ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, TerminalAct, Tone, UiIntent,
+};
 
 /// Key of the tab list choosing the main pane.
 pub const TABS_KEY: &str = "workspace/tabs";
 /// Accessibility key of the page's one typed line; the shell routes typed text to it while focused. It
-/// is the folder path while no folder is open or another one is chosen, the selected line of a file that
-/// is edited, and otherwise what goes to the selected terminal.
+/// is the folder path while no folder is open or another one is chosen, and the selected line of a file
+/// that is edited.
 pub const FOLDER_INPUT_KEY: &str = "workspace/folder-input";
 /// Key of the file tree listbox.
 pub const FILES_KEY: &str = "workspace/files";
@@ -34,8 +37,9 @@ pub const HUNKS_KEY: &str = "workspace/hunks";
 pub const TERMINALS_KEY: &str = "workspace/terminals";
 /// Shared key of the terminal tabs.
 pub const TERMINAL_OPTION_KEY: &str = "workspace/terminal";
-/// Key of what the selected terminal wrote.
-pub const TERMINAL_OUTPUT_KEY: &str = "workspace/terminal-output";
+/// Key of the selected terminal's screen; the shell routes keys, pastes and the input method to its program
+/// while it has the focus.
+pub const TERMINAL_SCREEN_KEY: &str = "workspace/terminal-screen";
 /// Key of the lines of the file that is edited, with the rows that add and remove one.
 pub const DRAFT_KEY: &str = "workspace/draft";
 /// Shared key of the rows of [`DRAFT_KEY`].
@@ -55,8 +59,6 @@ pub const EDIT_FILE_COMMAND: &str = "workspace.file.edit";
 pub const SAVE_FILE_COMMAND: &str = "workspace.file.save";
 pub const OVERWRITE_FILE_COMMAND: &str = "workspace.file.overwrite";
 pub const DISCARD_FILE_COMMAND: &str = "workspace.file.discard";
-pub const SEND_TERMINAL_COMMAND: &str = "workspace.terminal.send";
-pub const INTERRUPT_TERMINAL_COMMAND: &str = "workspace.terminal.interrupt";
 pub const NEW_TERMINAL_COMMAND: &str = "workspace.terminal.new";
 pub const CLOSE_TERMINAL_COMMAND: &str = "workspace.terminal.close";
 
@@ -177,6 +179,20 @@ pub struct TerminalTabView {
     pub lease: ResourceLease,
     pub title: String,
     pub running: bool,
+    /// Its program ran and has ended.
+    pub ended: bool,
+}
+
+/// The selected terminal as it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalPane {
+    pub view: Arc<TerminalView>,
+    /// Whether it has the keyboard.
+    pub has_focus: bool,
+    /// The program it was opened with.
+    pub shell: Option<String>,
+    /// That program runs behind a fence, which closes some of the user's own configuration to it.
+    pub fenced: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -482,8 +498,8 @@ pub struct ViewProps {
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
     pub selected_terminal: Option<LeaseId>,
-    /// What the selected terminal wrote; `None` while it wrote nothing.
-    pub terminal_output: Option<String>,
+    /// The selected terminal as it is shown.
+    pub terminal: Option<TerminalPane>,
     /// The line typed into [`FOLDER_INPUT_KEY`].
     pub typed: String,
     /// Another folder is being chosen while `directory` stays open.
@@ -509,7 +525,7 @@ impl ViewProps {
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),
             selected_terminal: None,
-            terminal_output: None,
+            terminal: None,
             typed: String::new(),
             switching: false,
             preview: PreviewPaneView::default(),
@@ -523,11 +539,6 @@ impl ViewProps {
         self.terminals.iter().find(|terminal| terminal.lease.lease_id == selected)
     }
 
-    /// The selected terminal while it runs.
-    fn live_terminal(&self) -> Option<&TerminalTabView> {
-        self.selected_terminal().filter(|terminal| terminal.running)
-    }
-
     /// Whether the typed line names a folder: there is none yet, or another one is chosen.
     const fn types_folder(&self) -> bool {
         self.directory.is_none() || self.switching
@@ -536,11 +547,6 @@ impl ViewProps {
     /// Whether the typed line is one of the file that is edited.
     fn types_file(&self) -> bool {
         !self.types_folder() && self.draft.as_ref().is_some_and(|draft| draft.selected.is_some())
-    }
-
-    /// The live terminal while the typed line is its own.
-    fn typed_terminal(&self) -> Option<&TerminalTabView> {
-        self.live_terminal().filter(|_| !self.types_folder() && !self.types_file())
     }
 
     /// The folder path typed so far; blank ones name nothing.
@@ -617,17 +623,14 @@ pub enum FeatureAction {
     CloseTerminal {
         lease: ResourceLease,
     },
-    /// Hand these bytes to the terminal as typed.
-    TypeInTerminal {
+    /// What the pointer did to this terminal, or how much room it has.
+    ActOnTerminal {
         lease: ResourceLease,
-        input: String,
+        act: TerminalAct,
     },
     PreviewBack,
     PreviewForward,
 }
-
-/// What an interrupt key sends: the terminal hands it on as a signal.
-const INTERRUPT: &str = "\u{3}";
 
 fn header(props: &ViewProps) -> Vec<Node> {
     match &props.directory {
@@ -820,7 +823,16 @@ fn changes(props: &ViewProps) -> Vec<Node> {
 
 fn terminal_strip(props: &ViewProps) -> Node {
     let mut children = Vec::new();
-    if !props.terminals.is_empty() {
+    let new = |key| Node::Button {
+        key,
+        message: Message::WorkspaceTerminalNew.key(),
+        command: NEW_TERMINAL_COMMAND,
+        enabled: true,
+    };
+    if props.terminals.is_empty() {
+        children.push(Node::Notice { key: "workspace/terminal-none", message: Message::WorkspaceTerminalNone.key() });
+        children.push(Node::Row { key: "workspace/terminal-actions", children: vec![new("workspace/terminal-new")] });
+    } else {
         children.push(Node::Tabs {
             key: TERMINALS_KEY,
             label_message: Message::WorkspaceTerminalTab.key(),
@@ -836,58 +848,46 @@ fn terminal_strip(props: &ViewProps) -> Node {
                 })
                 .collect(),
         });
-    }
-    if let Some(output) = props.selected_terminal().and(props.terminal_output.as_ref()) {
-        children.push(Node::TextInput {
-            key: TERMINAL_OUTPUT_KEY,
-            label_message: Message::WorkspaceTerminalTab.key(),
-            value: output.clone(),
-            placeholder_message: Message::WorkspaceTerminalTab.key(),
-            editable: false,
-        });
-    }
-    if props.live_terminal().is_some() {
-        // Choosing the terminal's tab brings its line back from a file or a folder path.
-        let takes_line = props.typed_terminal().is_some();
-        if takes_line {
-            children.push(typed_line(props, Message::WorkspaceTerminalTab));
-        }
         children.push(Node::Row {
-            key: "workspace/terminal-input-actions",
+            key: "workspace/terminal-actions",
             children: vec![
+                new("workspace/terminal-new"),
                 Node::Button {
-                    key: "workspace/terminal-send",
-                    message: Message::ConversationSend.key(),
-                    command: SEND_TERMINAL_COMMAND,
-                    enabled: takes_line,
-                },
-                Node::Button {
-                    key: "workspace/terminal-interrupt",
-                    message: Message::AutomationCancelRun.key(),
-                    command: INTERRUPT_TERMINAL_COMMAND,
-                    enabled: true,
+                    key: "workspace/terminal-close",
+                    message: Message::WorkspaceTerminalClose.key(),
+                    command: CLOSE_TERMINAL_COMMAND,
+                    enabled: props.selected_terminal().is_some(),
                 },
             ],
         });
     }
-    children.push(Node::Row {
-        key: "workspace/terminal-actions",
-        children: vec![
-            Node::Button {
-                key: "workspace/terminal-new",
-                message: Message::WorkspaceTerminalNew.key(),
-                command: NEW_TERMINAL_COMMAND,
-                enabled: true,
-            },
-            Node::Button {
-                key: "workspace/terminal-close",
-                message: Message::WorkspaceTerminalClose.key(),
-                command: CLOSE_TERMINAL_COMMAND,
-                enabled: props.selected_terminal().is_some(),
-            },
-        ],
-    });
+    if let (Some(terminal), Some(shown)) = (props.selected_terminal(), &props.terminal) {
+        if terminal.ended {
+            children
+                .push(Node::Notice { key: "workspace/terminal-ended", message: Message::WorkspaceTerminalEnded.key() });
+        }
+        children.push(Node::Terminal {
+            key: TERMINAL_SCREEN_KEY,
+            label: terminal.title.clone(),
+            view: Arc::clone(&shown.view),
+            preedit: None,
+            has_focus: shown.has_focus,
+            foot: terminal_foot(terminal, shown),
+        });
+    }
     Node::Section { key: "workspace/terminal-strip", title_message: Message::WorkspaceTerminalTab.key(), children }
+}
+
+/// What the line under a terminal says: whether it runs, what, under which terms and how large it is.
+fn terminal_foot(terminal: &TerminalTabView, shown: &TerminalPane) -> Vec<ChoiceLabel> {
+    let state = if terminal.running { Message::WorkspaceTerminalRunning } else { Message::WorkspaceTerminalIdle };
+    let mut foot = vec![ChoiceLabel::Message(state.key())];
+    foot.extend(shown.shell.clone().map(ChoiceLabel::Text));
+    if shown.fenced {
+        foot.push(ChoiceLabel::Message(Message::WorkspaceTerminalFenced.key()));
+    }
+    foot.push(ChoiceLabel::Text(format!("{}×{}", shown.view.columns, shown.view.rows)));
+    foot
 }
 
 fn preview_bar(props: &ViewProps) -> Node {
@@ -1193,13 +1193,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
         }
-        // An empty line is one too: it is how a program that waits for the return key goes on.
-        UiIntent::Command(SEND_TERMINAL_COMMAND) => props.typed_terminal().map(|terminal| {
-            FeatureAction::TypeInTerminal { lease: terminal.lease.clone(), input: format!("{}\r", props.typed) }
-        }),
-        UiIntent::Command(INTERRUPT_TERMINAL_COMMAND) => props.live_terminal().map(|terminal| {
-            FeatureAction::TypeInTerminal { lease: terminal.lease.clone(), input: INTERRUPT.to_owned() }
-        }),
         UiIntent::Command(id) => {
             (Command::from_id_str(id) == Some(Command::WorkspaceChoose)).then_some(FeatureAction::ChooseDirectory)
         }
@@ -1235,7 +1228,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: TERMINALS_KEY, index } if open => {
             props.terminals.get(index).map(|terminal| FeatureAction::SelectTerminal { lease: terminal.lease.lease_id })
         }
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
+        UiIntent::Terminal { terminal: TERMINAL_SCREEN_KEY, act } if open => props
+            .selected_terminal()
+            .map(|terminal| FeatureAction::ActOnTerminal { lease: terminal.lease.clone(), act }),
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } => None,
     }
 }
 

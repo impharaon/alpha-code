@@ -430,35 +430,6 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
 
-/// Opens a terminal in the window and returns the process of its shell.
-fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
-    press(rt, "workspace/terminal-new");
-    until(rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
-    let said = told(rt, "echo pid=$$.", |line| line.starts_with("pid=") && !line.contains('$'));
-    said.trim_start_matches("pid=").trim_end_matches('.').parse().unwrap()
-}
-
-/// Types `line` in the terminal of the window and returns the first line that `answers`.
-fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> bool) -> String {
-    fill(rt, "workspace/folder-input", line);
-    press(rt, "workspace/terminal-send");
-    let answer = |rt: &Runtime<WindowShell>| {
-        // The page draws the output from the first thing the shell wrote on.
-        node(rt, "workspace/terminal-output")?;
-        let output = value(rt, "workspace/terminal-output");
-        output.lines().map(str::trim).find(|line| answers(line)).map(str::to_owned)
-    };
-    until(rt, line, |rt| answer(rt).is_some());
-    answer(rt).unwrap()
-}
-
-/// Whether a process runs; one that ended and was not looked at yet does not.
-fn runs(process: u32) -> bool {
-    let listed = Command::new("/bin/ps").args(["-p", &process.to_string(), "-o", "stat="]).output().unwrap();
-    let state = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
-    !state.is_empty() && !state.starts_with('Z')
-}
-
 /// AC-06, AC-10: a window without a folder stays without one; the folder the user opens shows its
 /// files and what git says about them; each window has terminals of its own; and the preview of a
 /// file goes with its folder.
@@ -512,7 +483,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     // Two windows, a terminal each. The one that closes takes its own along and no other.
     let mut other = window(&host, Surface::Workspace);
     let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));
-    assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);
+    told(&mut other, &format!("test \"$PWD\" = '{folder}' && echo here=$((1+1))."), |line| line == "here=2.");
     host.close_window(id);
     drop(rt);
     until(&mut other, "the end of the closed window's shell", |_| !runs(mine));

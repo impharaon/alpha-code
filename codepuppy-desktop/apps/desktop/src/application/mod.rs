@@ -81,7 +81,7 @@ use crate::composition::{
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
-    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError,
+    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, LeftWork, RuntimeDiagnostics, SerialLane, TaskSubmitError, Waker,
 };
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};

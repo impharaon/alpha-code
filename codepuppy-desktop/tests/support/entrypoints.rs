@@ -50,6 +50,7 @@ use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
+use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
 
 use crate::fixtures::CountingSecrets;
@@ -1093,7 +1094,12 @@ pub fn until_within(
     let deadline = Instant::now() + patience;
     while !done(rt) {
         let said = host_of(rt).job_error(id_of(rt));
-        assert!(Instant::now() < deadline, "{what} did not happen; the window says {said:?} and shows {:?}", drawn(rt));
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not happen; the window says {said:?} and shows {:?}\n{}",
+            drawn(rt),
+            screen(rt)
+        );
         host_of(rt).poll_background();
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -1316,7 +1322,11 @@ pub struct PlainShells(pub Arc<dyn PtySupervisor>);
 
 impl PtySupervisor for PlainShells {
     fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
-        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        // What it is told of the terminal itself stays as it is.
+        let of_terminal = ["TERM", "LANG", "LC_ALL", "LC_CTYPE"];
+        let mut env = spec.env.clone();
+        env.retain(|(name, _)| of_terminal.iter().any(|known| name == known));
+        env.push(("PATH".into(), "/usr/bin:/bin".into()));
         self.0.open(lease, &PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), env, ..spec.clone() })
     }
 
@@ -1326,6 +1336,14 @@ impl PtySupervisor for PlainShells {
 
     fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
         self.0.resize(session, size)
+    }
+
+    fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.0.wake_on_output(wake);
+    }
+
+    fn is_fenced(&self, session: PtySessionHandle) -> bool {
+        self.0.is_fenced(session)
     }
 
     fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
@@ -1339,6 +1357,41 @@ impl PtySupervisor for PlainShells {
     fn shutdown(&self, deadline: Instant) -> usize {
         self.0.shutdown(deadline)
     }
+}
+
+/// The rows of the terminal the window shows, as assistive technology reads them from the drawn page.
+pub fn screen(rt: &Runtime<WindowShell>) -> String {
+    let nodes: BTreeMap<_, _> = rt.accessibility_tree().nodes.into_iter().collect();
+    let Some(terminal) = nodes.values().find(|node| node.author_id() == Some(TERMINAL_SCREEN_KEY)) else {
+        return String::new();
+    };
+    let rows = terminal.children().iter().filter_map(|row| nodes.get(row)?.value().map(str::to_owned));
+    rows.collect::<String>().trim_end().to_owned()
+}
+
+/// Opens a terminal in the window, which has the keyboard then, and returns the process of its shell.
+pub fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
+    press(rt, "workspace/terminal-new");
+    until(rt, "the terminal", |rt| focused(rt).as_deref() == Some(TERMINAL_SCREEN_KEY) && screen(rt).ends_with('$'));
+    let said = told(rt, "echo pid=$$.", |line| line.starts_with("pid=") && !line.contains('$'));
+    said.trim_start_matches("pid=").trim_end_matches('.').parse().unwrap()
+}
+
+/// Types `line` and the return key in the terminal of the window and returns the first line that `answers`.
+pub fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> bool) -> String {
+    type_text(rt, line);
+    key(rt, Key::Enter, Mods::NONE);
+    let answer =
+        |rt: &Runtime<WindowShell>| screen(rt).lines().map(str::trim).find(|line| answers(line)).map(str::to_owned);
+    until(rt, line, |rt| answer(rt).is_some());
+    answer(rt).unwrap()
+}
+
+/// Whether a process runs; one that ended and was not looked at yet does not.
+pub fn runs(process: u32) -> bool {
+    let listed = Command::new("/bin/ps").args(["-p", &process.to_string(), "-o", "stat="]).output().unwrap();
+    let state = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// Files with everything staged, which is what later changes are compared with.

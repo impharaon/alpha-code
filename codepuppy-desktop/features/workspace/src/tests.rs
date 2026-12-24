@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
+use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{
     DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, UiIntent, action_list_key, option_key, render_node,
@@ -106,8 +107,8 @@ fn page() -> ViewProps {
         }],
         auto_save: AutoSaveStatus::Saved,
         terminals: vec![
-            TerminalTabView { lease: lease(7), title: String::from("zsh"), running: true },
-            TerminalTabView { lease: lease(8), title: String::from("cargo test"), running: true },
+            TerminalTabView { lease: lease(7), title: String::from("zsh"), running: true, ended: false },
+            TerminalTabView { lease: lease(8), title: String::from("cargo test"), running: true, ended: false },
         ],
         selected_terminal: Some(LeaseId::new(7)),
         preview: PreviewPaneView {
@@ -205,7 +206,7 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
                         directory: directory.clone(),
                         auto_save,
                         preview: PreviewPaneView { state: state.clone(), ..PreviewPaneView::default() },
-                        terminal_output: Some(String::from("$ ")),
+                        terminal: Some(pane("$ ")),
                         ..page()
                     };
                     let tree = view(&props);
@@ -569,11 +570,6 @@ fn intents_only_apply_to_the_state_shown() {
     assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None);
 }
 
-fn text_of(rt: &Runtime<Window>, key: &str) -> Option<String> {
-    let inner = codepuppy_ui::widgets::preview_text_key(key);
-    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(inner.as_str()))?.text
-}
-
 #[test]
 fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
     let nothing_typed = ViewProps::for_directory(None);
@@ -595,7 +591,7 @@ fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
     );
     assert_eq!(intent_action(&typed, UiIntent::Command(CLOSE_FOLDER_COMMAND)), None);
 
-    // With a folder open the line is a terminal's, so nothing typed there is taken for a path.
+    // With a folder open there is no such line, so nothing typed is taken for a path.
     let open = ViewProps { typed: String::from("/etc"), ..page() };
     let mut rt = runtime(view(&open), Locale::ZhCn);
     assert!(!has(&rt, "workspace/open-folder"));
@@ -622,10 +618,6 @@ fn an_open_folder_can_be_left_for_another_one_that_is_typed() {
     assert_eq!(intent_action(&choosing, intent), Some(other));
     let intent = press(&mut rt, "workspace/keep-folder").unwrap();
     assert_eq!(intent_action(&choosing, intent), Some(FeatureAction::KeepDirectory));
-    // The path is no input of the terminal, which can still be interrupted.
-    assert!(a11y(&rt, "workspace/terminal-send").is_disabled());
-    assert_eq!(intent_action(&choosing, UiIntent::Command(SEND_TERMINAL_COMMAND)), None);
-    assert!(intent_action(&choosing, UiIntent::Command(INTERRUPT_TERMINAL_COMMAND)).is_some());
 }
 
 #[test]
@@ -654,7 +646,6 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
     let mut rt = runtime(view(&edited), Locale::ZhCn);
     assert!(!has(&rt, "workspace/preview-text") && !has(&rt, "workspace/file-edit"));
     assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("编辑文件"));
-    assert!(a11y(&rt, "workspace/terminal-send").is_disabled(), "the line is the file's");
     let code = rt.elements().into_iter().find(|info| info.key.as_deref() == Some("workspace/draft-diff"));
     assert_eq!(code.unwrap().text.as_deref(), Some("-three\n+3"));
 
@@ -683,10 +674,10 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
         assert!(a11y(&runtime(view(&props), Locale::ZhCn), "workspace/file-save").is_disabled());
         assert_eq!(intent_action(&props, UiIntent::Command(SAVE_FILE_COMMAND)), None);
     }
-    // With its terminal chosen the line is the terminal's again, and the file can be gone back to.
+    // With no line of it selected there is none to type in, and the file can be gone back to.
     let away = ViewProps { draft: Some(DraftView { selected: None, ..draft }), ..edited };
     let rt = runtime(view(&away), Locale::ZhCn);
-    assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("终端"));
+    assert!(!has(&rt, FOLDER_INPUT_KEY));
     assert_eq!(intent_action(&away, UiIntent::Command(EDIT_FILE_COMMAND)), Some(FeatureAction::EditFile));
 }
 
@@ -739,51 +730,73 @@ fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
     assert_eq!(intent_action(&props, discard), Some(FeatureAction::DiscardFile));
 }
 
-#[test]
-fn the_selected_terminal_shows_what_it_wrote_and_takes_a_line_or_an_interrupt() {
-    let props =
-        ViewProps { terminal_output: Some(String::from("$ make\ndone")), typed: String::from("ls -la"), ..page() };
-    let mut rt = runtime(view(&props), Locale::ZhCn);
-    assert_eq!(text_of(&rt, TERMINAL_OUTPUT_KEY).as_deref(), Some("$ make\ndone"));
-    assert!(a11y(&rt, TERMINAL_OUTPUT_KEY).is_read_only());
-    assert!(!a11y(&rt, FOLDER_INPUT_KEY).is_read_only());
-    let typed = |input: &str| Some(FeatureAction::TypeInTerminal { lease: lease(7), input: String::from(input) });
-    let intent = press(&mut rt, "workspace/terminal-send").unwrap();
-    assert_eq!(intent_action(&props, intent), typed("ls -la\r"));
-    let intent = press(&mut rt, "workspace/terminal-interrupt").unwrap();
-    assert_eq!(intent_action(&props, intent), typed("\u{3}"), "the typed line stays unsent");
-    let empty = ViewProps { typed: String::new(), ..props.clone() };
-    assert_eq!(intent_action(&empty, UiIntent::Command(SEND_TERMINAL_COMMAND)), typed("\r"));
+/// A terminal that shows `text`.
+fn pane(text: &str) -> TerminalPane {
+    let run =
+        TerminalRun { text: text.to_owned(), columns: text.len() as u16, column: 0, look: TerminalLook::default() };
+    let lines = vec![Arc::new(TerminalLine { runs: vec![run], wraps: false })];
+    let view = Arc::new(TerminalView { columns: 80, rows: 1, lines, ..TerminalView::default() });
+    TerminalPane { view, has_focus: false, shell: Some(String::from("zsh")), fenced: true }
+}
 
-    // Another one selected: it is the one written to.
-    let other = ViewProps { selected_terminal: Some(LeaseId::new(8)), ..empty };
-    assert_eq!(
-        intent_action(&other, UiIntent::Command(SEND_TERMINAL_COMMAND)),
-        Some(FeatureAction::TypeInTerminal { lease: lease(8), input: String::from("\r") })
-    );
-    // None selected: no output of another terminal, and nothing to type into.
-    let none = ViewProps { selected_terminal: None, ..props };
-    let rt = runtime(view(&none), Locale::ZhCn);
-    assert!(!has(&rt, TERMINAL_OUTPUT_KEY) && !has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/terminal-send"));
-    assert_eq!(intent_action(&none, UiIntent::Command(SEND_TERMINAL_COMMAND)), None);
+/// The line under the terminal.
+fn foot(rt: &Runtime<Window>) -> Option<String> {
+    let key = codepuppy_ui::terminal_foot_key(TERMINAL_SCREEN_KEY);
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key.as_str()))?.text.map(|text| text.to_string())
 }
 
 #[test]
-fn a_terminal_that_ended_says_so_keeps_its_text_and_takes_nothing() {
-    let mut props = ViewProps { terminal_output: Some(String::from("bye")), ..page() };
-    props.terminals[0].running = false;
+fn the_selected_terminal_shows_its_screen_and_hears_what_is_done_on_it() {
+    let props = ViewProps { terminal: Some(pane("$ make")), ..page() };
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    let screen = a11y(&rt, TERMINAL_SCREEN_KEY);
+    assert_eq!((screen.role(), screen.label()), (A11yRole::Terminal, Some("zsh")));
+    assert_eq!(foot(&rt).as_deref(), Some("运行中 · zsh · 沙箱开启 · 你的部分终端配置可能不生效 · 80×1"));
+    assert!(press(&mut rt, TERMINAL_SCREEN_KEY).is_some());
+    let heard = |props: &ViewProps| {
+        let acts = rt.state.intents.iter().filter_map(|intent| intent_action(props, *intent));
+        acts.filter_map(|action| match action {
+            FeatureAction::ActOnTerminal { lease, act } => Some((lease, act)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    let acts = heard(&props);
+    assert!(acts.iter().any(|(_, act)| matches!(act, TerminalAct::Fits { columns: 2.., rows: 2.. })), "{acts:?}");
+    assert!(acts.iter().any(|(_, act)| matches!(act, TerminalAct::Press { clicks: 1, .. })), "{acts:?}");
+    assert!(acts.iter().all(|(on, _)| *on == lease(7)));
+    // Another one selected: it is the one that hears.
+    let other = ViewProps { selected_terminal: Some(LeaseId::new(8)), ..props.clone() };
+    assert!(heard(&other).iter().all(|(on, _)| *on == lease(8)));
+    // None selected: no screen of another terminal, and nobody hears.
+    let none = ViewProps { selected_terminal: None, ..props };
+    assert_eq!(heard(&none), []);
+    assert!(!has(&runtime(view(&none), Locale::ZhCn), TERMINAL_SCREEN_KEY));
+}
+
+#[test]
+fn a_terminal_that_ended_says_so_and_keeps_its_screen() {
+    let mut props = ViewProps { terminal: Some(pane("bye")), ..page() };
+    assert!(!has(&runtime(view(&props), Locale::ZhCn), "workspace/terminal-ended"));
+    (props.terminals[0].running, props.terminals[0].ended) = (false, true);
     let rt = runtime(view(&props), Locale::ZhCn);
     let tabs = ["zsh ○", "cargo test"].map(|title| Choice::text(TERMINAL_OPTION_KEY, title.to_owned(), false, true));
     assert_eq!(a11y(&rt, &option_key(&tabs, 0)).label(), Some("zsh ○"));
-    assert_eq!(text_of(&rt, TERMINAL_OUTPUT_KEY).as_deref(), Some("bye"));
-    assert!(!has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/terminal-send"));
-    for command in [SEND_TERMINAL_COMMAND, INTERRUPT_TERMINAL_COMMAND] {
-        assert_eq!(intent_action(&props, UiIntent::Command(command)), None);
-    }
+    assert!(has(&rt, "workspace/terminal-ended") && has(&rt, TERMINAL_SCREEN_KEY));
+    assert!(foot(&rt).unwrap().starts_with("空闲 · zsh"), "{:?}", foot(&rt));
     assert_eq!(
         intent_action(&props, UiIntent::Command(CLOSE_TERMINAL_COMMAND)),
         Some(FeatureAction::CloseTerminal { lease: lease(7) })
     );
+}
+
+#[test]
+fn a_folder_without_a_terminal_says_how_to_get_one() {
+    let props = ViewProps { terminals: Vec::new(), selected_terminal: None, ..page() };
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    assert!(has(&rt, "workspace/terminal-none") && !has(&rt, "workspace/terminal-close"));
+    let intent = press(&mut rt, "workspace/terminal-new").unwrap();
+    assert_eq!(intent_action(&props, intent), Some(FeatureAction::NewTerminal));
 }
 
 #[test]

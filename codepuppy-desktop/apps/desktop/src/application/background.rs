@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use super::kernel::HostLane;
 use super::*;
+use crate::shell::SystemAsk;
 
 /// How often a live application looks at its schedule and its background work while no window draws.
 /// A slot starts on time to the second, and two looks a second are nothing to a computer at rest.
@@ -62,6 +63,7 @@ impl HostCore {
             LaneName::Cloud => &mut self.kernel.lanes.cloud,
             LaneName::Files => &mut self.kernel.lanes.files,
             LaneName::Folder => &mut self.kernel.lanes.folder,
+            LaneName::Terminal => &mut self.kernel.lanes.terminal,
             LaneName::Engine => &mut self.kernel.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
@@ -166,7 +168,7 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
-        changed |= core.poll_workspaces();
+        core.poll_workspaces();
         changed |= core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.follow_engine();
@@ -230,11 +232,18 @@ impl DesktopHost {
             &core.kernel.lanes.cloud,
             &core.kernel.lanes.files,
             &core.kernel.lanes.folder,
+            &core.kernel.lanes.terminal,
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
         ];
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
         queued + core.conversation.starting() + core.server.waiting()
+    }
+
+    /// What `window` has the system do now.
+    pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
+        let mut core = self.core.borrow_mut();
+        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

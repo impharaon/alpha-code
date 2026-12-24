@@ -54,7 +54,9 @@ fn show_composition(node: &mut Node, field: &str, composition: &str) {
         Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
             children.iter_mut().for_each(|child| show_composition(child, field, composition));
         }
-        Node::Textbox { key, preedit, .. } if *key == field => *preedit = Some(composition.to_owned()),
+        Node::Textbox { key, preedit, .. } | Node::Terminal { key, preedit, .. } if *key == field => {
+            *preedit = Some(composition.to_owned());
+        }
         Node::TextInput { key, label_message, value, editable: true, .. } if *key == field => {
             *node = Node::Textbox {
                 key,

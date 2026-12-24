@@ -1038,19 +1038,23 @@
         "codepuppy-desktop/crates/codepuppy-platform/src/pty.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/terminal.rs",
         "codepuppy-desktop/apps/desktop/src/composition/terminals.rs",
-        "codepuppy-desktop/apps/desktop/src/application/workspace.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/terminal.rs",
+        "codepuppy-desktop/apps/desktop/src/application/workspace/terminals.rs"
       ],
-      "requiredSymbols": ["SystemPtySupervisor", "new_terminal", "type_in_terminal", "TERMINAL_SIZE", "TerminalText"],
+      "requiredSymbols": ["SystemPtySupervisor", "TerminalScreen", "terminal_screen", "new_terminal", "key_in_terminal"],
       "verificationTests": [
+        "codepuppy-desktop/tests/integration/native_terminal.rs::full_screen_programs_run_in_the_window_and_leave_the_shell_as_it_was",
+        "codepuppy-desktop/tests/integration/native_terminal.rs::long_output_is_kept_up_with_scrolled_copied_and_followed",
+        "codepuppy-desktop/tests/integration/native_terminal.rs::a_killed_shell_says_so_and_the_next_one_works",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
         "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_a_clear",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::each_window_keeps_its_own_terminal_whatever_the_other_closes_or_opens",
         "codepuppy-desktop/apps/desktop/src/composition/terminals.rs::a_terminal_of_macos_leaves_only_through_the_policy_proxy"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart",
+      "provenBy": "codepuppy-desktop/tests/integration/native_terminal.rs::full_screen_programs_run_in_the_window_and_leave_the_shell_as_it_was",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "终端是真实 shell，但按行输入、按纯文本显示，尺寸固定。全屏程序（如 `vim`）用不了。macOS 以外的终端没有围栏，沿用用户自己的代理。窗口用例把用户的 shell 换成 `/bin/sh`。经过策略代理只在没有窗口的用例里验过（③）。"
+      "gap": "终端是真实 shell，有完整的屏幕：`vim`、`less` 能用，尺寸跟着面板走，能选中、复制、粘贴、滚动和打开链接。围栏里启动不了 `top` 这类以别的用户身份运行的程序，这是 macOS 的规定，已发布的客户端也一样。面板变窄时已有的行不重新折行，悬停链接不显示下划线。macOS 以外的终端没有围栏，沿用用户自己的代理。窗口用例把用户的 shell 换成 `/bin/sh`。经过策略代理只在没有窗口的用例里验过（③）。"
     },
     {
       "id": "ipc.memory",

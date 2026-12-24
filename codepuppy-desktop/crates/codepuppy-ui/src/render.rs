@@ -12,6 +12,7 @@ use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
 use crate::commands::Command;
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
+use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone, risk_tone};
 use crate::widgets::{
     BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
@@ -50,6 +51,8 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
+    /// What became of the terminal keyed `terminal`.
+    Terminal { terminal: &'static str, act: TerminalAct },
     /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
     Placed { region: &'static str, x: i32, y: i32, width: u32, height: u32 },
 }
@@ -59,7 +62,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } | Self::Placed { .. } => None,
+            Self::Choose { .. } | Self::Placed { .. } | Self::Terminal { .. } => None,
         }
     }
 }
@@ -199,6 +202,18 @@ where
             .w_full()
             .max_w(*width as f32)
             .pixels(&raster_pixels(*width, *height, rgba)),
+        Node::Terminal { key, label, view, preedit, has_focus, foot } => {
+            let foot: Vec<&str> = foot
+                .iter()
+                .map(|part| match part {
+                    ChoiceLabel::Message(message) => say(message),
+                    ChoiceLabel::Text(text) => text,
+                })
+                .collect();
+            let shown =
+                TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot: foot.join(" · ") };
+            terminal_screen(key, view, &shown, theme, dispatch)
+        }
         Node::NativeRegion { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
             let place = el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT);

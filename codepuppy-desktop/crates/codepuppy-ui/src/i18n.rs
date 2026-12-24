@@ -431,6 +431,16 @@ messages! {
     WorkspaceDiffStage = "workspace.diff.stage" { zh: "暂存", en: "Stage" }
     WorkspaceDiffRevert = "workspace.diff.revert" { zh: "撤销改动", en: "Revert" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
+    WorkspaceTerminalNone = "workspace.terminal.none" {
+        zh: "还没有终端。新建一个，或在输入框里让助手替你跑命令。",
+        en: "No terminals yet. Open one, or ask the assistant in the message box to run a command."
+    }
+    WorkspaceTerminalRunning = "workspace.terminal.running" { zh: "运行中", en: "Running" }
+    WorkspaceTerminalIdle = "workspace.terminal.idle" { zh: "空闲", en: "Idle" }
+    WorkspaceTerminalFenced = "workspace.terminal.fenced" {
+        zh: "沙箱开启 · 你的部分终端配置可能不生效",
+        en: "Sandbox on · Some of your terminal settings may not take effect"
+    }
     WorkspaceTerminalClose = "workspace.terminal.close" { zh: "关闭终端", en: "Close terminal" }
     WorkspaceFileDirty = "workspace.file.dirty" { zh: "未保存", en: "Unsaved" }
     WorkspaceFileProtected = "workspace.file.protected" { zh: "受保护", en: "Protected" }
@@ -1104,6 +1114,13 @@ impl I18nCatalog {
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }
             | Node::ApprovalBanner { .. } => {}
+            Node::Terminal { foot, .. } => {
+                for part in foot {
+                    if let crate::ChoiceLabel::Message(message) = part {
+                        check(message);
+                    }
+                }
+            }
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
             | Node::Alert { message, .. }

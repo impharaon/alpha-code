@@ -525,11 +525,10 @@ fn a_terminal_without_its_folder_names_the_folder() {
         let said = failure(&rt);
         happens(false);
         assert_eq!(said, Some(reason));
-        assert!(element(&rt, "workspace/terminal-send").is_none(), "nothing runs");
-        press(&mut rt, "workspace/terminal-new");
-        until(&mut rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
+        assert!(element(&rt, "workspace/terminal-none").is_some(), "nothing runs");
+        terminal(&mut rt);
         press(&mut rt, "workspace/terminal-close");
-        until(&mut rt, "its end", |rt| element(rt, "workspace/terminal-send").is_none());
+        until(&mut rt, "its end", |rt| element(rt, "workspace/terminal-none").is_some());
     }
 }
 

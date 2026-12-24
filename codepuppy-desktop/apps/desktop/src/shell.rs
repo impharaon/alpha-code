@@ -35,6 +35,17 @@ use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
 
+/// What a window has the system do for something the application decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemAsk {
+    /// This text goes to the clipboard.
+    Copy(String),
+    /// The browser opens this address.
+    OpenLink(String),
+    /// What is keyed so gets the keyboard, as soon as it is shown.
+    Focus(&'static str),
+}
+
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
@@ -381,6 +392,8 @@ impl WindowShell {
         }
         let reached = screen.clone();
         self.host.wake_on_launch(move || reached.wake());
+        let worked = screen.clone();
+        self.host.wake_on_news(move || worked.wake());
         let ticked = screen.clone();
         // Without the thread the schedule still runs whenever a window draws.
         self.host.start_background_schedule_ticker(TICK_EVERY, move || ticked.wake()).ok();
@@ -603,6 +616,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     if let UiIntent::Placed { x, y, width, height, .. } = intent {
                         return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
                     }
+                    if let UiIntent::Terminal { .. } = intent {
+                        return shell.host.terminal_act(shell.window, intent);
+                    }
                     let taken = shell.host.workspace_intent(shell.window, intent);
                     shell.host.record_intent_result(shell.window, taken);
                 }),
@@ -634,6 +650,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             )
             .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
             .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
+                if shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+                    return;
+                }
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
             })
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
@@ -647,7 +666,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
-fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
     if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
         std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
@@ -655,7 +674,16 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.follow_terminal_focus(shell.window, tx.focused());
     shell.host.run_due_work();
+    for ask in shell.host.take_asks(shell.window) {
+        match ask {
+            SystemAsk::Copy(text) => tx.copy(text),
+            // An address the system may not be given is none.
+            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, false),
+        }
+    }
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
@@ -669,6 +697,9 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
 /// Input method events for the text fields the window draws itself.
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let focused = tx.focused();
+    if shell.host.ime_in_terminal(shell.window, event, focused) {
+        return true;
+    }
     shell.host.edit_before_ime(shell.window, event, focused, &mut shell.editing);
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
@@ -677,6 +708,10 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
 
 /// Keys no focused control handled, or every key while nothing has focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // A terminal hears every key that is not the window's own, Escape too.
+    if shell.host.key_in_terminal(shell.window, event, tx.focused()) {
+        return true;
+    }
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {

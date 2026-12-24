@@ -142,6 +142,7 @@ impl HostCore {
             | LaneName::Cloud
             | LaneName::Files
             | LaneName::Folder
+            | LaneName::Terminal
             | LaneName::Engine
             | LaneName::ConnectorSignIn
             | LaneName::ExtensionIo => Ok(()),
@@ -364,6 +365,17 @@ impl DesktopHost {
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
         if let Some(instance) = &self.core.borrow().kernel.instance {
             instance.on_launch(wake);
+        }
+    }
+
+    /// Has `wake` called, on any thread, when a lane has finished something or a terminal has output: a
+    /// window nobody touches draws nothing by itself.
+    pub(crate) fn wake_on_news(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let core = self.core.borrow();
+        core.kernel.waker.wakes(wake);
+        if let Some(pty) = core.workspace.terminals() {
+            let waker = core.kernel.waker.clone();
+            pty.wake_on_output(Arc::new(move || waker.wake()));
         }
     }
 

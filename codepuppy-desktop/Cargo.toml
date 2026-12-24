@@ -58,6 +58,9 @@ rune-notify = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["in-app"] }
 rune-headless = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 
+# The screen a terminal draws on: cells, colours, cursor, second screen and the lines above.
+vt100 = "0.18.1"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

@@ -20,6 +20,7 @@ pub mod i18n;
 pub mod native_slot;
 pub mod render;
 pub mod system;
+pub mod terminal;
 pub mod theme;
 pub mod timeline;
 pub mod widgets;
@@ -29,7 +30,10 @@ pub mod widgets;
 /// re-exports and never names Rune itself.
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
-    pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+    pub use rune::{
+        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, Runtime, Tx,
+        WheelEvent,
+    };
     // Windows, links, later launches and menus of the operating system.
     /// The first statement of a `main` that may run a window: the helper of an update that opened this
     /// process hears that it runs, and with its first frame that it is up.
@@ -52,6 +56,7 @@ pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
     render_node, render_node_in, section_title_key,
 };
+pub use terminal::{HeldKeys, TerminalAct, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key};
 pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
@@ -84,6 +89,7 @@ pub enum Role {
     List,
     ListItem,
     Img,
+    Terminal,
 }
 
 impl Role {
@@ -107,6 +113,7 @@ impl Role {
             Self::List => "list",
             Self::ListItem => "listitem",
             Self::Img => "img",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -289,6 +296,20 @@ pub enum Node {
         height: u32,
         rgba: std::sync::Arc<[u8]>,
     },
+    /// The screen of a terminal, on a stage of its own that fills the room it has. Its keys arrive at the
+    /// window under this node's key, and what the pointer does as [`UiIntent::Terminal`].
+    Terminal {
+        key: &'static str,
+        /// What the terminal is called.
+        label: String,
+        view: std::sync::Arc<codepuppy_contracts::terminal::TerminalView>,
+        /// What the input method composes and has not written.
+        preedit: Option<String>,
+        /// Whether it has the keyboard.
+        has_focus: bool,
+        /// What the line under the screen says.
+        foot: Vec<ChoiceLabel>,
+    },
     /// The place of a view the operating system draws: as wide as there is room, and empty here. Where the
     /// layout has it arrives as [`UiIntent::Placed`], again whenever it moved.
     NativeRegion {
@@ -340,6 +361,7 @@ impl Node {
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
             | Self::RasterImage { key, .. }
+            | Self::Terminal { key, .. }
             | Self::NativeRegion { key } => key,
         }
     }
@@ -363,6 +385,7 @@ impl Node {
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
+            Self::Terminal { .. } => Role::Terminal,
         }
     }
 
@@ -464,7 +487,7 @@ impl Node {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(InvalidKey { key, error: IdError::Malformed }) }
             }
-            Self::NativeRegion { .. } => Ok(()),
+            Self::NativeRegion { .. } | Self::Terminal { .. } => Ok(()),
         }
     }
 }

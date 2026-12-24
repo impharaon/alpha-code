@@ -36,8 +36,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
-    ReleaseChannel, WindowId, WorkspaceId,
+    AccountEpoch, CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId,
+    ProjectId, ReleaseChannel, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
@@ -673,7 +673,7 @@ struct InstallOrder {
     consent: InstallConsent,
     /// How often the user had removed the package when they agreed.
     removals: u32,
-    answer: Option<InstallAnswer>,
+    answer: InstallAnswer,
 }
 
 /// An install the user agreed to whose files are still to be fetched, checked and unpacked.
@@ -725,27 +725,48 @@ fn unpacked(root: &Path, definition: &PackageDefinition) -> Option<Files> {
     verify_files(definition, &files).is_ok().then_some(files)
 }
 
+/// The files of `definition`, whose bytes come from `source`, and the tree its code runs from.
+type CheckedFiles = (Files, Option<(HostCodeRuntime, String)>);
+
+fn checked_files(
+    http: &dyn HttpExchangePort,
+    definition: &PackageDefinition,
+    source: PackageSource,
+    packages: &Path,
+) -> Result<CheckedFiles, CustomizationError> {
+    let files = match source {
+        PackageSource::Import(files) => files,
+        PackageSource::Catalog(Offer { package, .. }) => {
+            let here = unpacked(&packages.join(definition.content.digest().to_hex()), definition);
+            here.map_or_else(|| fetch_files(http, &package), Ok)?
+        }
+    };
+    verify_files(definition, &files).map_err(CustomizationError::Import)?;
+    if !definition.host_code {
+        return Ok((files, None));
+    }
+    let value: Value = serde_json::from_str(&definition.json)
+        .map_err(|_| CustomizationError::Refused(InstallRefusal::Unreadable("definition")))?;
+    let source = host_code::source_key(&value).ok_or(HostCodeRefusal::SourceUnknown);
+    let runtime = source.and_then(|source| Ok((host_code::prepare_runtime(&value, &files)?, source)));
+    Ok((files, Some(runtime.map_err(CustomizationError::HostCode)?)))
+}
+
 impl PackageFetch {
     /// Runs off the frame and without the extensions host, however long it takes. Nothing it leaves behind is
     /// installed: the ledger names it once it is committed, and sweeps it away otherwise.
     pub fn run(self) -> Result<PackageFiles, CustomizationError> {
         let Self { http, definition, source, packages, runtime, order } = self;
-        let (files, set) = match source {
-            PackageSource::Import(files) => (files, None),
-            PackageSource::Catalog(Offer { package, set }) => {
-                let here = unpacked(&packages.join(definition.content.digest().to_hex()), &definition);
-                (here.map_or_else(|| fetch_files(http.as_ref(), &package), Ok)?, Some(set))
-            }
+        let set = match &source {
+            PackageSource::Import(_) => None,
+            PackageSource::Catalog(offer) => Some(Arc::clone(&offer.set)),
         };
-        verify_files(&definition, &files).map_err(CustomizationError::Import)?;
-        let code = if definition.host_code {
-            let value: Value = serde_json::from_str(&definition.json)
-                .map_err(|_| CustomizationError::Refused(InstallRefusal::Unreadable("definition")))?;
-            let source = host_code::source_key(&value).ok_or(HostCodeRefusal::SourceUnknown);
-            let runtime = source.and_then(|source| Ok((host_code::prepare_runtime(&value, &files)?, source)));
-            Some(runtime.map_err(CustomizationError::HostCode)?)
-        } else {
-            None
+        let (files, code) = match checked_files(http.as_ref(), &definition, source, &packages) {
+            Ok(checked) => checked,
+            Err(error) => {
+                order.answer.failed(&error);
+                return Err(error);
+            }
         };
         let package = PackageFiles { definition, files, code, set, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
@@ -769,52 +790,78 @@ pub enum InstallStep {
     AwaitsConsent,
     /// It is installed as it was asked for.
     IsThere,
+    /// Somebody else began the same install, whose end is the end of this one too.
+    OnItsWay(AwaitedInstall),
     Fetch(Box<PackageFetch>),
 }
 
-// ── what an engine asks to install ───────────────────────────────────────────────────────────
+// ── one install of a package at a time ───────────────────────────────────────────────────────
 
-/// How an asked-for install ended; `None` until it did.
+/// How an install ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallEnd {
+    Installed,
+    Failed(CustomizationError),
+    /// Nothing came of it, and nothing went wrong: the user declined it, or whom it was for has gone.
+    Dropped,
+}
+
+/// The end of one install; `None` until it is there.
 #[derive(Debug, Default)]
 struct Settlement {
-    installed: Mutex<Option<bool>>,
+    end: Mutex<Option<InstallEnd>>,
     settled: Condvar,
 }
 
 impl Settlement {
-    fn settle(&self, installed: bool) {
-        lock(&self.installed).get_or_insert(installed);
+    fn settle(&self, end: InstallEnd) {
+        lock(&self.end).get_or_insert(end);
         self.settled.notify_all();
     }
 }
 
-/// The one answer to the engine that asked for an install. It goes with the install through every step
-/// of it: whoever drops it on the way, for whatever reason, has answered that nothing was installed.
-#[derive(Debug)]
+/// The one answer to everybody who waits for an install. There is one for each subject from the first
+/// question or press about it, and it goes with the install through every step: whoever drops it on the
+/// way, for whatever reason, has answered that nothing was installed.
+#[derive(Debug, Default)]
 struct InstallAnswer(Arc<Settlement>);
 
 impl InstallAnswer {
     fn installed(self) {
-        self.0.settle(true);
+        self.0.settle(InstallEnd::Installed);
+    }
+
+    fn failed(self, error: &CustomizationError) {
+        self.0.settle(InstallEnd::Failed(error.clone()));
+    }
+
+    fn awaited(&self) -> AwaitedInstall {
+        AwaitedInstall(Arc::clone(&self.0))
     }
 }
 
 impl Drop for InstallAnswer {
     fn drop(&mut self) {
-        self.0.settle(false);
+        self.0.settle(InstallEnd::Dropped);
     }
 }
 
-/// The engine's side of an asked-for install.
+/// The side of whoever waits for an install, an engine or a page.
 #[derive(Clone, Debug)]
 pub struct AwaitedInstall(Arc<Settlement>);
 
 impl AwaitedInstall {
     /// One of what is installed already.
     fn is_there() -> Self {
-        let settlement = Settlement::default();
-        settlement.settle(true);
-        Self(Arc::new(settlement))
+        let answer = InstallAnswer::default();
+        let awaited = answer.awaited();
+        answer.installed();
+        awaited
+    }
+
+    /// How it ended; `None` while it is on its way.
+    pub fn end(&self) -> Option<InstallEnd> {
+        lock(&self.0.end).clone()
     }
 
     /// Whether it was installed, as soon as that is decided. `None` when it is not by the end of `within`,
@@ -822,13 +869,21 @@ impl AwaitedInstall {
     pub fn wait(&self, within: Duration, worth_it: impl Fn() -> bool) -> Option<bool> {
         const LOOK: Duration = Duration::from_millis(50);
         let since = Instant::now();
-        let mut installed = lock(&self.0.installed);
-        while installed.is_none() && since.elapsed() < within && worth_it() {
+        let mut end = lock(&self.0.end);
+        while end.is_none() && since.elapsed() < within && worth_it() {
             let left = within.saturating_sub(since.elapsed()).min(LOOK);
-            installed = self.0.settled.wait_timeout(installed, left).unwrap_or_else(PoisonError::into_inner).0;
+            end = self.0.settled.wait_timeout(end, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        *installed
+        end.as_ref().map(|end| *end == InstallEnd::Installed)
     }
+}
+
+/// An install whose files are on their way or being committed.
+struct RunningInstall {
+    subject: InstallSubject,
+    /// Whom it is for. It ends with them, so nobody who comes after them waits for it.
+    account: AccountEpoch,
+    install: AwaitedInstall,
 }
 
 /// An install an engine asked for in a chat. It is pinned to what the catalog offered then.
@@ -1053,6 +1108,13 @@ struct PendingConsent {
     notices: Vec<ConversionNotice>,
     scope: LedgerScope,
     source: PackageSource,
+    answer: InstallAnswer,
+}
+
+impl PendingConsent {
+    fn subject(&self) -> InstallSubject {
+        subject_of(&self.definition, project_in(&self.scope))
+    }
 }
 
 /// The catalog this host last verified. The trust in it outlives a failed refresh.
@@ -1129,8 +1191,10 @@ pub struct ExtensionsHost {
     runtime: Option<ConnectorRuntime>,
     shelf: CatalogShelf,
     consents: BTreeMap<WindowId, PendingConsent>,
-    /// What engines asked to install, the oldest first.
+    /// What engines asked to install, the oldest first. One subject is in here, in [`Self::consents`] or in
+    /// [`Self::running`], and only once.
     requested: Vec<RequestedInstall>,
+    running: Vec<RunningInstall>,
     /// How often the user removed each package since this host is here.
     removals: HashMap<PackageKey, u32>,
     skills: SkillConsents,
@@ -1393,6 +1457,7 @@ impl ExtensionsHost {
             shelf: CatalogShelf::default(),
             consents: BTreeMap::new(),
             requested: Vec::new(),
+            running: Vec::new(),
             removals: HashMap::new(),
             skills: SkillConsents::default(),
             asked_skills: Vec::new(),
@@ -2158,24 +2223,48 @@ impl ExtensionsHost {
 
     // ── installing ───────────────────────────────────────────────────────────────────────────
 
+    /// The install of `subject` that `account` waits for already, while it has not ended.
+    fn on_its_way(&mut self, subject: &InstallSubject, account: AccountEpoch) -> Option<AwaitedInstall> {
+        self.running.retain(|run| run.install.end().is_none());
+        let same = |run: &&RunningInstall| run.subject == *subject && run.account == account;
+        self.running.iter().find(same).map(|run| run.install.clone())
+    }
+
+    /// Takes back the question the user was asked about `subject`, in a window or for a chat: who asks for it
+    /// now goes on with the answer whoever asked first waits for.
+    fn take_question(&mut self, subject: &InstallSubject) -> InstallAnswer {
+        if let Some(at) = self.requested.iter().position(|asked| asked.subject == *subject) {
+            return self.requested.remove(at).answer;
+        }
+        let asked = self.consents.iter().find(|(_, waiting)| waiting.subject() == *subject);
+        let asked = asked.map(|(window, _)| *window).and_then(|window| self.consents.remove(&window));
+        asked.map(|waiting| waiting.answer).unwrap_or_default()
+    }
+
     /// Starts the install of a catalog package for `window`. One that runs its own code waits for the
     /// user's agreement to exactly this definition (ADR-040#host-code). `open` are the windows there
     /// are; what a closed one was asked is dropped.
     pub fn request_install(
         &mut self,
-        window: WindowId,
+        (window, account): (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         id: &PackageId,
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
         let definition = Arc::new(offer.package.definition.clone());
-        let consent = InstallConsent::Package;
-        if self.decide(&definition, project_in(&scope), consent, false) != InstallDecision::AsksUser {
-            return self.go_on(definition, PackageSource::Catalog(offer), scope, consent, None);
+        let subject = subject_of(&definition, project_in(&scope));
+        if let Some(install) = self.on_its_way(&subject, account) {
+            return Ok(InstallStep::OnItsWay(install));
         }
+        let (consent, answer) = (InstallConsent::Package, self.take_question(&subject));
+        let asks = self.decide(&definition, project_in(&scope), consent, false) == InstallDecision::AsksUser;
         let source = PackageSource::Catalog(offer);
-        self.ask(window, open, PendingConsent { definition, notices: Vec::new(), scope, source });
+        let install = PendingConsent { definition, notices: Vec::new(), scope, source, answer };
+        if !asks {
+            return self.go_on(install, consent, account);
+        }
+        self.ask(window, open, install);
         Ok(InstallStep::AwaitsConsent)
     }
 
@@ -2183,16 +2272,21 @@ impl ExtensionsHost {
     /// before (ADR-023#import).
     pub fn request_import(
         &mut self,
-        window: WindowId,
+        (window, account): (WindowId, AccountEpoch),
         open: &BTreeSet<WindowId>,
         plugin: ConvertedPlugin,
         scope: LedgerScope,
-    ) -> Result<(), CustomizationError> {
+    ) -> Result<InstallStep, CustomizationError> {
         let accepted = plugin.accept().map_err(CustomizationError::Import)?;
         let source = PackageSource::Import(accepted.files);
         let definition = Arc::new(accepted.definition);
-        self.ask(window, open, PendingConsent { definition, notices: accepted.notices, scope, source });
-        Ok(())
+        let subject = subject_of(&definition, project_in(&scope));
+        if let Some(install) = self.on_its_way(&subject, account) {
+            return Ok(InstallStep::OnItsWay(install));
+        }
+        let answer = self.take_question(&subject);
+        self.ask(window, open, PendingConsent { definition, notices: accepted.notices, scope, source, answer });
+        Ok(InstallStep::AwaitsConsent)
     }
 
     fn ask(&mut self, window: WindowId, open: &BTreeSet<WindowId>, waiting: PendingConsent) {
@@ -2203,17 +2297,17 @@ impl ExtensionsHost {
     /// Goes on with an install the user agreed to as `consent` says, unless there is nothing to install.
     fn go_on(
         &mut self,
-        definition: Arc<PackageDefinition>,
-        source: PackageSource,
-        scope: LedgerScope,
+        agreed: PendingConsent,
         consent: InstallConsent,
-        answer: Option<InstallAnswer>,
+        account: AccountEpoch,
     ) -> Result<InstallStep, CustomizationError> {
+        let subject = agreed.subject();
+        let PendingConsent { definition, scope, source, answer, .. } = agreed;
         match self.decide(&definition, project_in(&scope), consent, false) {
             InstallDecision::Withdrawn => return Err(CustomizationError::Withdrawn),
             InstallDecision::AsksUser => return Err(CustomizationError::ConsentChanged),
             InstallDecision::IsThere => {
-                answer.into_iter().for_each(InstallAnswer::installed);
+                answer.installed();
                 return Ok(InstallStep::IsThere);
             }
             InstallDecision::Goes | InstallDecision::Removed => {}
@@ -2223,6 +2317,7 @@ impl ExtensionsHost {
         let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         let removals = self.removals.get(&key).copied().unwrap_or_default();
+        self.running.push(RunningInstall { subject, account, install: answer.awaited() });
         Ok(InstallStep::Fetch(Box::new(PackageFetch {
             http: Arc::clone(&self.services.http),
             definition,
@@ -2233,10 +2328,14 @@ impl ExtensionsHost {
         })))
     }
 
-    /// Takes on the install an engine asks for in a chat. The card the engine showed is no agreement this
-    /// app knows of: nothing is fetched or written before the user confirms it on the page. One that waits
-    /// already is not asked about twice.
-    pub fn request_from_chat(&mut self, request: &HubInstallRequest) -> Result<AwaitedInstall, HubInstallRefusal> {
+    /// Takes on the install an engine of `account` asks for in a chat. The card the engine showed is no
+    /// agreement this app knows of: nothing is fetched or written before the user confirms it on the page.
+    /// One that is on its way or that the user is asked about already is waited for, and not asked about twice.
+    pub fn request_from_chat(
+        &mut self,
+        request: &HubInstallRequest,
+        account: AccountEpoch,
+    ) -> Result<AwaitedInstall, HubInstallRefusal> {
         // A plugin made in a chat has to be packaged first, which only the kernel can.
         let HubInstallRef::Id { id } = &request.subject else { return Err(HubInstallRefusal::Unavailable) };
         if request.connector.is_some() || self.shelf.packages.is_empty() {
@@ -2262,22 +2361,34 @@ impl ExtensionsHost {
             return Ok(AwaitedInstall::is_there());
         }
         let subject = subject_of(definition, directory.as_ref());
-        if let Some(asked) = self.requested.iter().find(|asked| asked.subject == subject) {
-            return Ok(AwaitedInstall(Arc::clone(&asked.answer.0)));
+        if let Some(install) = self.on_its_way(&subject, account) {
+            return Ok(install);
         }
-        let settlement = Arc::<Settlement>::default();
-        let answer = InstallAnswer(Arc::clone(&settlement));
+        let in_chat = self.requested.iter().find(|asked| asked.subject == subject).map(|asked| &asked.answer);
+        let on_page = || self.consents.values().find(|asked| asked.subject() == subject).map(|asked| &asked.answer);
+        if let Some(answer) = in_chat.or_else(on_page) {
+            return Ok(answer.awaited());
+        }
+        let answer = InstallAnswer::default();
+        let awaited = answer.awaited();
         self.requested.push(RequestedInstall { request: request.request_id.clone(), offer, subject, answer });
-        Ok(AwaitedInstall(settlement))
+        Ok(awaited)
     }
 
     /// The user confirmed what the engine asked for under `request`: for all projects or for the one that
     /// is open as `scope`. That covers the very definition they were shown, with the code it runs.
-    pub fn confirm_request(&mut self, request: &str, scope: LedgerScope) -> Result<InstallStep, CustomizationError> {
+    pub fn confirm_request(
+        &mut self,
+        request: &str,
+        scope: LedgerScope,
+        account: AccountEpoch,
+    ) -> Result<InstallStep, CustomizationError> {
         let at = self.requested.iter().position(|asked| asked.request == request);
         let RequestedInstall { offer, answer, .. } = self.requested.remove(at.ok_or(CustomizationError::RequestGone)?);
         let definition = Arc::new(offer.package.definition.clone());
-        self.go_on(definition, PackageSource::Catalog(offer), scope, InstallConsent::Definition, Some(answer))
+        let source = PackageSource::Catalog(offer);
+        let agreed = PendingConsent { definition, notices: Vec::new(), scope, source, answer };
+        self.go_on(agreed, InstallConsent::Definition, account)
     }
 
     /// Nothing comes of what the engine asked for under `request`: the user declined it, or nobody can
@@ -2290,18 +2401,17 @@ impl ExtensionsHost {
     /// by now is not what they agreed to.
     pub fn allow_consent(
         &mut self,
-        window: WindowId,
+        (window, account): (WindowId, AccountEpoch),
         digest: &Sha256Digest,
     ) -> Result<InstallStep, CustomizationError> {
         if self.consents.get(&window).is_none_or(|waiting| waiting.definition.digest != *digest) {
             return Err(CustomizationError::ConsentChanged);
         }
-        let Some(PendingConsent { definition, scope, source, .. }) = self.consents.remove(&window) else {
-            return Err(CustomizationError::ConsentChanged);
-        };
-        self.go_on(definition, source, scope, InstallConsent::Definition, None)
+        let agreed = self.consents.remove(&window).ok_or(CustomizationError::ConsentChanged)?;
+        self.go_on(agreed, InstallConsent::Definition, account)
     }
 
+    /// The user of `window` does not agree to what it was asked, or closed it.
     pub fn dismiss_consent(&mut self, window: WindowId) {
         self.consents.remove(&window);
     }
@@ -2309,29 +2419,27 @@ impl ExtensionsHost {
     /// Installs a package whose files are here, unless what the user agreed to is withdrawn, removed or
     /// there by now: its definition is admitted, and the rows land in one ledger transaction. Whoever waits
     /// for this very install hears of it once that is committed and published.
-    pub fn install_files(&mut self, mut package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
+    pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
-        let answer = package.order.answer.take();
-        let subject = subject_of(&package.definition, project_in(&package.order.scope));
-        let installed = self.commit_files(package, at);
-        if !matches!(installed, Ok(true)) {
-            // What was unpacked is no package's. Not to have cleared it now is made up for by the next change.
-            if let Ledger::Open(db) = &self.ledger {
-                db.recover_incomplete_transactions(at).ok();
-            }
-            return installed.map(drop);
+        let installed = self.commit_files(&package, at);
+        let answer = package.order.answer;
+        if installed == Ok(true) {
+            answer.installed();
+            return Ok(());
         }
-        let asked = std::mem::take(&mut self.requested).into_iter();
-        let (settled, waiting) = asked.partition::<Vec<_>, _>(|asked| asked.subject == subject);
-        self.requested = waiting;
-        self.consents.retain(|_, asked| subject_of(&asked.definition, project_in(&asked.scope)) != subject);
-        settled.into_iter().map(|asked| asked.answer).chain(answer).for_each(InstallAnswer::installed);
-        Ok(())
+        // What was unpacked is no package's. Not to have cleared it now is made up for by the next change.
+        if let Ledger::Open(db) = &self.ledger {
+            db.recover_incomplete_transactions(at).ok();
+        }
+        if let Err(error) = &installed {
+            answer.failed(error);
+        }
+        installed.map(drop)
     }
 
     /// Returns whether the package is installed now.
-    fn commit_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
-        let PackageFiles { definition, code, set, order, .. } = &package;
+    fn commit_files(&mut self, package: &PackageFiles, at: UtcTimestamp) -> Result<bool, CustomizationError> {
+        let PackageFiles { definition, code, set, order, .. } = package;
         let InstallOrder { scope, consent, removals, .. } = order;
         let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
         // It may have been published again since, by a catalog that still holds.

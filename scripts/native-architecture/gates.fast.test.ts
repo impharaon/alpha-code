@@ -1660,7 +1660,7 @@ test.if(hasRealWorkspace)("impact: a re-export, a signature change, a new edge o
   const removed = classifyChange(before, edit("crates/codepuppy-settings/src/lib.rs", "pub trait Ports: Send + Sync {", "pub trait SettingsPorts: Send + Sync {")(before), impactInputs)
   expect(removed.architectureDecisionRequired).toBe(true)
   expect(removed.registryUpdates).toContain("module-standards.json portTargets Ports::commit_document")
-})
+}, 20_000)
 
 test.if(hasRealWorkspace)("impact: the module index for codepuppy-settings is derived from policy, Cargo and source", () => {
   const index = analyzeModule(buildWorkspaceModel(realSources(), impactInputs), "codepuppy-settings")

@@ -23,6 +23,44 @@ use codepuppy_ui::Message;
 use super::background::HostApply;
 use super::*;
 
+/// The account domain of a host and its sign-in seams.
+pub(super) struct AccountHost {
+    pub(super) service: Arc<AccountService>,
+    pub(super) gateway: Arc<dyn AccountGateway>,
+    pub(super) secrets: Arc<dyn SecretSource>,
+    pub(super) process: codepuppy_account::ProcessEndpointOverrides,
+    /// The region the next sign-in uses.
+    pub(super) edition: AccountEditionChoice,
+    /// The public nonce of the pending sign-in, for the short code the page shows.
+    pub(super) pending_nonce: Option<String>,
+    pub(super) unreadable: Vec<LayoutKey>,
+}
+
+/// The account scope (`LifecycleScope::Account`): the identity, the epoch every subscriber was last
+/// told about and what must forget an earlier account.
+pub(super) struct AccountScope {
+    pub(super) host: Option<AccountHost>,
+    pub(super) published_epoch: AccountEpoch,
+    pub(super) epoch_log: Vec<EpochPropagation>,
+    /// The epoch the stored sign-in was restored under. Any later one is of a sign-in of this run.
+    pub(super) restored_epoch: Option<AccountEpoch>,
+    pub(super) web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    pub(super) wipe: EpochWipe,
+    pub(super) wallet_page: Option<Arc<dyn WalletPagePort>>,
+    pub(super) egress: Option<Arc<EngineEgress>>,
+}
+
+/// How far the wipe of what ended account epochs left on the disk is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EpochWipe {
+    /// Everything known of is wiped, or the account lane has it.
+    Settled,
+    /// The account lane is still to be asked.
+    Due,
+    /// Something could not be removed. The next account change and the end of the host try again.
+    Failed,
+}
+
 /// A change of the sign-in.
 enum AccountChange {
     Start(AccountEditionChoice),
@@ -127,7 +165,7 @@ impl HostCore {
         &mut self,
         ended: Result<AccountDone, HostError>,
     ) -> Result<Option<LinkOutcome>, HostError> {
-        self.generation += 1;
+        self.kernel.generation += 1;
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
@@ -287,7 +325,7 @@ impl HostCore {
         let snapshot = account.service.snapshot();
         let facts = account_binding::facts(&snapshot);
         // Facts of the account domain's current epoch are never older than the models domain's.
-        self.models.apply(ModelsCommand::AccountFactsArrived(facts)).ok();
+        self.models.service.apply(ModelsCommand::AccountFactsArrived(facts)).ok();
         if snapshot.epoch != self.account.published_epoch {
             let wiped = self
                 .account
@@ -299,7 +337,7 @@ impl HostCore {
             let revoked_tunnels =
                 self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
-            let models_epoch = self.models.snapshot().account_epoch;
+            let models_epoch = self.models.service.snapshot().account_epoch;
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view.pending.len();
             self.advance_approval_fence(fence);
@@ -311,7 +349,7 @@ impl HostCore {
             if self.windows.values().any(|state| state.summary.picker_open) {
                 self.discover_models();
             }
-            self.cloud.retain_consents(snapshot.epoch);
+            self.cloud.host.retain_consents(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
             // Runs not read yet are fenced when they are.
             self.fence_cloud(snapshot.epoch);
@@ -338,7 +376,7 @@ impl HostCore {
             // A renewed credential reaches a turn that still runs.
             engine.refresh_models();
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
     }
 
     /// Whose wallet the epoch of `snapshot` opens.
@@ -393,7 +431,7 @@ impl HostCore {
             self.account.wipe = EpochWipe::Due;
         }
         self.wipe_ended_epochs();
-        let ended = self.accounts.finish_until(deadline).ended;
+        let ended = self.kernel.lanes.account.finish_until(deadline).ended;
         self.absorb_jobs(ended);
         self.account.wipe != EpochWipe::Settled
     }
@@ -428,8 +466,8 @@ impl DesktopHost {
     /// of an older epoch are refused by the models domain.
     pub fn account_facts_arrived(&self, facts: AccountFacts) -> Result<ModelsSnapshot, ModelsError> {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        core.models.apply(ModelsCommand::AccountFactsArrived(facts)).cloned()
+        core.kernel.generation += 1;
+        core.models.service.apply(ModelsCommand::AccountFactsArrived(facts)).cloned()
     }
 
     /// The account domain's published snapshot; `None` when this build has no account domain.
@@ -510,7 +548,7 @@ impl DesktopHost {
             match action {
                 AccountAction::ChooseEdition(edition) => {
                     account.edition = edition;
-                    core.generation += 1;
+                    core.kernel.generation += 1;
                     return Ok(());
                 }
                 AccountAction::CancelSignIn => AccountChange::Cancel,

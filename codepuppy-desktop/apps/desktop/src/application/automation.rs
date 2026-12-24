@@ -136,6 +136,15 @@ impl ReportAsked {
     }
 }
 
+/// The automation domain; page presses change it on the background lane.
+pub(super) struct AutomationScope {
+    pub(super) host: Arc<Mutex<AutomationHost>>,
+    /// The automation state after its last change, for pages and readers.
+    pub(super) view: AutomationView,
+    /// The reports of runs that were read from the engine, so opening one again asks it nothing.
+    pub(super) reports: Vec<(PreviewResourceRef, String)>,
+}
+
 impl HostCore {
     pub(super) fn automations(&self) -> MutexGuard<'_, AutomationHost> {
         self.automation.host.lock().unwrap_or_else(PoisonError::into_inner)
@@ -147,14 +156,14 @@ impl HostCore {
         act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
     ) -> Result<T, AutomationError> {
         self.finish_jobs();
-        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
+        let (ids, clock) = (Arc::clone(&self.kernel.ids), Arc::clone(&self.kernel.clock));
         let (result, view) = {
             let mut host = self.automations();
             let result = act(&mut host, ids.as_ref(), clock.as_ref());
             (result, host.view())
         };
         self.automation.view = view;
-        self.generation += 1;
+        self.kernel.generation += 1;
         result
     }
 
@@ -163,7 +172,7 @@ impl HostCore {
     fn automation_job(&mut self, job: AutomationJob, held: Option<EngineHold>) -> Result<(), HostError> {
         let AutomationJob { window, change, settled } = job;
         let host = Arc::clone(&self.automation.host);
-        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
+        let (ids, clock) = (Arc::clone(&self.kernel.ids), Arc::clone(&self.kernel.clock));
         let read_back = |core: &mut HostCore, _: &ReceiptTag| {
             let view = core.automations().view();
             core.automation.view = view;
@@ -264,7 +273,8 @@ impl HostCore {
         let schedule = *NEW_SCHEDULES.get(index).ok_or(unknown)?;
         // An unreadable ledger takes no further automation.
         self.automation.view.readable()?;
-        let minted = self.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
+        let minted =
+            self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
         let id = minted.map_err(|_| HostError::RandomSource)?;
         let typed = self.windows.get(&window).is_some_and(|state| !state.automation_prompt_input.trim().is_empty());
         let written_in = if typed { None } else { self.draft_key(window) };
@@ -276,7 +286,7 @@ impl HostCore {
             schedule,
             overlap: OverlapPolicy::default(),
             catch_up: CatchUpPolicy::default(),
-            anchor: self.clock.now_utc(),
+            anchor: self.kernel.clock.now_utc(),
             next_due: None,
             queued: None,
         };
@@ -299,7 +309,7 @@ impl HostCore {
                     state.automation_prompt_input = instructions;
                 }
             } else if let Some(key) = draft.filter(|key| core.message_written(key).is_empty()) {
-                core.session.apply(codepuppy_session::Command::EditDraft { key, text: instructions }).ok();
+                core.conversation.session.apply(codepuppy_session::Command::EditDraft { key, text: instructions }).ok();
             }
             result.err().map(HostError::from)
         };
@@ -312,7 +322,7 @@ impl HostCore {
             state.automation_prompt_input.clear();
         }
         if let Some(key) = written_in {
-            self.session.apply(codepuppy_session::Command::EditDraft { key, text: String::new() })?;
+            self.conversation.session.apply(codepuppy_session::Command::EditDraft { key, text: String::new() })?;
         }
         Ok(())
     }
@@ -446,7 +456,7 @@ impl HostCore {
     fn poll_schedule(&mut self, woke: bool) -> bool {
         // What is due is the business of the one process of the data root.
         let Some(owner) = self.root_ownership() else { return false };
-        let Some((turn, need)) = self.automation.view.take_turn(self.clock.as_ref(), woke) else { return false };
+        let Some((turn, need)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else { return false };
         if need != ScheduleNeed::Ledger && !self.start.account_known() {
             // An engine is not started signed out only because nobody looked who is signed in. What
             // is due stays due.
@@ -459,7 +469,7 @@ impl HostCore {
         };
         let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
             if let Err(error) = result {
-                turn.failed(core.clock.monotonic());
+                turn.failed(core.kernel.clock.monotonic());
                 core.show_schedule_failure(&error);
             }
             None
@@ -497,7 +507,7 @@ impl HostCore {
         }
         // Without the runs or a connection there is nobody to ask, and asking later costs nothing.
         let Ok(desk) = self.cloud_desk() else { return false };
-        let Some(turn) = self.automation.view.take_cloud_turn(self.clock.as_ref()) else { return false };
+        let Some(turn) = self.automation.view.take_cloud_turn(self.kernel.clock.as_ref()) else { return false };
         let ask = move |desk: &CloudDesk| {
             let (_, heard) = desk.follow_jobs(&awaited);
             drop(turn);
@@ -533,7 +543,7 @@ impl HostCore {
     /// Whether an end of `job` can still arrive: the cloud domain tracks it for the current account,
     /// or has not read its runs yet.
     fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
-        let Some(jobs) = self.cloud.read() else { return true };
+        let Some(jobs) = self.cloud.host.read() else { return true };
         jobs.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job))
     }
 
@@ -561,7 +571,7 @@ impl HostCore {
     }
 
     fn message_written(&self, key: &DraftKey) -> &str {
-        self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
+        self.conversation.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
     }
 }
 
@@ -587,7 +597,7 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        core.generation += 1;
+        core.kernel.generation += 1;
         match action {
             AutomationAction::Select(id) => {
                 state.automation = Some(id);
@@ -1421,7 +1431,7 @@ mod tests {
                 host: Arc::new(Mutex::new(automations)),
                 reports: Vec::new(),
             };
-            Arc::get_mut(&mut core.cloud).unwrap().storage = Arc::new(self.disk.clone());
+            Arc::get_mut(&mut core.cloud.host).unwrap().storage = Arc::new(self.disk.clone());
             drop(core);
             host
         }
@@ -1836,7 +1846,10 @@ mod tests {
             asked
         };
         assert_eq!(asked(), ["ses_chat", "ses_chat_child"], "nobody attends the run, nor what works for it");
-        assert!(host.core.borrow().session.snapshot().timeline(&run).is_none(), "a run is looked up, never followed");
+        assert!(
+            host.core.borrow().conversation.session.snapshot().timeline(&run).is_none(),
+            "a run is looked up, never followed"
+        );
         assert_eq!(host.job_error(window), None);
 
         // Once the run has ended, whoever goes on in its session is asked like in any other.

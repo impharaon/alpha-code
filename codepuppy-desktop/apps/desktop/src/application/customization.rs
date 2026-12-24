@@ -30,6 +30,26 @@ use super::local_import::read_import;
 use super::*;
 use crate::windows::PageTextField;
 
+/// The extensions ledger and where it opens from; page presses change it on the background lane.
+pub(super) struct ExtensionsScope {
+    pub(super) host: Arc<Mutex<ExtensionsHost>>,
+    /// The installed packages after the last change, for pages and readers.
+    pub(super) view: ExtensionsView,
+    /// Opens the ledger of a staged start, for the host or for an engine that asks first.
+    pub(super) restore: Arc<ExtensionsRestore>,
+    /// Opens the ledger again after a data clear.
+    pub(super) source: PackagesLedgerSource,
+    pub(super) runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    /// When idle connectors were last looked for.
+    pub(super) swept: Option<MonotonicInstant>,
+    /// The packages whose files are on their way.
+    pub(super) fetching: usize,
+    /// What the installed packages offer, for sends.
+    pub(super) capabilities: CapabilityCache,
+    /// Counts the registrations the engine published.
+    pub(super) registrations: u64,
+}
+
 /// How far one step of a press got it.
 enum Step {
     /// Another step says how it ends.
@@ -140,7 +160,7 @@ impl HostCore {
     pub(super) fn reopen_extensions(&mut self, ledger: crate::composition::PackagesLedger) {
         let generation = self.server.engine_generation;
         let snapshot = self.extensions.runtime_snapshot.clone();
-        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
+        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.kernel.clock.as_ref());
         let view = {
             let mut held = self.extensions_host();
             host.take_over(&mut held);
@@ -158,7 +178,7 @@ impl HostCore {
         let changed = view != self.extensions.view;
         if changed {
             self.show_extensions(view);
-            self.generation += 1;
+            self.kernel.generation += 1;
         }
         changed
     }
@@ -168,7 +188,7 @@ impl HostCore {
     pub(super) fn sweep_connectors(&mut self) -> bool {
         let settled = self.settle_turned_connectors();
         self.run_connectors_in_opened_folders();
-        let now = self.clock.monotonic();
+        let now = self.kernel.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
             return settled;
         }
@@ -185,7 +205,7 @@ impl HostCore {
         let Some(engine) = self.server.engine.clone() else { return };
         let projects = &self.workspace.service.snapshot().open;
         let shown = |window| {
-            let pane = self.previews.service.pane(window)?;
+            let pane = self.workspace.previews.service.pane(window)?;
             let codepuppy_preview::PreviewStatus::Ready(ready) = &pane.status else { return None };
             let Some(PreviewResourceRef::WorkspaceFile { workspace_id, relative_path }) =
                 pane.current().map(|shown| &shown.resource)
@@ -252,7 +272,9 @@ impl HostCore {
     /// rest. It can grant nothing (`package-disable-pending-mcp-requests`).
     fn settle_turned_connectors(&mut self) -> bool {
         // While a change or a decision is on its way the cards are not what they will be.
-        if self.extensions.view.turned.is_empty() || self.tasks.pending() + self.decisions.pending() > 0 {
+        if self.extensions.view.turned.is_empty()
+            || self.kernel.lanes.host.pending() + self.kernel.lanes.decision.pending() > 0
+        {
             return false;
         }
         let host = Arc::clone(&self.extensions.host);
@@ -297,14 +319,14 @@ impl HostCore {
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
     pub(super) fn extensions_inline<T>(&mut self, act: impl FnOnce(&mut ExtensionsHost, &dyn ClockPort) -> T) -> T {
         self.finish_jobs();
-        let clock = Arc::clone(&self.clock);
+        let clock = Arc::clone(&self.kernel.clock);
         let (result, view) = {
             let mut host = self.extensions_host();
             let result = act(&mut host, clock.as_ref());
             (result, host.view())
         };
         self.show_extensions(view);
-        self.generation += 1;
+        self.kernel.generation += 1;
         result
     }
 
@@ -317,7 +339,7 @@ impl HostCore {
         act: impl FnOnce(&mut ExtensionsHost, UtcTimestamp) -> Result<(), CustomizationError> + Send + 'static,
     ) -> Result<(), HostError> {
         let host = Arc::clone(&self.extensions.host);
-        let now = self.clock.now_utc();
+        let now = self.kernel.clock.now_utc();
         self.submit_job(Some(window), HostJob::Extensions, move || {
             let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
             let result = act(&mut host, now);
@@ -358,7 +380,7 @@ impl HostCore {
         then: impl FnOnce(&mut HostCore, T) -> Result<Step, HostError> + Send + 'static,
     ) -> Result<(), HostError> {
         let host = Arc::clone(&self.extensions.host);
-        let clock = Arc::clone(&self.clock);
+        let clock = Arc::clone(&self.kernel.clock);
         let work = move || -> HostApply {
             let (result, view) = {
                 let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
@@ -409,7 +431,7 @@ impl HostCore {
             window,
             |host, _| host.catalog_fetch(),
             move |core, fetch| {
-                let clock = Arc::clone(&core.clock);
+                let clock = Arc::clone(&core.kernel.clock);
                 core.outside_step(
                     window,
                     core.outside_lane(LaneName::Cloud),
@@ -443,7 +465,7 @@ impl HostCore {
         window: WindowId,
         step: impl FnOnce(&mut ExtensionsHost, UtcTimestamp) -> InstallReceipt + Send + 'static,
     ) -> Result<(), HostError> {
-        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.clock));
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
         self.install_step(window, LaneName::Host, move || {
             let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
             (step(&mut host, clock.now_utc()), Some(host.view()))
@@ -690,7 +712,7 @@ impl HostCore {
             &state.customization,
             project.as_ref(),
             asked,
-            language(self.locale),
+            language(self.kernel.locale),
         )
     }
 }
@@ -717,7 +739,7 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        core.generation += 1;
+        core.kernel.generation += 1;
         match action {
             CustomizationAction::SelectChannel(channel) => {
                 let import_input = std::mem::take(&mut state.customization.import_input);
@@ -821,8 +843,8 @@ impl DesktopHost {
     pub fn connect_customization(&self, services: CustomizationServices) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let runtime = services.launcher.clone().map(|launcher| {
-            let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
-            ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.diagnostics))
+            let (clock, ids) = (Arc::clone(&core.kernel.clock), Arc::clone(&core.kernel.ids));
+            ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.kernel.diagnostics))
         });
         let host = Arc::clone(&core.extensions.host);
         if core.start.extensions_due() {
@@ -2742,7 +2764,7 @@ mod tests {
         assert_eq!((first.wait(PATIENCE, || true), again.wait(PATIENCE, || true)), (Some(false), Some(false)));
 
         let asking = ask_to_install(&mut rt, request);
-        let shut = Arc::clone(&host(&rt).core.borrow().answering).shut();
+        let shut = Arc::clone(&host(&rt).core.borrow().cloud.answering).shut();
         assert!(shut.drained(std::time::Instant::now() + PATIENCE), "the clear does not wait for the user");
         assert_eq!(installed_from_chat(asking), HubInstallReply::refused(HubInstallRefusal::Unavailable));
         drop(shut);

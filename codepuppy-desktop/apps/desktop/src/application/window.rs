@@ -12,7 +12,7 @@ impl HostCore {
             // Coming back to the conversation shows the requests that still wait.
             state.collapsed_approvals.clear();
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
@@ -23,7 +23,7 @@ impl HostCore {
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
-        let locale = self.core.borrow().locale;
+        let locale = self.core.borrow().kernel.locale;
         self.open_window_with(surface, locale, None)
     }
 
@@ -38,7 +38,7 @@ impl DesktopHost {
 
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
-        let locale = self.core.borrow().locale;
+        let locale = self.core.borrow().kernel.locale;
         self.add_window(Surface::Models, locale, None, Some(folder))
     }
 
@@ -50,7 +50,7 @@ impl DesktopHost {
         folder: Option<CanonicalDirectory>,
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
-        let window = core.ids.mint_window_id();
+        let window = core.kernel.ids.mint_window_id();
         let summary = WindowSummary { surface, theme, locale, picker_open: false };
         // A staged start looks the folder up once the window drew its first frame.
         let (now, later) = match folder {
@@ -63,7 +63,7 @@ impl DesktopHost {
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(Opening::Folder));
         core.windows.insert(window, state);
-        core.generation += 1;
+        core.kernel.generation += 1;
         core.observe_memory(Some(window));
         let workspace =
             core.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone());
@@ -79,18 +79,18 @@ impl DesktopHost {
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
         core.windows.remove(window);
-        core.app.deep_links.window_gone(window);
+        core.links.window_gone(window);
         core.give_up_unconfirmed(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         core.leave_workspaces(window);
         let keys: Vec<DraftKey> =
-            core.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
+            core.conversation.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
         for key in keys {
             // Discarding a draft cannot fail.
-            core.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
+            core.conversation.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
         }
-        core.generation += 1;
+        core.kernel.generation += 1;
     }
 
     /// The chat `window` composes in.
@@ -129,7 +129,7 @@ impl DesktopHost {
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.rendered_generation != core.generation || shown != Some(&published.ui)
+        state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
     }
 
     /// Selects the surface whose navigation tab is `key`.
@@ -168,7 +168,7 @@ impl DesktopHost {
                 let saved = core.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
                 let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
                 state.switch_scheme(saved);
-                core.generation += 1;
+                core.kernel.generation += 1;
             }
             CommandRoute::SignIn => {
                 let edition = self.core.borrow().account.host.as_ref().map(|account| account.edition);

@@ -7,6 +7,27 @@ use super::settings_writer::DesktopCapabilities;
 use super::*;
 use crate::composition::local::MemoryContext;
 
+/// The settings of the data root, the memory and the app-shell state.
+pub(super) struct SettingsScope {
+    pub(super) store: Arc<DesktopSettings>,
+    /// Settings actions run on this lane, off the frame and input path.
+    pub(super) writer: SettingsWriter,
+    pub(super) app_state: AppStateFileStore,
+    /// Memory reads and writes run on this lane, off the frame and input path.
+    pub(super) memory: MemoryWorker,
+    pub(super) memory_scope: MemoryScope,
+}
+
+impl SettingsScope {
+    pub(super) fn snapshot(&self) -> SettingsSnapshot {
+        self.store.snapshot()
+    }
+
+    pub(super) fn shared_snapshot(&self) -> Arc<SettingsSnapshot> {
+        self.store.shared_snapshot()
+    }
+}
+
 impl HostCore {
     pub(super) fn settings_props(
         &self,
@@ -19,10 +40,10 @@ impl HostCore {
             last_error: state.settings_error.error().copied(),
             unsaved_scheme: state.unsaved_scheme,
             memory: settings_binding::memory_view(&state.memory),
-            capability: self.settings_writer.capability.view(state.text_drafts.get(&SettingsTextField::Capability)),
+            capability: self.settings.writer.capability.view(state.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
-            clearing: self.app.clear.is_running(),
+            clearing: self.data_clear.clear.is_running(),
             text_drafts: state.text_drafts.clone(),
             composing: state.composing.clone(),
         };
@@ -34,7 +55,7 @@ impl HostCore {
     /// Reads the capability document in the background; every window takes it when it arrives. A lane
     /// that is full leaves what is shown, and opening the section again asks again.
     pub(super) fn observe_capability(&mut self) {
-        let Some(service) = self.settings_writer.capability.service() else { return };
+        let Some(service) = self.settings.writer.capability.service() else { return };
         let read = move || -> HostApply {
             let found = service.read_document().map_err(|error| error.code());
             Box::new(move |core, _, _| {
@@ -58,8 +79,8 @@ impl HostCore {
             Some(*window) != settled
                 && state.is_some_and(|state| state.text_drafts.contains_key(&SettingsTextField::Capability))
         });
-        self.settings_writer.capability.read(found, typing);
-        self.generation += 1;
+        self.settings.writer.capability.read(found, typing);
+        self.kernel.generation += 1;
     }
 
     /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
@@ -67,14 +88,14 @@ impl HostCore {
     fn save_capability(&mut self, window: WindowId, text: String) -> Result<(), HostError> {
         let unread =
             HostError::Settings(SettingsError::Write(codepuppy_contracts::settings::SettingsWriteError::ReadFailed));
-        let desk = &mut self.settings_writer.capability;
+        let desk = &mut self.settings.writer.capability;
         if desk.is_saving(window) {
             // One text at a time: the window keeps what it typed since and saves it after.
             return Err(TaskSubmitError::QueueFull.into());
         }
         let Some(service) = desk.service() else { return Err(unread) };
         let Some(base) = desk.begin_save(window, &text) else { return Err(unread) };
-        let seq = self.settings_writer.number_edit();
+        let seq = self.settings.writer.number_edit();
         if let Some(state) = self.windows.get_mut(&window) {
             state.text_drafts.insert(SettingsTextField::Capability, text.clone());
         }
@@ -82,7 +103,7 @@ impl HostCore {
             let saved = service.replace(&base, &text).map(|_| ()).map_err(|error| error.code());
             let found = service.read_document().map_err(|error| error.code());
             Box::new(move |core, _, _| {
-                core.settings_writer.capability.save_ended(window);
+                core.settings.writer.capability.save_ended(window);
                 if let Some(state) = core.windows.get_mut(&window) {
                     match saved {
                         Ok(()) => {
@@ -101,14 +122,14 @@ impl HostCore {
         };
         // Whether it landed is not known when the worker ended first: the document is read again.
         let ended = move |core: &mut HostCore, _: &ReceiptTag| {
-            core.settings_writer.capability.save_ended(window);
+            core.settings.writer.capability.save_ended(window);
             core.observe_capability();
         };
         let queued = self.submit_lane_work_or(Some(window), LaneName::Host, ended, save);
         if queued.is_err() {
-            self.settings_writer.capability.save_ended(window);
+            self.settings.writer.capability.save_ended(window);
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         queued.map_err(HostError::from)
     }
 }
@@ -122,23 +143,23 @@ impl DesktopHost {
     pub fn connect_capability_editor(&self, service: DesktopCapabilities) {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        core.settings_writer.capability.connect(service);
+        core.settings.writer.capability.connect(service);
         let context = Arc::new(MemoryContext::new(
-            core.app.wiper.root(),
-            Arc::clone(&core.settings),
-            core.app.memory.service(),
+            core.data_clear.wiper.root(),
+            Arc::clone(&core.settings.store),
+            core.settings.memory.service(),
             Arc::clone(&core.workspace.service),
         ));
-        core.settings_writer.connect_memory(Arc::clone(&context));
-        core.app.memory.connect(context);
+        core.settings.writer.connect_memory(Arc::clone(&context));
+        core.settings.memory.connect(context);
     }
 
     /// Re-reads the settings document (after a background requester committed) and republishes.
     pub fn reload_settings(&self) -> Result<SettingsSnapshot, SettingsError> {
         let mut core = self.core.borrow_mut();
-        let snapshot = core.settings.reload()?;
+        let snapshot = core.settings.store.reload()?;
         core.sync_preference(&snapshot);
-        core.generation += 1;
+        core.kernel.generation += 1;
         Ok(snapshot)
     }
 
@@ -150,7 +171,7 @@ impl DesktopHost {
             return Err(HostError::MemoryUnavailable);
         }
         state.memory.draft = Some(text.to_owned());
-        core.generation += 1;
+        core.kernel.generation += 1;
         Ok(())
     }
 
@@ -179,7 +200,7 @@ impl DesktopHost {
         state.memory.writing += 1;
         state.memory.refused.clear();
         core.submit_memory(MemoryPurpose::Write(window), request);
-        core.generation += 1;
+        core.kernel.generation += 1;
         Ok(())
     }
 
@@ -190,13 +211,13 @@ impl DesktopHost {
 
     /// The app-shell state as stored.
     pub fn app_state(&self) -> Result<AppStateDocument, codepuppy_contracts::storage::StorageFailure> {
-        self.core.borrow().app.app_state.read()
+        self.core.borrow().settings.app_state.read()
     }
 
     /// Applies an app-shell state change against what is stored now.
     pub fn apply_app_state(&self, command: AppStateCommand) -> Result<(), HostError> {
         let core = self.core.borrow();
-        let store = &core.app.app_state;
+        let store = &core.settings.app_state;
         let document = store.read().map_err(|failure| HostError::AppState(AppStateWriteError::Read(failure)))?;
         store.apply(app_state_revision(&document), command)?;
         Ok(())
@@ -278,19 +299,19 @@ impl DesktopHost {
                     }
                     _ => {}
                 }
-                core.generation += 1;
+                core.kernel.generation += 1;
                 return Ok(());
             }
             SettingsAction::ReloadMemory => {
                 core.submit_memory(MemoryPurpose::Reload(window), MemoryRequest::Read);
-                core.generation += 1;
+                core.kernel.generation += 1;
                 return Ok(());
             }
             // The size field shows the size at once and until it lands, so the next step goes on
             // from it.
             SettingsAction::SetFontSize(size) => {
                 state.text_drafts.insert(SettingsTextField::FontSize, size.to_string());
-                core.generation += 1;
+                core.kernel.generation += 1;
             }
             _ => {}
         }
@@ -298,16 +319,16 @@ impl DesktopHost {
         let shown = state.presented.as_ref().and_then(|presented| presented.settings.clone());
         let base = shown.or_else(|| current.ui.clone());
         // The commit runs on the writer; the window shows its result once the host absorbs it.
-        core.submitted += 1;
+        core.kernel.submitted += 1;
         let scheme = match action {
             SettingsAction::SetTheme(scheme) => Some(scheme),
             _ => None,
         };
-        let edit = core.settings_writer.submit(WriteJob { window, base, action });
+        let edit = core.settings.writer.submit(WriteJob { window, base, action });
         if let Some(scheme) = scheme {
             state.scheme_edit = Some((edit, scheme));
         }
-        let ready = core.settings_writer.drain();
+        let ready = core.settings.writer.drain();
         core.absorb(ready);
         Ok(())
     }
@@ -708,7 +729,7 @@ mod tests {
         let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
         let (host, _) = clearing_host(&root, &terminals, &Idle::default());
         let window = host.open_window(Surface::Settings).window();
-        let clock = host.core.borrow().clock.clone();
+        let clock = host.core.borrow().kernel.clock.clone();
         host.upsert_automation(hourly(clock.now_utc())).unwrap();
         let tasks = || host.automation_snapshot().map(|automations| automations.tasks.len());
         assert_eq!(tasks(), Some(1));

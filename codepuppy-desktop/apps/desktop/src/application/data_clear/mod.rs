@@ -39,6 +39,12 @@ pub(super) const CLEAR_FAILED: HostError = HostError::OperationRefused(codepuppy
 /// it, also when the worker ended in between.
 type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
 
+/// The one-click data clear of the data root.
+pub(super) struct ClearScope {
+    pub(super) wiper: DataRootWiper,
+    pub(super) clear: DataClear,
+}
+
 /// The state of this use case.
 #[derive(Default)]
 pub(super) struct DataClear {

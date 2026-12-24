@@ -186,11 +186,11 @@ impl ExtensionsRestore {
 impl HostCore {
     /// Notes that `part` of L2 is being restored, and why.
     pub(super) fn note_restore(&self, part: &'static str) {
-        self.diagnostics.enter_phase(StartupPhase::L2);
+        self.kernel.diagnostics.enter_phase(StartupPhase::L2);
         let (policy, reason) = self.start.trigger;
-        let Ok(trigger) = self.ids.mint_request_id() else { return };
+        let Ok(trigger) = self.kernel.ids.mint_request_id() else { return };
         if let Ok(record) = ActivationRecord::new(policy, reason, LifecycleScope::Application, trigger, part) {
-            self.diagnostics.record_service(record);
+            self.kernel.diagnostics.record_service(record);
         }
     }
 
@@ -218,7 +218,7 @@ impl HostCore {
         if !self.start.models_due {
             return Ok(());
         }
-        let (registration, custom) = (Arc::clone(&self.registration), self.custom.store.clone());
+        let (registration, custom) = (Arc::clone(&self.models.registration), self.models.custom.store.clone());
         self.queue_job(None, HostJob::Models, move || HostOutcome::Models {
             engine: registration.snapshot(),
             custom: custom.read_document(),
@@ -232,7 +232,7 @@ impl HostCore {
     pub(super) fn finish_models(&mut self) -> Result<(), TaskSubmitError> {
         self.restore_models()?;
         if !self.start.models_known {
-            let ended = self.tasks.finish();
+            let ended = self.kernel.lanes.host.finish();
             self.absorb_jobs(ended);
         }
         Ok(())
@@ -240,7 +240,7 @@ impl HostCore {
 
     /// The proof that this process is the one of the data root; `None` for a host that only looks at it.
     pub(super) fn root_ownership(&self) -> Option<RootOwnership> {
-        self.instance.as_ref().map(|instance| instance.ownership().clone())
+        self.kernel.instance.as_ref().map(|instance| instance.ownership().clone())
     }
 
     /// Reads the automations and reconciles unfinished runs read-only, on the automation lane.
@@ -257,7 +257,7 @@ impl HostCore {
 
     fn schedule_restore(&self) -> impl FnOnce() -> AutomationView + Send + use<> {
         let host = Arc::clone(&self.automation.host);
-        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
+        let (ids, clock) = (Arc::clone(&self.kernel.ids), Arc::clone(&self.kernel.clock));
         move || {
             let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
             host.restore(ids.as_ref(), clock.as_ref());
@@ -295,7 +295,7 @@ impl HostCore {
             return;
         }
         let epoch = self.account.published_epoch;
-        let restore = self.cloud.restore(epoch);
+        let restore = self.cloud.host.restore(epoch);
         let queued = self.queue_job(None, HostJob::Cloud, move || {
             let (service, recovery) = restore();
             HostOutcome::Cloud { service: Box::new(service), recovery, epoch }
@@ -309,7 +309,7 @@ impl HostCore {
 
     /// Queues every part that is still to be restored, once a frame was drawn.
     pub(super) fn restore_after_frame(&mut self) {
-        if self.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_none() {
+        if self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_none() {
             return;
         }
         if self.start.is_due() {
@@ -340,9 +340,9 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`. Returns how much of their work is not
     /// confirmed then.
     fn finish_lanes(&mut self, deadline: Instant) -> usize {
-        let settings = self.settings_writer.finish_until(deadline);
+        let settings = self.settings.writer.finish_until(deadline);
         self.absorb(settings.ended);
-        let memory = self.app.memory.finish_until(deadline);
+        let memory = self.settings.memory.finish_until(deadline);
         self.absorb_memory(memory.ended);
         let mut unconfirmed = settings.unconfirmed + memory.unconfirmed;
         for lane in LaneName::ALL {
@@ -357,13 +357,13 @@ impl HostCore {
     /// behind.
     fn stop_lanes(&mut self, deadline: Instant) {
         // None accepts anything more before the first is waited for, so they end side by side.
-        self.settings_writer.close();
-        self.app.memory.close();
+        self.settings.writer.close();
+        self.settings.memory.close();
         for lane in LaneName::ALL {
             self.lane(lane).close();
         }
-        self.settings_writer.stop_until(deadline);
-        self.app.memory.stop_until(deadline);
+        self.settings.writer.stop_until(deadline);
+        self.settings.memory.stop_until(deadline);
         for lane in LaneName::ALL {
             self.lane(lane).stop_until(deadline);
         }
@@ -377,10 +377,10 @@ impl HostCore {
         self.finish_models().ok();
         self.finish_jobs();
         self.restore_account().ok();
-        let ended = self.accounts.finish();
+        let ended = self.kernel.lanes.account.finish();
         self.absorb_jobs(ended);
         self.restore_cloud();
-        let ended = self.clouds.finish();
+        let ended = self.kernel.lanes.cloud.finish();
         self.absorb_jobs(ended);
     }
 }
@@ -413,7 +413,7 @@ impl DesktopHost {
         }
         let drawn = std::mem::replace(&mut core.start.trigger, (ActivationPolicy::OnEvent, ActivationReason::Recovery));
         core.restore_schedule().ok();
-        let ended = core.automation_jobs.finish();
+        let ended = core.kernel.lanes.automation.finish();
         core.absorb_jobs(ended);
         let scheduled = core.automations().has_enabled_schedule();
         if scheduled {
@@ -446,19 +446,19 @@ impl DesktopHost {
     /// Has this host take the launches that reach `instance`, the place of this process on its data root.
     /// It keeps that place until it has gone.
     pub fn answer_launches(&self, instance: RunningInstance) {
-        self.core.borrow_mut().instance = Some(instance);
+        self.core.borrow_mut().kernel.instance = Some(instance);
     }
 
     /// Has `wake` called, on any thread, when a later launch has arrived.
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
-        if let Some(instance) = &self.core.borrow().instance {
+        if let Some(instance) = &self.core.borrow().kernel.instance {
             instance.on_launch(wake);
         }
     }
 
     /// The later launches that arrived since the last look, in order.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
-        let launches = self.core.borrow().instance.as_ref().map(RunningInstance::take_launches);
+        let launches = self.core.borrow().kernel.instance.as_ref().map(RunningInstance::take_launches);
         launches.unwrap_or_default().into_iter().map(LaterLaunch::from).collect()
     }
 
@@ -472,12 +472,12 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         // A launch from now on waits for the end of this process and runs after it.
-        if let Some(instance) = &core.instance {
+        if let Some(instance) = &core.kernel.instance {
             instance.close();
         }
         // Nothing due starts any more.
-        core.ticker = None;
-        core.server.starting.clear();
+        core.kernel.ticker = None;
+        core.conversation.starting.clear();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core
@@ -503,7 +503,7 @@ impl DesktopHost {
 
     /// The runtime's redacted diagnostics.
     pub fn runtime_diagnostics(&self) -> Arc<RuntimeDiagnostics> {
-        Arc::clone(&self.core.borrow().diagnostics)
+        Arc::clone(&self.core.borrow().kernel.diagnostics)
     }
 
     /// The states of every instance of `kind`; empty while nothing ever asked for one.
@@ -513,7 +513,7 @@ impl DesktopHost {
 
     /// What reading and reusing the capability snapshot cost so far.
     pub fn capability_counters(&self) -> CacheCounters {
-        self.core.borrow().capabilities.counters()
+        self.core.borrow().extensions.capabilities.counters()
     }
 }
 

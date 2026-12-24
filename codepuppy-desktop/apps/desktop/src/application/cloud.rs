@@ -879,19 +879,61 @@ impl JobNews {
     }
 }
 
+/// The cloud runs, and what engines ask this host.
+pub(super) struct CloudScope {
+    pub(super) host: Arc<CloudHost>,
+    /// What engines were told that a page may show.
+    pub(super) answered: Arc<AnswerNotes>,
+    /// What engines are being told, which a data clear waits for.
+    pub(super) answering: Arc<AnswerGate>,
+}
+
+/// The account epoch the cloud domain fences its runs with.
+struct CurrentEpoch(AccountEpoch);
+
+impl codepuppy_cloud::AccountEpochPort for CurrentEpoch {
+    fn current_epoch(&self) -> AccountEpoch {
+        self.0
+    }
+}
+
+/// A cloud transport that never connects; used only to fence runs, which sends nothing.
+struct NoCloud;
+
+impl codepuppy_cloud::CloudTransportPort for NoCloud {
+    fn send(
+        &self,
+        _request: &codepuppy_cloud::DirectCloudHttpRequest,
+    ) -> Result<
+        codepuppy_cloud::CloudAnswer,
+        codepuppy_contracts::primitives::MutationFailure<codepuppy_cloud::CloudFailure>,
+    > {
+        Err(codepuppy_contracts::primitives::MutationFailure::Ambiguous {
+            correlation_id: String::new(),
+            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
+        })
+    }
+
+    fn reconcile_by_request_id(&self, _epoch: AccountEpoch, _request: &RequestId) -> codepuppy_cloud::ReconcileFinding {
+        codepuppy_cloud::ReconcileFinding::Unreachable {
+            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
+        }
+    }
+}
+
 impl HostCore {
     pub(super) fn cloud_frozen(&self) -> usize {
-        self.cloud.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
+        self.cloud.host.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
     }
 
     /// Freezes the runs of every account but the one of `epoch`, drops the questions they were
     /// answered, and saves that on the cloud lane: an account change waits for no disk. Sends nothing.
     pub(super) fn fence_cloud(&mut self, epoch: AccountEpoch) {
-        let Some(service) = self.cloud.read() else { return };
+        let Some(service) = self.cloud.host.read() else { return };
         if !service.account_changed(epoch).changed {
             return;
         }
-        let cloud = Arc::clone(&self.cloud);
+        let cloud = Arc::clone(&self.cloud.host);
         let save = move || -> HostApply {
             // The account may have changed again since: what counts is the one signed in now.
             let current = codepuppy_cloud::AccountEpochPort::current_epoch(&cloud.live(epoch));
@@ -912,11 +954,11 @@ impl HostCore {
 
     /// What the current account runs or ran in the cloud, for its page.
     pub(super) fn cloud_activity(&self) -> Vec<codepuppy_cloud::RunActivity> {
-        self.cloud.read().map(|jobs| jobs.activity(self.account.published_epoch)).unwrap_or_default()
+        self.cloud.host.read().map(|jobs| jobs.activity(self.account.published_epoch)).unwrap_or_default()
     }
 
     pub(super) fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
-        self.cloud.desk(self.account.published_epoch)
+        self.cloud.host.desk(self.account.published_epoch)
     }
 
     /// A call may have renewed the credentials, or learned that the sign-in is over: subscribers
@@ -953,7 +995,7 @@ impl HostCore {
     pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         let epoch = self.account.published_epoch;
         // The status is free and not ledgered, so it is read even when the runs are not.
-        let desk = self.cloud.desk_with(self.cloud.read().unwrap_or_default(), epoch)?;
+        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)?;
         self.submit_cloud(window, desk, CloudDesk::account_status, move |core, found| {
             let reached = found != Err(CloudError::Unreachable);
             let failure = core.account_status_arrived(epoch, found).err();
@@ -972,7 +1014,7 @@ impl HostCore {
     /// Asks the platform which models it offers this account and takes the answer into use, unless the
     /// account changed meanwhile. Without an answer the catalog that is in use stays.
     fn fetch_platform_catalog(&mut self) {
-        let (Some(feed), Some(account)) = (self.catalog_feed.clone(), &self.account.host) else { return };
+        let (Some(feed), Some(account)) = (self.models.catalog_feed.clone(), &self.account.host) else { return };
         let (service, gateway) = (Arc::clone(&account.service), Arc::clone(&account.gateway));
         let (epoch, held) = (self.account.published_epoch, service.snapshot().credential_generation);
         let queued = self.submit_lane_work(None, LaneName::Cloud, move || -> HostApply {
@@ -1021,8 +1063,8 @@ impl HostCore {
     /// Whether the keywords read for the current account let the draft of `key` be sent; without a
     /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.session.snapshot(), key);
-        let verdict = self.cloud.read().unwrap_or_default().moderate(self.account.published_epoch, text, None);
+        let text = models_binding::draft_text(self.conversation.session.snapshot(), key);
+        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.published_epoch, text, None);
         match verdict {
             ModerationVerdict::Clear => Ok(()),
             ModerationVerdict::BlockedByModeration { .. } => {
@@ -1034,8 +1076,8 @@ impl HostCore {
     /// Keeps the model of every prompt that is on its way: once the engine has it, nothing else here
     /// knows which model answers it. One that the engine refused is forgotten with its submission.
     pub(super) fn note_sends(&self) {
-        let (snapshot, epoch) = (self.session.snapshot(), self.account.published_epoch);
-        let mut held = self.cloud.held();
+        let (snapshot, epoch) = (self.conversation.session.snapshot(), self.account.published_epoch);
+        let mut held = self.cloud.host.held();
         for (message, record) in &snapshot.submissions {
             if let Some(model) = &record.submission.model
                 && !held.sent.contains_key(message)
@@ -1051,11 +1093,11 @@ impl HostCore {
     /// did not take is offered again when the next one ends.
     pub(super) fn archive_turns(&mut self, session: &SessionId) {
         let epoch = self.account.published_epoch;
-        let desk = self.cloud.desk_with(self.cloud.read().unwrap_or_default(), epoch);
+        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch);
         let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
-        let Some(timeline) = self.session.snapshot().timeline(session) else { return };
-        let completed_at = self.cloud.clock.now_utc();
-        let mut held = self.cloud.held();
+        let Some(timeline) = self.conversation.session.snapshot().timeline(session) else { return };
+        let completed_at = self.cloud.host.clock.now_utc();
+        let mut held = self.cloud.host.held();
         let mut ended = false;
         for pair in timeline.messages().windows(2) {
             let [user, assistant] = pair else { continue };
@@ -1071,7 +1113,7 @@ impl HostCore {
         }
         drop(held);
         if ended {
-            let cloud = Arc::clone(&self.cloud);
+            let cloud = Arc::clone(&self.cloud.host);
             // A lane that is full leaves the turns to the next one that ends.
             self.submit_cloud(None, desk, move |desk| desk.archive_due(&cloud), |_, ()| None).ok();
         }
@@ -1093,7 +1135,7 @@ impl HostCore {
         url: &str,
     ) -> Result<(), ControlFailure> {
         let epoch = self.account.published_epoch;
-        if kind != MediaKind::Video || self.cloud.access(epoch).state == CloudAccessState::LoggedOut {
+        if kind != MediaKind::Video || self.cloud.host.access(epoch).state == CloudAccessState::LoggedOut {
             return Err(ControlFailure::Refused);
         }
         let (asked, lost, file) = (key.clone(), key.clone(), url.to_owned());
@@ -1107,7 +1149,7 @@ impl HostCore {
         };
         self.submit_lane_work_or(None, LaneName::Folder, unread, read).map_err(|_| ControlFailure::Refused)?;
         let transcript = Transcript { epoch, url: url.to_owned(), step: TranscriptStep::Reading };
-        self.cloud.held().transcripts.insert(key.clone(), transcript);
+        self.cloud.host.held().transcripts.insert(key.clone(), transcript);
         Ok(())
     }
 
@@ -1119,11 +1161,11 @@ impl HostCore {
             return self.transcript_heard(key, TranscriptNews::Failed(reason));
         };
         let epoch = self.account.published_epoch;
-        if let Some(known) = self.cloud.read().and_then(|jobs| jobs.answer_to(epoch, &call)) {
+        if let Some(known) = self.cloud.host.read().and_then(|jobs| jobs.answer_to(epoch, &call)) {
             return self.transcript_heard(key, TranscriptNews::Ready(known));
         }
         let allowed = {
-            let mut held = self.cloud.held();
+            let mut held = self.cloud.host.held();
             let allowed = held.consents.covers(epoch, &key.digest);
             let Some(transcript) = held.transcripts.get_mut(key) else { return };
             if !matches!(transcript.step, TranscriptStep::Reading) {
@@ -1132,7 +1174,7 @@ impl HostCore {
             transcript.step = if allowed { TranscriptStep::Allowed(call) } else { TranscriptStep::Asked(call) };
             allowed
         };
-        self.generation += 1;
+        self.kernel.generation += 1;
         if allowed {
             self.follow_transcripts();
         }
@@ -1141,7 +1183,7 @@ impl HostCore {
     /// Takes in what became of the transcript `key`: the chip of its file says it, and the next
     /// prompt takes a finished one along.
     fn transcript_heard(&mut self, key: &PrefetchKey, news: TranscriptNews) {
-        let mut held = self.cloud.held();
+        let mut held = self.cloud.host.held();
         let Some(transcript) = held.transcripts.get_mut(key) else {
             drop(held);
             if let TranscriptNews::Started(job) = news {
@@ -1153,7 +1195,7 @@ impl HostCore {
         let state = match news {
             TranscriptNews::Started(job) | TranscriptNews::Running(job) => {
                 let Some(call) = transcript.step.call().cloned() else { return };
-                let heard = self.cloud.clock.monotonic();
+                let heard = self.cloud.host.clock.monotonic();
                 transcript.step = TranscriptStep::Running { call, job: job.clone(), heard };
                 TranscriptPrefetchState::Transcribing { job_id: Some(job), progress_pct: 0 }
             }
@@ -1170,16 +1212,19 @@ impl HostCore {
         }
         drop(held);
         // Progress of a transcript no draft holds any more changes nothing.
-        self.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state }).ok();
-        self.generation += 1;
+        self.conversation
+            .session
+            .apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state })
+            .ok();
+        self.kernel.generation += 1;
     }
 
     /// Hands every transcript that has something to do to the cloud lane: an upload the user agreed
     /// to, and a question about a job that was left alone for a while. A lane that is full is asked
     /// again on the next poll.
     pub(super) fn follow_transcripts(&mut self) {
-        let (epoch, now) = (self.account.published_epoch, self.cloud.clock.monotonic());
-        let held = self.cloud.held();
+        let (epoch, now) = (self.account.published_epoch, self.cloud.host.clock.monotonic());
+        let held = self.cloud.host.held();
         let waits = held.transcripts.iter().filter(|(_, transcript)| match &transcript.step {
             _ if transcript.epoch != epoch => true,
             TranscriptStep::Allowed(_) => true,
@@ -1198,7 +1243,7 @@ impl HostCore {
     /// Hands the next step of the transcript `key` to the cloud lane, or says why there is none.
     fn work_on_transcript(&mut self, key: &PrefetchKey, epoch: AccountEpoch) -> Result<(), String> {
         let (call, job, url) = {
-            let held = self.cloud.held();
+            let held = self.cloud.host.held();
             let Some(transcript) = held.transcripts.get(key) else { return Ok(()) };
             if transcript.epoch != epoch {
                 return Err(CloudError::StaleEpoch.to_string());
@@ -1210,7 +1255,7 @@ impl HostCore {
             }
         };
         let desk = self.cloud_desk().map_err(|error| error.to_string())?;
-        let shelf = Arc::clone(&self.cloud.uploads);
+        let shelf = Arc::clone(&self.cloud.host.uploads);
         let (asked, lost, busy) = (key.clone(), key.clone(), call.clone());
         let aborted = move |core: &mut Self, _: &ReceiptTag| {
             core.transcript_heard(&lost, TranscriptNews::Failed(HostError::Interrupted.to_string()));
@@ -1227,7 +1272,7 @@ impl HostCore {
             })
         };
         if self.submit_lane_work_or(None, LaneName::Cloud, aborted, work).is_ok()
-            && let Some(transcript) = self.cloud.held().transcripts.get_mut(key)
+            && let Some(transcript) = self.cloud.host.held().transcripts.get_mut(key)
         {
             transcript.step = TranscriptStep::Busy(busy);
         }
@@ -1236,7 +1281,7 @@ impl HostCore {
 
     /// Ends the transcript `key`, which no draft waits for any more, and the job that makes it.
     pub(super) fn cancel_transcript(&mut self, key: &PrefetchKey, job: Option<CloudJobId>) {
-        let known = self.cloud.held().transcripts.remove(key).is_some();
+        let known = self.cloud.host.held().transcripts.remove(key).is_some();
         if let Some(job) = job.filter(|_| known) {
             self.cancel_transcript_job(job);
         }
@@ -1252,8 +1297,8 @@ impl HostCore {
     /// which one it is about; `None` when nothing is asked.
     pub(super) fn upload_card(&self, window: WindowId) -> Option<(PrefetchKey, InlineApprovalView)> {
         let draft = self.draft_key(window)?;
-        let session = self.session.snapshot();
-        let held = self.cloud.held();
+        let session = self.conversation.session.snapshot();
+        let held = self.cloud.host.held();
         let asked = held.transcripts.iter().filter(|(_, held)| matches!(held.step, TranscriptStep::Asked(_)));
         let (key, url) = asked.into_iter().find_map(|(key, _)| {
             let mut holders = session.media.entry(key)?.holders.iter();
@@ -1261,7 +1306,7 @@ impl HostCore {
         })?;
         let files = &session.drafts.get(&draft)?.attachments;
         let name = files.iter().find(|file| file.url == url).and_then(|file| file.filename.as_deref()).unwrap_or(url);
-        let title = match self.locale {
+        let title = match self.kernel.locale {
             Locale::ZhCn => format!("把 {name} 上传到云端生成文字稿？会计入账号用量。"),
             Locale::EnUs => format!("Upload {name} to the cloud to make its transcript? It counts as account usage."),
         };
@@ -1277,7 +1322,7 @@ impl HostCore {
             return self.transcript_heard(key, TranscriptNews::Failed(reason));
         }
         self.allow_upload(key.digest);
-        if let Some(transcript) = self.cloud.held().transcripts.get_mut(key)
+        if let Some(transcript) = self.cloud.host.held().transcripts.get_mut(key)
             && let TranscriptStep::Asked(call) = &transcript.step
         {
             transcript.step = TranscriptStep::Allowed(call.clone());
@@ -1287,9 +1332,9 @@ impl HostCore {
 
     /// Records that the user agreed to upload the file `digest` under the current account.
     fn allow_upload(&mut self, digest: Sha256Digest) {
-        self.generation += 1;
+        self.kernel.generation += 1;
         let epoch = self.account.published_epoch;
-        self.cloud.held().consents.grant(epoch, digest);
+        self.cloud.host.held().consents.grant(epoch, digest);
     }
 
     /// Follows the account's unfinished runs and reads its moderation keywords.
@@ -1391,7 +1436,7 @@ impl DesktopHost {
         clip: Vec<u8>,
         answer: impl FnOnce(Result<VideoAnswer, HostError>) + Send + 'static,
     ) {
-        let shelf = Arc::clone(&self.core.borrow().cloud.uploads);
+        let shelf = Arc::clone(&self.core.borrow().cloud.host.uploads);
         self.cloud_work(window, move |desk| desk.ask_video(&call, clip.into(), &shelf), answer);
     }
 
@@ -1404,7 +1449,7 @@ impl DesktopHost {
     /// list only the provider's own stop counts.
     pub fn moderate_text(&self, text: &str, provider_finish: Option<&str>) -> ModerationVerdict {
         let core = self.core.borrow();
-        let jobs = core.cloud.read().unwrap_or_default();
+        let jobs = core.cloud.host.read().unwrap_or_default();
         jobs.moderate(core.account.published_epoch, text, provider_finish)
     }
 
@@ -1428,17 +1473,17 @@ impl DesktopHost {
         let found = work(&desk);
         let mut core = self.core.borrow_mut();
         core.credentials_used(desk.credentials);
-        core.generation += 1;
+        core.kernel.generation += 1;
         Ok(found?)
     }
 
     pub fn cloud_snapshot(&self) -> Option<codepuppy_cloud::Snapshot> {
-        self.core.borrow().cloud.read().map(|jobs| jobs.snapshot())
+        self.core.borrow().cloud.host.read().map(|jobs| jobs.snapshot())
     }
 
     /// What the start's read-only reconciliation of unfinished cloud runs found.
     pub fn cloud_recovery(&self) -> Option<codepuppy_cloud::RecoveryReport> {
-        self.core.borrow().cloud.held().recovery.clone()
+        self.core.borrow().cloud.host.held().recovery.clone()
     }
 
     /// The user agreed to upload the attachment with this digest to the cloud under the current
@@ -1452,8 +1497,8 @@ impl DesktopHost {
     /// (ADR-021#data: asked at the project's first explicit dispatch).
     pub fn grant_project_consent(&self, project: ProjectId) {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        core.cloud.allow_project(core.account.published_epoch, project);
+        core.kernel.generation += 1;
+        core.cloud.host.allow_project(core.account.published_epoch, project);
     }
 }
 
@@ -2084,7 +2129,7 @@ mod tests {
         let host = composition.desktop_host(config, environment);
         {
             let mut core = host.core.borrow_mut();
-            core.cloud = Arc::new(cloud);
+            core.cloud.host = Arc::new(cloud);
             // The account is the one the cloud was connected with.
             core.account.host = None;
             core.account.published_epoch = epoch;
@@ -2690,7 +2735,7 @@ mod tests {
 
     /// How far the transcript of `key` is; `None` when nobody holds it.
     fn transcript(host: &DesktopHost, key: &PrefetchKey) -> Option<TranscriptPrefetchState> {
-        host.core.borrow().session.snapshot().media.entry(key).map(|entry| entry.state.clone())
+        host.core.borrow().conversation.session.snapshot().media.entry(key).map(|entry| entry.state.clone())
     }
 
     fn has_failed(host: &DesktopHost, key: &PrefetchKey) -> bool {
@@ -2820,7 +2865,7 @@ mod tests {
         let agreed = |project: &ProjectId| {
             let core = host.core.borrow();
             let epoch = core.account.published_epoch;
-            core.cloud.held().consents.covers_project(epoch, project)
+            core.cloud.host.held().consents.covers_project(epoch, project)
         };
         for (request, tool, said, consent) in [
             ("apr_1", DISPATCH_TOOL, ApprovalAnswer::Deny, false),
@@ -2878,7 +2923,7 @@ mod tests {
             settle(&host);
             let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
             assert_eq!(asked, [DISPATCH, CANCEL_CLIP], "{uploading}");
-            assert_eq!(host.core.borrow().cloud.read().unwrap().runs(), Vec::new(), "{uploading}");
+            assert_eq!(host.core.borrow().cloud.host.read().unwrap().runs(), Vec::new(), "{uploading}");
         }
     }
 
@@ -2918,7 +2963,7 @@ mod tests {
                     let mut core = host.core.borrow_mut();
                     let later = core.account.published_epoch.next();
                     core.account.published_epoch = later;
-                    core.cloud.retain_consents(later);
+                    core.cloud.host.retain_consents(later);
                 }
                 clock.advance_millis(5_000);
                 settle(&host);
@@ -3131,7 +3176,7 @@ mod tests {
         send(&host, window, "look").unwrap();
         let prompt = engine.0.lock().unwrap()[0].clone();
         let later = host.core.borrow().account.published_epoch.next();
-        host.core.borrow().cloud.retain_consents(later);
+        host.core.borrow().cloud.host.retain_consents(later);
         said(&host, &prompt, "msg_z1", 1, &[]);
         assert_eq!(cloud.bodies(TURNS), Vec::<String>::new());
     }

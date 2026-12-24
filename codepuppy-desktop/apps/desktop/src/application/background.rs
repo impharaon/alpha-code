@@ -63,9 +63,9 @@ pub(super) type HostAbort = Box<dyn FnOnce(&mut HostCore, &ReceiptTag) + Send>;
 impl HostCore {
     /// Queues a memory job of this host's scope.
     pub(super) fn submit_memory(&mut self, purpose: MemoryPurpose, request: MemoryRequest) {
-        let job = MemoryJob { purpose, scope: self.app.memory_scope.clone(), request };
-        self.submitted += 1;
-        self.app.memory.submit(job);
+        let job = MemoryJob { purpose, scope: self.settings.memory_scope.clone(), request };
+        self.kernel.submitted += 1;
+        self.settings.memory.submit(job);
     }
 
     /// Applies finished memory jobs to the windows they are for. Results of another scope are not
@@ -75,7 +75,7 @@ impl HostCore {
             return false;
         }
         for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
-            if scope != self.app.memory_scope {
+            if scope != self.settings.memory_scope {
                 continue;
             }
             match purpose {
@@ -110,7 +110,7 @@ impl HostCore {
                 }
             }
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         true
     }
 
@@ -144,7 +144,7 @@ impl HostCore {
             }
         }
         self.sync_preference(&published);
-        self.generation += 1;
+        self.kernel.generation += 1;
         true
     }
 
@@ -196,7 +196,7 @@ impl HostCore {
         work: impl FnOnce() -> HostOutcome + Send + 'static,
     ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
-        self.submitted += 1;
+        self.kernel.submitted += 1;
         let stops = job.stops_a_turn();
         let lane = self.lane(job.lane());
         let queued = if stops { lane.submit_kept((tag, job), work) } else { lane.submit((tag, job), work) };
@@ -205,18 +205,18 @@ impl HostCore {
 
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut SerialLane<HostOutcome, JobTicket> {
         match name {
-            LaneName::Host => &mut self.tasks,
-            LaneName::Decision => &mut self.decisions,
-            LaneName::Automation => &mut self.automation_jobs,
-            LaneName::Prompt => &mut self.prompts,
-            LaneName::Control => &mut self.controls,
-            LaneName::Account => &mut self.accounts,
-            LaneName::Cloud => &mut self.clouds,
-            LaneName::Files => &mut self.files,
-            LaneName::Folder => &mut self.folders,
-            LaneName::Engine => &mut self.engine_reads,
-            LaneName::ConnectorSignIn => &mut self.connector_sign_ins,
-            LaneName::ExtensionIo => &mut self.extension_io,
+            LaneName::Host => &mut self.kernel.lanes.host,
+            LaneName::Decision => &mut self.kernel.lanes.decision,
+            LaneName::Automation => &mut self.kernel.lanes.automation,
+            LaneName::Prompt => &mut self.kernel.lanes.prompt,
+            LaneName::Control => &mut self.kernel.lanes.control,
+            LaneName::Account => &mut self.kernel.lanes.account,
+            LaneName::Cloud => &mut self.kernel.lanes.cloud,
+            LaneName::Files => &mut self.kernel.lanes.files,
+            LaneName::Folder => &mut self.kernel.lanes.folder,
+            LaneName::Engine => &mut self.kernel.lanes.engine,
+            LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
+            LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
         }
     }
 
@@ -232,7 +232,7 @@ impl HostCore {
             };
             self.absorb_job(receipt);
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         true
     }
 
@@ -307,7 +307,7 @@ impl HostCore {
                 None
             }
             HostOutcome::Cloud { service, recovery, epoch } => {
-                self.cloud.restored((*service, recovery));
+                self.cloud.host.restored((*service, recovery));
                 if epoch != self.account.published_epoch {
                     // The account changed while they were read.
                     self.fence_cloud(self.account.published_epoch);
@@ -394,7 +394,7 @@ impl HostCore {
             HostJob::Cloud => {}
             // The stored endpoints are not known, so no edit may replace them.
             HostJob::Models => {
-                self.custom.list = CustomListState::Unreadable;
+                self.models.custom.list = CustomListState::Unreadable;
                 self.models_known();
             }
             HostJob::Folder => {
@@ -456,7 +456,7 @@ impl HostCore {
         self.finish_engine_reads();
         self.finish_jobs();
         self.finish_start();
-        let ended = self.accounts.finish();
+        let ended = self.kernel.lanes.account.finish();
         self.absorb_jobs(ended);
         // What an account change handed to the lanes above.
         self.finish_jobs();
@@ -477,7 +477,7 @@ impl HostCore {
             for window in self.windows.ids() {
                 self.open_waiting(window);
             }
-            let ended = self.folders.finish();
+            let ended = self.kernel.lanes.folder.finish();
             if !self.absorb_jobs(ended) {
                 return;
             }
@@ -508,7 +508,7 @@ impl HostCore {
     /// Waits for every queued decision and a fence advance that is due, and for nothing else.
     pub(super) fn finish_decisions(&mut self) {
         self.submit_due_fence();
-        let ended = self.decisions.finish();
+        let ended = self.kernel.lanes.decision.finish();
         self.absorb_jobs(ended);
         // A fence advance the lane could not take is applied here: this path is off the frame.
         if self.approvals.fence_due.is_some() {
@@ -529,7 +529,7 @@ impl DesktopHost {
     /// Absorbs settings writes that have finished, without waiting. Returns whether any did.
     pub fn poll_settings(&self) -> bool {
         let mut core = self.core.borrow_mut();
-        let ready = core.settings_writer.drain();
+        let ready = core.settings.writer.drain();
         core.absorb(ready)
     }
 
@@ -537,13 +537,13 @@ impl DesktopHost {
     /// tests, the headless smoke run and shutdown use it.
     pub fn flush_settings(&self) {
         let mut core = self.core.borrow_mut();
-        let ready = core.settings_writer.finish();
+        let ready = core.settings.writer.finish();
         core.absorb(ready);
     }
 
     /// Settings writes queued and not yet absorbed.
     pub fn pending_settings_writes(&self) -> usize {
-        self.core.borrow().settings_writer.pending()
+        self.core.borrow().settings.writer.pending()
     }
 
     /// Absorbs finished settings writes and memory jobs, without waiting. Returns whether any
@@ -559,9 +559,9 @@ impl DesktopHost {
                 core.open_waiting(window);
             }
         }
-        let ready = core.settings_writer.drain();
+        let ready = core.settings.writer.drain();
         let settings = core.absorb(ready);
-        let ready = core.app.memory.drain();
+        let ready = core.settings.memory.drain();
         let memory = core.absorb_memory(ready);
         let mut changed = settings | memory;
         for lane in LaneName::ALL {
@@ -586,16 +586,20 @@ impl DesktopHost {
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<()> {
         // The one before ends first, so there is never a second thread.
-        self.core.borrow_mut().ticker = None;
+        self.core.borrow_mut().kernel.ticker = None;
         let ticker = ScheduleTicker::start(every, wake)?;
-        self.core.borrow_mut().ticker = Some(ticker);
+        self.core.borrow_mut().kernel.ticker = Some(ticker);
         Ok(())
     }
 
     /// Whether [`Self::start_background_schedule_ticker`] has a thread running.
     pub fn is_ticking(&self) -> bool {
         let core = self.core.borrow();
-        core.ticker.as_ref().and_then(|ticker| ticker.thread.as_ref()).is_some_and(|thread| !thread.is_finished())
+        core.kernel
+            .ticker
+            .as_ref()
+            .and_then(|ticker| ticker.thread.as_ref())
+            .is_some_and(|thread| !thread.is_finished())
     }
 
     /// One turn of the host, with or without a window: starts what the schedule has due, noticing by
@@ -608,7 +612,7 @@ impl DesktopHost {
     /// Waits for every queued memory job and absorbs the results. Never called from a frame.
     pub fn flush_memory(&self) {
         let mut core = self.core.borrow_mut();
-        let ready = core.app.memory.finish();
+        let ready = core.settings.memory.finish();
         core.absorb_memory(ready);
     }
 
@@ -622,18 +626,29 @@ impl DesktopHost {
 
     /// Memory jobs queued and not yet absorbed.
     pub fn pending_memory_jobs(&self) -> usize {
-        self.core.borrow().app.memory.pending()
+        self.core.borrow().settings.memory.pending()
     }
 
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let kept = [&core.tasks, &core.decisions, &core.automation_jobs, &core.accounts];
-        let engine = [&core.prompts, &core.controls, &core.engine_reads];
-        let outside = [&core.clouds, &core.files, &core.folders, &core.connector_sign_ins, &core.extension_io];
+        let kept = [
+            &core.kernel.lanes.host,
+            &core.kernel.lanes.decision,
+            &core.kernel.lanes.automation,
+            &core.kernel.lanes.account,
+        ];
+        let engine = [&core.kernel.lanes.prompt, &core.kernel.lanes.control, &core.kernel.lanes.engine];
+        let outside = [
+            &core.kernel.lanes.cloud,
+            &core.kernel.lanes.files,
+            &core.kernel.lanes.folder,
+            &core.kernel.lanes.connector_sign_in,
+            &core.kernel.lanes.extension_io,
+        ];
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
-        queued + core.server.starting.len() + core.server.news.waiting()
+        queued + core.conversation.starting.len() + core.server.news.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it
@@ -645,7 +660,7 @@ impl DesktopHost {
         let error = result.err();
         if state.job_error != error {
             state.job_error = error;
-            core.generation += 1;
+            core.kernel.generation += 1;
         }
     }
 

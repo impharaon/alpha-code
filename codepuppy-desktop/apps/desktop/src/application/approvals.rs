@@ -16,6 +16,41 @@ use super::*;
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 use crate::windows::SavedRules;
 
+/// What the approval desk held after its last change.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ApprovalsView {
+    pub(super) pending: Vec<PendingApproval>,
+    pub(super) snapshot: codepuppy_permissions::Snapshot,
+}
+
+impl ApprovalsView {
+    pub(super) fn of(desk: &ApprovalDesk) -> Self {
+        Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
+    }
+
+    /// The card a window shows: the oldest request of its chat that it has not collapsed.
+    pub(super) fn shown_in(&self, state: &WindowState) -> Option<&PendingApproval> {
+        let session = state.chat.as_ref()?.session.as_ref()?;
+        let mut waiting = self.pending.iter().filter(|pending| &pending.session == session);
+        waiting.find(|pending| !state.collapsed_approvals.contains(&pending.request))
+    }
+}
+
+/// The approval desk of the permissions domain and the stores its decisions write.
+pub(super) struct ApprovalHost {
+    /// Its decisions run on the background lane.
+    pub(super) desk: Arc<Mutex<ApprovalDesk>>,
+    /// What the desk held after its last change, for pages and readers.
+    pub(super) view: ApprovalsView,
+    pub(super) journal: ApprovalDecisionJournalStore,
+    pub(super) replies: Option<Arc<dyn ApprovalReplyPort>>,
+    pub(super) policy: codepuppy_storage::PolicyJsonStores,
+    /// Names the locations no directory-write approval may reach, as they are when one is decided.
+    pub(super) protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
+    /// A fence advance the background lane has not accepted yet; offered again on the next poll.
+    pub(super) fence_due: Option<EpochFence>,
+}
+
 /// What `document` allows in any of `partitions`, as the settings page lists it.
 fn listed_rules(document: &CapabilityRulesDocument, partitions: &[PolicyPartition]) -> Vec<SavedRuleView> {
     let view =
@@ -53,7 +88,7 @@ impl HostCore {
     /// The pending fence advance as work: the desk moves on to the current fence and is read again.
     pub(super) fn fence_advance(&self) -> Box<dyn FnOnce() -> ApprovalsView + Send> {
         let fence = self.approvals.fence_due.clone().unwrap_or_else(|| self.fence());
-        let (desk, clock) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.clock));
+        let (desk, clock) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.kernel.clock));
         Box::new(move || {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             desk.fence_advanced(fence, clock.as_ref());
@@ -83,19 +118,19 @@ impl HostCore {
     /// of those that no longer wait, and answers what the user allowed for longer already. While a decision
     /// is on its way the desk is its own: the next poll looks again.
     fn follow_desk(&mut self) {
-        if self.decisions.pending() > 0 {
+        if self.kernel.lanes.decision.pending() > 0 {
             return;
         }
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
-        let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
+        let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let (changed, answered) = {
             let mut desk = self.desk();
             (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(clock.as_ref()))
         };
         if changed {
             self.publish_approvals();
-            self.generation += 1;
+            self.kernel.generation += 1;
         }
         if let Some((target, choice)) = answered {
             // A lane that cannot take it now leaves the card, and the next poll tries again.
@@ -159,7 +194,7 @@ impl HostCore {
         let saved = self.windows.get_mut(&window).and_then(|state| state.saved_rules.as_mut());
         if let Some(saved) = saved.filter(|saved| (saved.account_epoch, &saved.workspace) == (of.0, &of.1)) {
             saved.rules = rules;
-            self.generation += 1;
+            self.kernel.generation += 1;
         }
     }
 
@@ -254,7 +289,7 @@ impl HostCore {
             None if state.collapsed_approvals.is_empty() => return Err(ApprovalError::Unknown.into()),
             None => state.collapsed_approvals.clear(),
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         Ok(())
     }
 
@@ -272,7 +307,7 @@ impl HostCore {
         if let Ok(desk) = self.approvals.desk.try_lock() {
             desk.computer_use().stop();
         }
-        if self.decisions.pending() > 0 {
+        if self.kernel.lanes.decision.pending() > 0 {
             self.server.news.computer_stopped();
             self.tell_desk();
         }
@@ -298,10 +333,10 @@ impl HostCore {
         let policy = self.approvals.policy.clone();
         let replies = self.approvals.replies.clone();
         let protected = Arc::clone(&self.approvals.protected);
-        let (clock, ids) = (Arc::clone(&self.clock), Arc::clone(&self.ids));
+        let (clock, ids) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.ids));
         let request = target.request.clone();
         let remembers = matches!(choice, ApprovalChoice::Always { .. } | ApprovalChoice::AlwaysEverywhere);
-        let (cloud, epoch) = (Arc::clone(&self.cloud), target.fence.account_epoch);
+        let (cloud, epoch) = (Arc::clone(&self.cloud.host), target.fence.account_epoch);
         let agrees = choice != ApprovalChoice::Deny;
         let agreed = self.dispatched_project(&target).filter(|_| agrees);
         let engine = self.server.engine.clone();
@@ -337,7 +372,7 @@ impl HostCore {
         if let Some(state) = window.and_then(|window| self.windows.get_mut(&window)) {
             state.approval_outcome = None;
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         Ok(())
     }
 
@@ -519,7 +554,7 @@ impl DesktopHost {
         // Every queued decision lands before the desk takes a new request.
         core.finish_decisions();
         let fence = core.fence();
-        let clock = Arc::clone(&core.clock);
+        let clock = Arc::clone(&core.kernel.clock);
         let origin = core.approval_origin(&session, facts.workspace_directory.as_ref());
         {
             let mut desk = core.desk();
@@ -527,7 +562,7 @@ impl DesktopHost {
             desk.bind_origin(&request, origin);
         }
         core.publish_approvals();
-        core.generation += 1;
+        core.kernel.generation += 1;
         Ok(())
     }
 

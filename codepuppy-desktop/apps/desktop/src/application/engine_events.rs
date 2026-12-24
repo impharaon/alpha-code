@@ -20,6 +20,20 @@ use codepuppy_workspace::FolderChange;
 use super::*;
 use crate::composition::local::{EngineProjects, protected_for_user};
 
+/// The server scope (`LifecycleScope::Server`): the engine generation and what reaches the engine.
+pub(super) struct ServerScope {
+    pub(super) engine_generation: EngineGeneration,
+    /// The engine prompt transport; `None` until an engine is connected.
+    pub(super) prompts: Option<Arc<dyn codepuppy_session::Ports>>,
+    pub(super) engine_control: Option<Arc<dyn EngineControlPort>>,
+    /// The engine behind the ports above when it starts on demand.
+    pub(super) engine: Option<Arc<LazyEngine>>,
+    /// The running engine generation the host last took the registrations of.
+    pub(super) registered: Option<EngineGeneration>,
+    /// What the engine reported and the host still has to act on.
+    pub(super) news: EngineNews,
+}
+
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
 const REPORTS_PER_POLL: usize = 512;
 
@@ -187,15 +201,15 @@ impl HostCore {
 
     pub(super) fn elicitation_asked(&mut self, prompt: ElicitationPrompt) {
         let generation = self.server.engine_generation;
-        self.generation += 1;
+        self.kernel.generation += 1;
         // Taking a question cannot fail.
-        self.session.apply(codepuppy_session::Command::ElicitationAsked { generation, prompt }).ok();
+        self.conversation.session.apply(codepuppy_session::Command::ElicitationAsked { generation, prompt }).ok();
     }
 
     pub(super) fn elicitation_settled(&mut self, id: ElicitationRequestId, resolution: ElicitationResolution) {
-        self.generation += 1;
+        self.kernel.generation += 1;
         // Ending one that is not known changes nothing.
-        self.session.apply(codepuppy_session::Command::ElicitationSettled { id, resolution }).ok();
+        self.conversation.session.apply(codepuppy_session::Command::ElicitationSettled { id, resolution }).ok();
     }
 
     /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
@@ -205,7 +219,7 @@ impl HostCore {
         if engine.running_generation() != Some(generation) {
             return;
         }
-        let due = self.workspace.service.viewed_folders_due(self.clock.monotonic().nanos() / 1_000_000);
+        let due = self.workspace.service.viewed_folders_due(self.kernel.clock.monotonic().nanos() / 1_000_000);
         if due.is_empty() {
             return;
         }
@@ -223,11 +237,11 @@ impl HostCore {
     /// now waits for it is read, also of one whose earlier read is still under way.
     fn stream_changed(&mut self, change: codepuppy_session::Command) {
         // Neither change can fail.
-        self.session.apply(change).ok();
-        let timelines = &self.session.snapshot().timelines;
+        self.conversation.session.apply(change).ok();
+        let timelines = &self.conversation.session.snapshot().timelines;
         let waiting = timelines.iter().filter(|(_, timeline)| timeline.awaiting_snapshot());
         self.server.news.wanted.extend(waiting.map(|(session, _)| session.clone()));
-        self.generation += 1;
+        self.kernel.generation += 1;
     }
 
     /// Hands the reads that are due to the engine lane, one per session at a time. A lane that is
@@ -351,11 +365,11 @@ impl HostCore {
         listed: Option<Result<Vec<ListedChat>, EngineReadError>>,
     ) {
         self.server.news.chats_reading.remove(&directory);
-        self.generation += 1;
+        self.kernel.generation += 1;
         match listed {
             Some(Ok(chats)) => {
                 // Hearing of them cannot fail.
-                self.session.apply(codepuppy_session::Command::ChatsListed { directory, chats }).ok();
+                self.conversation.session.apply(codepuppy_session::Command::ChatsListed { directory, chats }).ok();
             }
             Some(Err(EngineReadError::Refused | EngineReadError::Malformed | EngineReadError::SessionNotFound)) => {
                 self.chats_unlisted(&directory, ControlFailure::Refused);
@@ -468,7 +482,8 @@ impl HostCore {
     /// The history of `session` could not be read. A window that opened it and has nothing of it to
     /// show says so once; it can be opened again there.
     fn history_unread(&mut self, session: &SessionId, failure: HostError) {
-        let shown = self.session.snapshot().timeline(session).is_some_and(|held| !held.messages().is_empty());
+        let shown =
+            self.conversation.session.snapshot().timeline(session).is_some_and(|held| !held.messages().is_empty());
         let Some(opened) = self.server.news.opened.get_mut(session) else { return };
         opened.retain(|window, told| {
             let there =
@@ -483,16 +498,16 @@ impl HostCore {
         if opened.is_empty() {
             self.server.news.opened.remove(session);
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
     }
 
     /// The registrations were read again; `current` while they are those of the running engine.
     fn registration_read(&mut self, current: bool) {
         self.server.news.models_reading = false;
         if current {
-            self.registrations += 1;
+            self.extensions.registrations += 1;
             // A failed read leaves the facts unknown, which the snapshot says.
-            self.models.refresh().ok();
+            self.models.service.refresh().ok();
         }
     }
 
@@ -531,11 +546,11 @@ impl HostCore {
 
     /// The desk's part of taking `asked`; `None` for a request no window here can decide.
     fn ask_desk(&self, asked: &EngineApproval) -> Option<DeskWork> {
-        let (facts, title) = presented_facts(self.session.snapshot(), asked)?;
+        let (facts, title) = presented_facts(self.conversation.session.snapshot(), asked)?;
         self.admit_request(asked.fence.engine_generation, &facts).ok()?;
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
         let (request, session) = (asked.request.clone(), asked.session.clone());
-        let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
+        let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         let policy = self.approvals.policy.clone();
         let projects = EngineProjects::new(self.server.engine.clone());
@@ -559,7 +574,7 @@ impl HostCore {
         let Some(engine) = self.server.engine.clone() else { return };
         loop {
             self.submit_engine_reads(&engine);
-            let ended = self.engine_reads.finish();
+            let ended = self.kernel.lanes.engine.finish();
             if !self.absorb_jobs(ended) {
                 break;
             }
@@ -1046,7 +1061,11 @@ mod tests {
                 (host.open_window(Surface::Conversation).window(), host.open_window(Surface::Conversation).window());
             let shown = || {
                 let core = host.core.borrow();
-                core.session.snapshot().timeline(&session(id)).map_or(0, |timeline| timeline.messages().len())
+                core.conversation
+                    .session
+                    .snapshot()
+                    .timeline(&session(id))
+                    .map_or(0, |timeline| timeline.messages().len())
             };
             for (answer, said) in [
                 (
@@ -1248,7 +1267,8 @@ mod tests {
         let window = host.open_window(Surface::Conversation).window();
         send(&host, &engine, window, "你好");
         settle(&host);
-        let known = host.core.borrow().session.snapshot().chats_in(&host.chat(window).unwrap().directory, "");
+        let known =
+            host.core.borrow().conversation.session.snapshot().chats_in(&host.chat(window).unwrap().directory, "");
         assert_eq!(known.iter().map(|chat| chat.title.as_deref()).collect::<Vec<_>>(), [Some("你好"), Some("旧预算")]);
     }
 
@@ -1427,7 +1447,7 @@ mod tests {
 
     /// Which questions wait, whatever window shows them.
     fn waiting_questions(host: &DesktopHost) -> Vec<String> {
-        host.core.borrow().session.snapshot().elicitations.keys().map(ToString::to_string).collect()
+        host.core.borrow().conversation.session.snapshot().elicitations.keys().map(ToString::to_string).collect()
     }
 
     /// T15: what a connector asks through the running engine is answered there, and what came and went
@@ -1970,7 +1990,7 @@ mod tests {
     #[test]
     fn computer_use_allowed_for_the_session_ends_at_once_when_the_user_stops() {
         let (host, engine, window) = chat("computer-session");
-        let clock = Arc::clone(&host.core.borrow().clock);
+        let clock = Arc::clone(&host.core.borrow().kernel.clock);
         let may_act = || host.computer_use().authorize(&session("ses_1"), clock.as_ref());
         let answered = || engine.answers.lock().unwrap().clone();
         let allowed = |request: &str| (request.to_owned(), true);
@@ -2180,7 +2200,7 @@ mod tests {
     /// Settings of an earlier version, with permissions approved automatically.
     fn approve_automatically(host: &DesktopHost) {
         let current = host.settings_snapshot().ui;
-        let service = Arc::clone(&host.core.borrow().settings);
+        let service = Arc::clone(&host.core.borrow().settings.store);
         let on = |ui: &mut codepuppy_contracts::settings::CodePuppySettings| {
             ui.permissions.auto_approve = true;
             true

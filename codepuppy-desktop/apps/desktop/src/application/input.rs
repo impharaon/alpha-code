@@ -210,7 +210,7 @@ impl DesktopHost {
         if let Some(state) = core.windows.get_mut(&window) {
             state.text_drafts.insert(field, text);
         }
-        core.generation += 1;
+        core.kernel.generation += 1;
     }
 
     /// Text arriving in a settings field: a single-line field takes no line breaks.
@@ -239,7 +239,7 @@ impl DesktopHost {
         } else if let Some(state) = core.windows.get_mut(&window) {
             state.set_page_text(field, text);
         }
-        core.generation += 1;
+        core.kernel.generation += 1;
     }
 
     /// Keeps the composition the input method has open in the page text field or picker search keyed
@@ -256,7 +256,7 @@ impl DesktopHost {
         if let Some(state) = core.windows.get_mut(&window) {
             state.page_composing = (!shown.is_empty()).then_some((field, shown));
         }
-        core.generation += 1;
+        core.kernel.generation += 1;
         true
     }
 
@@ -311,7 +311,7 @@ impl DesktopHost {
                 if let Some(state) = core.windows.get_mut(&window) {
                     state.composing = composing;
                 }
-                core.generation += 1;
+                core.kernel.generation += 1;
             }
             if let Ime::Commit(text) = event {
                 self.edit_settings_field(window, field, Self::typed_into(field, &current, text));
@@ -346,7 +346,7 @@ impl DesktopHost {
             if let Some(state) = core.windows.get_mut(&window) {
                 state.preedit = preedit;
             }
-            core.generation += 1;
+            core.kernel.generation += 1;
         }
         if let Ime::Commit(text) = event {
             // A refused edit leaves the draft as it was; the commit is still consumed.
@@ -948,7 +948,7 @@ pub(super) mod tests {
             let state = core.windows.get_mut(&window).unwrap();
             state.custom_provider_form = Some(CustomProviderForm::default());
             state.summary.picker_open = true;
-            core.generation += 1;
+            core.kernel.generation += 1;
         }
         rt.frame(0.0);
         let field = CustomProviderField::ApiKey;
@@ -1033,10 +1033,14 @@ pub(super) mod tests {
             let slot = host.draft_key(window).unwrap();
             let directory = host.chat(window).unwrap().directory;
             let mut core = host.core.borrow_mut();
-            let ids = Arc::clone(&core.ids);
-            let sent = core.session.prepare_prompt_submission(&slot, directory, PromptOrigin::Composer, &*ids).unwrap();
+            let ids = Arc::clone(&core.kernel.ids);
+            let sent = core
+                .conversation
+                .session
+                .prepare_prompt_submission(&slot, directory, PromptOrigin::Composer, &*ids)
+                .unwrap();
             let message = sent.submission().message_id.clone();
-            core.session.begin_prompt_submission(sent);
+            core.conversation.session.begin_prompt_submission(sent);
             let tag = ReceiptTag { window: Some(window), fence: core.fence() };
             let receipt = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
             core.prompt_ended(&tag, &slot, &message, receipt);

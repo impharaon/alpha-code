@@ -53,7 +53,7 @@ impl HostCore {
                 }
                 if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
                     // A refused edit leaves the draft as it was; the page still opens.
-                    models_binding::append_draft(&mut self.session, &key, prompt).ok();
+                    models_binding::append_draft(&mut self.conversation.session, &key, prompt).ok();
                 }
             }
             DeepLinkRoute::OpenExtensions { tab, package_id } => {
@@ -99,7 +99,7 @@ impl HostCore {
         if section == Some(SettingsSectionTab::Memory) {
             self.observe_memory(Some(window));
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
         LinkOutcome::Delivered(window)
     }
 
@@ -126,7 +126,7 @@ impl DesktopHost {
     /// (in the background of a staged start);
     /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
-        let ingested = self.core.borrow_mut().app.deep_links.ingest(link)?;
+        let ingested = self.core.borrow_mut().links.ingest(link)?;
         match ingested {
             Ingested::Queued => Ok(LinkOutcome::Queued),
             Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().deliver(window, route)),
@@ -136,6 +136,6 @@ impl DesktopHost {
 
     /// Links waiting for a ready window.
     pub fn pending_deep_links(&self) -> usize {
-        self.core.borrow().app.deep_links.pending()
+        self.core.borrow().links.pending()
     }
 }

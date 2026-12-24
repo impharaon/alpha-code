@@ -27,6 +27,55 @@ use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::EngineDemand;
 use crate::runtime::ResourceKey;
 
+/// The custom endpoint document (`CustomProvidersDocumentV1`, the published truth file) as the host
+/// holds it. A document that is read becomes the models domain's list; one that cannot be read or
+/// admitted is reported and never overwritten.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CustomListState {
+    /// The start has not read the document yet.
+    NotRead,
+    /// No document: the engine's registrations decide which custom endpoints are offered until the
+    /// first one is added, which creates it.
+    #[default]
+    NotStored,
+    /// The document was read and is the models domain's list.
+    Loaded,
+    /// A document exists that this build cannot accept (it fails the published reader's checks, or
+    /// an endpoint is not admitted); it is left untouched and edits are refused.
+    StoredUnread,
+    /// The document could not be read at all; edits are refused.
+    Unreadable,
+}
+
+/// The custom endpoint document and the saves queued for it.
+pub(super) struct CustomEndpoints {
+    pub(super) store: codepuppy_storage::CustomProvidersFileStore,
+    /// What the custom endpoint document holds.
+    pub(super) list: CustomListState,
+    /// The latest list queued for saving and not yet saved; the next edit builds on it.
+    pub(super) pending: Option<CustomProvidersV1>,
+    /// Counts accepted saves; only the latest one clears `pending`.
+    pub(super) seq: u64,
+    /// Why the last save failed.
+    pub(super) error: Option<HostError>,
+}
+
+/// The models domain and what it is told.
+pub(super) struct ModelsScope {
+    pub(super) service: ModelsService,
+    /// What the models domain reads its registrations from; a data clear rebuilds the domain over it.
+    pub(super) registration: Arc<dyn RegistrationSource>,
+    /// The catalog and start account facts the models domain is rebuilt with.
+    pub(super) catalog: CatalogFacts,
+    /// Where the platform's own catalog is read from.
+    pub(super) catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
+    pub(super) start_account: AccountFacts,
+    pub(super) published_preference: Option<Option<EngineModelRef>>,
+    pub(super) custom: CustomEndpoints,
+    /// Keeps the model used last for the next run.
+    pub(super) app_state: AppStateFileStore,
+}
+
 /// The endpoint list a save put on disk, or why it is not known to be there.
 type WrittenCustomList = Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>>;
 
@@ -59,8 +108,8 @@ impl HostCore {
     /// follow-ups address it. What the slot had is the session's already. A window that went to another
     /// chat meanwhile stays there.
     pub(super) fn follow_started_chats(&mut self) {
-        for StartedChat { slot, session } in self.session.take_started_chats() {
-            self.generation += 1;
+        for StartedChat { slot, session } in self.conversation.session.take_started_chats() {
+            self.kernel.generation += 1;
             if self.draft_key(slot.window).as_ref() == Some(&slot)
                 && let Some(chat) = self.windows.get_mut(&slot.window).and_then(|state| state.chat.as_mut())
             {
@@ -74,12 +123,12 @@ impl HostCore {
     pub(super) fn leave_started_chat(&mut self, window: WindowId, workspace: WorkspaceId) {
         let slot = DraftKey { window, workspace, session: None };
         self.leave_waiting_send(&slot);
-        self.session.leave_unanswered_chat(&slot);
+        self.conversation.session.leave_unanswered_chat(&slot);
     }
 
     /// What the chat of `key` brings to the resolution of its model.
     fn chat_choice(&self, key: &DraftKey) -> ChatChoice {
-        let session = self.session.snapshot();
+        let session = self.conversation.session.snapshot();
         let bound = session.bound_model(key);
         let pick = session.picked_models.get(key);
         ChatChoice {
@@ -108,14 +157,14 @@ impl HostCore {
     /// The models domain's facts resolved for the chat `window` shows: what its pages show, its status bar
     /// says and its sends run on.
     pub(super) fn window_models(&self, window: WindowId) -> ModelsSnapshot {
-        self.models.snapshot_for(&self.window_choice(window))
+        self.models.service.snapshot_for(&self.window_choice(window))
     }
 
     /// The user picked `model` for the chat `window` shows, and for no other. A reasoning variant the chat
     /// had stays only if the model lists it.
     fn choose_model(&mut self, window: WindowId, model: ModelKey) {
         let asked = ChatChoice { explicit: Some(model.clone()), ..self.window_choice(window) };
-        let variant = self.models.snapshot_for(&asked).variant;
+        let variant = self.models.service.snapshot_for(&asked).variant;
         self.pick_model(window, ModelPick { model: model.clone(), variant });
         if let Some(state) = self.windows.get_mut(&window) {
             state.summary.picker_open = false;
@@ -133,7 +182,7 @@ impl HostCore {
     fn pick_model(&mut self, window: WindowId, pick: ModelPick) {
         if let Some(key) = self.draft_key(window) {
             // A pick only replaces the one before; it cannot fail.
-            self.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
+            self.conversation.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
         } else if let Some(state) = self.windows.get_mut(&window) {
             state.early_pick = Some(pick);
         }
@@ -145,14 +194,14 @@ impl HostCore {
         let Some(chat) = &state.chat else { return };
         let key = DraftKey { window, workspace: chat.workspace.clone(), session: None };
         if let Some(pick) = state.early_pick.take() {
-            self.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
+            self.conversation.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
         }
     }
 
     /// Writes `model` down on the host lane as the one used last, for the list of the next run. A disk that
     /// refuses it changes nothing in this run.
     fn keep_last_used(&mut self, model: ModelKey) {
-        let store = self.app.app_state.clone();
+        let store = self.models.app_state.clone();
         let kept = self.submit_lane_work(None, LaneName::Host, move || -> HostApply {
             store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model)));
             Box::new(|_, _, _| None)
@@ -176,8 +225,8 @@ impl HostCore {
                 Ok(()) => return Ok(()),
                 Err(send) => send,
             };
-        let models = self.models.snapshot_for(&self.chat_choice(&key));
-        let draft = models_binding::draft_text(self.session.snapshot(), &key);
+        let models = self.models.service.snapshot_for(&self.chat_choice(&key));
+        let draft = models_binding::draft_text(self.conversation.session.snapshot(), &key);
         let checked = models_binding::check_send(&models, draft);
         let stopped = match (&checked, &self.server.prompts) {
             (SendCheck::Nothing, _) => return Ok(()),
@@ -196,12 +245,21 @@ impl HostCore {
             self.discover_models();
             return Ok(());
         };
-        self.session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
+        self.conversation.session.apply(codepuppy_session::Command::SetDraftModel {
+            key: key.clone(),
+            model,
+            variant,
+        })?;
         if self.is_waiting_to_send(&key, delivery) {
             return Ok(());
         }
         let origin = PromptOrigin::for_followup(delivery);
-        let prepared = self.session.prepare_prompt_submission(&key, directory.clone(), origin, self.ids.as_ref());
+        let prepared = self.conversation.session.prepare_prompt_submission(
+            &key,
+            directory.clone(),
+            origin,
+            self.kernel.ids.as_ref(),
+        );
         let prepared = match prepared {
             Ok(prepared) => prepared,
             // Pressed again while this very prompt is on its way.
@@ -221,14 +279,14 @@ impl HostCore {
             message_id,
             receipt: codepuppy_session::send_prepared(prompts.as_ref(), &submission),
         })?;
-        self.session.begin_prompt_submission(prepared);
+        self.conversation.session.begin_prompt_submission(prepared);
         Ok(())
     }
 
     /// Checks the last submission of `key` read-only, on the prompt lane. Never resends.
     fn submit_reconcile(&mut self, window: WindowId, key: DraftKey) -> Result<(), HostError> {
         let Some(prompts) = self.server.prompts.clone() else { return Ok(()) };
-        let Some(record) = self.session.snapshot().latest_submission(&key) else { return Ok(()) };
+        let Some(record) = self.conversation.session.snapshot().latest_submission(&key) else { return Ok(()) };
         let submission = record.submission.clone();
         let message_id = submission.message_id.clone();
         // A check whose worker ended first leaves the prompt as unconfirmed as before; it can be
@@ -257,12 +315,12 @@ impl HostCore {
         let same_account = tag.fence.account_epoch == self.fence().account_epoch;
         let receipt = if same_account || receipt.definitely_refused() { receipt } else { PromptReceipt::unanswered() };
         // A submission the session domain no longer holds went with a data clear.
-        let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
+        let Ok(outcome) = self.conversation.session.settle_prompt_submission(message_id, receipt) else { return };
         match outcome {
             SubmitOutcome::Admitted { .. } => self.prompt_admitted(),
             SubmitOutcome::Rejected { error, .. } => {
                 // The draft it left from has been replaced, so no page still holds this refusal.
-                let unseen = !self.session.snapshot().submissions.contains_key(message_id);
+                let unseen = !self.conversation.session.snapshot().submissions.contains_key(message_id);
                 let state = tag.window.and_then(|window| self.windows.get_mut(&window));
                 if unseen
                     && same_account
@@ -283,7 +341,8 @@ impl HostCore {
     /// outcome is unknown keeps no engine any more.
     pub(super) fn give_up_unconfirmed(&self, window: WindowId) {
         let Some(engine) = &self.server.engine else { return };
-        let of_window = self.session.snapshot().submissions.values().filter(|record| record.key.window == window);
+        let of_window =
+            self.conversation.session.snapshot().submissions.values().filter(|record| record.key.window == window);
         for record in
             of_window.filter(|record| matches!(record.state, codepuppy_session::SubmissionState::Unconfirmed { .. }))
         {
@@ -298,7 +357,7 @@ impl HostCore {
         if tag.fence.account_epoch != self.fence().account_epoch {
             return;
         }
-        if self.session.settle_reconcile_probe(message_id, outcome) == Ok(ReconcileOutcome::Accepted) {
+        if self.conversation.session.settle_reconcile_probe(message_id, outcome) == Ok(ReconcileOutcome::Accepted) {
             self.prompt_admitted();
         }
     }
@@ -319,9 +378,9 @@ impl HostCore {
         }
         let Some(account) = self.account.host.as_ref() else { return };
         let configured = account.service.byok_status().configured;
-        self.catalog.local_keyed_byok_providers = keyed_byok_providers(&configured, None);
+        self.models.catalog.local_keyed_byok_providers = keyed_byok_providers(&configured, None);
         // It only replaces what was known.
-        self.models.apply(ModelsCommand::ConfiguredByokChanged(configured)).ok();
+        self.models.service.apply(ModelsCommand::ConfiguredByokChanged(configured)).ok();
     }
 
     /// Saves the key `window` typed for a built-in provider.
@@ -334,7 +393,7 @@ impl HostCore {
             return Err(self.refuse_custom_form(window, CustomProviderField::ApiKey));
         };
         // Every job counts, so no other save has this number.
-        let seq = self.submitted;
+        let seq = self.kernel.submitted;
         let edit = KeyEdit { window, provider: provider.clone(), save: Some(seq) };
         self.edit_provider_key(edit, codepuppy_account::Command::SetByokKey { provider, api_key })?;
         if let Some(form) = self.custom_form(window) {
@@ -414,13 +473,13 @@ impl HostCore {
     /// Keeps each custom endpoint's key flag in step with the BYOK key table.
     pub(super) fn sync_custom_credentials(&mut self) {
         let keyed = self.keyed_providers();
-        let Some(list) = self.models.snapshot().custom_providers.clone() else { return };
+        let Some(list) = self.models.service.snapshot().custom_providers.clone() else { return };
         for entry in list.entries() {
             let has_credential = keyed.contains(&entry.provider_id);
             if entry.has_credential != has_credential {
                 let edit = CustomProviderEdit::SetCredential { provider_id: entry.provider_id.clone(), has_credential };
                 // The endpoint exists, so changing its key flag cannot fail.
-                self.models.apply(ModelsCommand::EditCustomProviders(edit)).ok();
+                self.models.service.apply(ModelsCommand::EditCustomProviders(edit)).ok();
             }
         }
     }
@@ -428,12 +487,14 @@ impl HostCore {
     /// The endpoint list the next change starts from: the one queued for saving, else the models
     /// domain's. A list that could not be read is never replaced.
     fn latest_custom_list(&self) -> Result<CustomProvidersV1, HostError> {
-        match (&self.custom.pending, self.custom.list) {
+        match (&self.models.custom.pending, self.models.custom.list) {
             (Some(pending), _) => Ok(pending.clone()),
             (None, CustomListState::NotRead | CustomListState::StoredUnread | CustomListState::Unreadable) => {
                 Err(HostError::CustomProvidersUnreadable)
             }
-            (None, CustomListState::Loaded) => Ok(self.models.snapshot().custom_providers.clone().unwrap_or_default()),
+            (None, CustomListState::Loaded) => {
+                Ok(self.models.service.snapshot().custom_providers.clone().unwrap_or_default())
+            }
             // The first endpoint creates the document.
             (None, CustomListState::NotStored) => Ok(CustomProvidersV1::default()),
         }
@@ -441,15 +502,16 @@ impl HostCore {
 
     /// The write of `next` as the endpoint document. It belongs on the host lane.
     fn custom_write(&self, next: &CustomProvidersV1) -> impl FnOnce() -> WrittenCustomList + Send + use<> {
-        let (store, document, next) = (self.custom.store.clone(), models_binding::document_of(next), next.clone());
+        let (store, document, next) =
+            (self.models.custom.store.clone(), models_binding::document_of(next), next.clone());
         move || store.write_document(&document).map(|()| next)
     }
 
     /// `next` is on its way to the disk as save `seq`: the next change builds on it.
     fn custom_queued(&mut self, seq: u64, next: CustomProvidersV1) {
-        self.custom.pending = Some(next);
-        self.custom.error = None;
-        self.custom.seq = seq;
+        self.models.custom.pending = Some(next);
+        self.models.custom.error = None;
+        self.models.custom.seq = seq;
     }
 
     /// Validates `edit` against the latest list and queues the save of the result. A refused edit writes
@@ -461,7 +523,7 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let refused = |error| HostError::Models(ModelsError::CustomProvider(error));
         let next = self.latest_custom_list()?.apply(edit).map_err(refused)?;
-        let (seq, write) = (self.custom.seq + 1, self.custom_write(&next));
+        let (seq, write) = (self.models.custom.seq + 1, self.custom_write(&next));
         // A refused save changes nothing: the list stays as it was and the edit can be made again.
         self.submit_job(window, HostJob::CustomProviders { seq }, move || HostOutcome::CustomProviders {
             seq,
@@ -501,7 +563,7 @@ impl HostCore {
             Ok(accepted) => accepted,
             Err(field) => return Err(self.refuse_custom_form(window, field)),
         };
-        let (seq, write) = (self.custom.seq + 1, self.custom_write(&next));
+        let (seq, write) = (self.models.custom.seq + 1, self.custom_write(&next));
         let save = FormSave { window, seq, provider: provider.clone() };
         let (aborted, key) = (save.clone(), models_binding::typed_key(&form));
         self.submit_lane_work_or(
@@ -633,14 +695,16 @@ impl HostCore {
     /// Whether the engine has work of the user it must not lose.
     fn engine_at_work(&self) -> bool {
         let turns = self.server.engine.as_ref().is_some_and(|engine| !engine.running_turns().is_empty());
-        turns || self.prompts.pending() > 0 || !self.server.starting.is_empty()
+        turns || self.kernel.lanes.prompt.pending() > 0 || !self.conversation.starting.is_empty()
     }
 
     /// Stops the engine when it still has the models as they were before the user changed the custom
     /// endpoints or the platform its offer, so that the request at hand starts one that has them as they
     /// are. An engine at work goes on; the first request after its work replaces it.
     fn retire_outdated_engine(&self) {
-        let (Some(engine), Some(outdated)) = (&self.server.engine, self.models.outdated_engine()) else { return };
+        let (Some(engine), Some(outdated)) = (&self.server.engine, self.models.service.outdated_engine()) else {
+            return;
+        };
         if self.engine_at_work() {
             return;
         }
@@ -678,17 +742,17 @@ impl HostCore {
     pub(super) fn toggle_custom(&mut self, provider_id: ProviderId, enabled: bool) -> Result<(), HostError> {
         let refused = |error| HostError::Models(ModelsError::CustomProvider(error));
         let in_models =
-            self.models.snapshot().custom_providers.as_ref().is_some_and(|list| list.contains(&provider_id));
-        let pending = self.custom.pending.as_ref().filter(|pending| pending.contains(&provider_id));
+            self.models.service.snapshot().custom_providers.as_ref().is_some_and(|list| list.contains(&provider_id));
+        let pending = self.models.custom.pending.as_ref().filter(|pending| pending.contains(&provider_id));
         let edit = CustomProviderEdit::SetEnabled { provider_id, enabled };
         if let Some(pending) = pending {
             // An endpoint queued for saving takes its switch along when it is saved.
-            self.custom.pending = Some(pending.apply(edit.clone()).map_err(refused)?);
+            self.models.custom.pending = Some(pending.apply(edit.clone()).map_err(refused)?);
             if !in_models {
                 return Ok(());
             }
         }
-        self.models.apply(ModelsCommand::EditCustomProviders(edit))?;
+        self.models.service.apply(ModelsCommand::EditCustomProviders(edit))?;
         Ok(())
     }
 
@@ -697,9 +761,10 @@ impl HostCore {
     /// not known to have worked.
     pub(super) fn custom_saved(&mut self, seq: u64, written: WrittenCustomList) -> Result<(), HostError> {
         // The switches the user set last: the list still queued, else the models domain's.
-        let switches = self.custom.pending.clone().or_else(|| self.models.snapshot().custom_providers.clone());
-        if seq == self.custom.seq {
-            self.custom.pending = None;
+        let switches =
+            self.models.custom.pending.clone().or_else(|| self.models.service.snapshot().custom_providers.clone());
+        if seq == self.models.custom.seq {
+            self.models.custom.pending = None;
         }
         let failure = match written {
             // Keys and switches are not part of the document; the ones in memory stay.
@@ -724,17 +789,18 @@ impl HostCore {
                 HostError::CustomProvidersNotSaved(None)
             }
         };
-        self.custom.pending = None;
-        self.custom.error = Some(failure.clone());
+        self.models.custom.pending = None;
+        self.models.custom.error = Some(failure.clone());
         Err(failure)
     }
 
     /// Makes `list`, which is on disk, the models domain's. The keys of the endpoints it no longer has
     /// go, and an engine that read the list before is out of date.
     fn take_custom_list(&mut self, list: CustomProvidersV1) {
-        let before = self.models.snapshot().custom_providers.clone().unwrap_or_default();
+        let before = self.models.service.snapshot().custom_providers.clone().unwrap_or_default();
         // What the start reads changes nothing: an engine that runs already read the same document.
-        let known = std::mem::replace(&mut self.custom.list, CustomListState::Loaded) != CustomListState::NotRead;
+        let known =
+            std::mem::replace(&mut self.models.custom.list, CustomListState::Loaded) != CustomListState::NotRead;
         if known {
             self.forget_removed_keys(&before, &list);
             if models_binding::document_of(&before) != models_binding::document_of(&list) {
@@ -742,13 +808,13 @@ impl HostCore {
             }
         }
         // A validated list always replaces the one before.
-        self.models.apply(ModelsCommand::CustomProvidersChanged(list)).ok();
+        self.models.service.apply(ModelsCommand::CustomProvidersChanged(list)).ok();
     }
 
     /// The models on disk are others than those an engine that runs now has read.
     fn outdate_engine(&mut self) {
         let engine = self.interactive_engine().map(|(_, generation)| generation);
-        self.models.models_saved_after(engine);
+        self.models.service.models_saved_after(engine);
     }
 
     /// Reads what is stored about models here: the custom endpoint document, the platform catalog and
@@ -759,14 +825,14 @@ impl HostCore {
         self.take_stored_catalog(stored);
         self.sync_provider_keys();
         if let Some(engine) = self.server.engine.clone() {
-            self.models.apply(ModelsCommand::StoredModelsArrived(engine.stored_models())).ok();
+            self.models.service.apply(ModelsCommand::StoredModelsArrived(engine.stored_models())).ok();
         }
     }
 
     /// Reads on the host lane what an earlier run left of the models, now that it is known which providers
     /// have a key. The pages show them from then on and say what each lacks; no engine is started for it.
     pub(super) fn restore_stored_models(&mut self) {
-        let (engine, left) = (self.server.engine.clone(), self.app.app_state.clone());
+        let (engine, left) = (self.server.engine.clone(), self.models.app_state.clone());
         let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
         let queued = self.queue_job(None, job, move || {
             let stored = engine.map(|engine| engine.stored_models());
@@ -774,12 +840,12 @@ impl HostCore {
             HostOutcome::Apply(Box::new(move |core, _, _| {
                 // It fills in only what this run does not know yet.
                 if let Some(stored) = stored {
-                    core.models.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
+                    core.models.service.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
                 }
                 if let Some(model) = last_used {
-                    core.models.apply(ModelsCommand::LastUsed(model)).ok();
+                    core.models.service.apply(ModelsCommand::LastUsed(model)).ok();
                 }
-                core.generation += 1;
+                core.kernel.generation += 1;
                 None
             }))
         });
@@ -791,14 +857,14 @@ impl HostCore {
     /// engine's registrations in charge; a document that cannot be read or admitted is reported and
     /// left as it is (see [`CustomListState`]).
     fn read_custom_providers(&mut self) {
-        self.diagnostics.frame().note_blocking();
-        self.take_custom_document(self.custom.store.read_document());
+        self.kernel.diagnostics.frame().note_blocking();
+        self.take_custom_document(self.models.custom.store.read_document());
     }
 
     /// Where the platform catalog is kept between runs, as the platform sent it. What an engine reads
     /// of it is another file, which its activator writes as it starts.
     fn platform_catalog_path(&self) -> PathBuf {
-        self.app.wiper.root().join(codepuppy_storage::relative_path(LayoutKey::LiveModels))
+        self.data_clear.wiper.root().join(codepuppy_storage::relative_path(LayoutKey::LiveModels))
     }
 
     /// Takes the platform catalog an earlier run kept. Without one, or with one this build does not
@@ -813,9 +879,9 @@ impl HostCore {
 
     /// Makes `platform` the platform catalog of the models domain, and of the one a data clear builds.
     fn take_platform_catalog(&mut self, platform: PlatformCatalogV4) {
-        self.catalog = self.catalog.with_platform(&platform);
+        self.models.catalog = self.models.catalog.with_platform(&platform);
         // A decoded catalog only replaces facts; the domain refuses none.
-        self.models.apply(ModelsCommand::PlatformCatalogArrived(platform)).ok();
+        self.models.service.apply(ModelsCommand::PlatformCatalogArrived(platform)).ok();
     }
 
     /// Takes `bytes`, a platform catalog as `GET /v1/models` answers it, into use and keeps it for the
@@ -837,18 +903,18 @@ impl HostCore {
             })
         })?;
         self.take_platform_catalog(platform);
-        self.generation += 1;
+        self.kernel.generation += 1;
         Ok(())
     }
 
     /// Reads the kept platform catalog back on the host lane. One that is fetched meanwhile is newer.
     fn restore_platform_catalog(&mut self) {
-        let (path, before) = (self.platform_catalog_path(), self.catalog.catalog.clone());
+        let (path, before) = (self.platform_catalog_path(), self.models.catalog.catalog.clone());
         let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
         let queued = self.queue_job(None, job, move || {
             let stored = codepuppy_storage::read_raw(&path);
             HostOutcome::Apply(Box::new(move |core, _, _| {
-                if core.catalog.catalog == before {
+                if core.models.catalog.catalog == before {
                     core.take_stored_catalog(stored);
                 }
                 None
@@ -868,7 +934,7 @@ impl HostCore {
             && let Ok(engine) = engine
         {
             // Facts of an older engine than the last one that ran are refused.
-            self.models.apply(ModelsCommand::EngineFactsArrived(engine)).ok();
+            self.models.service.apply(ModelsCommand::EngineFactsArrived(engine)).ok();
         }
         self.take_custom_document(custom);
         self.restore_platform_catalog();
@@ -892,12 +958,12 @@ impl HostCore {
     }
 
     pub(super) fn models_unknown(&self) -> bool {
-        matches!(self.models.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady)
+        matches!(self.models.service.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady)
     }
 
     fn take_custom_document(&mut self, stored: StoredCustomProviders) {
         let keyed = self.keyed_providers();
-        self.custom.list = match stored {
+        self.models.custom.list = match stored {
             Ok(None) => CustomListState::NotStored,
             Ok(Some(document)) => match models_binding::custom_list_of(&document, &keyed) {
                 Ok(list) => return self.take_custom_list(list),
@@ -918,7 +984,7 @@ impl HostCore {
         let key = self.draft_key(window);
         let mut props = models_binding::props(
             models,
-            self.session.snapshot(),
+            self.conversation.session.snapshot(),
             key.as_ref(),
             followup(settings),
             state.summary.picker_open,
@@ -926,7 +992,7 @@ impl HostCore {
             stopped_send(state, models),
         );
         // The picker searches with the window's query.
-        let keyed = self.start.account_known().then_some(&self.catalog.local_keyed_byok_providers);
+        let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {
             byok_providers: keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default(),
             form: state.custom_provider_form.clone(),
@@ -949,17 +1015,17 @@ impl DesktopHost {
     /// Re-reads the engine registration facts from the current source.
     pub fn refresh_models(&self) -> Result<ModelsSnapshot, ModelsError> {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        core.models.refresh().cloned()
+        core.kernel.generation += 1;
+        core.models.service.refresh().cloned()
     }
 
     /// Swaps the registration source (replay or file) and reads it.
     pub fn replace_registration(&self, source: Box<dyn RegistrationSource>) -> Result<ModelsSnapshot, ModelsError> {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
+        core.kernel.generation += 1;
         let source: Arc<dyn RegistrationSource> = Arc::from(source);
-        core.registration = Arc::clone(&source);
-        core.models.replace_source(Box::new(SharedRegistration(source))).cloned()
+        core.models.registration = Arc::clone(&source);
+        core.models.service.replace_source(Box::new(SharedRegistration(source))).cloned()
     }
 
     /// Takes `bytes`, a platform catalog as `GET /v1/models` answers it (`ModelCatalogV4`), into use and
@@ -969,7 +1035,7 @@ impl DesktopHost {
     pub fn apply_platform_catalog_bytes(&self, bytes: &[u8]) -> Result<ModelsSnapshot, HostError> {
         let mut core = self.core.borrow_mut();
         core.platform_catalog_arrived(bytes)?;
-        Ok(core.models.snapshot().clone())
+        Ok(core.models.service.snapshot().clone())
     }
 
     /// A press on the models page, its open picker included.
@@ -998,7 +1064,7 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        core.generation += 1;
+        core.kernel.generation += 1;
         match action {
             PickerAction::SetSearchQuery(query) => state.picker_query = query,
             PickerAction::Select(model) => core.choose_model(window, model),
@@ -1038,7 +1104,7 @@ impl DesktopHost {
     /// is saved: the models domain only takes a list that is on disk. A refused edit writes nothing.
     pub fn edit_custom_providers(&self, edit: CustomProviderEdit) -> Result<ModelsSnapshot, HostError> {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
+        core.kernel.generation += 1;
         // The edit changes the stored list, so that is read first.
         core.finish_models()?;
         match edit {
@@ -1052,17 +1118,17 @@ impl DesktopHost {
             edit => {
                 core.submit_custom_edit(None, edit)?;
                 core.finish_jobs();
-                if let Some(error) = core.custom.error.clone() {
+                if let Some(error) = core.models.custom.error.clone() {
                     return Err(error);
                 }
             }
         }
-        Ok(core.models.snapshot().clone())
+        Ok(core.models.service.snapshot().clone())
     }
 
     /// Why the last custom endpoint save failed, if it did.
     pub fn custom_providers_error(&self) -> Option<HostError> {
-        self.core.borrow().custom.error.clone()
+        self.core.borrow().models.custom.error.clone()
     }
 
     /// Forwards a models page action to the models and session domains. Drafts and sends belong
@@ -1077,7 +1143,7 @@ impl DesktopHost {
             return Err(HostError::UnknownWindow);
         }
         core.mark(StartupMilestone::InputReady);
-        core.generation += 1;
+        core.kernel.generation += 1;
         match action {
             ModelsAction::TogglePicker => {
                 if let Some(state) = core.windows.get_mut(&window) {
@@ -1103,9 +1169,11 @@ impl DesktopHost {
         let delivery = match action {
             ModelsAction::TogglePicker | ModelsAction::Select(_) | ModelsAction::Picker(_) => return Ok(()),
             ModelsAction::AppendDraft(typed) => {
-                return Ok(models_binding::append_draft(&mut core.session, &key, &typed)?);
+                return Ok(models_binding::append_draft(&mut core.conversation.session, &key, &typed)?);
             }
-            ModelsAction::DeleteBackward => return Ok(models_binding::delete_backward(&mut core.session, &key)?),
+            ModelsAction::DeleteBackward => {
+                return Ok(models_binding::delete_backward(&mut core.conversation.session, &key)?);
+            }
             ModelsAction::Reconcile => return core.submit_reconcile(window, key),
             ModelsAction::Send => followup(&settings),
             ModelsAction::SendWith(delivery) => delivery,
@@ -1115,7 +1183,7 @@ impl DesktopHost {
 
     /// What the start found in the custom endpoint document.
     pub fn custom_list(&self) -> CustomListState {
-        self.core.borrow().custom.list
+        self.core.borrow().models.custom.list
     }
 }
 
@@ -1570,7 +1638,7 @@ mod tests {
         fn draft(&self) -> String {
             let core = self.host.core.borrow();
             let key = core.draft_key(self.window).unwrap();
-            models_binding::draft_text(core.session.snapshot(), &key).to_owned()
+            models_binding::draft_text(core.conversation.session.snapshot(), &key).to_owned()
         }
 
         /// What a send of the typed draft would do now.
@@ -2320,7 +2388,7 @@ mod tests {
         page.press("models/picker");
         host.apply_platform_catalog_bytes(&catalog_bytes(&models)).unwrap();
         page.settle();
-        let (choices, facts) = (page.models().choices, host.core.borrow().catalog.clone());
+        let (choices, facts) = (page.models().choices, host.core.borrow().models.catalog.clone());
         assert_eq!(choices.iter().filter(|choice| choice.key.source == ModelSource::Platform).count(), 3);
         assert!(choices.iter().any(|choice| choice.traits.is_some()));
         assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&models));
@@ -2332,7 +2400,7 @@ mod tests {
             // A staged start publishes the sign-in it restored, and nobody is signed in on this disk.
             host.account_facts_arrived(known.clone()).unwrap();
             page.press("models/picker");
-            assert_eq!(host.core.borrow().catalog, facts, "{order:?}");
+            assert_eq!(host.core.borrow().models.catalog, facts, "{order:?}");
             assert_eq!(page.models().choices, choices, "{order:?}");
         }
     }
@@ -2349,12 +2417,12 @@ mod tests {
         let host = start(&root, &engine, known.clone(), StartOrder::BeforeFirstFrame);
         host.apply_platform_catalog_bytes(&catalog_bytes(&["glm-5.3"])).unwrap();
         host.flush_background();
-        let before = (host.core.borrow().catalog.clone(), host.models_snapshot());
+        let before = (host.core.borrow().models.catalog.clone(), host.models_snapshot());
         for bytes in [v3.as_slice(), b"{}", b"", b"\xff\xfe"] {
             let refused = Err(HostError::Models(ModelsError::Catalog(CatalogError::Invalid)));
             assert_eq!(host.apply_platform_catalog_bytes(bytes), refused);
             host.flush_background();
-            assert_eq!((host.core.borrow().catalog.clone(), host.models_snapshot()), before);
+            assert_eq!((host.core.borrow().models.catalog.clone(), host.models_snapshot()), before);
             assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&["glm-5.3"]));
         }
         drop(host);
@@ -2363,7 +2431,7 @@ mod tests {
         for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
             let host = start(&root, &engine, known.clone(), order);
             let page = Page::open(&host);
-            assert_eq!(host.core.borrow().catalog, CatalogFacts::default(), "{order:?}");
+            assert_eq!(host.core.borrow().models.catalog, CatalogFacts::default(), "{order:?}");
             assert!(page.shows("models/picker"));
         }
         assert_eq!(read(&root.catalog_path()).unwrap(), v3, "the file is left as it is");
@@ -2378,7 +2446,7 @@ mod tests {
         host.core.borrow_mut().restore_platform_catalog();
         host.apply_platform_catalog_bytes(&catalog_bytes(&["qwen4-max"])).unwrap();
         host.flush_background();
-        let catalog = host.core.borrow().catalog.catalog.clone().unwrap();
+        let catalog = host.core.borrow().models.catalog.catalog.clone().unwrap();
         let ids: Vec<&str> = catalog.platform_models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["qwen4-max"]);
     }

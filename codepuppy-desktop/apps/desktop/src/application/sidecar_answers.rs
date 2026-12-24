@@ -625,23 +625,23 @@ impl HostCore {
         };
         let domains = HostDomains {
             packages: packages.clone(),
-            cloud: Arc::clone(&self.cloud),
-            clock: Arc::clone(&self.clock),
-            notes: Arc::clone(&self.answered),
-            gate: Arc::clone(&self.answering),
+            cloud: Arc::clone(&self.cloud.host),
+            clock: Arc::clone(&self.kernel.clock),
+            notes: Arc::clone(&self.cloud.answered),
+            gate: Arc::clone(&self.cloud.answering),
             patience: INSTALL_ANSWER,
         };
         SidecarAnswers {
             packages,
             credentials: self.extensions_host().package_credentials(),
             automations: Arc::downgrade(&self.automation.host),
-            cloud: Arc::clone(&self.cloud),
+            cloud: Arc::clone(&self.cloud.host),
             writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
-            language: customization::language(self.locale),
-            ids: Arc::clone(&self.ids),
-            clock: Arc::clone(&self.clock),
-            notes: Arc::clone(&self.answered),
-            gate: Arc::clone(&self.answering),
+            language: customization::language(self.kernel.locale),
+            ids: Arc::clone(&self.kernel.ids),
+            clock: Arc::clone(&self.kernel.clock),
+            notes: Arc::clone(&self.cloud.answered),
+            gate: Arc::clone(&self.cloud.answering),
             delegated: Arc::new(domains),
         }
     }
@@ -649,7 +649,7 @@ impl HostCore {
     /// Shows what engines were told since the last look. Returns whether anything changed already.
     pub(super) fn show_answered(&mut self) -> bool {
         self.reread_ledgers();
-        let account = self.answered.account.swap(false, Ordering::SeqCst);
+        let account = self.cloud.answered.account.swap(false, Ordering::SeqCst);
         if account {
             self.publish_account();
         }
@@ -659,7 +659,7 @@ impl HostCore {
     /// Reads the ledgers again that are not what the windows show any more, each on its own lane and in
     /// order with every other change of it. Returns whether a lane could not take that now.
     pub(super) fn reread_ledgers(&mut self) -> bool {
-        let notes = Arc::clone(&self.answered);
+        let notes = Arc::clone(&self.cloud.answered);
         if notes.extensions.swap(false, Ordering::SeqCst) {
             let host = Arc::clone(&self.extensions.host);
             let queued = self.submit_lane_work(None, LaneName::Host, move || -> HostApply {
@@ -682,18 +682,18 @@ impl HostCore {
 
     /// What the windows show of the ledgers is of an earlier identity: both are read again.
     pub(super) fn outdate_ledgers(&mut self) {
-        self.answered.extensions.store(true, Ordering::SeqCst);
-        self.answered.automations.store(true, Ordering::SeqCst);
+        self.cloud.answered.extensions.store(true, Ordering::SeqCst);
+        self.cloud.answered.automations.store(true, Ordering::SeqCst);
         self.reread_ledgers();
     }
 
     /// [`Self::reread_ledgers`] on this thread, for lanes that take nothing any more. Off the frame only.
     pub(super) fn read_ledgers_here(&mut self) {
-        if self.answered.extensions.swap(false, Ordering::SeqCst) {
+        if self.cloud.answered.extensions.swap(false, Ordering::SeqCst) {
             let view = self.extensions_host().view();
             self.show_extensions(view);
         }
-        if self.answered.automations.swap(false, Ordering::SeqCst) {
+        if self.cloud.answered.automations.swap(false, Ordering::SeqCst) {
             let view = self.automations().view();
             self.automation.view = view;
         }

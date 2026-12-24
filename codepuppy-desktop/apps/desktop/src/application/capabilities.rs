@@ -82,28 +82,30 @@ impl HostCore {
         for row in &now.packages {
             match before.packages.iter().find(|old| old.package.key == row.package.key) {
                 Some(old) if old.package != row.package => {
-                    self.capabilities.invalidate(&InvalidateReason::PackageDigest(row.package.key.clone()));
+                    self.extensions.capabilities.invalidate(&InvalidateReason::PackageDigest(row.package.key.clone()));
                 }
                 Some(old) if old.state != row.state => {
-                    self.capabilities.invalidate(&InvalidateReason::Authorization(row.package.key.clone()));
+                    self.extensions.capabilities.invalidate(&InvalidateReason::Authorization(row.package.key.clone()));
                 }
                 Some(_) => {}
-                None => self.capabilities.invalidate(&InvalidateReason::PackageDigest(row.package.key.clone())),
+                None => {
+                    self.extensions.capabilities.invalidate(&InvalidateReason::PackageDigest(row.package.key.clone()))
+                }
             }
         }
         for old in &before.packages {
             if !now.packages.iter().any(|row| row.package.key == old.package.key) {
-                self.capabilities.invalidate(&InvalidateReason::PackageDigest(old.package.key.clone()));
+                self.extensions.capabilities.invalidate(&InvalidateReason::PackageDigest(old.package.key.clone()));
             }
         }
         // Read ahead of the first send. The rows are in memory, so this cannot wait for the ledger.
-        self.capabilities.warm(&CommittedRows { view: now, project: None }).ok();
+        self.extensions.capabilities.warm(&CommittedRows { view: now, project: None }).ok();
     }
 
     /// Takes the capability snapshot of a send from `window`'s chat. It never holds up the send: the
     /// engine reads the published runtime snapshot itself.
     pub(super) fn capabilities_for_send(&mut self, window: WindowId) {
-        let lookup = self.clock.monotonic();
+        let lookup = self.kernel.clock.monotonic();
         let account = self.account.host.as_ref().map(|account| account.service.snapshot());
         let chat = self.chat_project(window);
         let versions = SnapshotVersions {
@@ -112,12 +114,12 @@ impl HostCore {
             engine_generation: self.server.engine_generation,
             config_revision: self.settings.shared_snapshot().ui.as_ref().map(|ui| ui.revision.clone()),
             policy_revision: None,
-            registration: self.registrations,
+            registration: self.extensions.registrations,
             workspace: chat.as_ref().map(|(_, workspace, _)| (workspace.clone(), true)),
         };
         let project = chat.as_ref().map(|(project, ..)| project);
         let rows = CommittedRows { view: &self.extensions.view, project };
-        self.capabilities.snapshot_for_send(&versions, &rows).ok();
-        self.diagnostics.record_permission_context(lookup, self.clock.monotonic());
+        self.extensions.capabilities.snapshot_for_send(&versions, &rows).ok();
+        self.kernel.diagnostics.record_permission_context(lookup, self.kernel.clock.monotonic());
     }
 }

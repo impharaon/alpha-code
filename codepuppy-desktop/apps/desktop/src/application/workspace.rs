@@ -26,6 +26,57 @@ use super::*;
 use crate::composition::local::protected_for_user;
 use crate::windows::WorkspaceWindow;
 
+/// What the engine adapter reported about one workspace's files and changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceFacts {
+    pub files: Vec<feature_workspace::FileTreeItemView>,
+    pub changes: Vec<feature_workspace::ChangedFileView>,
+    /// Hunks of each changed path.
+    pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
+}
+
+/// The workspace scope (`LifecycleScope::Workspace`): the open workspaces, their canonical roots,
+/// the facts the engine reported and the terminals a PTY backend confirmed.
+pub(super) struct WorkspaceScope {
+    /// Shared with the folder lane, which attaches windows after a lookup.
+    pub(super) service: Arc<DesktopWorkspaces>,
+    /// Shared with the preview authority and the approval check.
+    pub(super) roots: WorkspaceRoots,
+    /// The workspace a new window composes in; `None` until one was chosen. Never the data root.
+    pub(super) default_directory: Option<CanonicalDirectory>,
+    /// The files and the git of the open folders. Off the frame only.
+    pub(super) disk: codepuppy_workspace::FolderDisk,
+    pub(super) facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
+    pub(super) running_terminals: BTreeSet<LeaseId>,
+    /// Runs the terminals; `None` when nothing can. The registry ends a session with its lease.
+    pub(super) pty: Option<Arc<dyn PtySupervisor>>,
+    /// Keeps the folder opened last for the next run.
+    pub(super) app_state: AppStateFileStore,
+    pub(super) previews: PreviewScope,
+}
+
+/// The preview domain and the effects its adapters still have to carry out.
+pub(super) struct PreviewScope {
+    pub(super) service: codepuppy_preview::PreviewService,
+    pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
+    pub(super) effects: Vec<codepuppy_preview::Effect>,
+    /// Reads the bytes of an authorised workspace file; `None` leaves the read to an adapter.
+    pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
+    /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
+    pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Whether any pane had a native view when `views` was last brought up to date.
+    pub(super) had_views: bool,
+}
+
+/// The native views of the preview panes.
+pub trait PreviewViewsPort: Send + Sync {
+    /// Where the views load their documents from, on any thread.
+    fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>);
+    /// Opens, places, hides and closes the view of every window as its pane in `panes` says. Returns the
+    /// views that could not be shown.
+    fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
+}
+
 /// The window shows no file that it could edit, or not any more.
 const NOTHING_TO_EDIT: HostError = HostError::Workspace(DomainError::File(FileError::NoText));
 /// Size a terminal starts with. The page wraps what it shows, so this is only what programs are told.
@@ -105,7 +156,7 @@ impl HostCore {
     /// is asked again on the next poll.
     fn store_last_folder(&mut self) {
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
-        let (store, stored) = (self.app.app_state.clone(), folder.clone());
+        let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || -> HostApply {
             // One that cannot be stored leaves the next start without a folder.
             store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
@@ -123,11 +174,11 @@ impl HostCore {
         if windows.is_empty() || !self.workspace.service.start_restoring() {
             return;
         }
-        let asked = self.workspace.default_directory.is_some() || self.app.deep_links.pending() > 0;
+        let asked = self.workspace.default_directory.is_some() || self.links.pending() > 0;
         if asked || self.windows.values().any(|state| state.chat.is_some() || !state.opening.is_empty()) {
             return;
         }
-        let (store, service) = (self.app.app_state.clone(), Arc::clone(&self.workspace.service));
+        let (store, service) = (self.workspace.app_state.clone(), Arc::clone(&self.workspace.service));
         let find = move || -> HostApply {
             let last = store.read().ok().and_then(|document| document.state().last_active_workspace);
             let attach = |folder: CanonicalDirectory| {
@@ -242,7 +293,7 @@ impl HostCore {
             // The window starts without a folder and offers to choose one.
             (Some(Opening::Folder(_)), Err(_)) | (None, _) => {}
         }
-        self.generation += 1;
+        self.kernel.generation += 1;
     }
 
     /// Shares the open workspaces with the preview authority and the approval check.
@@ -265,12 +316,12 @@ impl HostCore {
             // Only a part of a message has such a text; the authority is asked about nothing else again.
             if let codepuppy_preview::Effect::Fetch { window, request, grant } = effect
                 && let Some(text) = self.message_text(&grant.resource)
-                && self.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
+                && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
             {
                 texts.push((*window, *request, text.to_owned()));
                 continue;
             }
-            match (effect, self.previews.reader.clone()) {
+            match (effect, self.workspace.previews.reader.clone()) {
                 (codepuppy_preview::Effect::Fetch { window, request, grant }, Some(reader))
                     if grant.location.is_some()
                         && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. }) =>
@@ -294,7 +345,7 @@ impl HostCore {
                         failed.push(picture_of(job, None));
                     }
                 }
-                (other, _) => self.previews.effects.push(other.clone()),
+                (other, _) => self.workspace.previews.effects.push(other.clone()),
             }
         }
         let delivered = texts.into_iter().flat_map(|(window, request, text)| {
@@ -306,12 +357,12 @@ impl HostCore {
         });
         for next in failed.into_iter().chain(delivered) {
             if let Ok(next) = self.apply_preview(next) {
-                self.previews.effects.extend(next.effects);
+                self.workspace.previews.effects.extend(next.effects);
             }
         }
         // A file that is not shown any more is not typed in either.
         self.windows.ids().into_iter().for_each(|window| self.follow_preview(window));
-        self.generation += 1;
+        self.kernel.generation += 1;
         Ok(outcome)
     }
 
@@ -319,7 +370,7 @@ impl HostCore {
     /// else by then ignores what comes back, and the job itself stops early.
     fn convert_document(&mut self, job: codepuppy_preview::OfficeConversionJob) -> Result<(), TaskSubmitError> {
         let (window, request, source_digest) = (job.window, job.request, job.source_digest);
-        let source = self.previews.service.document(&source_digest);
+        let source = self.workspace.previews.service.document(&source_digest);
         let failed = codepuppy_preview::Command::OfficeFailed { window, request };
         let ended = failed.clone();
         let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.preview(ended));
@@ -342,7 +393,7 @@ impl HostCore {
     /// document.
     fn decode_picture(&mut self, job: codepuppy_preview::PictureJob) -> Result<(), TaskSubmitError> {
         let window = job.window;
-        let source = self.previews.service.document(&job.source_digest);
+        let source = self.workspace.previews.service.document(&job.source_digest);
         let ended = picture_of(&job, None);
         let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.preview(ended));
         let decode = move || -> HostApply {
@@ -357,14 +408,14 @@ impl HostCore {
         &mut self,
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, codepuppy_preview::DomainError> {
-        let (session, reports) = (self.session.snapshot(), self.automation.reports.as_slice());
-        let ports = MessageTexts { granted: self.previews.authority.as_ref(), session, reports };
-        self.previews.service.apply(command, &ports)
+        let (session, reports) = (self.conversation.session.snapshot(), self.automation.reports.as_slice());
+        let ports = MessageTexts { granted: self.workspace.previews.authority.as_ref(), session, reports };
+        self.workspace.previews.service.apply(command, &ports)
     }
 
     /// The text part of a message `resource` names, if the host holds it.
     pub(super) fn message_text(&self, resource: &PreviewResourceRef) -> Option<&str> {
-        message_text(self.session.snapshot(), &self.automation.reports, resource)
+        message_text(self.conversation.session.snapshot(), &self.automation.reports, resource)
     }
 
     pub(super) fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::ViewProps {
@@ -374,7 +425,7 @@ impl HostCore {
         let directory = chat.map(|chat| chat.directory.clone()).or_else(opening);
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
         let terminals = chat.map(|chat| self.terminals_of(window, &chat.workspace)).unwrap_or_default();
-        let pane = self.previews.service.pane(window);
+        let pane = self.workspace.previews.service.pane(window);
         let sources = WorkspaceSources { facts, terminals: &terminals, running: &self.workspace.running_terminals };
         let mut props =
             workspace_binding::page_props(directory.as_ref(), &state.workspace_view, sources, pane.as_ref());
@@ -398,7 +449,7 @@ impl HostCore {
     fn shown_file(&self, window: WindowId) -> Option<DraftKey> {
         use codepuppy_preview::PreviewStatus::{BlockedNotAuthorised, IntegrityMismatch};
         let chat = self.windows.get(&window)?.chat.as_ref()?;
-        let pane = self.previews.service.pane(window)?;
+        let pane = self.workspace.previews.service.pane(window)?;
         let PreviewResourceRef::WorkspaceFile { workspace_id, relative_path } = &pane.current()?.resource else {
             return None;
         };
@@ -457,14 +508,16 @@ impl HostCore {
         let is_edited =
             file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
         let shown = is_on_page && !is_edited;
-        let previews = &self.previews.service;
+        let previews = &self.workspace.previews.service;
         if previews.shows_region(window) != shown && previews.pane(window).is_some() {
             self.preview(codepuppy_preview::Command::ShowRegion { window, shown }).ok();
         }
         let Some(state) = self.windows.get(&window).filter(|_| shown) else { return };
         let mode = state.summary.surface.mode();
         // What another entry of the pane had is gone with it, and the layout may have stayed the same.
-        if let Some(bounds) = state.preview_region.filter(|bounds| self.previews.service.wants_place(window, *bounds)) {
+        if let Some(bounds) =
+            state.preview_region.filter(|bounds| self.workspace.previews.service.wants_place(window, *bounds))
+        {
             self.preview(codepuppy_preview::Command::PlaceNative { window, mode, bounds }).ok();
         }
     }
@@ -472,11 +525,11 @@ impl HostCore {
     /// Brings the native view of every window to what its preview pane says now. A view that could not be
     /// opened is tried again at the next poll.
     pub(super) fn follow_preview_views(&mut self) {
-        let Some(views) = self.previews.views.clone() else { return };
-        let has_views = self.previews.service.has_native_views();
+        let Some(views) = self.workspace.previews.views.clone() else { return };
+        let has_views = self.workspace.previews.service.has_native_views();
         // The one that is gone is closed too.
-        if std::mem::replace(&mut self.previews.had_views, has_views) || has_views {
-            views.follow_panes(&self.previews.service.snapshot());
+        if std::mem::replace(&mut self.workspace.previews.had_views, has_views) || has_views {
+            views.follow_panes(&self.workspace.previews.service.snapshot());
         }
     }
 
@@ -842,7 +895,7 @@ impl HostCore {
     /// Reads the files of `workspace` that `changed` names again in every pane that shows one.
     fn read_files_again(&mut self, workspace: &WorkspaceId, changed: impl Fn(&str) -> bool) {
         for window in self.windows.ids() {
-            let shown = self.previews.service.pane(window);
+            let shown = self.workspace.previews.service.pane(window);
             let shown = shown.as_ref().and_then(|pane| pane.current()).map(|shown| &shown.resource);
             if let Some(PreviewResourceRef::WorkspaceFile { workspace_id, relative_path }) = shown
                 && workspace_id == workspace
@@ -997,7 +1050,7 @@ impl HostCore {
     fn new_terminal(&mut self, window: WindowId) -> Result<(), HostError> {
         let chat = self.chat_of(window)?;
         let lease = ResourceLease {
-            lease_id: self.ids.mint_lease_id(),
+            lease_id: self.kernel.ids.mint_lease_id(),
             owner: LeaseOwner::Window { id: window },
             generation: LeaseGeneration::new(1),
         };
@@ -1134,7 +1187,7 @@ impl HostCore {
             }
         }
         if changed {
-            self.generation += 1;
+            self.kernel.generation += 1;
         }
         changed
     }
@@ -1317,19 +1370,19 @@ impl DesktopHost {
     }
 
     pub fn preview_pane(&self, window: WindowId) -> Option<codepuppy_preview::PaneSnapshot> {
-        self.core.borrow().previews.service.pane(window)
+        self.core.borrow().workspace.previews.service.pane(window)
     }
 
     /// The verified bytes with `digest` that some window's pane shows now, for the web view or converter
     /// that draws them; `None` as soon as no pane does.
     pub fn preview_document(&self, digest: &codepuppy_contracts::primitives::Sha256Digest) -> Option<Arc<[u8]>> {
-        self.core.borrow().previews.service.document(digest)
+        self.core.borrow().workspace.previews.service.document(digest)
     }
 
     /// The same documents for the backend that serves them to web views from a thread of its own. What a
     /// pane does not show any more, such as after its access was withdrawn, is not served either.
     pub fn preview_documents(&self) -> Arc<dyn PreviewDocumentSource> {
-        Arc::new(self.core.borrow().previews.service.documents())
+        Arc::new(self.core.borrow().workspace.previews.service.documents())
     }
 
     /// Brings the native view of every window to what its preview pane says now: placed, hidden, shown
@@ -1340,7 +1393,7 @@ impl DesktopHost {
         surfaces: &PreviewSurfaces<B>,
         binding: impl Fn(&McpAppViewId) -> Option<McpAppBinding>,
     ) -> Vec<(WindowId, WebSurfaceError)> {
-        let panes = self.core.borrow().previews.service.snapshot();
+        let panes = self.core.borrow().workspace.previews.service.snapshot();
         surfaces.follow_panes(&panes, binding)
     }
 
@@ -1355,7 +1408,7 @@ impl DesktopHost {
 
     /// Preview effects (reads to start or cancel, native views to show or hide) since the last take.
     pub fn take_preview_effects(&self) -> Vec<codepuppy_preview::Effect> {
-        std::mem::take(&mut self.core.borrow_mut().previews.effects)
+        std::mem::take(&mut self.core.borrow_mut().workspace.previews.effects)
     }
 
     /// A press on the workspace page as `window` drew it. A page of a folder the window has left asks
@@ -1429,7 +1482,7 @@ impl DesktopHost {
                 core.preview(codepuppy_preview::Command::Forward { window })?;
             }
         }
-        core.generation += 1;
+        core.kernel.generation += 1;
         Ok(())
     }
 
@@ -1443,13 +1496,13 @@ impl DesktopHost {
     /// them for idle. Asked again and again; each folder is named when its turn comes.
     pub fn viewed_folders_due(&self) -> Vec<CanonicalDirectory> {
         let core = self.core.borrow();
-        core.workspace.service.viewed_folders_due(core.clock.monotonic().nanos() / 1_000_000)
+        core.workspace.service.viewed_folders_due(core.kernel.clock.monotonic().nanos() / 1_000_000)
     }
 
     /// What the engine adapter reported about a workspace's files and changes.
     pub fn report_workspace(&self, workspace: WorkspaceId, facts: WorkspaceFacts) {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
+        core.kernel.generation += 1;
         core.workspace.facts.insert(workspace, facts);
     }
 
@@ -1457,7 +1510,7 @@ impl DesktopHost {
     /// shows as not running.
     pub fn report_terminal(&self, lease: LeaseId, running: bool) {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
+        core.kernel.generation += 1;
         if running {
             core.workspace.running_terminals.insert(lease);
         } else {
@@ -2015,7 +2068,7 @@ mod tests {
         let path = second.0.to_str().unwrap().to_owned();
         host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
         // The step that moves the window is the one that takes the file away: nothing runs between.
-        let ended = host.core.borrow_mut().folders.finish();
+        let ended = host.core.borrow_mut().kernel.lanes.folder.finish();
         host.core.borrow_mut().absorb_jobs(ended);
         assert_eq!(host.chat(window).unwrap().directory, second.directory());
         assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised);
@@ -2198,7 +2251,7 @@ mod tests {
     fn what_two_lanes_write_down_for_the_next_start_is_all_there_then() {
         let data = Arc::new(Folder::new("two-writers", &[]));
         let host = host_over(&data, None, |_| {});
-        let store = host.core.borrow().app.app_state.clone();
+        let store = host.core.borrow().workspace.app_state.clone();
         let together = std::sync::Barrier::new(2);
         for round in 0..40 {
             let folder = CanonicalDirectory::new(format!("/work/{round}")).unwrap();

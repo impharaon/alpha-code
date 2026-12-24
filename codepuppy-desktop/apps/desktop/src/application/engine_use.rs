@@ -30,8 +30,8 @@ impl HostCore {
     /// Whether the draft of `key` is already waiting for the engine. A draft changed since then is
     /// sent after the one that waits.
     pub(super) fn is_waiting_to_send(&mut self, key: &DraftKey, delivery: PromptDelivery) -> bool {
-        let draft = self.session.snapshot().drafts.get(key);
-        let Some(waiting) = self.server.starting.iter_mut().find(|send| &send.key == key) else { return false };
+        let draft = self.conversation.session.snapshot().drafts.get(key);
+        let Some(waiting) = self.conversation.starting.iter_mut().find(|send| &send.key == key) else { return false };
         if waiting.draft.as_ref() != draft {
             waiting.again = Some(delivery);
         }
@@ -41,8 +41,8 @@ impl HostCore {
     /// The first prompt of the new chat of `slot`, if it waits for the engine, goes on waiting as the
     /// prompt of the session it starts.
     pub(super) fn leave_waiting_send(&mut self, slot: &DraftKey) {
-        if let Some(waiting) = self.server.starting.iter_mut().find(|send| &send.key == slot) {
-            self.session.leave_unsent_chat(&mut waiting.prepared);
+        if let Some(waiting) = self.conversation.starting.iter_mut().find(|send| &send.key == slot) {
+            self.conversation.session.leave_unsent_chat(&mut waiting.prepared);
             waiting.key.clone_from(waiting.prepared.key());
         }
     }
@@ -60,8 +60,8 @@ impl HostCore {
         match engine.request(LeaseOwner::Window { id: window }, demand) {
             Ok(EngineAnswer::Ready(held)) => self.begin_send(EngineHold::new(engine, held), window, key, prepared),
             Ok(EngineAnswer::Starting(starting)) => {
-                let draft = self.session.snapshot().drafts.get(&key).cloned();
-                self.server.starting.push(StartingSend {
+                let draft = self.conversation.session.snapshot().drafts.get(&key).cloned();
+                self.conversation.starting.push(StartingSend {
                     starting,
                     window,
                     key,
@@ -98,13 +98,13 @@ impl HostCore {
             message_id,
             receipt: engine.send(&submission),
         })?;
-        self.session.begin_prompt_submission(prepared);
+        self.conversation.session.begin_prompt_submission(prepared);
         Ok(())
     }
 
     /// The engine did not come up: nothing was sent and the draft is as it was.
     fn not_sent(&mut self, window: WindowId, _error: &AcquireError) {
-        self.generation += 1;
+        self.kernel.generation += 1;
         if let Some(state) = self.windows.get_mut(&window) {
             state.transient = Some(SendNotice::EngineOffline);
         }
@@ -113,12 +113,20 @@ impl HostCore {
     /// Settles one waiting prompt by how its request for the engine ended.
     fn engine_answered(&mut self, engine: &Arc<LazyEngine>, send: StartingSend, answer: EnginePoll) {
         let StartingSend { starting, window, key, directory, prepared, draft, again } = send;
-        self.generation += 1;
+        self.kernel.generation += 1;
         let held = match answer {
             EnginePoll::Ready(held) => held,
             EnginePoll::Failed(error) => return self.not_sent(window, &error),
             EnginePoll::Starting => {
-                self.server.starting.push(StartingSend { starting, window, key, directory, prepared, draft, again });
+                self.conversation.starting.push(StartingSend {
+                    starting,
+                    window,
+                    key,
+                    directory,
+                    prepared,
+                    draft,
+                    again,
+                });
                 return;
             }
         };
@@ -139,21 +147,21 @@ impl HostCore {
     pub(super) fn follow_engine(&mut self) -> bool {
         let Some(engine) = self.server.engine.clone() else { return false };
         engine.registry().tick();
-        let before = self.generation;
-        for (milestone, at) in self.diagnostics.milestones() {
+        let before = self.kernel.generation;
+        for (milestone, at) in self.kernel.diagnostics.milestones() {
             // One the timeline has already stays as it is.
-            self.timeline.mark(milestone, at, None).ok();
+            self.kernel.timeline.mark(milestone, at, None).ok();
         }
-        for send in std::mem::take(&mut self.server.starting) {
+        for send in std::mem::take(&mut self.conversation.starting) {
             match engine.poll(&send.starting) {
-                EnginePoll::Starting => self.server.starting.push(send),
+                EnginePoll::Starting => self.conversation.starting.push(send),
                 answer => self.engine_answered(&engine, send, answer),
             }
         }
         self.take_over_engine();
         self.follow_events(&engine);
         self.report_viewed_folders(&engine);
-        self.generation != before
+        self.kernel.generation != before
     }
 
     /// Takes over the generation of the engine that runs now, once, with what it registered.
@@ -164,12 +172,12 @@ impl HostCore {
         }
         self.server.registered = running;
         if let Some(generation) = running {
-            self.generation += 1;
+            self.kernel.generation += 1;
             self.server.news.engine_replaced();
             self.advance_engine_generation(generation);
-            self.registrations += 1;
+            self.extensions.registrations += 1;
             // A failed read leaves the facts unknown, which the snapshot says.
-            self.models.refresh().ok();
+            self.models.service.refresh().ok();
             self.list_chats_of_windows();
             self.workspace.service.views_unknown();
         }
@@ -178,8 +186,8 @@ impl HostCore {
     /// Waits for the engine on behalf of every waiting prompt and sends it. Off the frame only.
     pub(super) fn finish_starting_sends(&mut self) {
         let Some(engine) = self.server.engine.clone() else { return };
-        while !self.server.starting.is_empty() {
-            let send = self.server.starting.remove(0);
+        while !self.conversation.starting.is_empty() {
+            let send = self.conversation.starting.remove(0);
             let answer = match engine.wait(&send.starting) {
                 Ok(held) => EnginePoll::Ready(held),
                 Err(error) => EnginePoll::Failed(error),

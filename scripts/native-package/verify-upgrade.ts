@@ -31,8 +31,9 @@ import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { archiveApplication, assembleApplication, buildDesktop, cargoTarget, clientVersion, filesBelow } from "./build-candidate"
 import { APP_IDS, DATA_ROOTS, RUNTIME_MANIFEST, appBundle, engineDirectory, executable, identityProblems, releaseFile, type Channel } from "./candidate"
+import { subjectOf } from "./benchmarks"
 import { smokeProblems } from "./builds"
-import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
+import { detachedFolder, developerFolders, openCandidate, productTrees, unpack } from "./detached"
 import { repository } from "./engine-runtime"
 import { artifact, feedBridgeProblems, feedName, updaterFeed } from "./release"
 import { DEFAULT_RELEASE_REPO } from "./release-manifest"
@@ -245,9 +246,11 @@ async function main() {
     const native = join(at("native"), appBundle(RELEASED))
     let channel = RELEASED
     let holds = "the application of the candidate"
+    let candidate: object | undefined
     if (values.bundle) {
       const opened = openCandidate(values.bundle)
       channel = opened.candidate.channel
+      candidate = subjectOf(opened.candidate, opened.runtime, productTrees(opened.candidate.sourceCommit))
       unpack(opened, dirname(native))
     } else {
       holds = "the program of this tree, without an engine"
@@ -417,6 +420,7 @@ async function main() {
     const first = taken.said.find((line) => line.updater)!
     const report = {
       schemaVersion: 1,
+      candidate,
       released: { ...released, electronUpdater: first.updater, archiveSha256: createHash("sha256").update(readFileSync(values.released)).digest("hex") },
       native: { version, channel, holds, bundleId: APP_IDS[channel], program: basename(executable(installed)) },
       underTest: { bundleId: TEST_ID, signature: "ad hoc", requirement: `identifier "${TEST_ID}"` },

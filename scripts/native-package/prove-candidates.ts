@@ -1,0 +1,178 @@
+#!/usr/bin/env bun
+// Makes the candidates of this commit and proves them, all of it in one command:
+//
+//   bun scripts/native-package/prove-candidates.ts --out <folder outside the repository> --released <codepuppy-mac-arm64.zip>
+//       [--channel prod] [--build native267|native267RustAi] [--journeys 10] [--benchmarks] [--slot <lock file>] [--records]
+//
+// Without `--build` it goes through both, one after the other. Each step is a script of its own that says what it proves; here is only
+// their order, and what became of each. A step that fails is not tried again and does not keep the others from their turn: only what is
+// left of a build is left out when there is no candidate of it. `--journeys` is how often the journey of the user is walked, and every
+// time counts. With `--slot` each step waits for that file, so that other work of this computer gets in between.
+//
+// What the steps found lies in `<out>/evidence/<build>/`, what they printed in `<out>/logs/<build>/`. With `--records`, and only when
+// everything held, the findings of the build that is shipped take the place of the ones in `docs/verification`, and the readiness
+// report and the pages there name that candidate and its numbers. What the pages conclude from them stays with whoever wrote it.
+import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { parseArgs } from "node:util"
+import { receiptOf } from "../native-architecture/records"
+import { READINESS, numbersOf } from "../native-architecture/verify-t24-parity"
+import { cellName } from "./benchmarks"
+import { BUILDS, type BuildId } from "./builds"
+import { appBundle, releaseFile, type Channel } from "./candidate"
+import { repository } from "./engine-runtime"
+import { EVIDENCE_FILE, SAMPLES, UPGRADE_FILE } from "./release"
+import { REPORT_FILE } from "./run-benchmarks"
+import { EVIDENCE_FILE as JOURNEY_FILE } from "./verify-t22-t25"
+
+/** The build that is shipped (ADR-061#rust). */
+const SHIPPED: BuildId = "native267"
+/** Where each finding is kept in this repository. */
+const placeOf = (receipt: string) => join(repository, dirname(receiptOf(receipt)))
+const RECORDS = {
+  ...Object.fromEntries([EVIDENCE_FILE, SAMPLES, UPGRADE_FILE].map((name) => [name, placeOf(EVIDENCE_FILE)])),
+  ...Object.fromEntries([JOURNEY_FILE, REPORT_FILE].map((name) => [name, placeOf(name)])),
+}
+
+/** The candidates of one commit and what became of each step, as the record keeps them. */
+const SUMMARY_FILE = "candidates.json"
+interface Summary {
+  candidates: { build: string; bundleBytes: number; desktopBytes: number; files: number; zipBytes: number; dmgBytes: number }[]
+  steps: { build: string; step: string; held: boolean; seconds: number }[]
+}
+
+const table = (head: string[], rows: (string | number)[][]) => [head, head.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n")
+const megabytes = (bytes: number) => `${(bytes / 1e6).toFixed(1)} MB`
+/** The candidates side by side: how large they are, and how long each step took. */
+export function candidatesTable({ candidates, steps }: Summary) {
+  const names = [...new Set(steps.map((one) => one.step.replace(/-\d+$/, "")))]
+  const took = (build: string, name: string) => {
+    const own = steps.filter((one) => one.build === build && one.step.replace(/-\d+$/, "") === name)
+    if (own.length === 0) return "—"
+    const seconds = own.map((one) => one.seconds)
+    const range = Math.min(...seconds) === Math.max(...seconds) ? `${seconds[0]}` : `${Math.min(...seconds)}–${Math.max(...seconds)}`
+    return `${own.filter((one) => one.held).length}/${own.length} 通过，${range} 秒`
+  }
+  return table(["", ...candidates.map((one) => `\`${one.build}\``)], [
+    ["应用", ...candidates.map((one) => `${megabytes(one.bundleBytes)}，${one.files} 个文件`)],
+    ["其中桌面程序", ...candidates.map((one) => megabytes(one.desktopBytes))],
+    ["zip / dmg", ...candidates.map((one) => `${megabytes(one.zipBytes)} / ${megabytes(one.dmgBytes)}`)],
+    ...names.map((name) => [`\`${name}\``, ...candidates.map((one) => took(one.build, name))]),
+  ])
+}
+/** The medians in milliseconds: the milestones the desktop notes itself, then what the servers and the command of the test saw. */
+export function numbersTables(cells: ReturnType<typeof numbersOf>["cells"]) {
+  const of = (part: "p50Ms" | "loopbackObservedP50Ms", names: Record<string, string>) =>
+    table(["插件", "启动", ...Object.values(names)], cells.map((cell) => [
+      cellName(cell.population).replace(/\+(\d+)\+(\d+)$/, " + $1 连接器 + $2 供应商"), cell.start === "cold" ? "冷" : "热",
+      ...Object.keys(names).map((name) => (typeof cell[part][name] === "string" ? "—" : cell[part][name]!)),
+    ]))
+  return [
+    of("p50Ms", { coldFrame: "冷首帧", warmFrame: "热首帧", interactive: "可输入", admission: "受理", permissionContext: "权限上下文" }),
+    of("loopbackObservedP50Ms", {
+      sendToModelServerObservedMs: "按下发送 → 模型服务器读到请求",
+      firstModelRequestToToolProcessObservedMs: "首次：模型请求 → 命令起跑", firstToolProcessToNextModelObservedMs: "首次：命令起跑 → 下一次模型请求",
+      repeatModelRequestToToolProcessObservedMs: "再次：模型请求 → 命令起跑", repeatToolProcessToNextModelObservedMs: "再次：命令起跑 → 下一次模型请求",
+    }),
+  ]
+}
+/** `page` with `text` between the two comments that name `block`. */
+export function filled(page: string, block: string, text: string) {
+  const [from, to] = [`<!-- ${block}: prove-candidates.ts --records -->`, `<!-- /${block} -->`]
+  const [before, rest] = page.split(from)
+  const after = rest?.split(to)[1]
+  if (after === undefined) throw new Error(`the page has no place for ${block}`)
+  return `${before}${from}\n\n${text}\n\n${to}${after}`
+}
+
+/** Puts what was found in the place of the records, and what the readiness report and the two pages repeat of it into those. */
+export function keepRecords(evidence: string, summary: Summary) {
+  for (const [name, folder] of Object.entries(RECORDS)) cpSync(join(evidence, name), join(folder, name), { recursive: true })
+  writeFileSync(join(placeOf(EVIDENCE_FILE), SUMMARY_FILE), `${JSON.stringify(summary, null, 2)}\n`)
+  const page = join(placeOf(EVIDENCE_FILE), "README.md")
+  writeFileSync(page, filled(readFileSync(page, "utf8"), "candidates", candidatesTable(summary)))
+  const matrix = JSON.parse(readFileSync(join(evidence, REPORT_FILE), "utf8"))
+  const readiness = join(repository, READINESS)
+  const report = JSON.parse(readFileSync(readiness, "utf8"))
+  const { sourceCommit, productTrees, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node } = matrix.candidate
+  report.candidate = { sourceCommit, productTrees, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node }
+  const { timingGate, candidateTargetsMs, spans } = matrix
+  const numbers = numbersOf(matrix)
+  report.benchmarks = { ...report.benchmarks, timingGate, candidateTargetsMs, spans, ...numbers }
+  writeFileSync(readiness, `${JSON.stringify(report, null, 1)}\n`)
+  const [milestones, observed] = numbersTables(numbers.cells)
+  const measured = join(dirname(readiness), "README.md")
+  writeFileSync(measured, filled(filled(readFileSync(measured, "utf8"), "milestones", milestones!), "observed", observed!))
+}
+
+interface Step {
+  build: BuildId
+  step: string
+  held: boolean
+  seconds: number
+  log: string
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      out: { type: "string" }, released: { type: "string" }, channel: { type: "string", default: "prod" }, build: { type: "string", multiple: true },
+      journeys: { type: "string", default: "1" }, benchmarks: { type: "boolean", default: false }, slot: { type: "string" }, records: { type: "boolean", default: false },
+    },
+  })
+  if (!values.out || !values.released) throw new Error("--out names the folder to build into, and --released the archive of a released client")
+  const [out, released] = [resolve(values.out), resolve(values.released)]
+  if (!existsSync(released)) throw new Error(`${released} is not there`)
+  const journeys = Number(values.journeys)
+  if (!Number.isInteger(journeys) || journeys < 1) throw new Error("--journeys is a whole number from 1")
+  // The numbers of the build that is shipped are a part of what is kept.
+  const measured = (build: BuildId) => values.benchmarks || (values.records && build === SHIPPED)
+  const builds = (values.build ?? Object.keys(BUILDS)) as BuildId[]
+  if (values.records && !builds.includes(SHIPPED)) throw new Error(`the records are those of ${SHIPPED}`)
+
+  const steps: Step[] = []
+  for (const build of builds) {
+    const [evidence, logs] = [join(out, "evidence", build), join(out, "logs", build)]
+    for (const folder of [evidence, logs]) mkdirSync(folder, { recursive: true })
+    // What is known of the other platforms stays beside what is found here.
+    cpSync(join(placeOf(EVIDENCE_FILE), EVIDENCE_FILE), join(evidence, EVIDENCE_FILE))
+    const step = async (name: string, script: string, ...args: string[]) => {
+      const log = join(logs, `${name}.log`)
+      const file = openSync(log, "w")
+      // The time spent waiting for the slot is none of the step's, so the log begins with when its turn came.
+      const command = ["/bin/sh", "-c", `echo "began $(date +%s)"; exec "$@"`, "sh", process.execPath, join(import.meta.dirname, script), ...args]
+      const child = Bun.spawn([...(values.slot ? ["lockf", "-k", resolve(values.slot)] : []), ...command], { cwd: repository, stdin: "ignore", stdout: file, stderr: file })
+      const held = (await child.exited) === 0
+      closeSync(file)
+      const began = Number(readFileSync(log, "utf8").match(/^began (\d+)$/m)?.[1])
+      steps.push({ build, step: name, held, seconds: Math.round(Date.now() / 1000 - began), log })
+      console.error(`${build} ${name}: ${held ? "holds" : `FAILED, ${log}`}`)
+      return held
+    }
+
+    if (!(await step("build", "build-candidate.ts", "--out", out, "--channel", values.channel, "--build", build))) continue
+    const bundle = join(out, build, appBundle(values.channel as Channel))
+    await step("verify", "verify-candidate.ts", "--bundle", bundle, "--evidence", evidence)
+    await step("upgrade", "verify-upgrade.ts", "--released", released, "--bundle", bundle, "--evidence", join(evidence, UPGRADE_FILE))
+    const numbers = measured(build) && (await step("benchmarks", "run-benchmarks.ts", "--bundle", bundle, "--evidence", evidence)) ? ["--benchmarks", join(evidence, REPORT_FILE)] : []
+    for (let journey = 1; journey <= journeys; journey++) await step(`journey-${journey}`, "verify-t22-t25.ts", "--bundle", bundle, "--evidence", evidence, ...numbers)
+  }
+
+  const sizes = builds.filter((build) => steps.some((one) => one.build === build && one.step === "build" && one.held)).map((build) => {
+    const { bundleBytes, desktopBytes, files, sourceCommit, modified, bundleSha256 } = JSON.parse(readFileSync(join(out, build, "candidate.json"), "utf8"))
+    const packed = (extension: "zip" | "dmg") => statSync(join(out, build, "release", releaseFile(extension))).size
+    return { build, sourceCommit, modified, bundleSha256, bundleBytes, desktopBytes, files, zipBytes: packed("zip"), dmgBytes: packed("dmg") }
+  })
+  // The logs lie on this computer only.
+  const summary = { candidates: sizes, steps: steps.map(({ log: _, ...one }) => one) }
+  writeFileSync(join(out, "evidence", SUMMARY_FILE), `${JSON.stringify(summary, null, 2)}\n`)
+  console.table(summary.candidates)
+  console.table(summary.steps)
+  const failed = steps.filter((one) => !one.held)
+  if (failed.length > 0) throw new Error(`${failed.length} of ${steps.length} steps failed:\n${failed.map((one) => `${one.build} ${one.step}: ${one.log}`).join("\n")}`)
+  if (!values.records) return
+  keepRecords(join(out, "evidence", SHIPPED), summary)
+  console.log(`the records in docs/verification are those of ${SHIPPED} at ${sizes.find((one) => one.build === SHIPPED)!.sourceCommit}`)
+}
+
+if (import.meta.main) await main()

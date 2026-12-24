@@ -30,6 +30,7 @@ import "./samples.cases"
 import "./t08-consumers.cases"
 import "../native-package/benchmarks.cases"
 import "../native-package/builds.cases"
+import "../native-package/prove-candidates.cases"
 import {
   analyzeModule,
   analyzePort,

@@ -1190,7 +1190,9 @@ export const COMPONENTS: Record<(typeof PLAN_COMPONENTS)[number], { group: Group
 const PROBE_267 = `${dirname(receiptOf("probe-manifest.json"))}/`
 /** What the probe of 2.6.7 recorded of one part of the engine. */
 const of267 = (recorded: string) => `^${PROBE_267}probe-manifest\\.json#/t06/(${recorded})$`
-const MERGE = "trialMerge/(conflictedPaths|takeoverPathsConflicting)"
+const PORT_267 = `${dirname(receiptOf("t06-evidence.json"))}/`
+/** That 2.6.7 came in by its own commit, and that nothing upstream was changed without being on the list. */
+const TAKEN_267 = `^${PORT_267}t06-evidence\\.json#/(upstream/ancestryRecorded|takeovers/unregistered)$`
 /** A file of this checkout and what stands in it. */
 type Source = { file: string; contains: string[] }
 export type UpstreamBinding = Binding & {
@@ -1233,14 +1235,14 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       ],
     },
     seen: ["RuntimeState"],
-    says: { hold: "回合编排", gap: "引擎是 2.2.5" },
+    says: { hold: "回合编排" },
     component: "回合编排",
     consumers: [
       { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream"] },
       { file: "packages/ext/engine/engine-embed.ts", contains: ["@opencode/server/process"] },
     ],
-    probes: new RegExp(`^${PROBE_267}README\\.md$`),
-    facts: new RegExp(`${of267(`${MERGE}|runtimeProbe/notCovered/5`)}|/readiness-report\\.json#/candidate/engine$`),
+    probes: new RegExp(`^${PORT_267}README\\.md$`),
+    facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/engine$`),
   },
   "model-protocol-streaming": {
     action: "SseParser",
@@ -1401,17 +1403,15 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       ],
     },
     seen: ["SseParser", "EngineHttpClient", "StartFailed", "disconnected", "the event stream"],
-    says: { hold: "HTTP、SSE", gap: "断开事件流" },
+    says: { hold: "断开事件流" },
     component: "事件流",
     consumers: [
       { file: "packages/ext/host/main/sidecar.ts", contains: ["installExecutionHost"] },
       { file: "packages/server/src/process.ts", contains: ["ServerProcess.start"] },
       { file: "packages/server/src/event-feed.ts", contains: ["EventFeed"] },
     ],
-    probes: new RegExp(`^${PROBE_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
-    facts: new RegExp(
-      `${of267(`${MERGE}|takeoverSurvival/count|runtimeProbe/notCovered/5`)}|^${PROBE_267}probe-manifest\\.json#/inputs/runtimes/|/readiness-report\\.json#/candidate/node$`,
-    ),
+    probes: new RegExp(`^${PORT_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
+    facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/node$`),
   },
   "rust-ai-sdk-candidate": {
     action: "LocalModelStream",

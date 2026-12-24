@@ -264,6 +264,10 @@ pub trait EngineActivatorPort: Send + Sync {
     /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
     /// does not fence its engines has nothing to give up.
     fn folder_taken_back(&self) {}
+    /// Whether the engine still has a folder of that kind open.
+    fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
+        false
+    }
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
@@ -920,6 +924,13 @@ impl LazyEngine {
     /// works on; the next request that finds it idle replaces it.
     pub fn folder_taken_back(&self) {
         self.activator.folder_taken_back();
+    }
+
+    /// Whether the engine that runs for `purpose` still has a folder open the user took back. Work nobody
+    /// attends does not begin on it.
+    pub(crate) fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
+        let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
+        running.is_some_and(|(.., instance)| self.activator.has_a_folder_taken_back(instance))
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, or write where the

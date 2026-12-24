@@ -31,7 +31,7 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::real_path;
+use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
@@ -198,7 +198,9 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
-    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
+    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
+        listed.with_home(home).with_command(home, is_there)
+    });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
 }

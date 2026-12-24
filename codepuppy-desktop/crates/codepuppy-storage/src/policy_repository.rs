@@ -1,5 +1,5 @@
-//! What is on record of the permissions: the saved capability rules, and the folders the fence lets the
-//! engine write. Both documents are V1's, which the extension of the engine and its fence planner read.
+//! What is on record of the permissions: the saved capability rules, and with them the folders the fences
+//! are opened for. The document is V1's, which the extension of the engine reads too.
 //!
 //! Each change reads the document, changes its part and commits the whole. No other change of the same
 //! data root runs in between, whichever thread or clone it comes from. A document this build cannot read
@@ -10,36 +10,9 @@ use std::sync::PoisonError;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_permissions::rules::{CapabilityRule, CapabilityRulesDocument, PolicyPartition};
-use serde::{Deserialize, Serialize};
+use codepuppy_permissions::rules::{AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition};
 
 use crate::domain_stores::{PolicyDocument, PolicyJsonStores};
-
-/// One writable location of the fence truth (`WritableLocationTruth` in
-/// `process-fence-workspaces.ts`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct WritableLocation {
-    source_path: String,
-    target_path: String,
-    kind: LocationKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum LocationKind {
-    Directory,
-    File,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WritableLocations {
-    v: u32,
-    entries: Vec<WritableLocation>,
-}
-
-const WRITE_LOCATIONS_VERSION: u32 = 1;
 
 impl PolicyJsonStores {
     /// The saved rules; none before the first is saved.
@@ -89,49 +62,9 @@ impl PolicyJsonStores {
         self.commit(PolicyDocument::CapabilityRules, &bytes)
     }
 
-    /// The fence truth; `None` for one this build cannot read.
-    fn write_locations(&self) -> Option<WritableLocations> {
-        match self.read(PolicyDocument::WriteLocations).ok()? {
-            RawReadOutcome::Missing => Some(WritableLocations { v: WRITE_LOCATIONS_VERSION, entries: Vec::new() }),
-            RawReadOutcome::Bytes(bytes) => {
-                let truth = serde_json::from_slice::<WritableLocations>(&bytes).ok();
-                truth.filter(|truth| truth.v == WRITE_LOCATIONS_VERSION)
-            }
-        }
-    }
-
-    /// The directories the fence truth lets the engine write. A truth that cannot be read grants nothing.
-    pub fn granted_write_locations(&self) -> Vec<String> {
-        let entries = self.write_locations().map(|truth| truth.entries).unwrap_or_default();
-        let directories = entries.into_iter().filter(|entry| entry.kind == LocationKind::Directory);
-        directories.map(|entry| entry.target_path).collect()
-    }
-
-    /// Adds `directories` to the fence's writable locations in one write, which only the desktop writes and
-    /// the engine's fence planner reads at its next revision.
-    pub fn grant_write_locations(
-        &self,
-        directories: &[CanonicalDirectory],
-    ) -> Result<(), MutationFailure<StorageFailure>> {
-        let refused = || MutationFailure::definite(StorageFailure::Other);
-        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut truth = self.write_locations().ok_or_else(refused)?;
-        let known = truth.entries.len();
-        for path in directories.iter().map(CanonicalDirectory::as_str) {
-            if !truth.entries.iter().any(|entry| entry.source_path == path && entry.kind == LocationKind::Directory) {
-                truth.entries.push(WritableLocation {
-                    source_path: path.to_owned(),
-                    target_path: path.to_owned(),
-                    kind: LocationKind::Directory,
-                });
-            }
-        }
-        if truth.entries.len() == known {
-            return Ok(());
-        }
-        let mut bytes = serde_json::to_vec_pretty(&truth).map_err(|_| refused())?;
-        bytes.push(b'\n');
-        self.commit(PolicyDocument::WriteLocations, &bytes)
+    /// The folders `account` opened for good. Rules that cannot be read open none.
+    pub fn folders_of(&self, account: &AccountPartition) -> Vec<CanonicalDirectory> {
+        self.rules().map(|document| document.folders_of(account)).unwrap_or_default()
     }
 }
 
@@ -143,9 +76,10 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use codepuppy_contracts::entities::{ApprovalScope, ProjectId};
-    use codepuppy_permissions::partitions::{partition_of, partitions_of};
-    use codepuppy_permissions::rules::{CapabilityGrant, SavedAt};
+    use codepuppy_contracts::entities::{AccountId, ApprovalScope, ProjectId};
+    use codepuppy_permissions::directory_fence::folder_rule;
+    use codepuppy_permissions::partitions::{account_partition, partition_of, partitions_of};
+    use codepuppy_permissions::rules::{CapabilityGrant, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 
     use super::*;
     use crate::io::WriteHardening;
@@ -234,38 +168,41 @@ mod tests {
         let (_root, layout, hardening) = root("policy-unreadable");
         let policy = PolicyJsonStores::new(&layout, hardening);
         let user = [partition_of(&ApprovalScope::User, None).unwrap()];
-        let folder = CanonicalDirectory::new("/work").unwrap();
-        let newer = br#"{ "v": 99, "version": 99 }"#;
-        for document in [PolicyDocument::CapabilityRules, PolicyDocument::WriteLocations] {
-            policy.commit(document, newer).unwrap();
-        }
-        assert!(policy.rules().is_err() && policy.granted_write_locations().is_empty());
+        let newer = br#"{ "version": 99, "partitions": {} }"#;
+        policy.commit(PolicyDocument::CapabilityRules, newer).unwrap();
+        assert!(policy.rules().is_err() && policy.folders_of(&AccountPartition::Anonymous).is_empty());
         assert!(policy.save_rules(&user, &[rule("ls")]).is_err());
         assert!(policy.take_back_rule(&user, "shell", "ls").is_err());
-        assert!(policy.grant_write_locations(&[folder]).is_err());
-        for document in [PolicyDocument::CapabilityRules, PolicyDocument::WriteLocations] {
-            assert_eq!(policy.read(document), Ok(RawReadOutcome::Bytes(newer.to_vec())));
-        }
+        assert_eq!(policy.read(PolicyDocument::CapabilityRules), Ok(RawReadOutcome::Bytes(newer.to_vec())));
     }
 
     #[test]
-    fn a_folder_is_on_record_once_and_two_grants_at_the_same_moment_are_both_kept() {
+    fn the_folders_of_an_account_are_those_of_its_rules_in_every_project_and_of_no_other_account() {
         let (_root, layout, hardening) = root("policy-folders");
         let policy = PolicyJsonStores::new(&layout, hardening);
-        let folder = |name: String| CanonicalDirectory::new(name).unwrap();
-        thread::scope(|scope| {
-            for writer in 0..2 {
-                let policy = policy.clone();
-                scope.spawn(move || {
-                    for number in 0..20 {
-                        policy.grant_write_locations(&[folder(format!("/work/{writer}/{number}"))]).unwrap();
-                    }
-                });
-            }
-        });
-        assert_eq!(policy.granted_write_locations().len(), 40);
-        let before = policy.read(PolicyDocument::WriteLocations);
-        policy.grant_write_locations(&[folder(String::from("/work/1/1"))]).unwrap();
-        assert_eq!(policy.read(PolicyDocument::WriteLocations), before);
+        let folder = |name: &str| CanonicalDirectory::new(name).unwrap();
+        let opened = |name: &str| folder_rule(&folder(name), SavedAt::parse("2026-12-24").unwrap());
+        let scope = |project: &str| ApprovalScope::Project {
+            project_id: ProjectId::new(project).unwrap(),
+            workspace_key: String::from("wsp"),
+        };
+        let account = AccountId::new("user-7").unwrap();
+        let (one, two) = (scope("prj_1"), scope("prj_2"));
+        let kept = |scope: &ApprovalScope, account| {
+            partitions_of(scope, account, Some(ProjectId::new("its-own-name").unwrap()))
+        };
+        policy.save_rules(&kept(&one, Some(&account)), &[opened("/work/a"), rule("ls"), rule("/work/b/*")]).unwrap();
+        policy.save_rules(&kept(&two, Some(&account)), &[opened("/work/a"), opened("/work/c")]).unwrap();
+        policy.save_rules(&kept(&one, None), &[opened("/work/d")]).unwrap();
+        let folders = |account| policy.folders_of(&account_partition(account));
+        assert_eq!(folders(Some(&account)), [folder("/work/a"), folder("/work/c")]);
+        assert_eq!(folders(None), [folder("/work/d")]);
+
+        let take_back = |scope: &ApprovalScope| {
+            policy.take_back_rule(&kept(scope, Some(&account)), EXTERNAL_DIRECTORY_ACTION, "/work/a/*").unwrap()
+        };
+        assert_eq!(take_back(&one).folders_of(&account_partition(Some(&account))).len(), 2, "the other project's");
+        take_back(&two);
+        assert_eq!(folders(Some(&account)), [folder("/work/c")]);
     }
 }

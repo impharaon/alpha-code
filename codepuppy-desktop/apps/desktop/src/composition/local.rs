@@ -198,29 +198,28 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
 }
 
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
-/// the temporary folders and what the user granted. The data root, whose real folder is
+/// the temporary folders and `folders`, which the user granted. The data root, whose real folder is
 /// `data_root`, stays read-only, what is protected stays closed in every folder that is granted and
 /// the credential files are out of reach (ADR-051#sandbox). There is no way to the network in it yet.
 pub(super) fn data_root_fence(
     layout: &ResolvedDataLayout,
-    policy: &PolicyJsonStores,
+    folders: &[CanonicalDirectory],
     data_root: CanonicalDirectory,
     scratch: CanonicalDirectory,
 ) -> Option<FencePolicySpec> {
     let home = xdg_environment().ok().map(|user| user.home);
-    data_root_fence_of(layout, policy, data_root, scratch, home.as_deref(), None, &[])
+    data_root_fence_of(layout, folders, data_root, scratch, home.as_deref(), None)
 }
 
 /// [`data_root_fence`] for the user whose home is `home`, around an engine that keeps its data in
-/// `engine_data`, with the folders of `opened` beside those on record.
+/// `engine_data`.
 pub(super) fn data_root_fence_of(
     layout: &ResolvedDataLayout,
-    policy: &PolicyJsonStores,
+    folders: &[CanonicalDirectory],
     data_root: CanonicalDirectory,
     scratch: CanonicalDirectory,
     home: Option<&Path>,
     engine_data: Option<&CanonicalDirectory>,
-    opened: &[CanonicalDirectory],
 ) -> Option<FencePolicySpec> {
     // A data root that is spelled another way still is this one.
     let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
@@ -229,8 +228,7 @@ pub(super) fn data_root_fence_of(
     let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
-    let on_record = policy.granted_write_locations();
-    for folder in on_record.iter().map(String::as_str).chain(opened.iter().map(CanonicalDirectory::as_str)) {
+    for folder in folders.iter().map(CanonicalDirectory::as_str) {
         let found = restat_directory(folder).ok();
         if let Some(folder) = found.and_then(|found| found.still_opened(folder, &listed))
             && !writable_roots.contains(&folder)
@@ -250,8 +248,9 @@ pub(super) fn data_root_fence_of(
     })
 }
 
-/// The directory-write ports of one decision: the real re-stat, the fence truth and the folder rule
-/// saved in the deciding account's partition.
+/// The directory-write ports of one decision: the real re-stat and the folder rule saved in the deciding
+/// account's partition, which every fence to come is made from. A fence that is in force is the engine's to
+/// open ([`ProjectDirectoryApprovals`]).
 pub struct LocalDirectoryApprovals<'a> {
     pub stores: &'a PolicyJsonStores,
     pub account: Option<AccountId>,
@@ -264,15 +263,10 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
 
     fn grant_fence_directories(
         &self,
-        directories: &[CanonicalDirectory],
+        _directories: &[CanonicalDirectory],
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<FenceGrantFailure>> {
-        self.stores.grant_write_locations(directories).map_err(|failure| match failure {
-            MutationFailure::Definite { .. } => MutationFailure::definite(FenceGrantFailure::Refused),
-            MutationFailure::Ambiguous { correlation_id, cause } => {
-                MutationFailure::Ambiguous { correlation_id, cause }
-            }
-        })
+        Ok(())
     }
 
     fn persist_folder_rules(
@@ -314,8 +308,8 @@ impl DirectoryApprovalPorts for ProjectDirectoryApprovals<'_> {
         let opened =
             running.map(|engine| engine.open_directories(fence.engine_generation, directories, FENCE_REVISION));
         match opened.unwrap_or(DirectoryOpened::NoFence) {
-            // Put on record for the engines to come only once the one that asked has it: an answer that
-            // failed there is given again, and until then nothing was granted.
+            // Nothing is written of it here: what is allowed once ends with this engine, and what is allowed
+            // for good is the rule that is saved next.
             DirectoryOpened::Opened | DirectoryOpened::NoFence => {
                 self.local.grant_fence_directories(directories, fence)
             }

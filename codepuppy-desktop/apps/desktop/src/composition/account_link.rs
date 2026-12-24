@@ -19,7 +19,8 @@ use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_models::{RegisteredFor, StoredModels, applied_platform_catalog, byok_adapter};
-use codepuppy_permissions::partitions::policy_account;
+use codepuppy_permissions::partitions::{account_partition, policy_account};
+use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
 use codepuppy_storage::{CredentialFileStore, CustomProvidersFileStore, read_raw};
 
@@ -81,6 +82,11 @@ impl AccountLink {
     pub fn account_id(&self, epoch: AccountEpoch) -> Option<AccountId> {
         let current = self.0.get()?.service.snapshot();
         current.account.filter(|_| current.epoch == epoch)
+    }
+
+    /// Whose rules what works for the user now goes by.
+    pub fn policy_partition(&self) -> AccountPartition {
+        account_partition(self.0.get().and_then(|account| account.service.snapshot().account).as_ref())
     }
 
     /// What an engine started for the account of `epoch` calls models with; `None` once another

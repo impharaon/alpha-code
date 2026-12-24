@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use codepuppy_account::Command as AccountCommand;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InboxItemId, ServerOwner,
-    SessionId, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId,
+    ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -41,8 +41,10 @@ use codepuppy_desktop::{
     HostError, HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::{ConnectionPhase, EngineApproval, EngineLiveNotification, ManagedLimits, ManagedNodeRuntime};
+use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
+use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
 use codepuppy_platform::{HostTarget, ProcessSpec, RunningInstance, host_target};
 use codepuppy_session::SessionTimeline;
 use codepuppy_session::timeline::{
@@ -926,10 +928,9 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     let granted = folder.path.join("granted");
     std::fs::create_dir_all(&granted).unwrap();
     let granted = std::fs::canonicalize(granted).unwrap().to_str().unwrap().to_owned();
-    let grant = serde_json::json!({ "sourcePath": granted, "targetPath": granted, "kind": "directory" });
-    let grants = serde_json::json!({ "v": 1, "entries": [grant] }).to_string();
-    std::fs::create_dir_all(layout.path(LayoutKey::Fence)).unwrap();
-    std::fs::write(layout.path(LayoutKey::WriteLocations), grants).unwrap();
+    let user = PolicyPartition { account: AccountPartition::Anonymous, workspace: WorkspacePartition::UserGlobal };
+    let rule = folder_rule(&CanonicalDirectory::new(granted.as_str()).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+    root.compose().policy.save_rules(&[user], &[rule]).unwrap();
     std::fs::write(layout.path(LayoutKey::Settings), "{}").unwrap();
 
     // Keeps what it was told, without the password, where it runs; it never becomes ready.
@@ -968,7 +969,8 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     for folder in [workspace, granted.as_str()] {
         assert!(profile.contains(&format!("(subpath \"{folder}\")")), "{folder} is not in {profile}");
     }
-    for desktop in [LayoutKey::Settings, LayoutKey::WriteLocations, LayoutKey::EngineModels, LayoutKey::Runtimes] {
+    let inputs = [LayoutKey::Settings, LayoutKey::PolicyCapabilityRules, LayoutKey::EngineModels, LayoutKey::Runtimes];
+    for desktop in inputs {
         assert!(!fenced("/usr/bin/touch", layout.path(desktop)).status.success(), "{desktop:?} is writable");
     }
     assert!(fenced("/bin/cat", layout.path(LayoutKey::Settings)).status.success(), "the engine reads its inputs");

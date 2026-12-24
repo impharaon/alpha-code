@@ -349,6 +349,10 @@ messages! {
     SettingsSoundAgent = "settings.sound.agent" { zh: "回答完成提示音", en: "Answer finished sound" }
     SettingsSoundPermissions = "settings.sound.permissions" { zh: "需要批准提示音", en: "Approval needed sound" }
     SettingsSoundErrors = "settings.sound.errors" { zh: "出错提示音", en: "Error sound" }
+    SettingsFolderRuleHint = "settings.folder-rule.hint" {
+        zh: "收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响",
+        en: "A folder you take back is closed from the next turn and in new terminals. What is running keeps it."
+    }
     SettingsEndpointsIntro = "settings.endpoints.intro" {
         zh: "手动服务地址仅用于排查问题；留空即使用默认地址",
         en: "Manual endpoints are for troubleshooting only. Leave one blank to use its default."

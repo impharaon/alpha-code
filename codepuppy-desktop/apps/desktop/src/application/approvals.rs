@@ -7,7 +7,9 @@ use codepuppy_contracts::entities::ApprovalScope;
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
-use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRulesDocument, PolicyPartition};
+use codepuppy_permissions::rules::{
+    CapabilityGrant, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition,
+};
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 use feature_settings::SavedRuleView;
 
@@ -391,14 +393,21 @@ impl HostCore {
     }
 
     /// Takes back what the user allowed for good, wherever the page of `window` lists it from and under every
-    /// name it was saved for. It counts from the next call on, in the engine that runs too.
+    /// name it was saved for. It counts from the next call on, in the engine that runs too. The fence of that
+    /// one still has a folder until the next turn, which is given another engine.
     pub(super) fn revoke_rule(&mut self, window: WindowId, rule: SavedRuleView) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         // What the page read for the account and the project it is still about.
         let partitions = self.read_rules(state).ok_or(ApprovalError::RuleGone)?.partitions.clone();
-        let policy = self.approvals.policy.clone();
+        let (policy, engine) = (self.approvals.policy.clone(), self.server.engine().cloned());
         let work = move || -> Settle<ApprovalHost> {
             let left = policy.take_back_rule(&partitions, &rule.action, &rule.resource);
+            // Also when it is not known to be gone: an engine started anew goes by what the disk says.
+            if rule.action == EXTERNAL_DIRECTORY_ACTION
+                && let Some(engine) = engine
+            {
+                engine.folder_taken_back();
+            }
             let left = left.map(|document| listed_rules(&document, &partitions));
             Box::new(move |own, standing, effects| {
                 effects.look_again(ApprovalsEffect::RulesChanged);

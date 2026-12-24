@@ -103,6 +103,8 @@ function inSession(method, session, [part, id, action], query, body) {
 function answer(method, path, query, body) {
   const [, area, id, ...rest] = path
   if (area === "info") return [200, { version: "2.2.5", channel: "latest" }]
+  // The provider whose key the user can bring, as the tests of the desktop name it.
+  if (area === "model") return data([{ id: "deepseek-chat", providerID: "deepseek-byok" }])
   if (area === "session" && method === "POST" && !id) {
     const { id, location, parentID } = body
     const session = sessions.get(id) ?? { id, location, parentID, inbox: [], messages: [] }
@@ -119,7 +121,7 @@ function answer(method, path, query, body) {
   return refused(404, "RouteNotFound")
 }
 
-async function inTest(route) {
+async function inTest(route, body) {
   if (route === "log") {
     const environment = Object.keys(process.env)
     return [200, { requests, decisions, streams: { open: streams.size, opened }, environment }]
@@ -127,6 +129,11 @@ async function inTest(route) {
   if (route === "ask") {
     const session = [...sessions.values()][0]
     publish("permission.asked", { id: "per_1", sessionID: session.id, action: "bash", resources: ["ls"] }, session)
+  }
+  // An event of the first session, as the test tells it.
+  if (route === "event") {
+    const session = [...sessions.values()][0]
+    publish(body.type, { sessionID: session.id }, session)
   }
   if (route === "slow-sessions") sessionLookup = SLOW_SESSION_MS
   if (route === "cut") for (const stream of streams) stream.destroy()
@@ -147,7 +154,7 @@ const server = http.createServer(async (request, response) => {
   }
   const expected = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
   if (request.headers.authorization !== expected) return reply(...refused(401, "UnauthorizedError"))
-  if (path[0] === "test") return reply(...(await inTest(path[1])))
+  if (path[0] === "test") return reply(...(await inTest(path[1], body)))
   requests.push(`${request.method} ${url.pathname}`)
   console.log("served", requests.at(-1))
   if (path[1] === "event") {

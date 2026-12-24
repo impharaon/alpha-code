@@ -29,6 +29,11 @@ pub fn policy_account(account: &AccountId) -> Option<AccountPartition> {
     AccountId::new(name).ok().map(|account_id| AccountPartition::Account { account_id })
 }
 
+/// Whose rules what works for `account` goes by; those of nobody while nobody is signed in.
+pub fn account_partition(account: Option<&AccountId>) -> AccountPartition {
+    account.and_then(policy_account).unwrap_or(AccountPartition::Anonymous)
+}
+
 /// The partition a persistent approval scope is saved in, under `account`.
 pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Option<PolicyPartition> {
     let workspace = match scope {

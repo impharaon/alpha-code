@@ -107,6 +107,22 @@ pub fn xdg_environment() -> Result<XdgEnvironment, PlatformError> {
     })
 }
 
+/// Where the user told their tools to keep what is theirs; each `None` is the usual place in the home.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserFolders {
+    pub config: Option<PathBuf>,
+    pub cache: Option<PathBuf>,
+    pub bun: Option<PathBuf>,
+}
+
+pub fn user_folders() -> UserFolders {
+    UserFolders {
+        config: absolute_var("XDG_CONFIG_HOME"),
+        cache: absolute_var("XDG_CACHE_HOME"),
+        bun: absolute_var("BUN_INSTALL"),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

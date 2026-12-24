@@ -77,6 +77,7 @@ use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
+use super::free_places::tool_variables;
 use super::local::data_root_fence_of;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
@@ -862,12 +863,12 @@ impl FenceInputs {
         let mut spec = data_root_fence_of(layout, &folders, data_root, scratch, home, data)?;
         spec.writable_roots.extend(open);
         spec.writable_roots.push(prepared.workspace.clone());
-        spec.engine_storage.clone_from(&prepared.storage);
+        spec.engine_storage.extend_from_slice(&prepared.storage);
         spec.loopback_egress_proxy_port = *proxy_port;
         let profile = compile_seatbelt_profile(&spec).ok()?;
         let own = spec.engine_storage.into_iter().chain([spec.scratch]);
         let writable = spec.writable_roots.into_iter().chain(own).collect();
-        Some((profile.text, WriteFence { revision: 0, writable }))
+        Some((profile.text, WriteFence { revision: 0, writable, free: spec.free_places }))
     }
 }
 
@@ -1391,6 +1392,9 @@ impl ManagedEngineActivator {
         let (seatbelt_profile, writes) = compiled.unzip();
         let models = self.models_of(start.account_epoch)?;
         let provider_keys = told_apart(&models);
+        // Without a fence every tool writes where it always did.
+        let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
+        let tools = PackageManagerEnvironment::new(tools.into_iter().collect()).map_err(|_| refused())?;
         let bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
         // follow as soon as they can be told.
@@ -1425,7 +1429,7 @@ impl ManagedEngineActivator {
             account_epoch: start.account_epoch,
             bootstrap,
             egress_credential: way_out.map(|way_out| way_out.credential),
-            package_manager_environment: PackageManagerEnvironment::default(),
+            package_manager_environment: tools,
             credentials,
             fence_required: true,
             seatbelt_profile,
@@ -1775,7 +1779,7 @@ mod tests {
         let fence = fence_below(&root);
         let parent = folder(&root, "work");
         let [one, two, three] = ["work/one", "work/two", "work/three"].map(|name| folder(&root, name));
-        let in_force = Mutex::new(Some(WriteFence { revision: 0, writable: Vec::new() }));
+        let in_force = Mutex::new(Some(WriteFence::default()));
         let sent = Mutex::new(Vec::new());
         let open = |wanted: &[&CanonicalDirectory], answer: RevisionDelivery| {
             let wanted: Vec<_> = wanted.iter().map(|wanted| (*wanted).clone()).collect();

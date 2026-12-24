@@ -10,6 +10,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 
 use crate::directory_fence::DirectoryTargetIdentity;
 use crate::fingerprint::path_within;
+use crate::free_writes::OpenPlace;
 
 /// One protected location, by its absolute path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -124,6 +125,21 @@ impl ProtectedRoots {
         self
     }
 
+    /// The same with what the user runs outside of every fence of the Homebrew in `prefix`, where there is one
+    /// (`is_there`) and its command really is `launcher`: that command, its library and the programs it
+    /// installed (#2000). Others install theirs beside them.
+    #[must_use]
+    pub fn with_homebrew(mut self, prefix: &str, launcher: &str, is_there: impl Fn(&str) -> bool) -> Self {
+        let library = format!("{}/Library/Homebrew", launcher.strip_suffix("/bin/brew").unwrap_or(prefix));
+        if is_there(&format!("{library}/brew.sh")) {
+            self.configuration.push(ProtectedLocation::Entry(format!("{prefix}/bin/brew")));
+            let folders = [library, format!("{prefix}/Cellar"), format!("{prefix}/opt")];
+            let folders = folders.into_iter().filter(|folder| is_there(folder));
+            self.configuration.extend(folders.map(ProtectedLocation::Subtree));
+        }
+        self
+    }
+
     /// The same with the tool policy in the engine's data folder `engine_data`, wherever that is.
     #[must_use]
     pub fn with_engine_data(mut self, engine_data: &CanonicalDirectory) -> Self {
@@ -203,6 +219,13 @@ impl ProtectedRoots {
     /// Whether an approval may open the folder `dir` at all.
     pub fn may_open(&self, dir: &str) -> bool {
         self.standing(dir, &[]) != WriteStanding::Protected && !is_file_system(dir)
+    }
+
+    /// Whether `place`, a real place of the tools of the user whose real home is `home`, may be open without a
+    /// question: one that a link led to the home, to a data root or to what is protected is not.
+    pub fn may_be_free(&self, place: &OpenPlace, home: &str) -> bool {
+        let holds_data = self.data_roots.iter().any(|root| path_within(root.as_str(), place.path()));
+        self.may_open(place.path()) && !path_within(home, place.path()) && !holds_data
     }
 
     /// Whether `directory` is a protected location or lies in one.

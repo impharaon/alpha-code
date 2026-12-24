@@ -34,8 +34,8 @@ use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, restat_directory,
-    restat_within, xdg_environment,
+    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, own_folder,
+    restat_directory, restat_within, xdg_environment,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
@@ -49,6 +49,7 @@ use codepuppy_workspace::{
 };
 
 use super::engine::{DirectoryOpened, EngineDemand, LazyEngine};
+use super::free_places::{HOMEBREW, ToolPlaces, tool_homes};
 use super::{PlatformWriteHardening, SettingsPortsBox};
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
@@ -188,12 +189,13 @@ const CREDENTIAL_STORES: [LayoutKey; 4] =
 /// never from a frame.
 pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
     let home = xdg_environment().ok().map(|user| user.home);
-    protected_for(protected, home.as_deref())
+    protected_for(protected, home.as_deref(), &HOMEBREW)
 }
 
-/// `protected` with what its data roots, `home` and the pages of the wallet keep, each location also under the
-/// path it really has: a fence knows no other, and a folder of settings is often a link into a repository.
-fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoots {
+/// `protected` with what its data roots, `home`, the prefixes of `homebrew` and the pages of the wallet keep,
+/// each location also under the path it really has: a fence knows no other, and a folder of settings is often a
+/// link into a repository.
+fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&str]) -> ProtectedRoots {
     // The configuration every managed engine starts from, and the tool policy its extension goes by.
     let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
@@ -201,6 +203,10 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>) -> ProtectedRoo
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
     let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
         listed.with_home(home).with_command(home, is_there)
+    });
+    let listed = homebrew.iter().fold(listed, |listed, prefix| match real_path(&format!("{prefix}/bin/brew")) {
+        Some(launcher) => listed.with_homebrew(prefix, &launcher, is_there),
+        None => listed,
     });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
@@ -224,9 +230,10 @@ fn still_opened(
 }
 
 /// The fence everything that works for the user in this data root starts from: it writes `scratch`,
-/// the temporary folders and `folders`, which the user granted. The data root, whose real folder is
-/// `data_root`, stays read-only, what is protected stays closed in every folder that is granted and
-/// the credential files are out of reach (ADR-051#sandbox). There is no way to the network in it yet.
+/// the temporary folders, `folders`, which the user granted, and what the package managers and the usual tools
+/// write. The data root, whose real folder is `data_root`, stays read-only but for the caches of the package
+/// managers, what is protected stays closed in every folder that is granted and the credential files are out of
+/// reach (ADR-051#sandbox). There is no way to the network in it yet.
 pub(super) fn data_root_fence(
     layout: &ResolvedDataLayout,
     folders: &[CanonicalDirectory],
@@ -251,18 +258,24 @@ pub(super) fn data_root_fence_of(
     let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
     let roots = [Some(data_root.clone()), spelled.filter(|spelled| *spelled != data_root)];
     let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
-    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home);
+    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW);
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
+    // Both looks begin here, so that no drive is waited for longer than once.
+    let tools = home.and_then(tool_homes).map(ToolPlaces::seek);
     let looked: Vec<_> = folders.iter().map(CanonicalDirectory::as_str).collect();
     for folder in still_opened(folders, restat_within(&looked, FOLDERS_ANSWER), &listed) {
         if !writable_roots.contains(&folder) {
             writable_roots.push(folder);
         }
     }
+    let open = tools.map(|tools| tools.open_in(layout, &listed, FOLDERS_ANSWER)).unwrap_or_default();
+    writable_roots.extend(open.caches);
+    let caches = own_folder(&data_root, relative_path(LayoutKey::PackageManagers));
     Some(FencePolicySpec {
         writable_roots,
-        engine_storage: Vec::new(),
+        free_places: open.places,
+        engine_storage: caches.into_iter().collect(),
         scratch,
         protected: listed.configuration().iter().map(FenceTarget::from).collect(),
         desktop_data_root: Some(data_root),
@@ -620,7 +633,7 @@ mod tests {
         let root = DataRoot::new("/data").unwrap();
         let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
         let layout = layout.unwrap();
-        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None);
+        let listed = protected_for(ProtectedRoots::new(vec![CanonicalDirectory::new("/data").unwrap()]), None, &[]);
         let at = |path: &Path| ProtectedLocation::Subtree(path.to_str().unwrap().to_owned());
         let sorted = |mut listed: Vec<ProtectedLocation>| {
             listed.sort_unstable();

@@ -1147,6 +1147,7 @@ mod tests {
             let terminals = SystemPtySupervisor::new(move |folder| {
                 let spec = FencePolicySpec {
                     writable_roots: vec![real(folder)],
+                    free_places: Vec::new(),
                     engine_storage: Vec::new(),
                     scratch: real(folder),
                     protected: Vec::new(),

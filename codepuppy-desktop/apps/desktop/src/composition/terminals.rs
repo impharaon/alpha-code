@@ -1,12 +1,11 @@
 //! The user's own terminals (ADR-051#sandbox): a shell runs inside a fence like the engine's and
 //! leaves this computer through a policy proxy, as it does in the published desktop. It writes the
-//! folder it was opened in, what the user granted and its history, and asks about a destination
-//! nobody set up.
+//! folder it was opened in, what the user granted, its history and what their tools keep outside of
+//! every project, and asks about a destination nobody set up.
 //!
 //! Only macOS has such a fence (EP-13). Everywhere else a terminal goes the way its user set up, their
 //! own proxy included: a policy proxy that nothing keeps a program to would only take that way away.
 
-use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +22,7 @@ use codepuppy_storage::PolicyJsonStores;
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
+use super::free_places::tool_variables;
 use super::local::{FOLDERS_ANSWER, data_root_fence};
 
 /// What zsh, the system's login shell, writes of its history: the file, the one it replaces it with
@@ -51,8 +51,6 @@ fn terms(
     if target != HostTarget::MacOs {
         return Ok(SessionTerms::default());
     }
-    let variables = way_out.map(|out| proxy_variables(out.port, Some(&out.credential))).unwrap_or_default();
-    let env = variables.into_iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect();
     // A shell starts in its folder: where that does not answer there is nothing to start, now or later.
     let answer = folder.to_str().and_then(|folder| restat_within(&[folder], FOLDERS_ANSWER).pop());
     if answer.is_some_and(|answer| answer.is_none()) {
@@ -66,6 +64,11 @@ fn terms(
         SHELL_HISTORY.into_iter().filter_map(of_shell)
     }));
     spec.loopback_egress_proxy_port = way_out.map(|out| out.port);
+    let proxied = way_out.map(|out| proxy_variables(out.port, Some(&out.credential))).unwrap_or_default();
+    let tools = spec.desktop_data_root.as_ref().zip(home).map(|(data_root, home)| tool_variables(data_root, home));
+    let env = proxied.into_iter().map(|(name, value)| (name.into(), value.into()));
+    let env = env.chain(tools.unwrap_or_default().into_iter().map(|(name, value)| (name.into(), value.into())));
+    let env = env.collect();
     let fence = compile_seatbelt_profile(&spec).map_err(|_| refused())?;
     Ok(SessionTerms { fence: Some(fence), env })
 }
@@ -91,6 +94,7 @@ pub(super) fn terminals(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(super) mod tests {
+    use std::ffi::OsString;
     use std::io::Read;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -124,6 +128,7 @@ pub(super) mod tests {
         let folder = CanonicalDirectory::new("/project").unwrap();
         let spec = FencePolicySpec {
             writable_roots: Vec::new(),
+            free_places: Vec::new(),
             engine_storage: Vec::new(),
             scratch: folder,
             protected: Vec::new(),
@@ -187,6 +192,7 @@ pub(super) mod tests {
         let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
         let layout = layout.unwrap();
         let credentials = layout.path(LayoutKey::Credentials).to_path_buf();
+        let npm = layout.path(LayoutKey::PackageManagers).join("npm/cache");
         sh("mkdir -p \"$1\" && printf cp-secret-7f3a >\"$1/token\"", &credentials);
         let policy = PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening));
 
@@ -229,6 +235,11 @@ pub(super) mod tests {
         let runs_as = process(first);
         assert!(writes(first, &project.join("note")));
         assert!(!writes(first, &granted.join("early")), "nobody granted that folder yet");
+        // What the tools of the user write they write from here too, and the package managers find their caches.
+        assert!(writes(first, &home.join(".npmrc")) && writes(first, &home.join(".gitconfig")));
+        let line = "echo \"to=$npm_config_cache.\"; mkdir -p \"$npm_config_cache/x\" && echo made=$((0+1)).";
+        let caches = ask(&terminals, first, line, "made=1.");
+        assert!(caches.replace(['\r', '\n'], "").contains(&format!("to={}.", npm.display())), "{caches}");
 
         let grant = LocalDirectoryApprovals { stores: &policy, account: None };
         let rule = folder_rule(&real(&granted).unwrap(), SavedAt::parse("2026-12-24").unwrap());

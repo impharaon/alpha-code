@@ -54,6 +54,7 @@ pub mod account_link;
 pub mod connectors;
 pub mod egress;
 pub mod engine;
+mod free_places;
 pub mod local;
 pub mod managed_engine;
 mod pinned_files;

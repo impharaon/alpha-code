@@ -20,6 +20,7 @@ import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/nativ
 // The suites of G3's wire vectors, G8, G9, G10, T08 and what they stand on live beside their gates and run here, which is where the test gate looks.
 // Whatever starts a process or needs a folder or the history runs in native-architecture.test.ts.
 import "../../../../scripts/native-architecture/wire.cases"
+import { HOST_SOURCES } from "../../../../scripts/native-architecture/g5-host.cases"
 import "../../../../scripts/native-architecture/g8.test"
 import "../../../../scripts/native-architecture/g9.cases"
 import "../../../../scripts/native-architecture/g10.cases"
@@ -883,7 +884,8 @@ function g5Workspace() {
   ].join("\n"))
   files.set("features/conversation/src/lib.rs", files.get("features/conversation/src/lib.rs")!
     .replace("pub struct ViewProps;", "pub struct ViewProps {\n    pub show_reasoning_summaries: bool,\n}"))
-  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n")
+  for (const [file, code] of Object.entries(HOST_SOURCES)) files.set("apps/desktop/src/application/" + file, code)
+  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n" + HOST_SOURCES["mod.rs"])
   files.set("apps/desktop/src/application/conversation.rs", [
     "use codepuppy_contracts::models::PreflightBlockReason;\nuse codepuppy_contracts::settings::{CodePuppySettings, SettingsWriteError};",
     "use crate::bindings::conversation as conversation_binding;",
@@ -1268,11 +1270,27 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "state.preedit.clone(), show_reasoning)", "state.preedit.clone(), false)")(tree)
+  const fixed = edit("apps/desktop/src/application/conversation.rs", "part.preedit.clone(), show_reasoning)", "part.preedit.clone(), false)")(tree)
   expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
-  const decided = edit("apps/desktop/src/application/models.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
+  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
     "(SendCheck::Ready { .. }, None) => Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real use cases of the host stay apart, and one that reaches into another fails", () => {
+  const tree = realSources()
+  const inside = "apps/desktop/src/application/"
+  for (const [file, code, rule] of [
+    ["automation.rs", "type Whole = Box<dyn FnOnce(&mut HostCore) + Send>;", "host-core-reach"],
+    ["settings.rs", "fn reach(own: &mut Own<'_, AutomationScope>) {\n    own.window(window);\n}", "use-case-state"],
+    ["mod.rs", "pub(crate) use self::cloud::CloudScope as Shared;", "use-case-state"],
+    ["conversation/sending.rs", "impl HostCore {\n    fn forget(&mut self) {\n        std::mem::take(&mut self.approvals);\n    }\n}", "use-case-state"],
+    ["data_clear/steps.rs", "impl HostCore {\n    fn wait(&mut self) {\n        self.lane(LaneName::Files).close();\n    }\n}", "host-core-reach"],
+  ] as const) {
+    const found = collectG5Violations(appendSource(inside + file, code)(tree), rules, moduleStandards)
+    expect(found.map(item => item.rule), file).toEqual([rule])
+    expect(found[0]!.location, file).toStartWith(inside + file + ":")
+  }
 })
 
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real bindings only pass verdicts on, and one made in either of them fails", () => {

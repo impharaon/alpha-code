@@ -23,7 +23,7 @@
 
 在仓库根执行 `python3 scripts/adr.py --scope native --scope engine`。需要精确判断时加 `--require ADR-060#boundaries`。按编号在[决定索引](../../docs/decisions/adr-registry.json)查源路径。执行 `bun scripts/native-architecture/impact.ts --port codepuppy-settings::Ports::commit_document --compact` 获取定义、调用、差异和测试命令。移除 `--compact` 能展开完整证据。模块、差异查询加该选项仅压缩 JSON 排版。
 
-G4 R5 负责包与基础 I/O 限制。G5 按 Rust 引用核对 `apps/desktop/src/application.rs` 及 `application/` 生产代码中的别名和直接引用，复用 G4 的 std、tokio 模块判据，按 architecture.json 的 io_only_external_crates 补查 reqwest、rusqlite 等外部库引用。保留端口调用、适配器数据类型和测试代码。[g5-policy.ts](g5-policy.ts) 按裁决类型的取值识别应用层与绑定层自行裁决，换用其他类型重写的同一业务规则仍须人工审查。
+G4 R5 负责包与基础 I/O 限制。G5 按 Rust 引用核对 `apps/desktop/src/application.rs` 及 `application/` 生产代码中的别名和直接引用，复用 G4 的 std、tokio 模块判据，按 architecture.json 的 io_only_external_crates 补查 reqwest、rusqlite 等外部库引用。保留端口调用、适配器数据类型和测试代码。[g5-policy.ts](g5-policy.ts) 按裁决类型的取值识别应用层与绑定层自行裁决，换用其他类型重写的同一业务规则仍须人工审查。[g5-host.ts](g5-host.ts) 按 `use_cases!` 清单核对宿主：整个 `HostCore` 不得交给任何回执、闭包、别名、辅助函数或重导出；一个用例的状态只能在它自己的模块里写。经锁共享的服务（例如扩展宿主）仍须人工审查。
 
 原生检查针对自有 `codepuppy-desktop`。工作区之外的 `Cargo.toml` 不再按目录前缀放行，只有与固定上游清单完全一致的（路径，包名）才能通过。G1–G11、T08 与 T24 随 `bun scripts/native-architecture/check.ts` 默认一并执行。其中 G9、G10 核对已提交的回执与证据，不会重跑探针或候选包。静态检查只识别声明、锁文件闭包、源码模式与 G6/G7 能追踪的取值，读不懂的写法按未证明处理并失败，无法单独证明运行路径均合规；后续样板与迁移任务仍须提交真实运行正反证据。
 

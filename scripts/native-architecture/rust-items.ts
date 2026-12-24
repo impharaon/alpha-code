@@ -74,8 +74,10 @@ function itemEnd(tokens: RustToken[], from: number, kind: string, file: string) 
   assert.fail("G5 unterminated " + kind + " item in " + file)
 }
 
-/** Top-level items of `tokens[start, end)`. Unknown tokens are skipped, never guessed into an item. */
-export function parseItems(tokens: RustToken[], file: string, start = 0, end = tokens.length): RustItem[] {
+/** Top-level items of `tokens[start, end)`. Unknown tokens are skipped, never guessed into an item. What a macro is given
+ *  need not be Rust (`sel!(webView:type:)`): with `isGiven` a word that begins no whole item in there is an unknown token too. */
+export function parseItems(tokens: RustToken[], file: string, start = 0, end = tokens.length, isGiven = false): RustItem[] {
+  if (isGiven) tokens = tokens.slice(0, end)
   const items: RustItem[] = []
   let idx = start
   while (idx < end) {
@@ -107,71 +109,49 @@ export function parseItems(tokens: RustToken[], file: string, start = 0, end = t
       else if (ident(tok, "extern") && next?.kind === "string" && !punct(tokens[idx + 2], "{")) idx += 2
       else break
     }
-    const head = idx
-    const tok = tokens[head]
-    if (!ident(tok)) {
-      idx = head + 1
-      continue
-    }
-    const word = tok!.value
-    if (word === "mod" && ident(tokens[head + 1])) {
-      const name = tokens[head + 1]!.value
-      if (punct(tokens[head + 2], ";")) {
-        items.push({ kind: "mod", name, visibility, attrs, head, end: head + 3 })
-        idx = head + 3
-      } else {
-        const close = findMatchingClose(tokens, head + 2, "{", "}", file)
-        items.push({ kind: "mod", name, visibility, attrs, head, end: close + 1, body: [head + 2, close] })
-        idx = close + 1
-      }
-      continue
-    }
-    if (word === "use") {
-      const semi = findTopLevelSemicolon(tokens, head + 1, file)
-      items.push({ kind: "use", visibility, attrs, head, end: semi + 1 })
-      idx = semi + 1
-      continue
-    }
-    if (word === "extern" && ident(tokens[head + 1], "crate")) {
-      const semi = findTopLevelSemicolon(tokens, head + 1, file)
-      items.push({ kind: "extern-crate", name: tokens[head + 2]?.value, visibility, attrs, head, end: semi + 1 })
-      idx = semi + 1
-      continue
-    }
-    if (word === "extern") {
-      const found = itemEnd(tokens, head + 1, "extern", file)
-      items.push({ kind: "extern-block", visibility, attrs, head, ...found })
-      idx = found.end
-      continue
-    }
-    if (word === "macro_rules" && punct(tokens[head + 1], "!")) {
-      const open = tokens[head + 3]?.value ?? ""
-      const closeCh = open === "(" ? ")" : open === "[" ? "]" : "}"
-      const close = findMatchingClose(tokens, head + 3, open, closeCh, file)
-      const endIdx = punct(tokens[close + 1], ";") ? close + 2 : close + 1
-      items.push({ kind: "macro", name: tokens[head + 2]?.value, visibility, attrs, head, end: endIdx })
-      idx = endIdx
-      continue
-    }
-    if (ITEM_KINDS.has(word)) {
-      const name = word === "impl" ? undefined : tokens[head + 1]?.value
-      const found = itemEnd(tokens, head + 1, word, file)
-      items.push({ kind: word as ItemKind, name, visibility, attrs, head, ...found })
-      idx = found.end
-      continue
-    }
-    if (punct(tokens[head + 1], "!") && ["(", "[", "{"].includes(tokens[head + 2]?.value ?? "")) {
-      const open = tokens[head + 2]!.value
-      const closeCh = open === "(" ? ")" : open === "[" ? "]" : "}"
-      const close = findMatchingClose(tokens, head + 2, open, closeCh, file)
-      const endIdx = punct(tokens[close + 1], ";") ? close + 2 : close + 1
-      items.push({ kind: "macro-call", name: word, visibility, attrs, head, end: endIdx })
-      idx = endIdx
-      continue
-    }
-    idx = head + 1
+    const item = isGiven ? wholeItemAt(tokens, idx, file) : itemAt(tokens, idx, file)
+    if (item) items.push({ ...item, visibility, attrs })
+    idx = item?.end ?? idx + 1
   }
   return items
+}
+
+function wholeItemAt(tokens: RustToken[], head: number, file: string) {
+  try {
+    return itemAt(tokens, head, file)
+  } catch {
+    return undefined
+  }
+}
+
+function itemAt(tokens: RustToken[], head: number, file: string): Omit<RustItem, "visibility" | "attrs"> | undefined {
+  const tok = tokens[head]
+  if (!ident(tok)) return undefined
+  const word = tok!.value
+  if (word === "mod" && ident(tokens[head + 1])) {
+    const name = tokens[head + 1]!.value
+    if (punct(tokens[head + 2], ";")) return { kind: "mod", name, head, end: head + 3 }
+    const close = findMatchingClose(tokens, head + 2, "{", "}", file)
+    return { kind: "mod", name, head, end: close + 1, body: [head + 2, close] }
+  }
+  if (word === "use") return { kind: "use", head, end: findTopLevelSemicolon(tokens, head + 1, file) + 1 }
+  if (word === "extern" && ident(tokens[head + 1], "crate")) {
+    return { kind: "extern-crate", name: tokens[head + 2]?.value, head, end: findTopLevelSemicolon(tokens, head + 1, file) + 1 }
+  }
+  if (word === "extern") return { kind: "extern-block", head, ...itemEnd(tokens, head + 1, "extern", file) }
+  /** Behind the brackets that open at `open`, and the semicolon that may follow them. */
+  const behind = (open: number) => {
+    const opening = tokens[open]?.value ?? ""
+    const close = findMatchingClose(tokens, open, opening, opening === "(" ? ")" : opening === "[" ? "]" : "}", file)
+    return punct(tokens[close + 1], ";") ? close + 2 : close + 1
+  }
+  if (word === "macro_rules" && punct(tokens[head + 1], "!")) return { kind: "macro", name: tokens[head + 2]?.value, head, end: behind(head + 3) }
+  // `fn(u8)`, `const { … }` and `r#type:` are no items: an item has a name.
+  if (word === "impl" || (ITEM_KINDS.has(word) && ident(tokens[head + 1]))) {
+    return { kind: word as ItemKind, name: word === "impl" ? undefined : tokens[head + 1]!.value, head, ...itemEnd(tokens, head + 1, word, file) }
+  }
+  if (punct(tokens[head + 1], "!") && ["(", "[", "{"].includes(tokens[head + 2]?.value ?? "")) return { kind: "macro-call", name: word, head, end: behind(head + 2) }
+  return undefined
 }
 
 export type ModuleNode = {
@@ -194,6 +174,15 @@ function attrString(attrs: RustToken[][], name: string) {
   }
   return undefined
 }
+
+/** `#[cfg_attr(windows, path = "…")]`. */
+function pathsOnCondition(attrs: RustToken[][]) {
+  return attrs.filter(attr => ident(attr[0], "cfg_attr")).flatMap(attr => {
+    const at = attr.findIndex((tok, idx) => ident(tok, "path") && punct(attr[idx + 1], "=") && attr[idx + 2]?.kind === "string")
+    return at < 0 ? [] : [attr[at + 2]!.value]
+  })
+}
+const at = (file: string, path: string) => posix.normalize(posix.join(posix.dirname(file), path))
 
 export function hasAttr(attrs: RustToken[][], name: string) {
   return attrs.some(attr => ident(attr[0], name))
@@ -228,16 +217,19 @@ export function loadCrate(files: Map<string, string>, rootFile: string, options:
         continue
       }
       const explicit = attrString(item.attrs, "path")
-      const candidates = explicit
-        ? [posix.normalize(posix.join(posix.dirname(file), explicit))]
-        : [posix.join(childDir, item.name + ".rs"), posix.join(childDir, item.name, "mod.rs")]
-      const target = candidates.find(candidate => files.has(candidate))
-      if (!target || visited.has(target)) continue
-      visited.add(target)
-      const childTokens = tokensOf(target)
-      const base = posix.basename(target)
-      const dir = base === "mod.rs" ? posix.dirname(target) : posix.join(posix.dirname(target), base.replace(/\.rs$/, ""))
-      node.children.set(item.name, build(target, [...path, item.name], childTokens, parseItems(childTokens, target), dir, node))
+      const own = [posix.join(childDir, item.name + ".rs"), posix.join(childDir, item.name, "mod.rs")].find(candidate => files.has(candidate))
+      const targets = explicit ? [at(file, explicit)] : [...(own ? [own] : []), ...pathsOnCondition(item.attrs).map(path => at(file, path))]
+      for (const target of targets) {
+        if (!files.has(target) || visited.has(target)) continue
+        visited.add(target)
+        const childTokens = tokensOf(target)
+        const base = posix.basename(target)
+        const dir = base === "mod.rs" ? posix.dirname(target) : posix.join(posix.dirname(target), base.replace(/\.rs$/, ""))
+        // One name may lead to a file for each system: every one of them ships.
+        let name = item.name
+        while (node.children.has(name)) name += "'"
+        node.children.set(name, build(target, [...path, item.name], childTokens, parseItems(childTokens, target), dir, node))
+      }
     }
     return node
   }

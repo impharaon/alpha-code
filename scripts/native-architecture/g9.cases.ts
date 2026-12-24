@@ -1,7 +1,7 @@
 // The G9 gate over this repository, and over this repository with one defect at a time. The one place that runs it is
 // `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
 import { expect, test } from "bun:test"
-import { AC03_PENDING, checkG9, collectG9Violations, type G9Check, type G9Options, readG9Options, SWITCH_AXES } from "./g9"
+import { AC03_PENDING, checkG9, collectG9Violations, type G9Check, type G9Options, readG9Options, SWITCH_AXES, T12_EVIDENCE } from "./g9"
 
 const real = readG9Options()
 /** The same without the Rust sources, which only the checks that read them need. */
@@ -235,8 +235,8 @@ const receipt = (path: string, value: unknown): Mutation => options => {
 
 test("a missing, broken or outdated receipt is refused", () => {
   const raw = (raw: string | undefined): Mutation => options => ({ ...options, evidence: { ...options.evidence, raw } })
-  expectOnly(raw(undefined), "t12-evidence", "there is no docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json; run bun scripts/native-sdk-probe/verify-t12.ts")
-  expectOnly(raw("{"), "t12-evidence", "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/t12-evidence.json is no JSON")
+  expectOnly(raw(undefined), "t12-evidence", `there is no ${T12_EVIDENCE}; run bun scripts/native-sdk-probe/verify-t12.ts`)
+  expectOnly(raw("{"), "t12-evidence", `${T12_EVIDENCE} is no JSON`)
   for (const empty of ["{}", "[]", "null"]) expectOnly(raw(empty), "t12-evidence", "ac03Status claims undefined")
   const client = "scripts/native-sdk-probe/t12-client.rs"
   expect(Object.keys(real.evidence.harness)).toContain(client)

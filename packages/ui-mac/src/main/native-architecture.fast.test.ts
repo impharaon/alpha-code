@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
 import capabilityWiring from "../../../../scripts/native-architecture/baseline/capability-wiring.json"
 import catalog from "../../../../scripts/native-architecture/baseline/contracts.json"
@@ -33,6 +33,7 @@ import {
   g11FilesOf,
   readDecisionRegistry,
 } from "../../../../scripts/native-architecture/g11"
+import { holderOf, receiptOf } from "../../../../scripts/native-architecture/records"
 import {
   analyzeModule,
   analyzePort,
@@ -876,10 +877,72 @@ function g5Workspace() {
   files.set("apps/desktop/src/lib.rs", "pub mod application;\npub mod bindings;\npub mod composition;\n")
   // One switch of the settings that a page shows by, from the host's committed copy to the page.
   files.set("crates/codepuppy-contracts/src/lib.rs", "pub mod models;\npub mod settings;\n")
-  files.set("crates/codepuppy-contracts/src/models.rs", "pub enum PreflightBlockReason {\n    NotReady,\n    ByokNotRegistered,\n}\n")
+  files.set("crates/codepuppy-contracts/src/models.rs", [
+    "pub enum PreflightBlockReason {\n    NotReady,\n    ByokNotRegistered,\n}",
+    // What names a model, and what only the resolver answers with.
+    "pub struct ModelId(String);\nimpl ModelId {\n    pub fn as_str(&self) -> &str {\n        &self.0\n    }\n}",
+    "pub struct ModelKey {\n    pub provider_id: String,\n    pub model_id: ModelId,\n}",
+    "pub struct EngineModelRef {\n    pub provider_id: String,\n    pub model_id: ModelId,\n}",
+    "pub struct ResolvedModel {\n    pub model_id: ModelId,\n}",
+    "pub enum DefaultResolution {\n    Model(ResolvedModel),\n    None,\n}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-models/src/lib.rs", files.get("crates/codepuppy-models/src/lib.rs")!
+    .replace("pub struct Snapshot;", [
+      "use codepuppy_contracts::models::{DefaultResolution, EngineModelRef, ModelKey};",
+      "pub struct ModelChoice {\n    pub key: ModelKey,\n    pub name: String,\n    pub selectable: bool,\n}",
+      "pub struct Snapshot {\n    pub choices: Vec<ModelChoice>,\n    pub selected: Option<ModelKey>,\n}",
+      "impl Snapshot {\n    pub fn chat_model(&self) -> Option<&ModelKey> {\n        self.selected.as_ref()\n    }\n}",
+      "pub fn preferred_model_ref(reference: &str) -> Option<EngineModelRef> {\n    let (provider_id, model_id) = reference.split_once('/')?;\n    Some(EngineModelRef { provider_id: provider_id.into(), model_id: model_id.into() })\n}",
+      "pub fn resolve_default_model(_: &[ModelChoice]) -> DefaultResolution {\n    DefaultResolution::None\n}",
+    ].join("\n"))
+    .replace("pub enum Command {}", "pub enum Command {\n    PreferenceChanged(Option<EngineModelRef>),\n}"))
+  // The event stream of the engine, from the request that opens it to the start that joins it.
+  files.set("crates/codepuppy-engine/src/lib.rs", "mod client;\nmod connection;\nmod managed;\nmod sse;\npub use connection::EngineConnectionHandle;\npub use sse::{EngineEventStream, EngineSubscription};\n")
+  files.set("crates/codepuppy-engine/src/client.rs", [
+    "pub struct EventByteStream(u8);",
+    "pub struct EngineHttpClient;",
+    "impl EngineHttpClient {",
+    "    pub(crate) fn open_events(&self) -> Option<EventByteStream> {\n        self.request(&[\"api\", \"event\"]).map(EventByteStream)\n    }",
+    "    pub(crate) fn request(&self, _: &[&str]) -> Option<u8> {\n        None\n    }",
+    "}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-engine/src/sse.rs", [
+    "use crate::client::EngineHttpClient;",
+    "pub struct EngineEventStream;",
+    "impl EngineEventStream {\n    pub fn recv_timeout(&self) -> Option<u8> {\n        None\n    }\n}",
+    "struct Shared {\n    client: EngineHttpClient,\n}",
+    "impl Shared {\n    fn read_until_ended(&self) {\n        drop(self.client.open_events());\n    }\n}",
+    "pub struct EngineSubscription {\n    shared: Shared,\n}",
+    "impl EngineSubscription {",
+    "    pub(crate) fn new(client: EngineHttpClient) -> Self {\n        Self { shared: Shared { client } }\n    }",
+    "    pub fn subscribe(&self) -> EngineEventStream {\n        self.shared.read_until_ended();\n        EngineEventStream\n    }",
+    "    pub fn is_connected(&self) -> bool {\n        true\n    }",
+    "}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-engine/src/connection.rs", [
+    "use crate::client::EngineHttpClient;\nuse crate::sse::{EngineEventStream, EngineSubscription};",
+    "pub struct EngineConnectionHandle {\n    subscription: EngineSubscription,\n}",
+    "impl EngineConnectionHandle {",
+    "    fn open(client: EngineHttpClient) -> Self {\n        Self { subscription: EngineSubscription::new(client) }\n    }",
+    "    pub fn subscribe(&self) -> EngineEventStream {\n        self.subscription.subscribe()\n    }",
+    "    pub fn subscription(&self) -> &EngineSubscription {\n        &self.subscription\n    }",
+    "}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-engine/src/managed.rs", [
+    "use crate::connection::EngineConnectionHandle;\nuse crate::sse::EngineEventStream;",
+    "pub struct Up {\n    pub connection: EngineConnectionHandle,\n    pub events: EngineEventStream,\n}",
+    "struct Running;",
+    "impl Running {\n    fn bring_up(&self, connection: EngineConnectionHandle) -> Up {\n        let events = connection.subscribe();\n        Up { connection, events }\n    }\n}",
+    "",
+  ].join("\n"))
   files.set("crates/codepuppy-contracts/src/settings.rs", [
     "pub struct GeneralSettings {\n    pub show_reasoning_summaries: bool,\n    pub open_files_with: String,\n}",
-    "pub struct CodePuppySettings {\n    pub general: GeneralSettings,\n}",
+    "pub struct ModelSettings {\n    pub new_chat: String,\n}",
+    "pub struct CodePuppySettings {\n    pub general: GeneralSettings,\n    pub models: ModelSettings,\n}",
     "pub enum SettingsWriteError {\n    RevisionConflict,\n    WriteFailed,\n}",
     "",
   ].join("\n"))
@@ -903,7 +966,15 @@ function g5Workspace() {
     "}",
     "",
   ].join("\n"))
-  files.set("apps/desktop/src/composition/mod.rs", "use codepuppy_storage::PackagesDb;\n\npub fn compose() -> PackagesDb {\n    PackagesDb::open()\n}\n")
+  files.set("apps/desktop/src/composition/mod.rs", [
+    "use codepuppy_engine::EngineEventStream;\nuse codepuppy_storage::PackagesDb;",
+    "pub fn compose() -> PackagesDb {\n    PackagesDb::open()\n}",
+    "pub trait EngineLivePort {\n    fn next_notification(&self) -> Option<u8>;\n}",
+    "struct LiveConnection {\n    events: EngineEventStream,\n}",
+    "impl EngineLivePort for LiveConnection {\n    fn next_notification(&self) -> Option<u8> {\n        self.events.recv_timeout()\n    }\n}",
+    "pub fn heard(live: &dyn EngineLivePort) -> Vec<u8> {\n    std::iter::from_fn(|| live.next_notification()).collect()\n}",
+    "",
+  ].join("\n"))
   files.set("apps/desktop/src/bindings.rs", "pub mod account;\npub mod conversation;\n")
   files.set("apps/desktop/src/bindings/conversation.rs", [
     "use feature_conversation::ViewProps;",
@@ -1226,6 +1297,112 @@ test("G5: a workspace following module-standards.json passes and every violation
   }
 })
 
+// One crate decides which model runs. Each of these passed before that was checked by what it uses.
+const CHOICE = "codepuppy_models::ModelChoice"
+const KEY = "codepuppy_contracts::models::ModelKey"
+const HOST = "apps/desktop/src/application/mod.rs"
+const COMPOSITION = "apps/desktop/src/composition/mod.rs"
+const chosen = "; codepuppy-models decides which one runs"
+const modelChoices: Array<{ name: string; at?: string; expected: string; code: string }> = [
+  // The plain forms, on every side of the page.
+  { name: "the first of the list", expected: "favourite takes one by first out of the models" + chosen, code: `fn favourite(models: &codepuppy_models::Snapshot) -> Option<&${CHOICE}> {\n    models.choices.first()\n}` },
+  { name: "the first usable one, in a binding", at: "apps/desktop/src/bindings/account.rs", expected: "favourite takes one by find out of the models", code: `pub fn favourite(models: &codepuppy_models::Snapshot) -> Option<&${CHOICE}> {\n    models.choices.iter().find(|choice| choice.selectable)\n}` },
+  { name: "by its place, on a page", at: "features/models/src/lib.rs", expected: "favourite takes one by its place out of the models", code: `pub struct ModelRow {\n    pub key: ${KEY},\n}\npub fn rows(keys: &[${KEY}]) -> Vec<ModelRow> {\n    keys.iter().map(|key| ModelRow { key: key.clone() }).collect()\n}\npub fn favourite(rows: &[ModelRow]) -> &${KEY} {\n    &rows[0].key\n}` },
+  { name: "a written id, in the composition", at: COMPOSITION, expected: "favourite writes out a EngineModelRef of its own", code: 'pub fn favourite(model_id: codepuppy_contracts::models::ModelId) -> codepuppy_contracts::models::EngineModelRef {\n    codepuppy_contracts::models::EngineModelRef { provider_id: "deepseek".into(), model_id }\n}' },
+  { name: "the saved default", expected: "favourite gives the model saved for new chats to favourite(); codepuppy-models decides when it counts", code: "fn favourite(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    codepuppy_models::preferred_model_ref(&ui.models.new_chat)\n}" },
+  { name: "the resolver asked past its service", expected: "settles the default model with resolve_default_model itself", code: `fn favourite(choices: &[${CHOICE}]) -> bool {\n    let answer = codepuppy_models::resolve_default_model;\n    matches!(answer(choices), codepuppy_contracts::models::DefaultResolution::None)\n}` },
+  // The same behind other names and helpers.
+  { name: "a helper of no particular type under a type alias", expected: "favourite takes one by a helper that is given the list out of the models", code: `type Offer = ${CHOICE};\nfn head<T: Clone>(list: &[T]) -> Option<T> {\n    list.first().cloned()\n}\nfn favourite(offers: &[Offer]) -> Option<${KEY}> {\n    head(offers).map(|offer| offer.key)\n}` },
+  { name: "a place handed to a helper", expected: "favourite takes one by the place it hands to nth_of out of the models", code: `fn nth_of(offers: &[${CHOICE}], place: usize) -> Option<&${CHOICE}> {\n    offers.get(place)\n}\nfn favourite(offers: &[${CHOICE}]) -> Option<&${CHOICE}> {\n    nth_of(offers, 0)\n}` },
+  { name: "a macro", expected: "favourite takes one by the macro head! out of the models", code: `macro_rules! head {\n    ($list:expr) => {\n        $list.first()\n    };\n}\nfn favourite(models: &codepuppy_models::Snapshot) -> Option<&${CHOICE}> {\n    head!(models.choices)\n}` },
+  { name: "a macro that writes one", expected: "the macro named writes out a EngineModelRef", code: "macro_rules! named {\n    ($provider:expr, $model:expr) => {\n        codepuppy_contracts::models::EngineModelRef { provider_id: $provider, model_id: $model }\n    };\n}" },
+  { name: "a re-exported identity", at: COMPOSITION, expected: "favourite writes out a ModelKey of its own", code: 'pub use codepuppy_contracts::models::ModelKey as Named;\npub fn favourite(model_id: codepuppy_contracts::models::ModelId) -> Named {\n    Named { provider_id: String::new(), model_id }\n}' },
+  { name: "for one system only", expected: "favourite takes one by next out of the models", code: `#[cfg(windows)]\nfn favourite(models: &codepuppy_models::Snapshot) -> Option<${KEY}> {\n    let keys: Vec<_> = models.choices.iter().map(|choice| choice.key.clone()).collect();\n    keys.into_iter().next()\n}` },
+  { name: "out of a loop", expected: "favourite takes the first that fits, by leaving the loop out of the models", code: `fn favourite(models: &codepuppy_models::Snapshot) -> Option<${KEY}> {\n    let mut found = None;\n    for choice in &models.choices {\n        if choice.selectable && found.is_none() {\n            found = Some(choice.key.clone());\n        }\n    }\n    found\n}` },
+  { name: "by a pattern", expected: "favourite takes one by its place in a pattern out of the models", code: `fn favourite(models: &codepuppy_models::Snapshot) -> Option<&${CHOICE}> {\n    match models.choices.as_slice() {\n        [first, ..] => Some(first),\n        [] => None,\n    }\n}` },
+  { name: "the wanted one, or else the first", expected: "favourite takes one by get out of the models", code: `fn favourite<'a>(models: &'a codepuppy_models::Snapshot, wanted: &${KEY}) -> Option<&'a ${CHOICE}> {\n    let place = models.choices.iter().position(|choice| &choice.key == wanted).unwrap_or(0);\n    models.choices.get(place)\n}` },
+  { name: "by a written name", expected: "favourite takes one by find out of the models", code: `fn favourite(models: &codepuppy_models::Snapshot) -> Option<&${CHOICE}> {\n    models.choices.iter().find(|choice| choice.key.model_id.as_str() == "deepseek-chat")\n}` },
+  { name: "read from a text", expected: "favourite gives favourite() a model whose origin cannot be followed", code: `fn favourite(text: &str) -> Option<${KEY}> {\n    serde_json::from_str(text).ok()\n}` },
+  { name: "a copy of the saved default", expected: "favourite gives the model saved for new chats to favourite()", code: "struct Known {\n    preferred: Option<codepuppy_contracts::models::EngineModelRef>,\n}\nfn known(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Known {\n    Known { preferred: codepuppy_models::preferred_model_ref(&ui.models.new_chat) }\n}\nfn favourite(known: Known) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    known.preferred\n}" },
+]
+/** What reads the same things without choosing. */
+const modelReaders: Array<{ name: string; at?: string; code: string }> = [
+  { name: "the wanted model's row", code: `fn row<'a>(models: &'a codepuppy_models::Snapshot, wanted: &${KEY}) -> Option<&'a ${CHOICE}> {\n    models.choices.iter().find(|choice| &choice.key == wanted)\n}` },
+  { name: "the wanted model's row, in a loop", code: `fn row<'a>(models: &'a codepuppy_models::Snapshot, wanted: &${KEY}) -> Option<&'a ${CHOICE}> {\n    for choice in &models.choices {\n        if &choice.key != wanted {\n            continue;\n        }\n        return Some(choice);\n    }\n    None\n}` },
+  { name: "every model of the picker", at: "features/models/src/lib.rs", code: `pub struct ModelRow {\n    pub key: ${KEY},\n}\npub fn rows(keys: &[${KEY}]) -> Vec<ModelRow> {\n    keys.iter().map(|key| ModelRow { key: key.clone() }).collect()\n}\npub fn chosen(rows: &[ModelRow], index: usize) -> Option<${KEY}> {\n    rows.get(index.checked_sub(1)?).map(|row| row.key.clone())\n}` },
+  { name: "the saved default on the settings page", at: "features/settings/src/lib.rs", code: "pub fn shown(ui: &codepuppy_contracts::settings::CodePuppySettings) -> String {\n    ui.models.new_chat.clone()\n}" },
+  { name: "the saved default for the resolver", code: "use codepuppy_models::Command as ModelsCommand;\nfn sync(ui: &codepuppy_contracts::settings::CodePuppySettings) -> ModelsCommand {\n    ModelsCommand::PreferenceChanged(codepuppy_models::preferred_model_ref(&ui.models.new_chat))\n}" },
+  { name: "the resolver's answer", code: `fn sent(models: &codepuppy_models::Snapshot) -> Option<${KEY}> {\n    models.chat_model().cloned()\n}` },
+  { name: "a macro whose words are no Rust", code: "fn listens(object: &Object) {\n    object.add(sel!(webView:type:fn:mod:decisionHandler:), 1);\n    known!(struct Row);\n    let _by: fn(u8) = const { |_| () };\n}" },
+  { name: "the model a waiting prompt goes with", code: `struct Waiting {\n    text: String,\n    model: ${KEY},\n}\nfn next(queue: &mut Vec<Waiting>) -> Option<(String, ${KEY})> {\n    let waiting = queue.pop()?;\n    Some((waiting.text, waiting.model))\n}` },
+]
+// The engine is listened to once.
+const second = " the engine's event stream a second time; "
+const subscriptions: Array<{ name: string; at?: string; expected: string; code: string }> = [
+  { name: "a second subscriber in the application", expected: "listen joins" + second + "Running::bring_up is the one that does", code: "fn listen(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscribe());\n}" },
+  { name: "the subscription itself", expected: "listen joins" + second + "EngineConnectionHandle::subscribe is the one that does", code: "fn listen(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscription().subscribe());\n}" },
+  { name: "under a type alias, by its path", expected: "listen joins" + second, code: "type Line = codepuppy_engine::EngineConnectionHandle;\nfn listen(line: &Line) {\n    let join = Line::subscribe;\n    drop(join(line));\n}" },
+  { name: "in a function a macro is given, beside what is no Rust", expected: "listen joins" + second, code: "bridge! {\n    webView:type:handler:\n    fn listen(engine: &codepuppy_engine::EngineConnectionHandle) {\n        drop(engine.subscribe());\n    }\n}" },
+  { name: "in a macro", expected: "subscribe stands where it cannot be read; it may be a second subscription", code: "macro_rules! listen {\n    ($engine:expr) => {\n        $engine.subscribe()\n    };\n}" },
+  { name: "for one system only, by a trait", expected: "hear joins" + second, code: "trait Hear {\n    fn hear(&self);\n}\n#[cfg(windows)]\nimpl Hear for codepuppy_engine::EngineConnectionHandle {\n    fn hear(&self) {\n        drop(self.subscribe());\n    }\n}" },
+  { name: "on something nobody can follow", at: COMPOSITION, expected: "listen calls subscribe on something whose type cannot be followed", code: "pub fn listen<E: Engine>(engine: E) {\n    drop(engine.connection().subscribe());\n}" },
+  { name: "another way to the stream", at: "crates/codepuppy-engine/src/connection.rs", expected: "follow is another way to the engine's events", code: "impl EngineConnectionHandle {\n    pub fn follow(&self) -> Option<EngineEventStream> {\n        None\n    }\n}" },
+  { name: "a second place that opens it", at: "crates/codepuppy-engine/src/sse.rs", expected: "again opens" + second + "Shared::read_until_ended is the one that does", code: "impl Shared {\n    fn again(&self) {\n        drop(self.client.open_events());\n    }\n}" },
+  { name: "the engine asked again", at: "crates/codepuppy-engine/src/client.rs", expected: "asks the engine for its events a second time; EngineHttpClient::open_events is the one that does", code: 'const WHAT: &str = "event";\nimpl EngineHttpClient {\n    fn peek(&self) -> Option<u8> {\n        self.request(&["api", WHAT])\n    }\n}' },
+  { name: "its address put together", at: COMPOSITION, expected: "asks the engine for its events a second time", code: 'pub fn address(base: &str) -> String {\n    format!("{base}/api/{}", "event")\n}' },
+  { name: "a second reader of what it says", expected: "drain reads the engine's event stream, and so does heard; what one of them takes the other never hears", code: "fn drain(live: &dyn crate::composition::EngineLivePort) -> usize {\n    std::iter::from_fn(|| live.next_notification()).count()\n}" },
+]
+
+test("G5: only the models domain chooses a model, however the choice is written; showing, listing and looking up stay free", () => {
+  const tree = g5Workspace()
+  const rulesOf = (at: string, code: string) => collectG5Violations(appendSource(at, code)(tree), rules, moduleStandards)
+  for (const { name, at = HOST, expected, code } of modelChoices) {
+    const found = rulesOf(at, code)
+    expect(found.map(item => item.rule), name).toContain("model-choice")
+    expect(found.map(item => item.message).join("\n"), name).toContain(expected)
+    expect(found.every(item => item.rule === "model-choice" && item.location.startsWith(at + ":")), name).toBe(true)
+  }
+  for (const { name, at = HOST, code } of modelReaders) expect(rulesOf(at, code), name).toEqual([])
+  // Without its words for a model the rule would see nothing: that is no pass.
+  const renamed = edit("crates/codepuppy-contracts/src/settings.rs", "pub new_chat: String", "pub fresh: String")(tree)
+  expect(collectG5Violations(renamed, rules, moduleStandards).map(item => item.message).join()).toContain("the saved default of new chats, cannot be read")
+})
+
+test("G5: the engine's events have one subscription, and a second one fails by whatever it uses", () => {
+  const tree = g5Workspace()
+  const rulesOf = (at: string, code: string) => collectG5Violations(appendSource(at, code)(tree), rules, moduleStandards)
+  for (const { name, at = HOST, expected, code } of subscriptions) {
+    const found = rulesOf(at, code)
+    expect(found.map(item => item.message).join("\n"), name).toContain(expected)
+    expect(found.every(item => item.rule === "event-stream-owner"), name).toBe(true)
+  }
+  for (const code of [
+    "struct Bell;\nimpl Bell {\n    fn subscribe(&self) {}\n}\nfn ring(bell: &Bell) {\n    bell.subscribe();\n}",
+    "fn hears(engine: &codepuppy_engine::EngineConnectionHandle) -> bool {\n    engine.subscription().is_connected()\n}",
+    'const LOG: &str = "/api/event-log";',
+  ]) expect(rulesOf(HOST, code), code).toEqual([])
+  const moved = edit("crates/codepuppy-engine/src/managed.rs", "connection.subscribe()", "EngineEventStream")(tree)
+  expect(collectG5Violations(moved, rules, moduleStandards).map(item => item.message).join()).toContain("Running::bring_up no longer uses subscribe")
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: in the real tree a model chosen anywhere outside its domain fails, and so does a second subscription", () => {
+  const added: Array<[string, string]> = [
+    [HOST, "fn chosen_in_the_application(models: &codepuppy_models::Snapshot) -> Option<&codepuppy_models::ModelChoice> {\n    models.choices.first()\n}\nfn heard_in_the_application(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscribe());\n}"],
+    ["apps/desktop/src/bindings/models.rs", "pub fn chosen_in_a_binding(models: &codepuppy_models::Snapshot) -> Option<&codepuppy_models::ModelChoice> {\n    models.choices.iter().find(|choice| choice.selectable)\n}"],
+    ["apps/desktop/src/bindings/settings.rs", "pub fn chosen_by_the_saved_default(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    codepuppy_models::preferred_model_ref(&ui.models.new_chat)\n}"],
+    [COMPOSITION, `pub fn chosen_in_the_composition(text: &str) -> Option<${KEY}> {\n    serde_json::from_str(text).ok()\n}\npub fn heard_in_the_composition(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscription().subscribe());\n}`],
+    ["features/models/src/lib.rs", "pub fn chosen_on_a_page(props: &ViewProps) -> FeatureAction {\n    FeatureAction::Select(props.rows[0].key.clone())\n}"],
+    ["features/settings/src/lib.rs", "pub fn chosen_for_new_chats(options: &[ModelOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
+  ]
+  const tree = added.reduce((current, [file, code]) => appendSource(file, code)(current), realSources())
+  const found = collectG5Violations(tree, rules, moduleStandards)
+  expect(found.filter(item => item.rule === "model-choice").map(item => /: (\w+) /.exec(item.message)?.[1]).sort()).toEqual([
+    "chosen_by_the_saved_default", "chosen_for_new_chats", "chosen_in_a_binding", "chosen_in_the_application", "chosen_in_the_composition", "chosen_on_a_page",
+  ])
+  expect(found.filter(item => item.rule === "event-stream-owner").map(item => /: (\w+) /.exec(item.message)?.[1]).sort()).toEqual(["heard_in_the_application", "heard_in_the_composition"])
+  expect(found).toHaveLength(8)
+})
+
 test("G5: application coordinates ports and cannot write files or open transports directly", () => {
   const unit = (code: string) => appendSource("apps/desktop/src/application/send.rs", code)(g5Workspace())
   for (const snippet of [
@@ -1494,12 +1671,8 @@ const CITING_FILES = [
   "codepuppy-desktop/Cargo.toml",
   "scripts/native-architecture/rules.ts",
   "scripts/native-architecture/README.md",
-  "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
-  "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
-  "docs/verification/2026-12-22-t09-t23-candidate-g10/README.md",
-  "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/README.md",
-  "docs/verification/2026-12-23-t08-shared-package-parity/README.md",
-  "docs/verification/2026-12-23-t09-clean-root-coexistence/t09-evidence.json",
+  ...["probe-manifest.json", "g10-evidence.json", "t12-evidence.json", "t08-evidence.json", "t09-evidence.json"]
+    .flatMap(name => [receiptOf(name), join(dirname(receiptOf(name)), "README.md")]),
   "scripts/native-package/verify-candidate.ts",
   "scripts/native-sdk-probe/verify-t12.ts",
 ]
@@ -1548,20 +1721,13 @@ const record = (scope: string, text: string) => `---\nkind: verification\nstatus
 // By whose it is, on whatever day it was written: no day is named in the gate.
 const NATIVE_PLACES: Record<string, (citation: string) => Record<string, string>> = {
   "docs/verification/2026-12-22-native-a/README.md": text => ({ "docs/verification/2026-12-22-native-a/README.md": record("scope: native\n", text) }),
-  "docs/verification/2026-12-23-native-b/README.md": text => ({ "docs/verification/2026-12-23-native-b/README.md": record("", "Run `codepuppy-desktop/tests/scenarios/x.rs`.\n" + text) }),
   "docs/verification/2027-03-04-windows/evidence.json": text => ({
     "docs/verification/2027-03-04-windows/README.md": record("scope: native\n", "On a device."),
     "docs/verification/2027-03-04-windows/evidence.json": JSON.stringify({ rule: text }),
   }),
-  "docs/verification/2027-05-06-without-a-readme/facts.json": text => ({
-    "docs/verification/2027-05-06-without-a-readme/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts", rule: text }),
-  }),
   "docs/verification/native-without-a-date.md": text => ({ "docs/verification/native-without-a-date.md": record("scope: shared\n", text) }),
   // Beside what was there before the native desktop, a new file is its own.
   "docs/verification/assets/native-proof.md": text => ({ "docs/verification/assets/native-proof.md": record("scope: native\n", text) }),
-  "docs/verification/2026-07-17-req103-l2/facts.json": text => ({
-    "docs/verification/2026-07-17-req103-l2/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts", rule: text }),
-  }),
   // What the engine loads is of the desktop, in whatever language: `managed.rs` embeds this one.
   "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs": text => ({
     "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs": "// " + text,
@@ -1594,6 +1760,17 @@ test("G11: a record that does not say whose it is fails by its name, and another
     expect(() => g11Of({ "docs/verification/2027-07-08-somebody/README.md": record(header, "It works.") }), header).toThrow(named)
   expect(() => g11Of({ "docs/verification/2027-07-08-somebody/shot.txt": "It works." })).toThrow("2027-07-08-somebody/shot.txt does not say whose it is")
 
+  // What it speaks of is no mark: it says it itself, whatever its date and its form, and also beside older files.
+  for (const [file, text] of Object.entries({
+    "2026-12-23-native-b/README.md": record("", "Run `codepuppy-desktop/tests/scenarios/x.rs`. ADR-059#runtime"),
+    "2026-12-24-engine-seam/README.md": record("", "The plan is codepuppy-native-upgrade. ADR-059#runtime"),
+    "native-without-a-date.md": "Built by scripts/native-package/build-candidate.ts.",
+    "2027-05-06-without-a-readme/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts" }),
+    "2026-07-17-req103-l2/facts.json": JSON.stringify({ by: "scripts/native-package/verify-candidate.ts" }),
+  }))
+    expect(() => g11Of({ ["docs/verification/" + file]: text }), file).toThrow(
+      `docs/verification/${file.replace(/\/README\.md$/, "")} is of the native desktop and does not say so: write \`scope: native\``)
+
   // Another line's record, a record from before the native desktop, and a native record that another one replaced.
   const retired = "Required by ADR-040#all-host-code"
   expect(g11Of({ "docs/verification/2027-07-08-engine/README.md": record("scope: engine\n", retired) })).toEqual({ files: 0, cited: 0 })
@@ -1618,7 +1795,29 @@ test("G11: a file from before the native desktop is excused from saying whose it
   const windows = "2026-12-25-windows/README.md"
   for (const other of [[...older.files, windows], [windows, ...older.files.slice(1)], older.files.slice(1)])
     expect(read({ ["docs/verification/" + windows]: "CodePuppyNative.app on Windows. ADR-040#all-host-code" }, other)).toThrow("was closed with 652 files")
-  expect(() => g11Of({ ["docs/verification/" + windows]: "CodePuppyNative.app on Windows. ADR-040#all-host-code" })).toThrow("retired")
+  expect(() => g11Of({ ["docs/verification/" + windows]: "CodePuppyNative.app on Windows. ADR-040#all-host-code" })).toThrow("2026-12-25-windows is of the native desktop and does not say so")
+})
+
+// The gates of T08, T12, T09/T23 and T22/T24/T25 judge receipts. Which record keeps one now is said by the records.
+const receipts = (records: Record<string, string>) => holderOf("t12-evidence.json", new Map(Object.entries(records)))
+test("a receipt is that of the one native record in force, whatever its date or the name of its folder", () => {
+  const [stands, replaced] = [record("scope: native\n", "T12."), record("scope: native\n", "T12.").replace("status: active", "status: superseded")]
+  expect(receipts({ "2026-12-22-t12": stands })).toBe("2026-12-22-t12")
+  expect(receipts({ "2026-12-22-t12": replaced, "2027-01-02-engine": stands })).toBe("2027-01-02-engine")
+  expect(receipts({ "zz-without-a-date": stands, "2027-01-02-engine": replaced })).toBe("zz-without-a-date")
+  // A newer one that is not looked at, or an older one that is judged in its place, is what a fixed folder led to.
+  expect(() => receipts({ "2026-12-22-t12": stands, "2027-01-02-engine": stands })).toThrow(
+    "2026-12-22-t12 and 2027-01-02-engine both keep t12-evidence.json as records in force: the one that was replaced says `status: superseded`")
+  expect(() => receipts({ "2026-12-22-t12": replaced, "2027-01-02-engine": record("", "T12.") })).toThrow(
+    "2027-01-02-engine keeps t12-evidence.json and does not say that it is native: write `scope: native`")
+  expect(() => receipts({ "2026-12-22-t12": replaced })).toThrow("no native record in force keeps t12-evidence.json")
+  expect(() => receipts({})).toThrow("no native record in force keeps t12-evidence.json")
+})
+test.if(hasRealWorkspace)("no gate and no script of the native desktop names a record by its folder", () => {
+  const named = [...new Bun.Glob("scripts/native-*/**/*.{ts,mjs,sh}").scanSync({ cwd: repoRoot })]
+    .filter(file => !/\.(?:cases|test)\.ts$/.test(file))
+    .flatMap(file => readFileSync(join(repoRoot, file), "utf8").split("\n").flatMap((line, at) => (/\b20[0-9]{2}-[0-9]{2}-[0-9]{2}-[a-z]/.test(line) ? [`${file}:${at + 1}`] : [])))
+  expect(named).toEqual([])
 })
 
 test("G11: citations of clauses in force pass, whatever scope they name", () => {
@@ -1646,7 +1845,6 @@ test("G11: citations of clauses in force pass, whatever scope they name", () => 
 
 const PRODUCTION = "apps/desktop/src/composition/production.rs"
 const PROFILES = "apps/desktop/src/composition/profiles.rs"
-const COMPOSITION = "apps/desktop/src/composition/mod.rs"
 const BOOTSTRAP = "apps/desktop/src/bootstrap.rs"
 const DESKTOP_MANIFEST = "apps/desktop/Cargo.toml"
 const G6_TESTS = "tests/integration/production_composition_g6.rs"

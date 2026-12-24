@@ -8,10 +8,11 @@
 // that is written from it. What else the page and the receipt say is prose that nothing here can judge, so it is held as it was read.
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
+import { receiptOf } from "./records"
 
-export const T08_FOLDER = "docs/verification/2026-12-23-t08-shared-package-parity"
+export const T08_FOLDER = dirname(receiptOf("t08-evidence.json"))
 const CORPUS = `${T08_FOLDER}/corpus`
 /** Who judges the whole corpus, and the tests that read it to do so. */
 const WHOLE: Record<string, { definitions: string; conversions: string }> = {

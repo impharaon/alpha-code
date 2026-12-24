@@ -3,7 +3,7 @@
 // suite prove the same ones.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import {
   IPC_FAMILIES,
   NEEDED,
@@ -13,6 +13,7 @@ import {
   T24_MUTATIONS,
   UPSTREAM_GROUPS,
   authorityClasses,
+  classOf,
   legacyChannels,
   legacyCommands,
   legacyEvents,
@@ -20,6 +21,8 @@ import {
   missingHistory,
   nativeCommands,
   packageErrors,
+  READINESS,
+  RUNTIME,
   says,
   shownOnCandidate,
   verifyT24Parity,
@@ -27,7 +30,8 @@ import {
 import { registeredTests } from "./ts-tests"
 import { AUTHORITIES, type Binding, CALLBACKS, COMMANDS, IPC, SURFACES, UPSTREAM } from "./t24-bindings"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
-import readiness from "../../docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json"
+
+const readiness = JSON.parse(readFileSync(join(import.meta.dir, "../..", READINESS), "utf8"))
 
 const names = T24_MUTATIONS.map((mutation) => mutation.name)
 
@@ -68,6 +72,22 @@ describe("the manifest on this checkout", () => {
     // A shallow clone does not have the commit of that report.
     const classes = authorityClasses("report")
     if (classes) expect([...classes.values()].filter((name) => name === "previously-gapped")).toHaveLength(20)
+  })
+
+  // The groups and the batches are of their day; what was registered or closed after it is judged all the same.
+  test("an authority of today has a class, and a later change is credited with what it brought", () => {
+    if (!authorityClasses("report")) return
+    expect(classOf("composer-tier-matrix")).toBe("previously-gapped")
+    expect(classOf("registered-tomorrow")).toBe("other")
+    const credited = (id: string, change: string) => {
+      const changed = structuredClone(T24_MANIFEST)
+      const row = changed.authorities.find((row) => row.id === id)!
+      row.closedBy = [...(row.closedBy ?? []), change]
+      return verifyT24Parity(changed).errors
+    }
+    expect(credited("composer-tier-matrix", "#2064")).toEqual([])
+    expect(credited("unattended-run-permissions", "#2064")).toEqual(["authority unattended-run-permissions credits #2064, which added none of its symbols or tests"])
+    expect(credited("composer-tier-matrix", "batch 4")).toEqual(["authority composer-tier-matrix credits batch 4, which is no pull request"])
   })
 
   test("states the boundaries the plan names", () => {
@@ -382,7 +402,7 @@ describe("the negative checks", () => {
   })
 
   test("evidence of another package, platform, engine or number under the name of the candidate is named", () => {
-    const folder = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness"
+    const folder = dirname(READINESS)
     const errors = (file: string, change: (facts: any) => void) =>
       packageErrors(readiness.candidate, (path) => {
         const facts = JSON.parse(readFileSync(join(import.meta.dir, "../..", path), "utf8"))
@@ -401,7 +421,6 @@ describe("the negative checks", () => {
       expect.stringMatching(/t22-evidence\.json is of the platform windows-x64, and .* speaks of macOS-arm64$/),
     ])
     // The engine is what most of the numbers are about, and the manifest inside of the package says which one it is.
-    const RUNTIME = "docs/verification/2026-12-22-t09-t23-candidate-g10/release/runtime-manifest.json"
     for (const file of [`${folder}/t25-benchmarks.json`, `${folder}/t22-evidence.json`, RUNTIME])
       for (const [name, value] of Object.entries({ engine: "2.6.7", buildId: "native267RustAi", sdkMode: "rust-ai" }))
         expect(errors(file, (facts) => ((facts.candidate ?? facts)[name] = value))).toContainEqual(

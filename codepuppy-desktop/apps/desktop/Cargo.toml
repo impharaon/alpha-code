@@ -118,6 +118,10 @@ name = "foundation_proof_c5"
 path = "../../tests/scenarios/foundation_proof_c5.rs"
 
 [[test]]
+name = "first_scenes_c5"
+path = "../../tests/scenarios/first_scenes_c5.rs"
+
+[[test]]
 name = "production_composition_g6"
 path = "../../tests/integration/production_composition_g6.rs"
 

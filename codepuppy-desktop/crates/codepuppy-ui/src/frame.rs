@@ -13,7 +13,7 @@ use rune::{
 };
 
 use crate::Role;
-use crate::columns::{Column, MODE_BAR_WIDTH, PAGE_MIN_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MIN_WIDTH};
+use crate::columns::{Column, MODE_BAR_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MIN_WIDTH};
 use crate::icons::IconName;
 use crate::theme::{ColorMode, DesktopTheme, Swatch};
 use crate::widgets::control_label;
@@ -147,6 +147,8 @@ pub struct PageSlot<'a> {
 pub struct ColumnSlot<'a> {
     pub body: El,
     pub width: f32,
+    /// The most the window has room for.
+    pub most: f32,
     /// How the column is read, and how the line that sizes it.
     pub label: &'a str,
     pub edge_label: &'a str,
@@ -440,7 +442,7 @@ where
         Column::Rail => line.pin(Some(-3.0), Some(0.0), None, Some(0.0)),
     };
     let least = if column == Column::Sidebar { SIDEBAR_MIN_WIDTH } else { RAIL_MIN_WIDTH };
-    line.range_value(f64::from(width), f64::from(least), f64::from(width.max(PAGE_MIN_WIDTH)))
+    line.range_value(f64::from(width), f64::from(least), f64::from(slot.most))
         .on_drag(move |state: &mut S, drag: &mut Drag, _: &mut Tx| match drag.phase {
             Phase::Down => drag.data = width,
             Phase::Move | Phase::Up if drag.dx != 0.0 => {

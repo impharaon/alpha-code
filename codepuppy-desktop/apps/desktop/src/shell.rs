@@ -649,7 +649,8 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             let mut beside = |place, column, label, edge_label| {
                 let body = drawn.remove(&place).filter(|_| columns.shows(column, in_chat))?;
                 let (label, edge_label) = (catalog.text(label), catalog.text(edge_label));
-                Some(ColumnSlot { body, width: columns.width(column, in_chat), label, edge_label })
+                let (width, most) = (columns.width(column, in_chat), columns.most(column, in_chat));
+                Some(ColumnSlot { body, width, most, label, edge_label })
             };
             let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
             let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);

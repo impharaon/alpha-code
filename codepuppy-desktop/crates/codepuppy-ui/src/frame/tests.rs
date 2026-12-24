@@ -60,7 +60,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         is_selected: key == window.mode,
         is_last: key == "nav/settings",
     });
-    let column = |body, width, label, edge_label| ColumnSlot { body, width, label, edge_label };
+    let column = |body, width, label, edge_label| ColumnSlot { body, width, most: 480.0, label, edge_label };
     let answer = action_button("dialog/yes", "Yes", true, true, &theme, |_: &mut Window| {});
     let frame = WindowFrame {
         modes_label: "Modes",

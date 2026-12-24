@@ -221,6 +221,14 @@ fn what_takes_the_focus_is_named_in_the_language_of_its_window() {
     }
 }
 
+/// Gives the window that width.
+fn widen(rt: &mut Runtime<WindowShell>, width: f32) {
+    rt.set_viewport((width, WINDOW_SIZE.1), 2.0);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What
 /// else a key leads to is done in one place: without that, nothing happens, whatever has the focus.
 #[test]
@@ -238,6 +246,29 @@ fn a_key_reaches_the_window_once() {
     rt.on_key = heard;
     key(&mut rt, Key::Command(','), Mods::CMD);
     assert!(host.shows(id_of(&rt), Surface::Settings));
+}
+
+/// A column is dragged no wider than the window has room for beside the page, and what a screen reader
+/// hears as its most is that.
+#[test]
+fn a_column_is_dragged_as_wide_as_the_window_has_room_for() {
+    let world = World::new("shell-width");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, 850.0);
+    let width = |rt: &Runtime<WindowShell>| {
+        let [left, _, right, _] = edges(rt, SIDEBAR_KEY);
+        right - left
+    };
+    let [left, _, right, _] = edges(&rt, SIDEBAR_EDGE_KEY);
+    let (x, y) = ((left + right) / 2.0, 400.0);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 202.0, y);
+    rt.pointer_up(x + 202.0, y);
+    widen(&mut rt, 850.0);
+    assert_eq!(width(&rt), 322.0, "850 without the modes and the least width of the page");
+    let most = a11y_node(&rt, SIDEBAR_EDGE_KEY).unwrap().max_numeric_value();
+    widen(&mut rt, WINDOW_SIZE.0);
+    assert_eq!((most, width(&rt)), (Some(322.0), 322.0), "nothing wider was kept out of sight");
 }
 
 /// The chats of the folder are in the sidebar; a press goes to one, the button starts another, and the

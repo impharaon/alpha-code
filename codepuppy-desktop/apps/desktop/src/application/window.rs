@@ -166,9 +166,7 @@ impl DesktopHost {
         match intent {
             FrameIntent::Pressed(ACCOUNT_KEY) => self.set_surface(window, Surface::Account),
             FrameIntent::Pressed(key) => match Surface::from_tab_key(key) {
-                Some(Surface::Workspace) => {
-                    self.show_column(window, Column::Rail, !self.shows(window, Surface::Workspace))
-                }
+                Some(Surface::Workspace) => self.toggle_column(window, Column::Rail),
                 Some(surface) => self.set_surface(window, surface),
                 None => {}
             },
@@ -196,6 +194,18 @@ impl DesktopHost {
         }
     }
 
+    /// Closes `column` of `window` if it is shown, and opens it if not. The rail stands beside the chat
+    /// alone; on another page there is none to open or close.
+    fn toggle_column(&self, window: WindowId, column: Column) {
+        let shown = self.core.borrow().windows.get(&window).and_then(|state| {
+            let in_chat = state.is_in_chat();
+            (in_chat || column == Column::Sidebar).then(|| state.columns.shows(column, in_chat))
+        });
+        if let Some(shown) = shown {
+            self.show_column(window, column, !shown);
+        }
+    }
+
     /// Whether `window` shows the page `surface` now.
     pub fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.core.borrow().windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -209,6 +219,7 @@ impl DesktopHost {
     pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
         match command_route(command) {
             CommandRoute::Navigate(surface) => self.set_surface(window, surface),
+            CommandRoute::ToggleColumn(column) => self.toggle_column(window, column),
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),

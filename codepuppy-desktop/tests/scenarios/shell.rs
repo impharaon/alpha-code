@@ -229,6 +229,41 @@ fn widen(rt: &mut Runtime<WindowShell>, width: f32) {
     rt.frame(0.0);
 }
 
+/// The released client's own table: the left and the right column open and close, three modes, no fourth or
+/// fifth. The rail stands beside the chat alone, so its shortcut changes nothing elsewhere.
+#[test]
+fn the_columns_and_the_modes_have_the_shortcuts_of_the_released_client() {
+    let world = World::new("shell-shortcuts");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let columns = |rt: &Runtime<WindowShell>| [SIDEBAR_KEY, RAIL_KEY].map(|key| element(rt, key).is_some());
+    let right = Mods::CMD | Mods::SHIFT;
+    fill(&mut rt, COMPOSER, "a");
+    for (mods, shown) in [
+        (Mods::CMD, [false, false]),
+        (right, [false, true]),
+        (Mods::CMD, [true, true]),
+        (right, [true, false]),
+        (right, [true, true]),
+    ] {
+        key(&mut rt, Key::Command('b'), mods);
+        assert_eq!(columns(&rt), shown, "{mods:?}");
+    }
+    for (number, mode) in [('2', Surface::Customization), ('3', Surface::Automations), ('1', Surface::Conversation)] {
+        key(&mut rt, Key::Command(number), Mods::CMD);
+        assert!(host.shows(id_of(&rt), mode), "{number}");
+    }
+    key(&mut rt, Key::Command('3'), Mods::CMD);
+    key(&mut rt, Key::Command('b'), right);
+    assert_eq!((title(&rt).as_str(), columns(&rt)), ("Automations", [true, false]));
+    for none in ['4', '5'] {
+        key(&mut rt, Key::Command(none), Mods::CMD);
+        assert!(host.shows(id_of(&rt), Surface::Automations), "{none}");
+    }
+    key(&mut rt, Key::Command('1'), Mods::CMD);
+    assert_eq!(columns(&rt), [true, true], "the chat is as it was left");
+}
+
 /// A text takes the keys that write in it, the space bar and Return as well, before they press anything. What
 /// else a key leads to is done in one place: without that, nothing happens, whatever has the focus.
 #[test]

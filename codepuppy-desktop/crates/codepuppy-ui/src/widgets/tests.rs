@@ -347,9 +347,9 @@ fn keyboard_reaches_every_control_and_shortcuts_run_commands() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.surface, Surface::Settings);
     assert_eq!(rt.state.commands.last(), Some(&Command::SurfaceSettings));
-    rt.key(KeyEvent { key: Key::Command('2'), mods: Mods::CMD });
+    rt.key(KeyEvent { key: Key::Command('1'), mods: Mods::CMD });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.surface, Surface::Models);
+    assert_eq!(rt.state.surface, Surface::Conversation);
 }
 
 #[test]

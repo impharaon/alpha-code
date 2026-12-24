@@ -217,10 +217,11 @@ impl Snapshot {
     fn project_chat(&self, session: &SessionId) -> Option<ProjectChat> {
         let chat = self.chats.get(session)?;
         let status = self.timeline(session).map(|timeline| timeline.status());
+        let is_in_turn = matches!(status, Some(ExecutionStatus::Running { .. } | ExecutionStatus::Stopping));
         Some(ProjectChat {
             chat: ChatEntry { session: session.clone(), title: self.chat_name(session) },
             updated: chat.updated(),
-            is_running: matches!(status, Some(ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)),
+            is_running: is_in_turn || self.call_in(session).is_some(),
         })
     }
 }

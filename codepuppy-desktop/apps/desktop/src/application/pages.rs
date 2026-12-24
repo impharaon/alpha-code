@@ -71,7 +71,8 @@ impl HostCore {
             Place::Notices => {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
-                failure.map(|failure| status_binding::view(&failure))
+                let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+                failure.map(|failure| status_binding::view(&failure, &catalog))
             }
             Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
             Place::Dialog => {
@@ -133,7 +134,8 @@ impl Unsent {
             SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
             SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
             SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
-            SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+            SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
+            SendNotice::Held | SendNotice::Follows | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
         }
     }
 }

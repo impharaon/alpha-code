@@ -165,6 +165,7 @@ impl HostCore {
             LaneName::Request(_)
             | LaneName::Decision
             | LaneName::Prompt
+            | LaneName::Command(_)
             | LaneName::Control
             | LaneName::Cloud
             | LaneName::Files

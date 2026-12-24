@@ -1,7 +1,6 @@
 //! The search over everything a window can open, above its page. What is on this computer is there at once; the
 //! files of the folder come from the engine, one search at a time.
 
-use codepuppy_session::ExecutionStatus;
 use codepuppy_ui::components::{PaletteState, moved, palette_row_key, ranked};
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{Column, CommandRegistry, I18nCatalog};
@@ -142,11 +141,9 @@ impl HostCore {
         let chats = self.conversation.snapshot();
         let projects = chats.projects(&self.shell.layout().archived_projects, |_| usize::MAX);
         let (now, offset) = (self.kernel.clock.now_utc(), self.shell.offset_minutes());
-        let shown = self.chat_session(window).and_then(|chat| chats.timeline(&chat).map(|timeline| timeline.status()));
-        let is_running = matches!(shown, Some(ExecutionStatus::Running { .. }));
         let can_run = |command| match command {
             Command::RailToggle => state.is_in_chat(),
-            Command::ConversationStop => state.is_in_chat() && is_running,
+            Command::ConversationStop => self.has_to_stop(window),
             _ => true,
         };
         let settings = self.settings.shared_snapshot();

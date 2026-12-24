@@ -60,7 +60,8 @@ impl HostCore {
         let Some(shown) = picture.and_then(|drawn| drawn.places.get(&Place::Notices)) else {
             return false;
         };
-        let is_shown = |failure: HostError| status_binding::view(&failure) == *shown;
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+        let is_shown = |failure: HostError| status_binding::view(&failure, &catalog) == *shown;
         let chat = picture.and_then(|drawn| drawn.draft.clone());
         if state.job_error.clone().is_some_and(is_shown) {
             if let Some(state) = self.windows.get_mut(&window) {

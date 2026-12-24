@@ -12,10 +12,10 @@ use super::*;
 use crate::shell::{DropInbox, DropTarget, DroppedPaths, EditOrigin, EditedField, TextEditing};
 use codepuppy_session::ElicitationEdit;
 
-use crate::windows::{PageTextField, dots};
+use crate::windows::{PageComposition, PageTextField, dots};
 
 /// Text arriving in a single-line field: it takes no line breaks.
-fn single_line(typed: &str) -> String {
+pub(super) fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
 }
 
@@ -285,16 +285,8 @@ impl DesktopHost {
     ) -> Option<(SettingsTextField, String)> {
         let field = SettingsTextField::from_key(focused?)?;
         let core = self.core.borrow();
-        let state = core.windows.get(&window)?;
-        if state.summary.surface != Surface::Settings {
-            return None;
-        }
-        let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(state, &settings, &core.window_models(window, &settings));
-        if !props.editable(field) {
-            return None;
-        }
-        Some((field, props.field_text(field)?))
+        core.windows.get(&window).filter(|state| state.summary.surface == Surface::Settings)?;
+        Some((field, core.setting_text(window, field)?))
     }
 
     /// Replaces the text of a settings field with what the user typed: the memory editor's text
@@ -356,11 +348,83 @@ impl DesktopHost {
         let shown = if secret { dots(composition) } else { composition.to_owned() };
         let mut core = self.core.borrow_mut();
         core.drop_composition(window);
+        let asked = core.question_at(window, field);
         if let Some(state) = core.windows.get_mut(&window) {
-            state.page_composing = (!shown.is_empty()).then_some((field, shown));
+            state.page_composing = (!shown.is_empty()).then_some(PageComposition { field, shown, asked });
         }
         core.windows.redraw(window);
         true
+    }
+
+    /// The key of the element of `window` something is composed at.
+    pub(crate) fn composed_at(&self, window: WindowId) -> Option<&'static str> {
+        let core = self.core.borrow();
+        let state = core.windows.get(&window)?;
+        let page = || state.page_composing.as_ref().map(|open| open.field);
+        state.parts.conversation().composed_at().or(state.parts.settings().composed_at()).or_else(page)
+    }
+
+    /// Ends what is composed in `window` once the keyboard is not in that text any more, for another field, page
+    /// or chat: it stays there as it shows. Whether the keyboard is still at the same element, for another text now:
+    /// then the system goes on with it until the element is asked for anew.
+    pub(crate) fn leave_composition(&self, window: WindowId, focused: Option<&str>) -> bool {
+        let Some(at) = self.composed_at(window) else { return false };
+        let is_there = focused == Some(at);
+        let now = self.edited_field(window, focused).filter(|_| is_there).map(|(_, field, _)| field);
+        let mut core = self.core.borrow_mut();
+        let (draft, setting) = match &now {
+            Some(EditedField::Draft(key)) if core.ends_for(window, key) => return true,
+            Some(EditedField::Draft(key)) => (Some(key), None),
+            Some(EditedField::Setting(field)) => (None, Some(*field)),
+            _ => (None, None),
+        };
+        if let Some((key, text)) = core.leave_draft(window, draft) {
+            // A refused edit leaves the draft as it was.
+            core.append_draft(&key, &text).ok();
+            return false;
+        }
+        if let Some((field, text)) = core.leave_setting(window, setting) {
+            let current = core.setting_text(window, field);
+            drop(core);
+            if let Some(current) = current {
+                self.edit_settings_field(window, field, Self::typed_into(field, &current, &text));
+            }
+            return false;
+        }
+        // A program of the terminal hears only what is committed.
+        let is_typed = is_there && (now.is_some() || core.typed_terminal(window, focused).is_some());
+        let asked = core.question_at(window, at);
+        let composing = core.windows.get_mut(&window).map(|state| &mut state.page_composing);
+        let left = composing.and_then(|open| open.take_if(|open| !is_typed || open.asked != asked));
+        drop(core);
+        let Some(open) = left else { return false };
+        self.keep_page_text(window, open);
+        now.is_some()
+    }
+
+    /// What was composed in a text field of a page, or in the picker's search, is part of its text now.
+    fn keep_page_text(&self, window: WindowId, open: PageComposition) {
+        let mut core = self.core.borrow_mut();
+        core.windows.redraw(window);
+        if let Some(asked) = open.asked {
+            return core.type_answer(asked, open.field, &open.shown);
+        }
+        let option = core.option_text(window, open.field);
+        let kept = || {
+            let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;
+            Some((field, text.to_owned()))
+        };
+        let left = option.or_else(kept);
+        drop(core);
+        match left {
+            // Its dots are not what was typed.
+            Some((field, _)) if field.is_secret() => {}
+            Some((field, text)) => self.edit_page_text(window, field, text + &single_line(&open.shown)),
+            None if open.field == feature_models::SEARCH_KEY => {
+                self.edit_search(window, SearchEdit::Append(open.shown));
+            }
+            None => {}
+        }
     }
 
     /// Whether `focused` is the window's draft: the models page's draft box or the conversation
@@ -769,6 +833,19 @@ pub(super) mod tests {
     fn compose(rt: &mut Runtime<WindowShell>, composition: &str) {
         rt.ime(Ime::Preedit(composition.to_owned(), None, Vec::new()));
         rt.frame(0.0);
+    }
+
+    /// Whether the window had the system end what it composes. It says so then, as macOS does.
+    fn system_ended(rt: &mut Runtime<WindowShell>) -> bool {
+        // Once for what the window asks, once for where the keyboard goes.
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let is_ended = std::mem::take(&mut rt.core_mut().edit.ime_reset);
+        if is_ended {
+            rt.ime(Ime::Disabled);
+            rt.frame(0.0);
+        }
+        is_ended
     }
 
     fn drop_paths(host: &DesktopHost, rt: &mut Runtime<WindowShell>, paths: Vec<PathBuf>) {
@@ -1197,9 +1274,9 @@ pub(super) mod tests {
         assert!(composed());
 
         host.open_chat_session(window, session("ses_b")).unwrap();
-        rt.frame(0.0);
         assert!(!composed(), "it is not of this chat");
-        // macOS ends the composition before it says what it came to, both at once.
+        // macOS ends the composition before it says what it came to, both at once, and hears of the other chat with
+        // the next frame.
         rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
         commit(&mut rt, "你好");
         assert_eq!((written(&first), written(&second)), (String::from("甲的草稿你好"), String::from("乙的草稿")));
@@ -1218,9 +1295,172 @@ pub(super) mod tests {
         assert_eq!((written(&first), written(&second)), (String::from("甲的草稿你好🙂"), String::from("乙的草稿你好")));
     }
 
-    /// What the user puts in is for the chat in front of them, whatever is still composed for another one.
+    /// The keyboard goes to another chat, page or field while letters are composed: they stay where they were
+    /// written as they showed, the system ends them, and the next ones are of the text on the screen.
     #[test]
-    fn what_is_put_in_goes_to_the_chat_of_the_window_while_another_one_is_composed_in() {
+    fn unfinished_letters_stay_in_the_text_the_keyboard_leaves_and_the_next_begin_in_another() {
+        type Leave = fn(&mut Runtime<WindowShell>);
+        let ways: [(&str, Leave, Option<&str>); 3] = [
+            ("chat", |rt| hit(rt, Key::Command('n'), Mods::CMD), Some(COMPOSER)),
+            ("page", |rt| hit(rt, Key::Command(','), Mods::CMD), None),
+            ("field", |rt| rt.update(|_, tx| tx.focus(ATTACHMENT_INPUT, true)), Some(ATTACHMENT_INPUT)),
+        ];
+        for (way, leave, next) in ways {
+            let folder = Folder::new("leave");
+            let host = host_at(folder.0.clone());
+            let mut rt = live(&host, Surface::Conversation);
+            let window = rt.state.window();
+            host.open_chat_session(window, session("ses_a")).unwrap();
+            host.conversation_action(window, ConversationAction::EditDraft(String::from("甲的草稿"))).unwrap();
+            let first = host.draft_key(window).unwrap();
+            let written = |key: &DraftKey| host.session_snapshot().drafts.get(key).map(|draft| draft.text.clone());
+            rt.frame(0.0);
+            click(&mut rt, COMPOSER);
+            compose(&mut rt, "ni hao");
+
+            leave(&mut rt);
+            assert!(system_ended(&mut rt), "{way}: the system goes on with it");
+            assert_eq!(written(&first).as_deref(), Some("甲的草稿ni hao"), "{way}");
+            let shown = format!("{:?}", host.page(window).unwrap());
+            assert!(!shown.contains("preedit: Some"), "{way}: nothing is composed any more");
+            let Some(next) = next else { continue };
+            compose(&mut rt, "ma");
+            assert_eq!(composition(&host, window, next).as_deref(), Some("ma"), "{way}");
+            commit(&mut rt, "吗");
+            assert_eq!(
+                (value(&rt, next).as_str(), written(&first).as_deref()),
+                ("吗", Some("甲的草稿ni hao")),
+                "{way}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_letters_stay_in_any_field_but_a_secret_one() {
+        let folder = Folder::new("leave-fields");
+        let host = host_at(folder.0.clone());
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        host.flush_background();
+        let mut leaves = |from: Surface, field: &str, page: Surface| {
+            host.set_surface(window, from);
+            rt.frame(0.0);
+            click(&mut rt, field);
+            compose(&mut rt, "zi ti");
+            host.set_surface(window, page);
+            assert!(system_ended(&mut rt), "{field}: the system goes on with it");
+        };
+        leaves(Surface::Conversation, ATTACHMENT_INPUT, Surface::Settings);
+        let appearance = SettingsSectionTab::Appearance;
+        host.settings_action(window, feature_settings::FeatureAction::SelectSection(appearance)).unwrap();
+        let font = SettingsTextField::from_key("settings/font-sans").unwrap();
+        let before = host.focused_settings_field(window, Some(font.key())).unwrap().1;
+        leaves(Surface::Settings, font.key(), Surface::Models);
+        host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+        let form = [CustomProviderField::Name, CustomProviderField::ApiKey];
+        form.iter().for_each(|field| leaves(Surface::Models, field.key(), Surface::Settings));
+
+        let after = host.focused_settings_field(window, Some(font.key())).unwrap().1;
+        assert_eq!(after, format!("{before}zi ti"));
+        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "zi ti");
+        let filled = |field| read(&host, window, |state| state.parts.models().form().unwrap().text(field).to_owned());
+        assert_eq!(form.map(filled), ["zi ti", ""]);
+        for page in Surface::ALL {
+            host.set_surface(window, page);
+            assert!(!format!("{:?}", host.page(window)).contains("preedit: Some"), "{page:?}: nothing is composed");
+        }
+
+        // The letter after the keyboard was sent to another field is heard there before the window is polled.
+        host.set_surface(window, Surface::Models);
+        rt.frame(0.0);
+        click(&mut rt, form[0].key());
+        compose(&mut rt, "hao");
+        rt.update(|_, tx| tx.focus(form[1].key(), true));
+        compose(&mut rt, "hao m");
+        assert!(system_ended(&mut rt));
+        assert_eq!(filled(form[0]), "zi tihao");
+    }
+
+    /// The questions of two chats have their fields under the same keys.
+    #[test]
+    fn a_composition_stays_with_the_question_it_was_begun_in() {
+        let folder = Folder::new("leave-question");
+        let host = host_at(folder.0.clone());
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        for (id, chat) in [("frm_1", "ses_a"), ("frm_2", "ses_b")] {
+            let chat = session(chat).unwrap();
+            host.core.borrow_mut().open_history(window, &chat).ok();
+            let asked = format!(
+                r#"{{ "id": "{id}", "sessionID": "{chat}", "title": "?", "fields": [{{ "key": "a", "type": "string" }}] }}"#
+            );
+            host.elicitation_asked(serde_json::from_str(&asked).unwrap());
+        }
+        host.open_chat_session(window, session("ses_a")).unwrap();
+        rt.frame(0.0);
+        let field = elicitation_input(0);
+        click(&mut rt, field);
+        compose(&mut rt, "ni hao");
+        host.open_chat_session(window, session("ses_b")).unwrap();
+        assert!(system_ended(&mut rt), "the system goes on with it");
+        assert_eq!((composition(&host, window, field), value(&rt, field)), (None, String::new()));
+        compose(&mut rt, "ma");
+        commit(&mut rt, "吗");
+        assert_eq!(value(&rt, field), "吗");
+        host.open_chat_session(window, session("ses_a")).unwrap();
+        rt.frame(0.0);
+        assert_eq!(value(&rt, field), "ni hao");
+    }
+
+    /// What goes on in the same text is not ended, and what the system says of the text before is heard there.
+    #[test]
+    fn a_composition_ends_only_when_the_keyboard_leaves_its_text() {
+        let folder = Folder::new("compose-on");
+        let host = host_at(folder.0.clone());
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        click(&mut rt, COMPOSER);
+        write(&mut rt, "先发这条");
+        let slot = host.draft_key(window).unwrap();
+        compose(&mut rt, "ni hao");
+        let directory = host.chat(window).unwrap().directory;
+        host.core.borrow_mut().send_and_admit(window, &slot, directory);
+        let became = host.draft_key(window).unwrap();
+        assert!(became.session.is_some() && !system_ended(&mut rt), "the chat is the same one");
+        commit(&mut rt, "你好");
+        assert_eq!(host.draft(window), "你好");
+        // Given up: it writes nothing.
+        compose(&mut rt, "ni hao");
+        compose(&mut rt, "");
+        assert!(!system_ended(&mut rt));
+
+        // The system had the choice of the user before it heard of the other chat.
+        compose(&mut rt, "ni hao");
+        host.open_chat_session(window, session("ses_b")).unwrap();
+        rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+        commit(&mut rt, "你好");
+        assert_eq!(
+            (host.session_snapshot().drafts[&became].text.as_str(), host.draft(window)),
+            ("你好你好", String::new())
+        );
+        // And another letter.
+        compose(&mut rt, "ni hao");
+        host.open_chat_session(window, became.session.clone()).unwrap();
+        rt.ime(Ime::Preedit(String::from("ni hao m"), None, Vec::new()));
+        system_ended(&mut rt);
+        let kept = host
+            .session_snapshot()
+            .drafts
+            .iter()
+            .find(|(key, _)| key.session == session("ses_b"))
+            .map(|(_, draft)| draft.text.clone());
+        assert_eq!((kept.as_deref(), host.draft(window)), (Some("ni hao m"), String::from("你好你好")));
+    }
+
+    /// What the user puts in is for the chat in front of them, whatever is still composed in the window beside it or
+    /// was composed in this one.
+    #[test]
+    fn what_is_put_in_goes_to_the_chat_of_the_window_whatever_is_composed_for_another_one() {
         type PutIn = fn(&DesktopHost, &mut Runtime<WindowShell>, PathBuf);
         let ways: [(&str, PutIn); 3] = [
             ("typed", |_, rt, _| write(rt, "放进来的")),
@@ -1259,7 +1499,7 @@ pub(super) mod tests {
                     &mut beside
                 } else {
                     host.open_chat_session(window, session("ses_b")).unwrap();
-                    rt.frame(0.0);
+                    assert!(system_ended(&mut rt), "the system goes on with it");
                     &mut rt
                 };
                 put_in(&host, shown, folder.with("放进来的.txt"));
@@ -1267,8 +1507,14 @@ pub(super) mod tests {
                 commit(&mut rt, "你好");
                 let ended = (put(&host, &first).0, put(&host, &second));
                 let theirs = with("乙的草稿", way);
-                let is_right = came == ((String::from("甲的草稿"), vec![]), theirs.clone())
-                    && ended == (String::from("甲的草稿你好"), theirs);
+                // In one window the next word is of the other chat, as is all else.
+                let (left, ends) = if is_beside {
+                    ("甲的草稿", ("甲的草稿你好", theirs.clone()))
+                } else {
+                    ("甲的草稿ni hao", ("甲的草稿ni hao", (format!("{}你好", theirs.0), theirs.1.clone())))
+                };
+                let is_right =
+                    came == ((left.to_owned(), vec![]), theirs) && (ended.0.as_str(), ended.1.clone()) == ends;
                 if !is_right {
                     astray.push((way, is_beside, came, ended));
                 }

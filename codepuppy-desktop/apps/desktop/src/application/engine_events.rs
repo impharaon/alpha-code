@@ -7,7 +7,7 @@
 //! decision lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
-use codepuppy_contracts::session::ElicitationResolution;
+use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
 use codepuppy_engine::{AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError};
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
@@ -17,7 +17,7 @@ use codepuppy_session::timeline::{PartContent, TimelineEvent};
 use codepuppy_session::{ChatListing, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
-use super::approvals::DeskWork;
+use super::approvals::{ApprovalsView, DeskWork};
 use super::look_ups::LookUpOf;
 use super::receipts::Scope;
 use super::*;
@@ -68,12 +68,15 @@ impl Wanted {
 pub(super) enum EngineEffect {
     /// What this host shows of the session is not certain: its history is due.
     ReadAgain(SessionId),
+    /// The user stopped the command that was at work for the session.
+    CallStopped(SessionId),
     /// Whether the engine still waits for the answer to this question is not known.
     QuestionUncertain(ElicitationRequestId),
     /// The engine that was started for what `window` wanted runs, or does not.
     Started { window: WindowId, wanted: Wanted, runs: bool },
     /// The engine said what it holds of a session; `None` when it is gone or says nothing any more.
-    SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
+    /// `known` are the requests of it that were shown before.
+    SessionRead { session: SessionId, known: Vec<ApprovalRequestId>, read: Option<Box<SessionRead>> },
     /// The engine said which questions wait in a folder; `known` were asked before.
     QuestionsRead { known: Vec<ElicitationRequestId>, waiting: Vec<EngineElicitation> },
     /// The engine listed its projects and chats; `None` when it is gone.
@@ -233,6 +236,14 @@ impl ServerScope {
         self.news.chats_failed
     }
 
+    /// Something of `session` ended that may have asked for something: the engine says which of the requests in
+    /// `shown` still wait, for it does not say that one was dropped.
+    pub(super) fn requests_are_due(&mut self, session: &SessionId, shown: &ApprovalsView) {
+        if !shown.asked_by_engine(session).is_empty() {
+            self.news.wanted.insert(session.clone());
+        }
+    }
+
     /// The folders the engine has opened that its connectors are not in yet.
     pub(super) const fn folders_opened(&self) -> &BTreeSet<CanonicalDirectory> {
         &self.news.folders_opened
@@ -256,6 +267,17 @@ impl HostCore {
     pub(super) fn engine_effect(&mut self, effect: EngineEffect) -> Result<(), HostError> {
         match effect {
             EngineEffect::ReadAgain(session) => drop(self.server.news.wanted.insert(session)),
+            EngineEffect::CallStopped(session) => {
+                // The engine does not say that it waits no more for what the command asked. An answer that is on its
+                // way there may have asked it as well: only the engine knows that.
+                let timeline = self.conversation.snapshot().timeline(&session);
+                if !timeline.is_some_and(SessionTimeline::is_running) {
+                    for request in self.approvals.view().asked_by_engine(&session) {
+                        self.approval_over(request);
+                    }
+                }
+                self.server.news.wanted.insert(session);
+            }
             // It is asked which questions of that folder it has.
             EngineEffect::QuestionUncertain(id) => {
                 let folder = self.server.news.questions.get(&id).cloned();
@@ -281,7 +303,9 @@ impl HostCore {
                     self.follow_engine();
                 }
             }
-            EngineEffect::SessionRead { session, read } => self.session_read(session, read.map(|read| *read)),
+            EngineEffect::SessionRead { session, known, read } => {
+                self.session_read(session, known, read.map(|read| *read));
+            }
             EngineEffect::QuestionsRead { known, waiting } => self.questions_read(known, waiting),
             EngineEffect::ChatsListed(listed) => self.chats_listed(listed),
             EngineEffect::Registered => {
@@ -451,10 +475,7 @@ impl HostCore {
                 self.server.news.wanted.insert(session);
             }
             EngineLiveNotification::ApprovalAsked(asked) => self.look_up_request(asked),
-            EngineLiveNotification::ApprovalSettled { request, .. } => {
-                self.server.news.settled.insert(request.clone());
-                self.server.news.approvals.push_back(ApprovalNews::Settled(request));
-            }
+            EngineLiveNotification::ApprovalSettled { request, .. } => self.approval_over(request),
             EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
             EngineLiveNotification::ElicitationsRequired { directory } => {
@@ -470,8 +491,14 @@ impl HostCore {
             EngineLiveNotification::ModelsChanged => self.server.news.models_wanted = true,
             EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
             EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
-            EngineLiveNotification::ChatGone { session } => self.chat_gone(session),
+            EngineLiveNotification::ChatGone { session, is_deleted } => self.chat_gone(session, is_deleted),
         }
+    }
+
+    /// The engine does not wait for the answer to `request` any more.
+    fn approval_over(&mut self, request: ApprovalRequestId) {
+        self.server.news.settled.insert(request.clone());
+        self.server.news.approvals.push_back(ApprovalNews::Settled(request));
     }
 
     /// The folders of the chats the windows show.
@@ -480,6 +507,9 @@ impl HostCore {
     }
 
     fn question_asked(&mut self, asked: EngineElicitation) {
+        if let ElicitationOwner::Session(session) = &asked.prompt.owner {
+            self.chat_has_begun(session);
+        }
         if let Ok(directory) = asked.directory {
             self.server.news.questions.insert(asked.prompt.id.clone(), directory);
         }
@@ -509,18 +539,20 @@ impl HostCore {
         for session in due {
             let (engine, asked) = (Arc::clone(engine), session.clone());
             let unread = session.clone();
+            // One that is asked while the engine is read may not be in what it says.
+            let known = self.approvals.view().asked_by_engine(&session);
             let read = move || -> Settle<ServerScope> {
                 let read = engine.read_session(&asked, generation).map(Box::new);
                 Box::new(move |own, standing, effects| {
                     own.news.reading.remove(&asked);
                     let read = read.filter(|_| standing.is_current());
-                    effects.look_again(EngineEffect::SessionRead { session: asked, read });
+                    effects.look_again(EngineEffect::SessionRead { session: asked, known, read });
                     None
                 })
             };
             let read = Job::on(LaneName::Engine, read).lost_untold().if_lost(move |own, _, effects| {
                 own.news.reading.remove(&unread);
-                effects.look_again(EngineEffect::SessionRead { session: unread, read: None });
+                effects.look_again(EngineEffect::SessionRead { session: unread, known: Vec::new(), read: None });
             });
             if self.submit(read).is_err() {
                 return;
@@ -677,7 +709,7 @@ impl HostCore {
     /// A read of `session` ended; `None` when its engine is gone or it says nothing any more. A
     /// history that could not be read leaves the session waiting: the next event of it, the stream
     /// coming back, or opening it once more asks again.
-    fn session_read(&mut self, session: SessionId, read: Option<SessionRead>) {
+    fn session_read(&mut self, session: SessionId, known: Vec<ApprovalRequestId>, read: Option<SessionRead>) {
         let Some(SessionRead { history, approvals }) = read else {
             return self.history_unread(&session, ControlFailure::EngineOffline.into());
         };
@@ -700,14 +732,20 @@ impl HostCore {
                     self.server.news.wanted.insert(session.clone());
                 }
                 if report.is_none() {
-                    // Opening it put it into the list.
-                    self.unlist_chat(session.clone());
+                    // Opening it put it into the list. The engine still has one that was put away, so nobody comes
+                    // back to what was typed in this one.
+                    self.unlist_chat(session.clone(), true);
                 }
                 self.chat_answered(&session, report.is_some());
             }
             Err(failure) => self.history_unread(&session, failure),
         }
-        for asked in approvals.unwrap_or_default() {
+        let Ok(approvals) = approvals else { return };
+        // Nobody waits any more for those the engine does not name.
+        for request in known.into_iter().filter(|request| approvals.iter().all(|asked| &asked.request != request)) {
+            self.approval_over(request);
+        }
+        for asked in approvals {
             if !self.approvals.has(&asked.request) && !self.server.news.settled.contains(&asked.request) {
                 self.look_up_request(asked);
             }
@@ -802,6 +840,7 @@ impl HostCore {
         if !self.server.news.looking_up.insert(request.clone()) {
             return;
         }
+        self.chat_has_begun(&asked.session);
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
         let of = LookUpOf::origin_or(origin.as_ref(), &asked.session);
         let unseen = (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone() });
@@ -1756,22 +1795,25 @@ mod tests {
         let engine = Arc::<Engine>::default();
         let host = application("review-turns", &engine);
         let window = host.open_window(Surface::Conversation).window();
+        let folder = folder_beside(&host, "changes");
+        let address = |name: &str| format!("file://{folder}/{name}");
         let file = |name: &str| AttachmentRef {
             mime: String::from("text/x-diff"),
-            url: format!("file:///{name}"),
+            url: address(name),
             filename: Some(name.to_owned()),
         };
         pick(&host, window, PermissionTier::ReadOnly);
         for (turn, (text, name)) in
             [("审阅这份改动", "第一轮.diff"), ("再看修改后的", "第二轮.diff")].into_iter().enumerate()
         {
+            shell(r#": > "$1""#, &format!("{folder}/{name}"));
             host.attach_to_draft(window, file(name), None).unwrap();
             assert_eq!(send(&host, &engine, window, text).as_deref(), Some(READONLY_AGENT), "{text}");
             let prompts = engine.prompts.lock().unwrap();
             let sent = &prompts[turn];
             let files = vec![codepuppy_contracts::session::PromptPartSnapshotV1::File {
                 mime: String::from("text/x-diff"),
-                url: format!("file:///{name}"),
+                url: address(name),
                 filename: Some(name.to_owned()),
             }];
             assert_eq!((&sent.parts, sent.model.as_ref()), (&files, Some(&model())), "{text}");

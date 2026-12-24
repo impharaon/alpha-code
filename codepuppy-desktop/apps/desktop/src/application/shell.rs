@@ -187,7 +187,7 @@ impl HostCore {
         match effect {
             ShellEffect::Renamed { session, name } => self.chat_renamed(session, name),
             ShellEffect::Deleted(window, session) => {
-                self.chat_gone(session);
+                self.chat_gone(session, true);
                 // The row that had the focus is gone with it.
                 self.windows.ask_system(window, SystemAsk::Focus(feature_conversation::COMPOSER));
             }

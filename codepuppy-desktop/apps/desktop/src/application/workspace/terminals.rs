@@ -565,7 +565,7 @@ impl HostCore {
     }
 
     /// The terminal that hears what is typed in `window` while `focused` has the keyboard.
-    fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
+    pub(in crate::application) fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
         let is_there = focused == Some(TERMINAL_SCREEN_KEY) && self.rail_page(window) == Some(WorkspaceTab::Terminal);
         let lease = self.shown_terminal(window).filter(|_| is_there)?;
         (self.workspace.terminals.get(&lease)?.program != Program::Ended).then_some(lease)

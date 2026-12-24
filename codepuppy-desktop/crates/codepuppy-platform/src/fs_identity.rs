@@ -78,6 +78,13 @@ pub struct ContainedFile {
     identity: (u64, u64),
 }
 
+impl ContainedFile {
+    /// Whether it can be read now.
+    pub fn check_readable(&self) -> Result<(), ContainmentError> {
+        open_contained_file(self).map(drop)
+    }
+}
+
 /// Why a path does not name a regular file inside a directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainmentError {

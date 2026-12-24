@@ -197,6 +197,16 @@ impl PageTextField {
     }
 }
 
+/// What the input method composes in a text field that is no draft and no setting.
+pub(crate) struct PageComposition {
+    /// The key of the field.
+    pub(crate) field: &'static str,
+    /// The composition as it shows.
+    pub(crate) shown: String,
+    /// The question the field is of: those of other chats have their fields under the same keys.
+    pub(crate) asked: Option<ElicitationRequestId>,
+}
+
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
@@ -204,9 +214,8 @@ pub(crate) struct WindowState {
     pub(crate) columns: Columns,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The input method's open composition in a page text field or the picker's search, as it shows,
-    /// and the key of the field it is in.
-    pub(crate) page_composing: Option<(&'static str, String)>,
+    /// The input method's open composition in a page text field or the picker's search.
+    pub(crate) page_composing: Option<PageComposition>,
     /// The window took the deep-link stream on its first frame.
     pub(crate) links_ready: bool,
     /// What the window still has to open, in the order it was asked.
@@ -276,13 +285,22 @@ impl WindowState {
 
     /// The page text field keyed `key` with its text, when a page the window shows has it now.
     pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        self.text_among(Surface::ALL.into_iter().filter(|page| self.shows(*page)), key)
+    }
+
+    /// [`Self::page_text`], whether the window shows its page or not.
+    pub(crate) fn kept_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        self.text_among(Surface::ALL, key)
+    }
+
+    fn text_among(&self, pages: impl IntoIterator<Item = Surface>, key: &str) -> Option<(PageTextField, &str)> {
         if key == dialog::NAME_KEY {
             return self.parts.shell().typed_name().map(|name| (PageTextField::ChatName, name));
         }
         if key == palette::PALETTE {
             return self.parts.palette().query().map(|query| (PageTextField::Palette, query));
         }
-        Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
+        pages.into_iter().find_map(|page| self.text_on(page, key))
     }
 
     fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {

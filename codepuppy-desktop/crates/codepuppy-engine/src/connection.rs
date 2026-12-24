@@ -234,6 +234,11 @@ impl EngineConnectionHandle {
         self.inner.client.send(request)
     }
 
+    /// Ends the request that lasts as `name`, or keeps it from being sent.
+    pub(crate) fn end(&self, name: &str) {
+        self.inner.client.end(name);
+    }
+
     /// Proves the address, the protocol and the credential.
     pub fn handshake(&self) -> Result<EngineInfo, HandshakeError> {
         self.inner.client.handshake()

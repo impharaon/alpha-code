@@ -28,6 +28,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, ElicitationPrompt, ElicitationResolution, PromptAdmission,
@@ -35,18 +36,21 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use composer::{CallKind, SlashCall};
+pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use media_prefetch::{
-    AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
-    TranscriptPrefetchState, classify_attachment,
+    AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
+    TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
-pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};
+pub use service::{
+    FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_submission,
+    send_prepared,
+};
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
@@ -116,6 +120,14 @@ pub struct SubmissionRecord {
     /// The draft at send time; only this exact draft is cleared once admitted.
     pub confirmed: Draft,
     pub state: SubmissionState,
+    /// How sending this very message ended before, when nobody knows that yet.
+    pub unconfirmed: Option<AmbiguousSendCause>,
+    /// The command that may have run, to be looked for.
+    pub command: Option<SentCommand>,
+    /// Which text of the chat it was sent from.
+    typed: Option<u64>,
+    /// The user stopped it while it was on its way.
+    pub is_stopped: bool,
 }
 
 impl SubmissionRecord {
@@ -165,8 +177,9 @@ pub struct StartedChat {
 pub struct MovingChat {
     /// The draft of the window that asked for it.
     pub key: DraftKey,
-    /// What takes the place of that draft once the engine did it; `None` leaves it.
-    pub text: Option<String>,
+    /// The text that takes the place of that draft once the engine did it, and the draft it is meant to take the
+    /// place of. `None` leaves the draft.
+    pub edited: Option<(String, Draft)>,
 }
 
 /// Immutable view published to windows.
@@ -181,6 +194,9 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// The commands that went out, by the messages they are here, each with its chat and what that had before it:
+    /// the engine makes messages of its own of them.
+    commands: BTreeMap<MessageId, (SessionId, BTreeSet<String>)>,
     /// The tier chosen for the next prompt of a chat, until that prompt was admitted.
     pub chosen_tiers: BTreeMap<DraftKey, PermissionTier>,
     /// The agent each session goes on with, by the last user message this host sent there or found in its
@@ -214,6 +230,21 @@ impl Snapshot {
         self.latest.get(key).and_then(|message_id| self.submissions.get(message_id))
     }
 
+    /// The session of the chat `key`: a new one has it once its first message is on its way.
+    pub fn session_of(&self, key: &DraftKey) -> Option<SessionId> {
+        key.session.clone().or_else(|| self.latest_submission(key)?.submission.session_id.clone())
+    }
+
+    /// The message that is on its way to `session` for what it calls. The engine answers one when that is done,
+    /// which may take long and wait for the user; until then its chat is at work.
+    pub fn call_in(&self, session: &SessionId) -> Option<&SubmissionRecord> {
+        self.submissions.values().find(|record| {
+            record.state == SubmissionState::Sending
+                && record.submission.session_id.as_ref() == Some(session)
+                && slash_call(&record.submission.text).is_some()
+        })
+    }
+
     /// Submissions that ended without a known outcome.
     pub fn unsettled(&self) -> impl Iterator<Item = &SubmissionRecord> {
         self.submissions.values().filter(|record| matches!(record.state, SubmissionState::Unconfirmed { .. }))
@@ -226,6 +257,22 @@ impl Snapshot {
     /// The session that admitted `message_id`.
     pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
         self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
+    }
+
+    /// The message the user sent from here that `message` of `session` is: itself, or the command the engine made
+    /// it of. That is the last one that went out while the chat did not have it. `None` for one that was not sent
+    /// from here.
+    pub fn sent_as<'a>(&'a self, session: &SessionId, message: &'a MessageId) -> Option<&'a MessageId> {
+        if self.is_admitted(message) {
+            return Some(message);
+        }
+        // One of ours that this host did not send: of an earlier run, or of an automation.
+        if TimestampedIdMint::is_formed_here(message.as_str()) {
+            return None;
+        }
+        let mut commands = self.commands.iter().rev().filter(|(_, (chat, _))| chat == session);
+        let made_it = commands.find(|(_, (_, before))| !before.contains(message.as_str()));
+        made_it.map(|(command, _)| command).filter(|command| self.is_admitted(command))
     }
 
     /// The permission tier the next prompt of `key` goes out in: the one chosen for it, else the one of
@@ -398,9 +445,10 @@ pub enum Command {
         session: SessionId,
         name: String,
     },
-    /// The chat `session` was deleted or put away.
+    /// The chat `session` was deleted, or put away: that one keeps what was typed in it.
     ChatGone {
         session: SessionId,
+        is_deleted: bool,
     },
     /// Another account is signed in, or none. What was read of the chats was read for the one before; the chats
     /// themselves, and what the user wrote and did not send yet, are this computer's.
@@ -467,15 +515,20 @@ pub enum ReconcileOutcome {
     StillUnknown,
 }
 
+/// The engine did not say what there is to call, which is not that there is nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the engine did not say what there is to call")]
+pub struct CallsUnread;
+
 /// Sends one submission to the engine and reports its admission.
 pub trait PromptTransportPort: Send + Sync {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission;
-    /// What a message in `directory` calls by `name`. `None` when nothing there is called so, or when the
-    /// engine does not say: it is sent as it was written then.
-    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Option<CallKind> {
-        None
+    /// What a message in `directory` calls by `name`. `None` when nothing there is called so: it is sent as it
+    /// was written then.
+    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Result<Option<CallKind>, CallsUnread> {
+        Ok(None)
     }
-    /// Sends `submission` as `call`. What became of a command cannot be looked up, so its answer is definite.
+    /// Sends `submission` as `call`.
     fn call(&self, submission: &PromptSubmissionSnapshot, _call: &SlashCall<'_>) -> PromptAdmission {
         self.submit(submission)
     }
@@ -485,6 +538,14 @@ pub trait PromptTransportPort: Send + Sync {
 /// events). Reading nothing is not proof of absence.
 pub trait PromptReconcilePort: Send + Sync {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome;
+    /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
+    fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        Some(SentCommand { name: name.to_owned(), ..SentCommand::default() })
+    }
+    /// Whether `sent`, the command of `submission`, left something in its chat.
+    fn probe_command(&self, _submission: &PromptSubmissionSnapshot, _sent: &SentCommand) -> ReconcileOutcome {
+        ReconcileOutcome::StillUnknown
+    }
 }
 
 /// Engine operations the session domain needs.

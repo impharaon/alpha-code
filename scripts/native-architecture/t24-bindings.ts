@@ -393,7 +393,7 @@ export const IPC: Record<string, Binding> = {
         'assert_eq!(kept["messages"][1]["text"], json!("周五交付，已记下"));',
       ],
     },
-    seen: ["ArchiveTurn", "archive_turn", "not-archived"],
+    seen: ["ArchiveTurn", "archive_turn", "not-archived", "platform.state().archived"],
     says: { gap: "归档" },
     published: /\/chat-archive-/,
   },

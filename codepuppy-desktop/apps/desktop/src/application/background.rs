@@ -59,6 +59,7 @@ impl HostCore {
             LaneName::Decision => &mut self.kernel.lanes.decision,
             LaneName::Automation => &mut self.kernel.lanes.automation,
             LaneName::Prompt => &mut self.kernel.lanes.prompt,
+            LaneName::Command(at) => &mut self.kernel.lanes.command[at as usize],
             LaneName::Control => &mut self.kernel.lanes.control,
             LaneName::Account => &mut self.kernel.lanes.account,
             LaneName::Cloud => &mut self.kernel.lanes.cloud,
@@ -69,11 +70,6 @@ impl HostCore {
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
         }
-    }
-
-    /// Whether a lane has work that did not end.
-    pub(super) fn has_work(&mut self) -> bool {
-        LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
     }
 
     /// Whether anything of the account is on its way, or what came of it is not kept yet.
@@ -93,12 +89,18 @@ impl HostCore {
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
     pub(super) fn finish_all(&mut self) {
+        self.finish_awaited(|_| true);
+    }
+
+    /// [`Self::finish_all`] for the lanes that are `awaited`.
+    fn finish_awaited(&mut self, awaited: fn(&LaneName) -> bool) {
         self.finish_folders();
         // Sends that wait for the stored models go out before the ones on their way are waited for.
         self.finish_models().ok();
         self.finish_waiting_sends();
         self.finish_warm_up();
-        for lane in [LaneName::Prompt, LaneName::Control] {
+        let sends = [LaneName::Prompt].into_iter().chain(LaneName::COMMANDS).chain([LaneName::Control]);
+        for lane in sends.filter(awaited) {
             let ended = self.lane(lane).finish();
             self.absorb_jobs(ended);
         }
@@ -110,9 +112,12 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
+        self.unsent_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
-        while self.finish_waiting_sends() || self.store_unsent() || self.has_work() {
-            for lane in LaneName::ALL {
+        let awaited = || LaneName::ALL.into_iter().filter(awaited);
+        while self.finish_waiting_sends() || self.store_unsent() || awaited().any(|lane| self.lane(lane).pending() > 0)
+        {
+            for lane in awaited() {
                 let ended = self.lane(lane).finish();
                 self.absorb_jobs(ended);
             }
@@ -239,12 +244,12 @@ impl DesktopHost {
         self.poll_automation_schedule() | self.poll_background()
     }
 
-    /// Waits for every queued settings write, memory job, host job and prompt. Never called from a
-    /// frame: tests, the headless smoke run and shutdown use it.
+    /// Waits for every queued settings write, memory job, host job and prompt, and for no command: one may be at
+    /// work until the user answers it. Never called from a frame: tests, the headless smoke run and shutdown use it.
     pub fn flush_background(&self) {
         self.flush_settings();
         self.flush_memory();
-        self.core.borrow_mut().finish_all();
+        self.core.borrow_mut().finish_awaited(|lane| !matches!(lane, LaneName::Command(_)));
     }
 
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
@@ -266,8 +271,8 @@ impl DesktopHost {
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
         ];
-        let looks = &core.kernel.lanes.request;
-        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(looks).map(SerialLane::pending).sum();
+        let several = core.kernel.lanes.command.iter().chain(&core.kernel.lanes.request);
+        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(several).map(SerialLane::pending).sum();
         let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
         queued + core.kernel.look_ups.waiting() + starting + core.server.waiting()
     }

@@ -1018,6 +1018,10 @@ messages! {
         zh: "应用缺少引擎文件，没有发送，草稿已保留，请重新安装",
         en: "The app is missing engine files, so nothing was sent. Your draft is kept. Install the app again."
     }
+    ConversationCommandUnread = "conversation.command-unread" {
+        zh: "没有读到命令列表，这条消息没有发送，草稿已保留，请再发一次",
+        en: "The command list couldn’t be read, so this message wasn’t sent. Your draft is kept; send it again."
+    }
     ConversationRejectedConflict = "conversation.rejected.conflict" {
         zh: "会话状态已变化，这条消息没有发送，草稿已保留",
         en: "The session changed, so this message wasn’t sent. Your draft is kept."
@@ -1069,6 +1073,10 @@ messages! {
     ConversationHeld = "conversation.held" {
         zh: "引擎正在启动，就绪后自动发送",
         en: "The engine is starting. Your message goes out once it’s ready."
+    }
+    ConversationFollows = "conversation.follows" {
+        zh: "命令还在运行，结束后自动发送",
+        en: "A command is still running. Your message goes out when it ends."
     }
     ConversationRejected = "conversation.rejected" {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
@@ -1220,8 +1228,28 @@ messages! {
         en: "Couldn’t confirm that the previous engine quit, so nothing was sent. Your draft is kept; send it again."
     }
     ConversationAttachmentUnusable = "conversation.attachment.unusable" {
-        zh: "这不是可以添加的文件，请选择其他文件",
-        en: "This isn’t a file you can attach. Choose another one."
+        zh: "「{}」不是可以添加的文件，请选择其他文件",
+        en: "“{}” isn’t a file you can attach. Choose another one."
+    }
+    ConversationFileGone = "conversation.file.gone" {
+        zh: "「{}」已被删除或移走，请重新选择",
+        en: "“{}” was deleted or moved. Choose it again."
+    }
+    ConversationFileNoPermission = "conversation.file.no-permission" {
+        zh: "没有权限读取「{}」，改好权限后再试",
+        en: "You don’t have permission to read “{}”. Change its permissions and try again."
+    }
+    ConversationFileTooLarge = "conversation.file.too-large" {
+        zh: "「{}」超过 20 MB，不能随消息发送",
+        en: "“{}” is larger than 20 MB, so it can’t go with a message."
+    }
+    ConversationFileCredentials = "conversation.file.credentials" {
+        zh: "「{}」指向应用保存登录信息的地方，不能随消息发送",
+        en: "“{}” leads to where the app keeps its credentials, so it can’t go with a message."
+    }
+    ConversationFileUnread = "conversation.file.unread" {
+        zh: "没能读取「{}」，请再试一次",
+        en: "“{}” couldn’t be read. Try again."
     }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }

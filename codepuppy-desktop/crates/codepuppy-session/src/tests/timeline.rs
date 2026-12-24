@@ -39,11 +39,11 @@ fn text(id: &str, value: &str) -> HistoryPart {
     HistoryPart { id: pid(id), payload: PartPayload::Text(TextPart { text: value.to_owned() }) }
 }
 
-fn message(id: &str, role: MessageRole, parts: Vec<HistoryPart>) -> HistoryMessage {
+pub(crate) fn message(id: &str, role: MessageRole, parts: Vec<HistoryPart>) -> HistoryMessage {
     HistoryMessage { id: mid(id), role, turn_id: None, parts }
 }
 
-fn history(
+pub(crate) fn history(
     generation_value: u64,
     seq: u64,
     messages: Vec<HistoryMessage>,

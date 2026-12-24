@@ -264,6 +264,8 @@ pub enum HostError {
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
     PromptRefused(DefiniteSendError),
+    #[error("a file does not go along with a message: {0:?}")]
+    FileRefused(codepuppy_session::RefusedFile),
     #[error("the background worker ended before the action finished; whether it took effect is not known")]
     Interrupted,
     #[error("the custom endpoint document could not be saved")]

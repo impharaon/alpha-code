@@ -28,6 +28,8 @@ use crate::sse::{EngineApproval, EngineElicitation};
 const PAGE: &str = "200";
 /// The messages of a turn are read in smaller ones: the one that opened it is mostly near.
 const TURN_PAGE: &str = "20";
+/// Messages read per request where only the latest count: those of the user carry their pictures.
+const FEW: &str = "10";
 /// What the shipped application begins the name of a session with that nobody attends
 /// (`packages/ui-mac/src/main/automation-scheduler.ts`); its list leaves them out by it.
 const UNATTENDED_TITLE: &str = "⏱ 自动化";
@@ -126,6 +128,15 @@ pub(crate) fn read_messages(
     cursor: Option<&str>,
 ) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
     let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]).query("limit", limit);
+    message_page(connection, request, cursor)
+}
+
+/// The page of `request` for messages, newest first, that begins at `cursor`.
+fn message_page(
+    connection: &EngineConnectionHandle,
+    request: EngineRequest,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
     // The cursor carries the order it was made with.
     let request = match cursor {
         Some(cursor) => request.query("cursor", cursor),
@@ -137,6 +148,38 @@ pub(crate) fn read_messages(
         Some(Value::Array(messages)) => Ok((messages, next)),
         _ => Err(EngineReadError::Malformed),
     }
+}
+
+/// The messages of the type `kind` that came to `session` since one of `known`, newest first. Without any known
+/// one it is the latest few.
+pub(crate) fn read_since(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+    known: &BTreeSet<String>,
+) -> Result<Vec<Value>, EngineReadError> {
+    let (mut since, mut cursor) = (Vec::new(), None::<String>);
+    for _ in 0..MAX_PAGES {
+        let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]);
+        let request = request.query("type", kind).query("limit", FEW);
+        let (page, next) = message_page(connection, request, cursor.as_deref())?;
+        let end = page.iter().position(|message| text(message, "id").is_some_and(|id| known.contains(id)));
+        since.extend(page.into_iter().take(end.unwrap_or(usize::MAX)));
+        cursor = next;
+        if known.is_empty() || end.is_some() || cursor.is_none() {
+            return Ok(since);
+        }
+    }
+    Err(EngineReadError::Malformed)
+}
+
+/// The latest chats that work for `session`.
+pub(crate) fn read_helpers(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<Value>, EngineReadError> {
+    let children = EngineRequest::get(&["api", "session"]).query("parentID", session.as_str());
+    read_list(connection, &children.query("order", "desc").query("limit", PAGE))
 }
 
 pub(crate) fn read_inbox(

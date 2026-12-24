@@ -36,6 +36,10 @@ impl ClockPort for SystemClock {
     fn monotonic(&self) -> MonotonicInstant {
         MonotonicInstant::from_nanos(u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
     }
+
+    fn read_local_offset(&self) -> Option<i16> {
+        crate::local_time::local_offset_minutes()
+    }
 }
 
 #[cfg(test)]

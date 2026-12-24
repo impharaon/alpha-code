@@ -112,9 +112,10 @@ impl LedgerCursor {
         request_id: RequestId,
         limit: usize,
     ) -> Result<DirectCloudHttpRequest, DomainError> {
-        let mut query = vec![("limit", limit.to_string())];
+        // The statement leaves out what only an audit needs: holds that ended, and windows that began anew.
+        let mut query = vec![("view", String::from("statement")), ("limit", limit.to_string())];
         if let Some(before) = self.before_seq {
-            query.push(("before_seq", before.to_string()));
+            query.push(("before", before.to_string()));
         }
         planner.plan(RequestSpec {
             epoch: self.epoch,

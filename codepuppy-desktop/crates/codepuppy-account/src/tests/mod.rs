@@ -5,6 +5,7 @@
 mod claims;
 mod credentials;
 mod environments;
+mod overview;
 mod service;
 
 use std::collections::BTreeMap;

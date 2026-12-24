@@ -151,12 +151,18 @@ pub enum CloudRoute {
     ArchiveKeywords,
     WalletTicket,
     LedgerPage,
+    /// What the account has, for display.
+    AccountOverview,
 }
 
 impl CloudRoute {
     pub const fn method(self) -> HttpMethod {
         match self {
-            Self::AccountStatus | Self::JobStatus | Self::ArchiveKeywords | Self::LedgerPage => HttpMethod::Get,
+            Self::AccountStatus
+            | Self::JobStatus
+            | Self::ArchiveKeywords
+            | Self::LedgerPage
+            | Self::AccountOverview => HttpMethod::Get,
             _ => HttpMethod::Post,
         }
     }
@@ -183,7 +189,8 @@ impl CloudRoute {
             | Self::JobCancel
             | Self::ArchiveKeywords
             | Self::WalletTicket
-            | Self::LedgerPage => PayloadClass::Control,
+            | Self::LedgerPage
+            | Self::AccountOverview => PayloadClass::Control,
         }
     }
 
@@ -503,6 +510,25 @@ impl<'a> CloudRequestPlanner<'a> {
             query: call.task.iter().map(|task| ("task", task.clone())).collect(),
             body,
             uploads: call.uploads.clone(),
+        })
+    }
+
+    /// Plans the question what the account of `epoch` has: its balance, its plan and its usage.
+    pub fn plan_account_overview(
+        &self,
+        epoch: AccountEpoch,
+        request_id: RequestId,
+    ) -> Result<DirectCloudHttpRequest, DomainError> {
+        self.plan(RequestSpec {
+            epoch,
+            request_id,
+            route: CloudRoute::AccountOverview,
+            auth: CloudAuthMode::PlatformAccess,
+            tool: None,
+            job: None,
+            query: Vec::new(),
+            body: Vec::new(),
+            uploads: Vec::new(),
         })
     }
 

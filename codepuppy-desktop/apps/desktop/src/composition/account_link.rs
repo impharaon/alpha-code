@@ -229,11 +229,11 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
             Some(PlatformPurposeScope::CloudDispatch)
         }
         CloudRoute::JobStatus => Some(PlatformPurposeScope::CloudRead),
-        CloudRoute::AccountStatus => Some(PlatformPurposeScope::AccountRead),
-        // The archive takes its own credential, never a platform one.
-        CloudRoute::ArchiveTurn | CloudRoute::ArchiveKeywords | CloudRoute::WalletTicket | CloudRoute::LedgerPage => {
-            None
+        CloudRoute::AccountStatus | CloudRoute::AccountOverview | CloudRoute::LedgerPage => {
+            Some(PlatformPurposeScope::AccountRead)
         }
+        // The archive takes its own credential, never a platform one.
+        CloudRoute::ArchiveTurn | CloudRoute::ArchiveKeywords | CloudRoute::WalletTicket => None,
     }
 }
 

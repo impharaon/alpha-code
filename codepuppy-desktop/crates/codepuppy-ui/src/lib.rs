@@ -6,7 +6,8 @@
 //! follows Rune's headless WAI-ARIA primitives; rendering the tree with Rune is this crate's
 //! job alone (T02). Features never depend on Rune directly.
 //!
-//! - [`theme`]: the CodePuppy [`DesktopTheme`] (light and dark palettes, type scale).
+//! - [`tokens`]: the design tokens of the released client, held to its file by a test.
+//! - [`theme`]: the CodePuppy [`DesktopTheme`]: the tokens of one look and the type scale.
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
@@ -20,6 +21,7 @@ pub mod native_slot;
 pub mod render;
 pub mod theme;
 pub mod timeline;
+pub mod tokens;
 pub mod widgets;
 
 /// Rune host surface for the composition root. The design system is the only crate that
@@ -46,7 +48,7 @@ pub use render::{
     render_node, render_node_in, section_title_key,
 };
 pub use theme::risk_tone;
-pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
+pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
     BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, press_scope, status_badge, switch_control,

@@ -1463,8 +1463,8 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real convers
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
   const fixed = edit("apps/desktop/src/application/conversation.rs", "part.preedit.clone(), show_reasoning)", "part.preedit.clone(), false)")(tree)
   expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
-  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
-    "(SendCheck::Ready { .. }, None) => Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
+  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
+    "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
 })
 

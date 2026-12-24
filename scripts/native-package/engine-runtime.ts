@@ -29,8 +29,8 @@ const sidecar = join(ext, "host/main/sidecar.ts")
  */
 const NODE_OF_THE_BOOTSTRAP = "nodeExecutable: bootstrap.launchers?.node,"
 
-async function run(command: string[], cwd = repository) {
-  const child = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" })
+async function run(command: string[], cwd = repository, env: Record<string, string> = {}) {
+  const child = Bun.spawn(command, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" })
   const [out, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   if (code !== 0) throw new Error(`${command.join(" ")} exited ${code}\n${out.slice(-4_000)}\n${error.slice(-4_000)}`)
   return out
@@ -126,6 +126,8 @@ export interface EngineRuntimeInput {
   buildId: BuildId
   /** Marks the fence module, so that a build can be told apart. */
   marker: string
+  /** What cargo is told when it makes the Rust AI SDK. A build that holds none asks for nothing of it. */
+  cargo?: Record<string, string>
 }
 
 /** Builds the packaged engine into `out`, on the Node this repository pins. Nothing of it is left anywhere else. */
@@ -139,7 +141,7 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     const placed = await placeNode(platform, at("node"))
     const node = askNode(placed)
     await Promise.all([
-      run([process.execPath, "scripts/build-engine.ts", "--out", builtEngine, "--build", input.buildId], ext),
+      run([process.execPath, "scripts/build-engine.ts", "--out", builtEngine, "--build", input.buildId], ext, input.cargo),
       run([process.execPath, "scripts/build.ts", "--out", builtExt], ext),
     ])
 

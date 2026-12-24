@@ -25,6 +25,7 @@ import { projectDirectoryAccessSource } from "../engine/file-access-transform"
 import { certificateThroughProxy, keepHostDispatcher } from "../engine/undici-dispatcher-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
 import { BUILD_MARK, BUILDS, type BuildId } from "../../../scripts/native-package/builds"
+import { rustAiSdk } from "../../codepuppy-engine-native/engine/vite"
 import { packageManagerScannerPlugin } from "./package-manager-build"
 import { packageManagerShellSource } from "../engine/package-manager-shell-transform"
 
@@ -33,10 +34,13 @@ const ext = path.resolve(import.meta.dirname, "..")
 const { build } = await import(createRequire(path.resolve(ext, "../cli/package.json")).resolve("vite"))
 /**
  * `--out`:产物目录,由取用的一方给(旧端的 dist-engine/,原生候选包每个构建自己的目录),互不覆盖。`--build`
- * (`scripts/native-package/builds.ts` 的构建名)只有原生候选包给:引擎包据此记下自己是哪一个构建,进程起来后问得到。
+ * (`scripts/native-package/builds.ts` 的构建名)只有原生候选包给:引擎包据此记下自己是哪一个构建,进程起来后问得到;
+ * 谁向模型发请求也只由它定,Rust 的模块编不出来就不打包,不拿 TypeScript 顶替。
  */
 const { values } = parseArgs({ options: { out: { type: "string" }, build: { type: "string" } } })
 if (!values.out) throw new Error("--out names the folder to build into")
+if (values.build !== undefined && !Object.hasOwn(BUILDS, values.build)) throw new Error(`--build is one of ${Object.keys(BUILDS).join(", ")}`)
+const buildId = values.build as BuildId | undefined
 export const ENGINE_OUT_DIR = path.resolve(values.out)
 export const ENGINE_BUNDLE = "engine.mjs"
 const entry = path.join(ext, "engine", "engine-embed.ts")
@@ -76,6 +80,7 @@ const config = mainConfig({
 let undiciCopies = 0
 let certificateSenders = 0
 config.plugins = [
+  ...(buildId && BUILDS[buildId] === "rust" ? [rustAiSdk()] : []),
   packageManagerScannerPlugin(),
   {
     name: "codepuppy:v1-migration-on-node",
@@ -127,13 +132,10 @@ function engineBanner(banner: string) {
     const count = lines.filter((line) => line === statement).length
     if (count !== 1) throw new Error(`upstream node banner: expected exactly one line \`${statement}\`, found ${count}`)
   }
-  return [...lines.filter((line) => !CJS_SHIM.includes(line)), ...(values.build ? [buildMark(values.build)] : [])].join("\n")
+  return [...lines.filter((line) => !CJS_SHIM.includes(line)), ...(buildId ? [buildMark(buildId)] : [])].join("\n")
 }
-function buildMark(build: string) {
-  if (!(build in BUILDS)) throw new Error(`--build is one of ${Object.keys(BUILDS).join(", ")}`)
-  // 这棵树里只有 TypeScript 的单步请求;Rust 的实现接进来时在这里按构建选,选不到就不打包,不拿 TypeScript 顶替。
-  if (BUILDS[build as BuildId] !== "ts") throw new Error(`${build} needs the Rust AI SDK, and this engine has none`)
-  const mark = JSON.stringify({ buildId: build, sdkMode: BUILDS[build as BuildId], engine: version })
+function buildMark(build: BuildId) {
+  const mark = JSON.stringify({ buildId: build, sdkMode: BUILDS[build], engine: version })
   return `globalThis[Symbol.for(${JSON.stringify(BUILD_MARK)})] = Object.freeze({ ...${mark}, module: import.meta.url })`
 }
 const output = config.build?.rollupOptions?.output as { banner?: string } & Record<string, unknown>

@@ -49,17 +49,15 @@ export interface RunningEngine {
   mark: EngineMark | null
   /** Every native file it loaded; one of the operating system keeps its absolute path. */
   libraries: string[]
+  /** How many requests the Rust AI SDK was asked for in it, by its own count; `null` where its module is not loaded. */
+  asked: number | null
 }
 
 /** One request for an answer as the server of a model got it. */
 export interface SeenRequest {
   request: string
   userAgent: string
-  sentBy: SdkMode
 }
-
-/** Who sent a request: the `fetch` of Node writes this header itself, and only the TypeScript SDK sends with that. */
-export const senderOf = (headers: Record<string, unknown>): SdkMode => (headers["sec-fetch-mode"] === undefined ? "rust" : "ts")
 
 /** What one request for an answer ends with: what the model is to react to. */
 function endOf(body: string, told: Told) {
@@ -124,11 +122,11 @@ export function runningProblems(manifest: RuntimeManifest, running: RunningEngin
       if (!own.has(file)) problems.push(`${file} was loaded, and the manifest names no such file`)
     const rust = libraries.find((name) => RUST_SDK.test(name))
     if ((rust !== undefined) !== (sdkMode === "rust")) problems.push(rust ? `${rust} was loaded into a build that asks models through ${sdkMode}` : "the Rust AI SDK was not loaded")
+    // Both send through the `fetch` of the engine, so a request does not show who made it. The module counts its own.
+    else if (rust && running.asked !== requests.length) problems.push(`the Rust AI SDK was asked for ${running.asked} requests, and the model got ${requests.length}`)
   }
   if (requests.length === 0) problems.push("no request reached the model")
-  for (const { request, sentBy, userAgent } of requests) {
-    if (sentBy !== sdkMode) problems.push(`${request} was sent through ${sentBy}, and ${buildId} asks through ${sdkMode}`)
+  for (const { request, userAgent } of requests)
     if (!userAgent.split("/").includes(manifest.engine)) problems.push(`${request} came from ${userAgent}, and not from OpenCode ${manifest.engine}`)
-  }
   return problems
 }

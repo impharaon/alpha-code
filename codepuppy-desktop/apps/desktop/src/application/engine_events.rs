@@ -1094,9 +1094,8 @@ mod tests {
 
     /// A connection to an engine that says nothing any more.
     fn nobody_answers() -> (EngineConnections, EngineConnectionHandle) {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let key = ServerConnectionKey {
-            endpoint: ServerEndpoint::new(format!("http://127.0.0.1:{port}")).unwrap(),
+            endpoint: ServerEndpoint::new("http://127.0.0.1:1".to_owned()).unwrap(),
             owner: ServerOwner::Managed,
             generation: EngineGeneration::new(1),
         };

@@ -667,8 +667,9 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let request = target.request.clone();
         if self.approvals.answered.contains(&request) {
-            // Another window answered it since this one drew it.
-            return Err(ApprovalError::Unknown.into());
+            // Another window answered it since this one drew it, and hears so: the first answer decides.
+            let late = self.approvals.desk_job(window, None, false, |_| Err(ApprovalError::Unknown));
+            return Ok(self.submit(late)?);
         }
         let card = self.approvals.view.pending.iter().find(|pending| pending.request == request).cloned();
         let answer = Answer { window, target, choice, card };

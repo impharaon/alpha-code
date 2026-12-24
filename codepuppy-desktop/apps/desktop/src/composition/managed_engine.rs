@@ -1736,8 +1736,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io::Read;
+
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
+    use codepuppy_platform::{ManagedChild, ProcessSpec};
 
     use super::*;
 
@@ -1770,6 +1773,7 @@ mod tests {
         // Beside this test program: the temporary folders are open in every fence.
         let root = own_executable().unwrap().with_extension("live-fence");
         let fence = fence_below(&root);
+        let parent = folder(&root, "work");
         let [one, two, three] = ["work/one", "work/two", "work/three"].map(|name| folder(&root, name));
         let in_force = Mutex::new(Some(WriteFence { revision: 0, writable: Vec::new() }));
         let sent = Mutex::new(Vec::new());
@@ -1794,13 +1798,17 @@ mod tests {
         let first: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
         assert_eq!(first, [(1, both.clone()), (2, both.clone()), (3, both)]);
         // The drive of one that is open may be gone. The others do not ask for it: it stays open.
-        let away = root.join("away");
-        std::fs::rename(one.as_str(), &away).unwrap();
+        let away = format!("{}/away", parent.as_str());
+        let moved = |from: &str, to: &str| {
+            let mut mv = ManagedChild::spawn(&ProcessSpec::new("/bin/mv", &root).arg(from).arg(to)).unwrap();
+            // Its output ends once it has.
+            mv.take_stdout().unwrap().read_to_end(&mut Vec::new()).unwrap();
+        };
+        moved(one.as_str(), &away);
         let four = folder(&root, "work/four");
         assert_eq!(open(&[&four], RevisionDelivery::Applied), DirectoryOpened::Opened);
         assert!(writes(&one) && writes(&four), "a folder that is open was looked at for another one");
-        std::fs::rename(&away, one.as_str()).unwrap();
-        let parent = folder(&root, "work");
+        moved(&away, one.as_str());
         for (_, granted, profile) in lock(&sent).iter() {
             assert!(granted.iter().all(|folder| profile.contains(&format!("\"{}\"", folder.as_str()))), "{profile}");
             assert!(!profile.contains(&format!("\"{}\"", parent.as_str())), "never the folder they share: {profile}");

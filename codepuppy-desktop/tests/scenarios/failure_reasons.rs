@@ -107,6 +107,77 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     assert_eq!(host.job_error(id_of(&rt)), None);
 }
 
+/// A file that became one nobody writes here takes no save, whatever is pressed. The page offers what
+/// helps, keeps the text, and lets it be saved once the file is one of the folder again.
+#[test]
+fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_instead_of_a_save() {
+    let world = World::new("reasons-elsewhere");
+    let folder = &world.folder.path;
+    let outside = world.root.path.join("outside.txt");
+    for path in [folder.join("notes.md"), folder.join("other.md"), folder.join(".git/config"), outside.clone()] {
+        write(&path, b"one\n");
+    }
+    let host = world.start();
+    let mut rt = window(&host, Surface::Workspace);
+    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
+    let notes = folder.join("notes.md");
+    let line = |rt: &Runtime<WindowShell>| match node(rt, feature_workspace::FOLDER_INPUT_KEY)? {
+        Node::TextInput { value, .. } => Some(value),
+        other => panic!("{other:?}"),
+    };
+    let link = |to: &Path| std::os::unix::fs::symlink(to, &notes).unwrap();
+    let becomes: [(&dyn Fn(), Message); 3] = [
+        (&|| link(Path::new(".git/config")), Message::WorkspaceFileProtected),
+        (&|| link(&outside), Message::WorkspaceFileOutside),
+        (&|| std::fs::create_dir(&notes).unwrap(), Message::WorkspaceFileNoText),
+    ];
+    for (happens, reason) in becomes {
+        choose(&mut rt, "workspace/file", "notes.md");
+        until(&mut rt, "the edit", |rt| element(rt, "workspace/file-edit").is_some());
+        press(&mut rt, "workspace/file-edit");
+        until(&mut rt, "the line", |rt| line(rt).as_deref() == Some("one"));
+        press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
+        type_text(&mut rt, " mine");
+        std::fs::remove_file(&notes).unwrap();
+        happens();
+        press(&mut rt, "workspace/file-save");
+        until(&mut rt, "the reason", |rt| says(rt, "workspace/draft-problem").is_some());
+        assert_eq!(says(&rt, "workspace/draft-problem"), Some(reason.key()));
+        assert_eq!(says(&rt, "workspace/draft-elsewhere"), Some(Message::WorkspaceFileElsewhere.key()), "{reason:?}");
+        for save in ["workspace/file-save", "workspace/file-overwrite"] {
+            assert!(element(&rt, save).is_none(), "{reason:?} offers {save}, which can only fail again");
+        }
+        assert_eq!(line(&rt).as_deref(), Some("one mine"), "{reason:?}");
+        for kept in [&outside, &folder.join(".git/config")] {
+            assert_eq!(std::fs::read(kept).unwrap(), b"one\n", "{reason:?} wrote {kept:?}");
+        }
+
+        // Another file is a way out, and the text is there when the window comes back to it.
+        choose(&mut rt, "workspace/file", "other.md");
+        until(&mut rt, "the other file", |rt| node(rt, "workspace/preview-text").is_some());
+        press(&mut rt, "workspace/preview-back");
+        until(&mut rt, "the edit again", |rt| offers(rt, "workspace/draft-line", "1  one mine").is_some());
+        choose(&mut rt, "workspace/draft-line", "1  one mine");
+        until(&mut rt, "its line", |rt| line(rt).as_deref() == Some("one mine"));
+        if reason == Message::WorkspaceFileNoText {
+            press(&mut rt, "workspace/file-discard");
+            until(&mut rt, "the edit to end", |rt| line(rt).as_deref() != Some("one mine"));
+            assert!(element(&rt, "workspace/editor").is_none() && notes.is_dir());
+            return;
+        }
+        // The file is one of the folder again: what is typed from now on is saved like anything else.
+        std::fs::remove_file(&notes).unwrap();
+        write(&notes, b"one\n");
+        press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
+        type_text(&mut rt, "!");
+        assert_eq!(says(&rt, "workspace/draft-elsewhere"), None);
+        press(&mut rt, "workspace/file-save");
+        until(&mut rt, "the save", |_| std::fs::read(&notes).unwrap() == b"one mine!\n");
+        until(&mut rt, "the edit to end", |rt| element(rt, "workspace/editor").is_none());
+        write(&notes, b"one\n");
+    }
+}
+
 // ── the settings file ───────────────────────────────────────────────────────────────────────
 
 /// Trying again never helps a settings file that cannot be used. Every section says so, with the repair

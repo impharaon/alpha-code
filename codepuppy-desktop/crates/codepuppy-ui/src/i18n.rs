@@ -462,6 +462,10 @@ messages! {
         zh: "这个文件不在工作目录内，不能编辑",
         en: "This file is outside the open folder and can’t be edited."
     }
+    WorkspaceFileElsewhere = "workspace.file.elsewhere" {
+        zh: "修改还在，可以放弃修改或选择其他文件",
+        en: "Your changes are still here. Discard them or choose another file."
+    }
     WorkspaceDiskFull = "workspace.disk.full" {
         zh: "磁盘空间不足，腾出空间后再试",
         en: "The disk is full. Free some space and try again."

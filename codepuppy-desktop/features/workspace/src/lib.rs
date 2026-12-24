@@ -381,6 +381,8 @@ pub enum DraftStep {
     Recreate,
     /// Look what the file holds; nothing is written.
     LookUp,
+    /// None: this is no file to write any more. The edit is given up, or left while another file is open.
+    Elsewhere,
 }
 
 /// Why the edit is not in its file.
@@ -427,16 +429,17 @@ impl DraftView {
         self.problem.map(|problem| problem.step).unwrap_or_default()
     }
 
-    /// The button that puts the edit into its file, with what it asks for.
-    fn save_button(&self) -> (&'static str, Message, &'static str) {
-        match self.step() {
+    /// The button that puts the edit into its file, with what it asks for; `None` when nothing would.
+    fn save_button(&self) -> Option<(&'static str, Message, &'static str)> {
+        Some(match self.step() {
             DraftStep::Save => ("workspace/file-save", Message::WorkspaceFileSave, SAVE_FILE_COMMAND),
             DraftStep::LookUp => ("workspace/file-save", Message::WorkspaceFileLookUp, SAVE_FILE_COMMAND),
             DraftStep::Overwrite => {
                 ("workspace/file-overwrite", Message::WorkspaceFileOverwrite, OVERWRITE_FILE_COMMAND)
             }
             DraftStep::Recreate => ("workspace/file-overwrite", Message::WorkspaceFileRecreate, OVERWRITE_FILE_COMMAND),
-        }
+            DraftStep::Elsewhere => return None,
+        })
     }
 
     /// Whether that button does something now.
@@ -995,23 +998,30 @@ fn editor(props: &ViewProps, draft: &DraftView) -> Node {
         let diff: Vec<String> = draft.diff.iter().map(diff_line).collect();
         children.push(Node::Code { key: "workspace/draft-diff", face: CodeFace::Code, text: diff.join("\n") });
     }
-    let (key, save, command) = draft.save_button();
     let discard = match draft.step() {
         DraftStep::Overwrite => Message::WorkspaceFileTakeDisk,
-        DraftStep::Save | DraftStep::Recreate | DraftStep::LookUp => Message::WorkspaceFileDiscard,
+        DraftStep::Save | DraftStep::Recreate | DraftStep::LookUp | DraftStep::Elsewhere => {
+            Message::WorkspaceFileDiscard
+        }
     };
-    children.push(Node::Row {
-        key: "workspace/draft-actions",
-        children: vec![
-            Node::Button { key, message: save.key(), command, enabled: draft.can_save() },
-            Node::Button {
-                key: "workspace/file-discard",
-                message: discard.key(),
-                command: DISCARD_FILE_COMMAND,
-                enabled: !draft.saving,
-            },
-        ],
+    let save = draft.save_button();
+    if save.is_none() {
+        let message = Message::WorkspaceFileElsewhere.key();
+        children.push(Node::Notice { key: "workspace/draft-elsewhere", message });
+    }
+    let save = save.map(|(key, message, command)| Node::Button {
+        key,
+        message: message.key(),
+        command,
+        enabled: draft.can_save(),
     });
+    let discard = Node::Button {
+        key: "workspace/file-discard",
+        message: discard.key(),
+        command: DISCARD_FILE_COMMAND,
+        enabled: !draft.saving,
+    };
+    children.push(Node::Row { key: "workspace/draft-actions", children: save.into_iter().chain([discard]).collect() });
     Node::Column { key: "workspace/editor", children }
 }
 
@@ -1176,11 +1186,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         // Only the one that is drawn: what it writes over is what the page shows.
         UiIntent::Command(id @ (SAVE_FILE_COMMAND | OVERWRITE_FILE_COMMAND)) => {
-            let draft = props.draft.as_ref().filter(|draft| draft.can_save() && draft.save_button().2 == id)?;
-            Some(match draft.step() {
-                DraftStep::Save | DraftStep::LookUp => FeatureAction::SaveFile,
-                DraftStep::Overwrite | DraftStep::Recreate => FeatureAction::OverwriteFile,
-            })
+            let draft = props.draft.as_ref().filter(|draft| draft.can_save())?;
+            draft.save_button().filter(|(_, _, command)| *command == id)?;
+            Some(if id == SAVE_FILE_COMMAND { FeatureAction::SaveFile } else { FeatureAction::OverwriteFile })
         }
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)

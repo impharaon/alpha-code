@@ -69,7 +69,8 @@ const fn draft_problem(error: FileError) -> DraftProblemView {
         FileRecoveryAction::CompareVersions => DraftStep::Overwrite,
         FileRecoveryAction::WriteAnew => DraftStep::Recreate,
         FileRecoveryAction::LookUpSave => DraftStep::LookUp,
-        FileRecoveryAction::RetryKeepEdit | FileRecoveryAction::ChooseAnotherFile => DraftStep::Save,
+        FileRecoveryAction::RetryKeepEdit => DraftStep::Save,
+        FileRecoveryAction::ChooseAnotherFile => DraftStep::Elsewhere,
     };
     DraftProblemView { message: file_message(error), step }
 }

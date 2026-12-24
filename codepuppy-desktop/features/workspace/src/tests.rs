@@ -720,6 +720,25 @@ fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
     }
 }
 
+/// No save is offered where every one would be refused again, and nothing else asks for one.
+#[test]
+fn an_edit_of_a_file_that_takes_none_offers_to_give_it_up_or_to_go_elsewhere() {
+    let problem = DraftProblemView { message: Message::WorkspaceFileOutside, step: DraftStep::Elsewhere };
+    let draft = DraftView { changed: true, line_count: 1, problem: Some(problem), ..DraftView::default() };
+    let props = ViewProps { draft: Some(draft), ..page() };
+    let tree = view(&props);
+    assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
+    let mut rt = runtime(tree, Locale::ZhCn);
+    assert!(!has(&rt, "workspace/file-save") && !has(&rt, "workspace/file-overwrite"));
+    for save in [SAVE_FILE_COMMAND, OVERWRITE_FILE_COMMAND] {
+        assert_eq!(intent_action(&props, UiIntent::Command(save)), None);
+    }
+    assert_eq!(a11y(&rt, "workspace/draft-elsewhere").label(), Some("修改还在，可以放弃修改或选择其他文件"));
+    assert_eq!(a11y(&rt, "workspace/file-discard").label(), Some("放弃修改"));
+    let discard = press(&mut rt, "workspace/file-discard").unwrap();
+    assert_eq!(intent_action(&props, discard), Some(FeatureAction::DiscardFile));
+}
+
 #[test]
 fn the_selected_terminal_shows_what_it_wrote_and_takes_a_line_or_an_interrupt() {
     let props =

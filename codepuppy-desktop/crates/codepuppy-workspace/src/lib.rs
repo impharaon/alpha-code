@@ -357,7 +357,7 @@ mod work {
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
     use codepuppy_contracts::primitives::LeaseId;
 
-    use crate::files::{FileError, FileSave, SaveOutcome};
+    use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
 
     /// Lines of a draft a page lists at a time.
     pub const DRAFT_ROWS: usize = 400;
@@ -605,13 +605,23 @@ mod work {
 
         /// The line that is typed in now says `text`.
         pub fn type_line(&mut self, text: &str) {
-            if let Some(line) = self.lines.get_mut(self.selected) {
+            if let Some(line) = self.lines.get_mut(self.selected).filter(|line| line.text != text) {
                 text.clone_into(&mut line.text);
+                self.may_try_again();
+            }
+        }
+
+        /// A file nobody could write here may be one of the folder again by the time the user goes on with
+        /// it: another text is let try, or the only way out would be to give it up.
+        fn may_try_again(&mut self) {
+            if self.error().is_some_and(|error| error.recovery() == FileRecoveryAction::ChooseAnotherFile) {
+                self.problem = None;
             }
         }
 
         /// Adds an empty line below the one that is typed in, and types there.
         pub fn insert_below(&mut self) {
+            self.may_try_again();
             let ended = self.lines.iter().map(|line| line.end).find(|end| !end.is_empty()).unwrap_or("\n");
             let Some(line) = self.lines.get_mut(self.selected) else { return };
             // The new line ends as this one did; this one needs an end now that something follows it.
@@ -626,6 +636,7 @@ mod work {
 
         /// Takes the line that is typed in away and types in the one that takes its place.
         pub fn remove_line(&mut self) {
+            self.may_try_again();
             if self.selected < self.lines.len() {
                 self.lines.remove(self.selected);
             }
@@ -794,6 +805,27 @@ mod work {
             let look = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(look, SaveOutcome::Saved), None);
             assert_eq!(work.drafts[&key].changed_lines(10), (vec!["two".to_owned()], vec!["three".to_owned()]));
+        }
+
+        /// The same text would be refused again. Another one may meet a file that is one of the folder by then.
+        #[test]
+        fn only_another_text_forgets_that_the_file_took_none() {
+            let edits: [fn(&mut FileDraft); 3] =
+                [|draft| draft.type_line("three"), FileDraft::insert_below, FileDraft::remove_line];
+            for refused in [FileError::Protected, FileError::NotInFolder, FileError::NoText, FileError::NoPermission] {
+                for edit in edits {
+                    let (mut work, key) = working("one\n", "two");
+                    let save = work.start_save(&key, false).unwrap();
+                    work.settle_save(save, SaveOutcome::Refused(refused));
+                    let draft = work.drafts.get_mut(&key).unwrap();
+                    draft.select(0);
+                    draft.type_line("two");
+                    assert_eq!(draft.error(), Some(refused), "nothing else was typed");
+                    edit(draft);
+                    let stays = Some(refused).filter(|error| *error == FileError::NoPermission);
+                    assert_eq!(draft.error(), stays, "{refused:?}");
+                }
+            }
         }
 
         #[test]

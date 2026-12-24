@@ -3,10 +3,12 @@
 //! this binding only labels what it reads.
 
 use codepuppy_automation::{
-    CloudJobState, CronDays, LinkedCloudJob, LocalTime, LocalZone, RunFailureReason, RunPhase, RunRecord, ScheduleSpec,
+    CloudJobState, CronDays, EndedRun, LinkedCloudJob, LocalTime, LocalZone, RunFailureReason, RunPhase, RunRecord,
+    ScheduleSpec,
 };
 use codepuppy_contracts::entities::{AutomationId, CloudJobId};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_platform::system::notifications::{Notice, NotificationTarget};
 use codepuppy_ui::Locale;
 use feature_automation::{
     AutomationRowView, ChangedTaskView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, ViewProps,
@@ -109,6 +111,38 @@ fn run_view(run: &RunRecord, locale: Locale) -> RunView {
     };
     let refused = run.phase == RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused };
     RunView { run_id: run.run_id.clone(), badge, note: refused.then(|| unsandboxed_note(locale).to_owned()) }
+}
+
+/// What the user hears of a run that ended.
+pub fn notice(EndedRun { run, name, .. }: &EndedRun, locale: Locale) -> Notice {
+    let target = NotificationTarget::Run { automation: run.automation.clone(), run: run.run_id.clone() };
+    Notice {
+        id: run.run_id.as_str().to_owned(),
+        title: format!("⏱ {name}"),
+        body: result_label(run, locale).unwrap_or_default(),
+        group: Some(run.automation.as_str().to_owned()),
+        sound: true,
+        target,
+    }
+}
+
+/// What became of a run that ended, in words: what it answered, or why it did not.
+fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
+    let said = |zh: &str, en: &str| Some(String::from(if locale == Locale::ZhCn { zh } else { en }));
+    match &run.phase {
+        RunPhase::PendingStage | RunPhase::Staged | RunPhase::Running { .. } => None,
+        RunPhase::Succeeded { .. } => run.summary.clone().or_else(|| said("已完成", "Done")),
+        RunPhase::Cancelled => said("你停止了这次运行", "You stopped this run"),
+        RunPhase::Failed { reason } => match reason {
+            RunFailureReason::TooLong => said("超过了单次最长运行时间", "It took longer than one run may"),
+            RunFailureReason::BlockedByModeration => said("内容未通过安全审核", "The content was blocked"),
+            RunFailureReason::UnsandboxedRefused => Some(unsandboxed_note(locale).to_owned()),
+            RunFailureReason::EngineRefused
+            | RunFailureReason::NotAdmitted
+            | RunFailureReason::TurnFailed
+            | RunFailureReason::Interrupted => said("没能完成", "It could not be completed"),
+        },
+    }
 }
 
 /// Why a run without a sandbox did not start, and what to do about it.

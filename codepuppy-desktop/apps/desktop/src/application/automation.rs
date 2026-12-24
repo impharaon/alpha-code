@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, LinkedCloudJob, OverlapPolicy, TaskEdit};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, LinkedCloudJob, OverlapPolicy, TaskEdit, TaskOptions};
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
@@ -163,6 +163,8 @@ pub(super) struct AutomationScope {
     reports: Vec<(PreviewResourceRef, String)>,
     /// What starts the application when something is due while it is closed; `None` for one nobody starts.
     wakes: Option<ScheduledWakes>,
+    /// What tells the user that a run ended; `None` where nothing does.
+    notices: Option<Notices>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -172,6 +174,8 @@ pub(super) struct AutomationScope {
 pub(crate) struct AutomationWindow {
     /// The automation the window selected.
     selected: Option<AutomationId>,
+    /// The run the window was asked to show before the automations were read.
+    awaited_run: Option<AutomationRunId>,
     /// The instructions the window typed for an automation it has not made.
     instructions: String,
 }
@@ -196,12 +200,19 @@ pub(super) enum AutomationEffect {
     ReadBack,
     /// Show the report of a run in the window that asked for it.
     ShowReport { window: WindowId, report: PreviewResourceRef },
+    /// Show what became of a run in a window that was asked for it.
+    ShowRun { window: WindowId, run: AutomationRunId },
 }
 
 impl AutomationScope {
     pub(super) fn start(host: AutomationHost, ids: Arc<dyn IdMintPort>, clock: Arc<dyn ClockPort>) -> Self {
         let view = host.view();
-        Self { host: Arc::new(Mutex::new(host)), view, reports: Vec::new(), wakes: None, ids, clock }
+        Self { host: Arc::new(Mutex::new(host)), view, reports: Vec::new(), wakes: None, notices: None, ids, clock }
+    }
+
+    /// What tells the user that a run ended.
+    pub(super) const fn notices(&self) -> Option<&Notices> {
+        self.notices.as_ref()
     }
 
     /// The host itself, for the threads that answer engines.
@@ -376,6 +387,12 @@ impl HostCore {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
+            // One without a report is on the page as it ended.
+            AutomationEffect::ShowRun { window, run } => {
+                if self.automation.view.open_report(&run).is_ok() {
+                    self.open_run_report(window, &run)?;
+                }
+            }
         }
         Ok(())
     }
@@ -388,9 +405,14 @@ impl HostCore {
             let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
             host.restore(ids.as_ref(), clock.as_ref());
             let view = host.view();
-            let settle: Settle<AutomationScope> = Box::new(move |own, standing, _| {
+            let settle: Settle<AutomationScope> = Box::new(move |own, standing, effects| {
                 if standing.is_current() {
                     own.view = view;
+                }
+                for window in own.windows() {
+                    if let Some(run) = own.window(window).and_then(|part| part.awaited_run.take()) {
+                        effects.raise(AutomationEffect::ShowRun { window, run });
+                    }
                 }
                 None
             });
@@ -408,6 +430,21 @@ impl HostCore {
     /// Shows the automations as the ledger has them, read on this thread. Off the frame only.
     pub(super) fn read_automations_here(&mut self) {
         self.own::<AutomationScope>().read_back();
+    }
+
+    /// `window` was asked for the automation `id` and for what became of `run`, which waits until the
+    /// automations are read.
+    pub(super) fn show_automation(&mut self, window: WindowId, id: Option<AutomationId>, run: Option<AutomationRunId>) {
+        self.select_automation(window, id);
+        let Some(run) = run else { return };
+        let is_known = self.automation.view.service().is_some_and(|service| service.run(&run).is_some());
+        if !is_known {
+            if let Some(part) = self.own::<AutomationScope>().window(window) {
+                part.awaited_run = Some(run);
+            }
+        } else if let Err(error) = self.automation_effect(AutomationEffect::ShowRun { window, run }) {
+            self.windows.tell(window, error);
+        }
     }
 
     /// The automation selected in `window`; `None` leaves the selection as it is.
@@ -531,6 +568,7 @@ impl HostCore {
             next_due: None,
             queued: None,
         };
+        let options = TaskOptions::default();
         let project =
             self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.directory.clone());
         let draft = written_in.clone();
@@ -551,8 +589,8 @@ impl HostCore {
             }
             failure_of(result)
         };
-        let change = |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            host.create(task, project, ids, clock)
+        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
+            host.create(task, project, options, ids, clock)
         };
         self.automation_job(AutomationJob {
             window: Some(window),
@@ -585,7 +623,12 @@ impl HostCore {
         let written = self.automation_change(window).filter(|change| change.id == id);
         let schedule = written.as_ref().and_then(|change| change.schedules.get(index)).cloned();
         let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
-        let edit = TaskEdit { name, prompt, schedule: schedule.ok_or(unknown)? };
+        let edit = TaskEdit {
+            name: Some(name),
+            prompt: Some(prompt),
+            schedule: Some(schedule.ok_or(unknown)?),
+            ..TaskEdit::default()
+        };
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.update(&id, edit, ids, clock)
         };
@@ -633,7 +676,28 @@ impl HostCore {
     /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         !self.data_clear.is_running()
-            && (self.poll_schedule(woke) | self.follow_awaited_jobs() | self.tell_when_to_wake())
+            && (self.poll_schedule(woke)
+                | self.follow_awaited_jobs()
+                | self.tell_when_to_wake()
+                | self.tell_of_ended_runs())
+    }
+
+    /// Tells the user of the runs that ended, as far as their tasks want that. Returns whether it handed
+    /// anything over.
+    pub(super) fn tell_of_ended_runs(&mut self) -> bool {
+        let ended = self.automation.view.take_ended();
+        let Some(notices) = self.automation.notices.clone() else { return false };
+        let locale = self.kernel.locale;
+        let told: Vec<_> =
+            ended.iter().filter(|ended| ended.notify).map(|ended| automation_binding::notice(ended, locale)).collect();
+        if told.is_empty() {
+            return false;
+        }
+        let work = move || -> Settle<AutomationScope> {
+            told.into_iter().for_each(|notice| notices.post(notice));
+            Box::new(|_, _, _| None)
+        };
+        self.submit(Job::on(LaneName::Automation, work)).is_ok()
     }
 
     /// Tells the system when the application has to be there, when that changed. The jobs of the system are
@@ -887,6 +951,11 @@ impl DesktopHost {
         self.core.borrow_mut().automation.wakes = Some(wakes);
     }
 
+    /// Has `notices` tell the user of the runs that end.
+    pub fn notify_by(&self, notices: Notices) {
+        self.core.borrow_mut().automation.notices = Some(notices);
+    }
+
     /// The machine woke up: [`Self::poll_automation_schedule`], without the pause it otherwise makes
     /// between two looks at a run or after an engine that did not start.
     pub fn on_system_wake(&self) -> bool {
@@ -947,8 +1016,8 @@ mod tests {
 
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EngineRefusal, LocalZone, OverlapPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec, StageRequest,
-        StagedProbe, TurnOutcome,
+        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, RunFailureReason, RunPhase, RunRecord, ScheduleSpec,
+        StageRequest, StagedProbe, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -972,6 +1041,7 @@ mod tests {
         EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, UnattendedDelivery,
     };
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
+    use codepuppy_platform::system::notifications::{NotificationPermission, NotificationTarget};
     use codepuppy_platform::system::scheduled_wake::{WakeTime, WakeTimes};
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
@@ -979,6 +1049,7 @@ mod tests {
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
     use super::automation_wakes::tests::Jobs;
+    use super::notices::tests::Center;
     use super::startup::GIVES_UP_AFTER;
     use super::*;
     use crate::HostEnvironment;
@@ -1068,6 +1139,8 @@ mod tests {
         /// for a person until it runs out.
         attended: AtomicUsize,
         items: Mutex<BTreeMap<MessageId, Item>>,
+        /// What it answers every run from now on.
+        answer: Mutex<Option<String>>,
         /// What the runs were told to do, in the order they were staged.
         prompts: Mutex<Vec<String>>,
         /// The projects they were staged in.
@@ -1140,6 +1213,10 @@ mod tests {
                 self.unreachable.store(1, Ordering::SeqCst);
             }
             lost
+        }
+
+        fn say(&self, answer: &str) {
+            *self.answer.lock().unwrap() = Some(answer.to_owned());
         }
 
         fn finish(&self, run: &RunRecord, outcome: TurnOutcome) {
@@ -1254,6 +1331,10 @@ mod tests {
         fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
             let gone = StagedProbe::Unreachable { cause: AmbiguousCause::Transport };
             self.inbox(None).map_or(gone, |inbox| inbox.probe(staged))
+        }
+
+        fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
+            self.inbox(None).ok()?.answer.lock().unwrap().clone()
         }
     }
 
@@ -1665,10 +1746,16 @@ mod tests {
             host
         }
 
-        /// Records an automation that is due in an hour, then ends the desktop again.
+        /// Records an automation that is due in an hour and may work for long, then ends the desktop again.
         fn with_hourly(self) -> Self {
             let host = self.start();
             host.upsert_automation(self.hourly()).unwrap();
+            let options = Some(TaskOptions { max_minutes: 120, ..TaskOptions::default() });
+            let edit = TaskEdit { options, ..TaskEdit::default() };
+            host.core
+                .borrow_mut()
+                .automation_inline(|host, ids, clock| host.update(&hourly(), edit, ids, clock))
+                .unwrap();
             self
         }
 
@@ -2100,6 +2187,117 @@ mod tests {
         assert_eq!(jobs.times(), each_hour());
     }
 
+    // ── the end of a run ────────────────────────────────────────────────────────────────────
+
+    /// The hourly run in `host` ends as `outcome` says.
+    fn run_to_end(world: &World, host: &DesktopHost, outcome: TurnOutcome) -> RunRecord {
+        let before = runs(host).len();
+        world.clock.advance_millis(HOUR);
+        drive(host, "the run", |host| runs(host).len() > before && runs_now(host));
+        world.inbox().finish(runs(host).last().unwrap(), outcome);
+        world.pass(FOLLOW_EVERY);
+        drive(host, "the end", has_ended);
+        rest(host);
+        runs(host).last().unwrap().clone()
+    }
+
+    #[test]
+    fn the_end_of_a_run_is_told_with_a_sound_and_a_click_on_it_opens_the_run() {
+        let world = World::new("told").with_hourly();
+        let center = Center::with(NotificationPermission::Allowed);
+        let host = world.start();
+        host.notify_by(center.notices());
+        let (window, mut rt) = open(&host);
+        let run = run_to_end(&world, &host, completed());
+        let target = NotificationTarget::Run { automation: hourly(), run: run.run_id.clone() };
+        let told = center.shown();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((told[0].title.as_str(), told[0].body.as_str()), ("⏱ brief", "已完成"));
+        assert_eq!((told[0].sound, &told[0].target), (true, &target));
+
+        host.set_surface(window, Surface::Settings);
+        center.click(&told[0]);
+        let deadline = Instant::now() + PATIENCE;
+        while host.preview_pane(window).is_none_or(|pane| pane.current().is_none()) {
+            assert!(Instant::now() < deadline, "the click opened nothing");
+            redraw(&mut rt);
+        }
+        assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
+
+        // One that failed is on its page, and another task of the user stays quiet.
+        world.inbox().say("第一行");
+        let failed = run_to_end(&world, &host, TurnOutcome::Failed);
+        assert_eq!((center.shown()[1].body.as_str(), failed.summary), ("没能完成", None));
+        host.set_surface(window, Surface::Settings);
+        center.click(&center.shown()[1]);
+        redraw(&mut rt);
+        assert!(host.shows(window, Surface::Automations));
+        let quiet =
+            TaskEdit { options: Some(TaskOptions { notify: false, ..TaskOptions::default() }), ..TaskEdit::default() };
+        host.core.borrow_mut().automation_inline(|host, ids, clock| host.update(&hourly(), quiet, ids, clock)).unwrap();
+        assert_eq!(run_to_end(&world, &host, completed()).summary.as_deref(), Some("第一行"));
+        assert_eq!(center.shown().len(), 2);
+    }
+
+    #[test]
+    fn a_run_that_is_found_ended_while_the_process_ends_is_told_as_well() {
+        let world = World::new("told-last").with_hourly();
+        let center = Center::with(NotificationPermission::Allowed);
+        let host = world.start_for_schedule();
+        host.notify_by(center.notices());
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        assert!(host.poll_automation_schedule());
+        // Nobody looked at what the lane found.
+        host.shutdown(PATIENCE);
+        assert_eq!(center.shown().len(), 1);
+    }
+
+    #[test]
+    fn the_first_end_of_a_run_asks_whether_it_may_be_told_and_nobody_else_does() {
+        let world = World::new("asked").with_hourly();
+        let center = Center::with(NotificationPermission::NotAsked);
+        let host = world.start();
+        host.notify_by(center.notices());
+        let (_, _rt) = open(&host);
+        rest(&host);
+        assert_eq!(center.asked(), 0, "nothing has ended yet");
+        run_to_end(&world, &host, completed());
+        assert_eq!((center.asked(), center.shown()), (1, Vec::new()));
+        center.answer(NotificationPermission::Allowed);
+        assert_eq!(center.shown().len(), 1, "it is told once that is allowed");
+        center.answer(NotificationPermission::Denied);
+        run_to_end(&world, &host, completed());
+        assert_eq!((center.asked(), center.shown().len()), (0, 1), "whoever said no is not asked again");
+    }
+
+    #[test]
+    fn a_click_that_starts_the_application_shows_the_run_once_the_automations_are_read() {
+        let world = World::new("clicked").with_hourly();
+        let host = world.start_for_schedule();
+        let run = run_to_end(&world, &host, completed());
+        host.shutdown(PATIENCE);
+        drop(host);
+        let center = Center::with(NotificationPermission::Allowed);
+        let host = world.start();
+        host.notify_by(center.notices());
+        let ended = EndedRun { run, name: String::from("brief"), notify: true };
+        center.click(&automation_binding::notice(&ended, Locale::ZhCn));
+        let mut rt = host.open_window(Surface::Models).headless((960.0, 900.0), Env::new(false, 2.0));
+        let window = host.open_windows()[0].window();
+        let deadline = Instant::now() + PATIENCE;
+        while host.preview_pane(window).is_none_or(|pane| pane.current().is_none()) {
+            assert!(Instant::now() < deadline, "the run was lost");
+            rt.frame(1.0 / 60.0);
+            host.schedule_l2_restore();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
+        assert_eq!(center.shown(), [], "what ended before is no news");
+    }
+
     #[test]
     fn a_ledger_nobody_can_read_and_a_process_beside_the_one_of_the_data_root_leave_the_jobs_alone() {
         let world = World::new("jobs-unread").with_hourly();
@@ -2172,14 +2370,16 @@ mod tests {
     #[test]
     fn a_process_the_system_starts_does_what_is_due_without_a_window_and_ends() {
         let world = World::new("woken").with_hourly();
-        let jobs = Arc::new(Jobs::default());
+        let (jobs, center) = (Arc::new(Jobs::default()), Center::with(NotificationPermission::Allowed));
         world.clock.advance_millis(HOUR);
         let host = world.start();
         host.wake_by(jobs.wakes());
+        host.notify_by(center.notices());
         let ends = ends_every_turn(&world);
         assert_eq!(woken(&world, &host), Woken::Done);
         drop(ends);
         assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+        assert_eq!(center.shown().len(), 1, "the user hears of it before the process ends");
         assert_eq!(world.inbox().counts(), (1, 1, 1));
         assert!(host.core.borrow().windows.ids().is_empty());
         host.shutdown(PATIENCE);

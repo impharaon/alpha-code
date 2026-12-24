@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner,
-    SessionId, StagedPromptRef,
+    AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
+    PreviewResourceRef, ServerOwner, SessionId, StagedPromptRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, ResolvedDataLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef};
@@ -1743,5 +1743,11 @@ impl AutomationEnginePort for LazyAutomation {
         self.engine
             .with_engine_at_work(demand, |engine| engine.automation.probe(staged))
             .unwrap_or(StagedProbe::Unreachable { cause: AmbiguousCause::Transport })
+    }
+
+    /// Read from the engine that just said how the run ended, and from no other.
+    fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
+        let demand = EngineDemand::automation(ActivationPolicy::OnEvent, ActivationReason::Recovery);
+        self.engine.with_engine_at_work(demand, |engine| engine.automation.report_text(staged, report)).ok()?
     }
 }

@@ -9,7 +9,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, MessageId, StagedPromptRef, TurnId};
+use codepuppy_contracts::entities::{
+    AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
+};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -85,6 +87,8 @@ enum Item {
 #[derive(Default)]
 pub(crate) struct ModelEngine {
     items: Mutex<HashMap<MessageId, Item>>,
+    /// What it answers every run.
+    pub answer: Mutex<Option<String>>,
     stage_script: Mutex<VecDeque<StageScript>>,
     pub stages: Mutex<Vec<StageRequest>>,
     pub steers: AtomicUsize,
@@ -321,6 +325,10 @@ impl AutomationEnginePort for ModelEngine {
                 outcome: outcome.clone(),
             },
         }
+    }
+
+    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
+        self.answer.lock().unwrap().clone()
     }
 }
 

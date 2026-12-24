@@ -19,13 +19,14 @@ use codepuppy_platform::system::scheduled_wake::{WAKE_LINK, step_out_of_job, wak
 use codepuppy_platform::{
     ArrivedLaunch, DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, LaunchReceipt, RootOwnership,
     RootPreparationError, RunningInstance, claim_instance, claim_root, directory_identity, host_target,
-    native_data_dir, prepare_channel_root,
+    native_data_dir, own_executable, packaged_resources, prepare_channel_root,
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
 
 use crate::application::automation_wakes::ScheduledWakes;
+use crate::application::notices::Notices;
 use crate::application::{DesktopHost, Woken};
 use crate::composition::engine::{EngineActivatorPort, EngineStart};
 use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
@@ -371,10 +372,25 @@ pub fn production_host(
     let seams = HostSeams::system(&layout, engine, |_| None)?;
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
     let host = composed.desktop_host(launch_config(workspace)?);
-    if let Some(wakes) = ScheduledWakes::installed(&layout) {
-        host.wake_by(wakes);
+    if let Some(program) = own_executable().and_then(|program| installed_program(program, &layout)) {
+        if let Some(wakes) = ScheduledWakes::installed(&layout, program) {
+            host.wake_by(wakes);
+        }
+        if let Some(notices) = Notices::installed(&layout) {
+            host.notify_by(notices);
+        }
     }
     Ok(host)
+}
+
+/// `program` as that of the installed application of the user, for their own data of `layout`: only that one
+/// has the system do something for it by itself. `None` for one that lies in no application, for other data,
+/// and for one the system runs from a place it made up for this once.
+fn installed_program(program: PathBuf, layout: &DataRootLayout) -> Option<PathBuf> {
+    packaged_resources(&program)?;
+    let is_the_users = codepuppy_platform::default_data_root(layout.channel).is_ok_and(|own| own.root == layout.root);
+    let stays = !program.components().any(|part| part.as_os_str() == "AppTranslocation");
+    (is_the_users && stays).then_some(program)
 }
 
 /// Keeps the place of `instance` until this process has ended. Quitting leaves behind what does not end in
@@ -622,6 +638,31 @@ mod tests {
 
     fn window_options() -> LaunchOptions {
         LaunchOptions { mode: LaunchMode::Window, data_root: None, workspace: None, deep_links: Vec::new() }
+    }
+
+    #[test]
+    fn only_the_installed_application_with_the_data_of_the_user_has_the_system_do_something_for_it() {
+        let own = codepuppy_platform::default_data_root(BuildChannel::Prod).unwrap();
+        // This program lies in no application, whatever data it uses.
+        assert_eq!(installed_program(std::env::current_exe().unwrap(), &own), None);
+        if host_target() != HostTarget::MacOs {
+            return;
+        }
+        let name = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let folder = std::env::temp_dir().join(format!("cp-installed-{}", name.as_str()));
+        let program = |place: &str| {
+            let program = folder.join(place).join("Check.app/Contents/MacOS/Check");
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, b"").unwrap();
+            program
+        };
+        let installed = program("Applications");
+        assert_eq!(installed_program(installed.clone(), &own), Some(installed.clone()));
+        assert_eq!(installed_program(program("AppTranslocation/1234/d"), &own), None, "gone with this start");
+        let elsewhere = DataRoot::new(folder.join("data")).unwrap();
+        let other = DataRootLayout { channel: BuildChannel::Prod, root: elsewhere };
+        assert_eq!(installed_program(installed, &other), None, "a check on data of its own");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

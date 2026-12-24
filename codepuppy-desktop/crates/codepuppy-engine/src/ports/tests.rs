@@ -939,8 +939,20 @@ fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
     let filtered = idle("failed", json!({ "type": "provider.content-filter" }));
     assert_eq!(finished(vec![filtered]), TurnOutcome::BlockedByModeration);
 
-    let unreachable = external(&LoopbackServer::start(|_| Reply::Drop)).probe(&staged());
-    assert_eq!(unreachable, StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+    // The report says what the turn answered last.
+    let said = |engine: &EngineConnectionHandle, message: &str| {
+        let TurnOutcome::Completed { report } = report(message, &format!("{message}:text:1")) else { return None };
+        engine.report_text(&staged(), &report)
+    };
+    let messages = vec![prompt_message(), answer("msg_3", 2), idle("succeeded", Value::Null)];
+    let server = LoopbackServer::start(holding(None, messages, StillRuns::default()));
+    let ended = external(&server);
+    assert_eq!((said(&ended, "msg_3").as_deref(), said(&ended, "msg_7")), (Some("1"), None));
+
+    let server = LoopbackServer::start(|_| Reply::Drop);
+    let gone = external(&server);
+    assert_eq!(gone.probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+    assert_eq!(said(&gone, "msg_3"), None);
 }
 
 #[test]

@@ -16,9 +16,7 @@ use codepuppy_platform::packaging::application_identifier;
 use codepuppy_platform::system::scheduled_wake::{
     LaunchdWakes, ScheduledWakePort, WAKE_LINK, WakeJob, WakeName, WakeTime, WakeTimes,
 };
-use codepuppy_platform::{
-    HostTarget, default_data_root, host_target, own_executable, packaged_resources, xdg_environment,
-};
+use codepuppy_platform::{HostTarget, host_target, xdg_environment};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR: u32 = 60;
@@ -44,15 +42,9 @@ pub struct ScheduledWakes {
 }
 
 impl ScheduledWakes {
-    /// The jobs of the application this program lies in, for the user's own data of `layout`. `None` for a
-    /// program that lies in none, for other data, and for one the system runs from a place it made up for
-    /// this once: nothing starts those by themselves.
-    pub(crate) fn installed(layout: &DataRootLayout) -> Option<Self> {
-        let program = own_executable()?;
-        packaged_resources(&program)?;
-        let is_the_users = default_data_root(layout.channel).is_ok_and(|own| own.root == layout.root);
-        let stays = !program.components().any(|part| part.as_os_str() == "AppTranslocation");
-        if host_target() != HostTarget::MacOs || !is_the_users || !stays {
+    /// The jobs of the installed application of `layout`, which has the system start `program`.
+    pub(crate) fn installed(layout: &DataRootLayout, program: PathBuf) -> Option<Self> {
+        if host_target() != HostTarget::MacOs {
             return None;
         }
         let home = xdg_environment().ok()?.home;
@@ -404,14 +396,5 @@ pub(super) mod tests {
         assert_eq!(wakes.register(&plan(&[cron("0 9 * * *")])), Err(SystemFailure::NotPermitted));
         assert_eq!(names(), Vec::<String>::new());
         assert_eq!(wakes.register(&WakePlan::default()), Ok(()), "there is nothing to refuse");
-    }
-
-    #[test]
-    fn a_program_that_was_just_built_or_uses_other_data_is_started_by_nobody() {
-        use codepuppy_contracts::layout::{BuildChannel, DataRoot};
-        // This program lies in no application, whatever data it uses.
-        assert!(ScheduledWakes::installed(&default_data_root(BuildChannel::Prod).unwrap()).is_none());
-        let elsewhere = DataRoot::new(std::env::temp_dir().join("cp-elsewhere")).unwrap();
-        assert!(ScheduledWakes::installed(&DataRootLayout { channel: BuildChannel::Prod, root: elsewhere }).is_none());
     }
 }

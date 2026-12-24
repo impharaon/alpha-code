@@ -428,18 +428,27 @@ impl DesktopHost {
 
     /// Has `wake` called, on any thread, when a later launch has arrived.
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
-        if let Some(instance) = &self.core.borrow().kernel.instance {
-            instance.on_launch(wake);
+        let core = self.core.borrow();
+        let wake = Arc::new(wake);
+        if let Some(notices) = core.automation.notices() {
+            let wake = Arc::clone(&wake);
+            notices.clicks.on_click(move || wake());
+        }
+        if let Some(instance) = &core.kernel.instance {
+            instance.on_launch(move || wake());
         }
     }
 
-    /// The later launches that arrived since the last look, in order. A wake of the system is none: what is
-    /// due starts here, and nothing comes forward.
+    /// The later launches that arrived since the last look, in order, and the clicks on notices, each of
+    /// which asks for what its link says. A wake of the system is none: what is due starts here, and nothing
+    /// comes forward.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
         let (mut launches, arrived) = {
             let mut core = self.core.borrow_mut();
             let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches);
-            (std::mem::take(&mut core.kernel.kept_launches), arrived.unwrap_or_default())
+            let mut launches = std::mem::take(&mut core.kernel.kept_launches);
+            launches.extend(core.automation.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
+            (launches, arrived.unwrap_or_default())
         };
         for arrived in arrived {
             if arrived.launch == wake_launch() {
@@ -478,8 +487,9 @@ impl DesktopHost {
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
-        // What was changed last is told to the system as well: nobody is here when it is due.
-        if core.tell_when_to_wake() {
+        // What was changed last is told to the system as well: nobody is here when it is due. So is the user of
+        // what ended last.
+        if core.tell_when_to_wake() | core.tell_of_ended_runs() {
             core.finish_lanes(deadline);
         }
         let unwiped = core.finish_epoch_wipe(deadline);

@@ -6,7 +6,7 @@
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome,
 };
-use codepuppy_contracts::entities::{MessageId, PartId, PreviewResourceRef, StagedPromptRef, TurnId};
+use codepuppy_contracts::entities::{MessageId, PartId, PreviewResourceRef, SessionId, StagedPromptRef, TurnId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
 use serde_json::{Value, json};
@@ -70,12 +70,17 @@ const fn read_cause(error: EngineReadError) -> AmbiguousCause {
 /// The report of a finished turn: the last text of its newest answer.
 fn report_of(answer: &Value) -> Option<PreviewResourceRef> {
     let id = text(answer, "id")?;
-    let content = answer.get("content").and_then(Value::as_array)?;
-    let texts = content.iter().filter(|part| text(part, "type") == Some("text")).count();
+    answer.get("content").and_then(Value::as_array)?;
     Some(PreviewResourceRef::RichBlock {
         message_id: MessageId::new(id).ok()?,
-        part_id: PartId::new(format!("{id}:text:{}", texts.saturating_sub(1))).ok()?,
+        part_id: PartId::new(format!("{id}:text:{}", texts_of(answer).count().saturating_sub(1))).ok()?,
     })
+}
+
+/// The texts of an answer.
+fn texts_of(answer: &Value) -> impl Iterator<Item = &Value> {
+    let content = answer.get("content").and_then(Value::as_array).into_iter().flatten();
+    content.filter(|part| text(part, "type") == Some("text"))
 }
 
 /// What of a session can still go on with a turn that has an idle mark.
@@ -157,6 +162,13 @@ impl EngineConnectionHandle {
         // It was a message a moment ago: a revert took it back.
         Ok(StagedProbe::Absent)
     }
+
+    /// The last text of the answer `message`, which is among the newest messages of a run that just ended.
+    fn read_answer(&self, session: &SessionId, message: &MessageId) -> Option<String> {
+        let (page, _) = read_messages(self, session, PAGE, None).ok()?;
+        let answer = page.iter().find(|entry| text(entry, "id") == Some(message.as_str()))?;
+        texts_of(answer).last().and_then(|part| text(part, "text")).map(str::to_owned)
+    }
 }
 
 impl AutomationEnginePort for EngineConnectionHandle {
@@ -225,5 +237,10 @@ impl AutomationEnginePort for EngineConnectionHandle {
             Err(EngineReadError::SessionNotFound) => StagedProbe::Absent,
             Err(error) => StagedProbe::Unreachable { cause: read_cause(error) },
         }
+    }
+
+    fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
+        let PreviewResourceRef::RichBlock { message_id, .. } = report else { return None };
+        self.read_answer(&staged.session_id, message_id)
     }
 }

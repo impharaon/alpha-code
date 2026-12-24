@@ -38,6 +38,7 @@ pub mod bindings {
 }
 
 pub use application::automation_wakes::ScheduledWakes;
+pub use application::notices::{NoticeClicks, Notices};
 pub use application::pages::Place;
 pub use application::{
     BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, Woken,

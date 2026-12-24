@@ -26,7 +26,7 @@ pub use app_state::{
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
-    MAX_DEEP_LINK_BYTES, SettingsSectionId, parse_deep_link,
+    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_run, parse_deep_link,
 };
 pub use files::{
     ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,

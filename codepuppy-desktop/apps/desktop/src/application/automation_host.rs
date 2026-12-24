@@ -21,8 +21,9 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun, RunPhase, RunRecord,
-    ScheduleSpec, Snapshot, StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun, RunPhase,
+    RunRecord, ScheduleSpec, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome, UnattendedRun,
+    UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
@@ -355,6 +356,8 @@ struct Watched {
     registering: bool,
     /// What it was last asked for, and what it said.
     registered: Option<(Arc<WakePlan>, Result<(), SystemFailure>)>,
+    /// Runs that ended and that the user has not been told of.
+    ended: Vec<EndedRun>,
 }
 
 impl ScheduleWatch {
@@ -598,6 +601,7 @@ impl AutomationHost {
         }
         let done = act(service, &ctx);
         self.zone = zone;
+        self.watch.watched().ended.extend(service.take_ended());
         // One that is not read yet goes on to be read.
         if self.wakes.is_some() {
             self.plan_wakes();
@@ -615,15 +619,17 @@ impl AutomationHost {
         self.with(false, ids, clock, |service, ctx| service.upsert_task(task, ctx))
     }
 
-    /// Adds a task whose runs work in `project`; `None` for the engine's own folder.
+    /// Adds a task whose runs work in `project`, `None` for the engine's own folder, and are handled as
+    /// `options` say.
     pub(crate) fn create(
         &mut self,
         task: AutomationTask,
         project: Option<CanonicalDirectory>,
+        options: TaskOptions,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, ctx))
+        self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, options, ctx))
     }
 
     /// Pauses all tasks or lets them go on.
@@ -908,6 +914,11 @@ impl AutomationView {
         }
         watched.registering = true;
         Some(WakeTurn { plan: Arc::clone(plan), watch: Arc::clone(&self.watch) })
+    }
+
+    /// The runs that ended since this was asked last.
+    pub(crate) fn take_ended(&self) -> Vec<EndedRun> {
+        std::mem::take(&mut self.watch.watched().ended)
     }
 
     /// Whether nothing is left to do now: no run is on its way and nothing is due.

@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | `codepuppy://chat?directory=…&session=…&prompt=…` | [`DeepLinkRoute::OpenChat`] |
 //! | `codepuppy://extensions?tab=…&package=…` | [`DeepLinkRoute::OpenExtensions`] |
-//! | `codepuppy://automations?id=…` | [`DeepLinkRoute::OpenAutomations`] |
+//! | `codepuppy://automations?id=…&run=…` | [`DeepLinkRoute::OpenAutomations`] |
 //! | `codepuppy://settings?section=…` | [`DeepLinkRoute::OpenSettings`] |
 //! | `codepuppy://auth/callback?state=…&code=…` | [`DeepLinkRoute::AuthCallback`] |
 //!
@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 
-use codepuppy_contracts::entities::{AutomationId, IdError, PackageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, IdError, PackageId, SessionId, WindowId};
 use codepuppy_contracts::primitives::Redacted;
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
@@ -70,6 +70,7 @@ pub enum DeepLinkRoute {
     },
     OpenAutomations {
         automation_id: Option<AutomationId>,
+        run_id: Option<AutomationRunId>,
     },
     OpenSettings {
         section: Option<SettingsSectionId>,
@@ -113,6 +114,21 @@ fn hex(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// The link to `run` of `automation`.
+pub fn link_to_run(automation: &AutomationId, run: &AutomationRunId) -> String {
+    let [id, run] = [automation.as_str(), run.as_str()].map(percent_encode);
+    format!("{SCHEME}://automations?id={id}&run={run}")
+}
+
+/// What [`percent_decode`] makes `text` of.
+fn percent_encode(text: &str) -> String {
+    let encoded = |byte: u8| match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(byte).to_string(),
+        _ => format!("%{byte:02X}"),
+    };
+    text.bytes().map(encoded).collect()
 }
 
 /// Strict percent-decoding into UTF-8; `+` stays a plus sign.
@@ -204,6 +220,7 @@ enum ExtensionsParam {
 #[serde(rename_all = "kebab-case")]
 enum AutomationsParam {
     Id,
+    Run,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -311,7 +328,10 @@ pub fn parse_deep_link(link: &str) -> Result<DeepLinkRoute, DeepLinkError> {
         }
         (RouteName::Automations, _) if bare => {
             let query = Query::parse(query)?;
-            Ok(DeepLinkRoute::OpenAutomations { automation_id: query.id(AutomationsParam::Id, AutomationId::new)? })
+            Ok(DeepLinkRoute::OpenAutomations {
+                automation_id: query.id(AutomationsParam::Id, AutomationId::new)?,
+                run_id: query.id(AutomationsParam::Run, AutomationRunId::new)?,
+            })
         }
         (RouteName::Settings, _) if bare => {
             let query = Query::parse(query)?;
@@ -394,6 +414,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_link_to_a_run_leads_to_it_whatever_its_task_is_called() {
+        let (automation, run) =
+            (AutomationId::new("日报 & 100%?id=x").unwrap(), AutomationRunId::new("run_0a").unwrap());
+        let link = link_to_run(&automation, &run);
+        let route = DeepLinkRoute::OpenAutomations { automation_id: Some(automation), run_id: Some(run) };
+        assert_eq!(parse_deep_link(&link).unwrap(), route, "{link}");
+    }
+
+    #[test]
     fn every_route_parses_into_its_typed_form() {
         assert_eq!(
             parse_deep_link("codepuppy://chat?directory=%2FUsers%2Fa%2Frepo&session=ses_1&prompt=fix%20it%0Aplease")
@@ -417,7 +446,7 @@ mod tests {
         );
         assert_eq!(
             parse_deep_link("codepuppy://automations?id=auto_7").unwrap(),
-            DeepLinkRoute::OpenAutomations { automation_id: Some(AutomationId::new("auto_7").unwrap()) }
+            DeepLinkRoute::OpenAutomations { automation_id: Some(AutomationId::new("auto_7").unwrap()), run_id: None }
         );
         for (section, expected) in [
             ("runtimes", SettingsSectionId::Runtimes),
@@ -497,7 +526,7 @@ mod tests {
             drained,
             [
                 DeepLinkRoute::OpenSettings { section: Some(SettingsSectionId::General) },
-                DeepLinkRoute::OpenAutomations { automation_id: None },
+                DeepLinkRoute::OpenAutomations { automation_id: None, run_id: None },
             ]
         );
         assert!(queue.mark_ready(WindowId::new(2)).is_empty(), "a second ready window gets no replay");

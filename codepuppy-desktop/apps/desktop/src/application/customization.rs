@@ -175,8 +175,10 @@ impl HostCore {
         // A busy ledger or a full lane is asked again with the next turn.
         let Ok(held) = host.try_lock() else { return };
         let tell = held.opened_in(self.server.news.folders_opened.iter().cloned().collect());
+        drop(held);
         let work = move || -> HostApply {
-            tell();
+            let left = tell();
+            host.lock().unwrap_or_else(PoisonError::into_inner).tell_again(left);
             Box::new(|_, _, _| None)
         };
         if self.submit_lane_work(None, LaneName::Engine, work).is_ok() {
@@ -1232,8 +1234,9 @@ mod tests {
             applies(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
         }
 
-        fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) {
+        fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
             self.told(on);
+            Vec::new()
         }
     }
 

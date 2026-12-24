@@ -343,6 +343,11 @@ impl ConnectorLaunch {
     pub fn project(&self) -> Option<CanonicalDirectory> {
         project_of(&self.package)
     }
+
+    /// What says that it went on, for [`ConnectorLauncher::follow`].
+    pub fn turned_on(&self) -> Option<ConnectorTurn> {
+        turned_on(&self.package, &self.connector)
+    }
 }
 
 fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) -> Option<&'a RuntimeEntry> {
@@ -425,8 +430,11 @@ pub trait ConnectorLauncher: Send + Sync {
         applies(turn.project.as_ref(), folder)
     }
 
-    /// Whatever runs connectors by itself has just opened `folders` and knows none of `on` there yet.
-    fn opened(&self, _folders: &[CanonicalDirectory], _on: &[ConnectorLaunch]) {}
+    /// Whatever runs connectors by itself has just opened `folders` and knows none of `on` there yet. Hands back
+    /// those it could not tell whether they may run there, to be told of again as with [`Self::follow`].
+    fn opened(&self, _folders: &[CanonicalDirectory], _on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
+        Vec::new()
+    }
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -1403,10 +1411,11 @@ impl ExtensionsHost {
         (!turned.is_empty()).then_some((turned, tell))
     }
 
-    /// What has the connectors that are on run in the `folders` the engine has just opened.
-    pub fn opened_in(&self, folders: Vec<CanonicalDirectory>) -> impl FnOnce() + Send + 'static {
+    /// What has the connectors that are on run in the `folders` the engine has just opened. What comes back of
+    /// them is for [`Self::tell_again`].
+    pub fn opened_in(&self, folders: Vec<CanonicalDirectory>) -> impl FnOnce() -> Vec<ConnectorTurn> + Send + 'static {
         let (launcher, on) = (self.services.launcher.clone(), self.launches());
-        move || launcher.iter().for_each(|launcher| launcher.opened(&folders, &on))
+        move || launcher.map_or_else(Vec::new, |launcher| launcher.opened(&folders, &on))
     }
 
     /// The connectors that are on, with what each is started from.

@@ -217,9 +217,11 @@ impl EngineConnectionHandle {
             Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause))) => {
                 return Err(SessionRefusal::Unanswered(cause));
             }
-            Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(_)) | EngineReadError::Malformed) => {
-                return Err(SessionRefusal::Unavailable);
-            }
+            Err(
+                EngineReadError::Unavailable(ExchangeFailure::NotSent(_))
+                | EngineReadError::Malformed
+                | EngineReadError::Opening,
+            ) => return Err(SessionRefusal::Unavailable),
         };
         // Sessions of an earlier version may carry no directory.
         let works_in = info.get("location").and_then(|location| text(location, "directory"));

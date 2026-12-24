@@ -85,6 +85,8 @@ struct Runs {
     keeps: Vec<&'static str>,
     /// The folders the engine is still opening, and how often each says so: until then it lists nothing there.
     opening: BTreeMap<&'static str, usize>,
+    /// Asked for the plugins of a folder it is opening, it fails.
+    fails: bool,
     /// By folder and name: its definition and state.
     held: BTreeMap<(String, String), (Value, &'static str)>,
 }
@@ -110,7 +112,7 @@ impl Runs {
             if let Some(left) = self.opening.get_mut(folder.as_str()) {
                 *left = left.saturating_sub(1);
             }
-            return Some(plugins(is_open));
+            return (is_open || !self.fails).then(|| plugins(is_open));
         }
         if path == "GET /api/mcp" && !is_open {
             return Some(json!({ "data": [] }));
@@ -161,6 +163,7 @@ impl Said {
         Some(match path {
             "GET /api/debug/location" => json!([{ "directory": "/work" }]),
             "GET /api/model" => json!({ "data": [] }),
+            "GET /api/plugin" => json!({ "data": [{ "id": "codepuppy.ext" }] }),
             "GET /api/mcp" if self.state.is_empty() => json!({ "data": [] }),
             "GET /api/mcp" => {
                 let status = json!({ "status": self.state, "error": "said by the engine" });
@@ -746,6 +749,50 @@ fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_t
     // What goes with a package is what came with it.
     launcher.follow(&[turn_of(&tracker, false)], &[global]);
     assert_eq!((key("/work/site", "tracker"), key("/other", "tracker")), (None, Some(json!("own"))));
+}
+
+/// An engine that does not say what a folder has, or has not opened it in time, did not say that the name is free.
+#[test]
+fn a_connector_of_the_users_own_stays_in_a_folder_the_engine_cannot_say_it_has_opened() {
+    for fails in [true, false] {
+        let own = json!({ "type": "local", "command": ["my-tracker"], "environment": { "KEY": "own" } });
+        let runs = Runs {
+            folders: vec!["/work/site", "/other"],
+            opening: BTreeMap::from([("/other", usize::MAX)]),
+            fails,
+            held: BTreeMap::from([(("/other".into(), "tracker".into()), (own, "connected"))]),
+            ..Runs::default()
+        };
+        let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+        let desk = desk(&format!("undecided-{fails}"), &engine);
+        let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+        let [site, other] = ["/work/site", "/other"].map(|folder| CanonicalDirectory::new(folder).unwrap());
+        let key = |folder: &str, name: &str| {
+            let engine = engine.said.lock().unwrap();
+            engine.runs.as_ref().unwrap().config(folder, name).map(|config| config["environment"]["KEY"].clone())
+        };
+        let of = |name: &str| process(&format!("local:{name}"), name, RuntimeScope::Global, Some("FAKE-package"));
+        let on = ["notes", "tracker"].map(of);
+        let (_, context) = launch_of(&desk);
+        launcher.launch(&ConnectorLaunch { directory: Some(site.clone()), ..on[0].clone() }, &context).unwrap();
+
+        let left = launcher.opened(&[site, other], &on);
+        assert_eq!(key("/other", "tracker"), Some(json!("own")), "nobody knew whose name that is (fails: {fails})");
+        assert_eq!(key("/other", "notes"), None);
+        assert_eq!(key("/work/site", "tracker"), Some(json!("FAKE-package")), "the other folder has it");
+        let names = |left: &[ConnectorTurn]| left.iter().map(|turn| turn.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&left), ["notes", "tracker"], "both are told of again");
+
+        // Still opening, it is asked again; open, it gets what it does not have.
+        let left = launcher.follow(&left, &on);
+        assert_eq!((names(&left).len(), key("/other", "tracker")), (2, Some(json!("own"))));
+        engine.said.lock().unwrap().runs.as_mut().unwrap().opening.clear();
+        assert_eq!(launcher.follow(&left, &on), []);
+        assert_eq!(
+            (key("/other", "notes"), key("/other", "tracker")),
+            (Some(json!("FAKE-package")), Some(json!("own")))
+        );
+    }
 }
 
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.

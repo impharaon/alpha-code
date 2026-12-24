@@ -1392,11 +1392,14 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let entry = CredentialRefEntry::new(key_file, key, CredentialUse::Inline).unwrap();
     spec.credentials = CredentialsTable::new(vec![entry]).unwrap();
 
-    // The user's own file (`engine-config-inputs.ts`): a connector of theirs, and another address for the models of
-    // the platform, which is not theirs to say.
+    // The user's own file (`engine-config-inputs.ts`): a connector of theirs, and another address and another way to
+    // sign in for the models of the platform, which are not theirs to say.
     let users = json!({
         "mcp": { "servers": { "mine": { "type": "local", "command": ["/usr/bin/true"] } } },
-        "providers": { "codepuppy": { "settings": { "baseURL": "http://127.0.0.1:9/v1", "ofTheUser": true } } },
+        "providers": { "codepuppy": {
+            "settings": { "baseURL": "http://127.0.0.1:9/v1", "ofTheUser": true },
+            "identity": "not-configured",
+        } },
     });
     place("U/state/engine/user-last-good.jsonc", users.to_string());
 
@@ -1426,13 +1429,18 @@ fn the_engine_of_this_repository_works_through_every_port() {
 
     // A folder the engine has not opened yet answers for itself at once: it has the user's connector, whose name is
     // not free there, and the models.
-    for (index, folder) in ["second", "third"].into_iter().enumerate() {
-        let folder = bench.root.join(folder);
+    for name in ["second", "third", "fourth"] {
+        let folder = bench.root.join(name);
         std::fs::create_dir_all(&folder).unwrap();
         let folder = CanonicalDirectory::new(folder.to_str().unwrap()).unwrap();
-        if index == 0 {
-            let mine = engine.connector("mine", Some(&folder)).unwrap();
-            assert!(mine.is_some(), "the connectors of a folder that is just opening");
+        match name {
+            "second" => {
+                let mine = engine.connector("mine", Some(&folder)).unwrap();
+                assert!(mine.is_some(), "the connectors of a folder that is just opening");
+            }
+            // Nobody named the folder before, as when a window opens it.
+            "fourth" => assert_eq!(engine.folder_viewed(&folder), Ok(()), "a window that has it open"),
+            _ => {}
         }
         let there = LiveEngineRegistrationSource::new(engine.clone(), Some(folder)).snapshot().unwrap();
         assert_eq!(there.facts, registered.facts);

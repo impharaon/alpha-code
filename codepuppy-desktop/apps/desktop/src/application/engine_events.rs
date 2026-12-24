@@ -203,18 +203,28 @@ impl HostCore {
         if engine.running_generation() != Some(generation) {
             return;
         }
-        let due = self.workspace.service.viewed_folders_due(self.clock.monotonic().nanos() / 1_000_000);
+        let due = self.workspace.service.viewed_folders_due(self.now_ms());
         if due.is_empty() {
             return;
         }
         let engine = Arc::clone(engine);
         let work = move || -> HostApply {
-            engine.folders_viewed(generation, &due);
-            Box::new(|_, _, _| None)
+            let left = engine.folders_viewed(generation, due);
+            Box::new(move |core, _, _| {
+                // Another engine is told of every folder.
+                if core.server.engine_generation == generation {
+                    core.workspace.service.views_not_taken(&left, core.now_ms());
+                }
+                None
+            })
         };
         if self.submit_lane_work(None, LaneName::Engine, work).is_err() {
             self.workspace.service.views_unknown();
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.monotonic().nanos() / 1_000_000
     }
 
     /// The stream broke or came back: events may be missing, so the history of every session that
@@ -358,7 +368,7 @@ impl HostCore {
             Some(Err(EngineReadError::Refused | EngineReadError::Malformed | EngineReadError::SessionNotFound)) => {
                 self.chats_unlisted(&directory, ControlFailure::Refused);
             }
-            Some(Err(EngineReadError::Unavailable(_))) | None => {
+            Some(Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) | None => {
                 self.chats_unlisted(&directory, ControlFailure::EngineOffline);
             }
         }
@@ -418,7 +428,9 @@ impl HostCore {
             Err(EngineReadError::SessionNotFound) => {
                 Err(HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone))
             }
-            Err(EngineReadError::Unavailable(_)) => Err(ControlFailure::EngineOffline.into()),
+            Err(EngineReadError::Unavailable(_) | EngineReadError::Opening) => {
+                Err(ControlFailure::EngineOffline.into())
+            }
             Err(EngineReadError::Refused | EngineReadError::Malformed) => Err(ControlFailure::Refused.into()),
         };
         match merged {
@@ -726,7 +738,8 @@ fn outbound(url: &str) -> Option<ApprovalAction> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
     use codepuppy_contracts::entities::{
@@ -747,7 +760,7 @@ mod tests {
     };
     use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
     use codepuppy_storage::PolicyDocument;
-    use codepuppy_workspace::DeepLinkRoute;
+    use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
 
     use super::*;
     use crate::application::input::tests::run_tool;
@@ -784,8 +797,9 @@ mod tests {
         takes: Mutex<VecDeque<Result<(), ControlFailure>>>,
         /// The session each session works for.
         works_for: Mutex<BTreeMap<SessionId, SessionId>>,
-        /// The folders it was told somebody looks at.
+        /// The folders it was told somebody looks at, which it does not take while it still opens them.
         viewed: Mutex<Vec<CanonicalDirectory>>,
+        is_opening: AtomicBool,
     }
 
     /// The engine as each of its ports.
@@ -909,7 +923,7 @@ mod tests {
 
         fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
             self.0.viewed.lock().unwrap().push(directory.clone());
-            true
+            !self.0.is_opening.load(Ordering::SeqCst)
         }
 
         fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
@@ -1606,10 +1620,25 @@ mod tests {
         let window = host.open_window(Surface::Conversation).window();
         settle(&host);
         assert_eq!((*engine.starts.lock().unwrap(), engine.viewed.lock().unwrap().len()), (0, 0));
+        engine.is_opening.store(true, Ordering::SeqCst);
         send(&host, &engine, window, "你好");
         settle(&host);
-        let viewed = engine.viewed.lock().unwrap().clone();
+        let told = || std::mem::take(&mut *engine.viewed.lock().unwrap());
+        let viewed = told();
         let [directory] = viewed.as_slice() else { panic!("told once: {viewed:?}") };
+        // One that did not take it is told again until it does.
+        for is_opening in [true, false] {
+            engine.is_opening.store(is_opening, Ordering::SeqCst);
+            let until = Instant::now() + 10 * Duration::from_millis(VIEW_RETRY_MS);
+            while engine.viewed.lock().unwrap().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+                settle(&host);
+            }
+            assert_eq!(told(), viewed, "opening: {is_opening}");
+        }
+        std::thread::sleep(Duration::from_millis(2 * VIEW_RETRY_MS));
+        settle(&host);
+        assert_eq!(told(), []);
 
         let change = FolderChange {
             event: String::from("evt_1"),

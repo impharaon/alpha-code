@@ -43,6 +43,9 @@ pub enum EngineReadError {
     Unavailable(ExchangeFailure),
     #[error("the engine's answer was not understood")]
     Malformed,
+    /// Nothing found says nothing yet: ask again later.
+    #[error("the engine has not opened the folder yet")]
+    Opening,
 }
 
 /// Reads a JSON answer.
@@ -73,10 +76,23 @@ pub(super) fn at(request: EngineRequest, folder: Option<&str>) -> EngineRequest 
     }
 }
 
+/// Waits until `folder` has its plugins, which it lists all at the same time.
+pub(super) fn await_plugins(connection: &EngineConnectionHandle, folder: Option<&str>) -> Result<(), EngineReadError> {
+    let plugins = at(EngineRequest::get(&["api", "plugin"]), folder);
+    let until = Instant::now() + OPENS_WITHIN;
+    loop {
+        match read_list(connection, &plugins) {
+            Ok(plugins) if !plugins.is_empty() => return Ok(()),
+            Ok(_) if Instant::now() < until => thread::sleep(OPENS_POLL),
+            Err(error @ EngineReadError::Unavailable(_)) => return Err(error),
+            Ok(_) | Err(_) => return Err(EngineReadError::Opening),
+        }
+    }
+}
+
 /// What `find` finds in the answer to `request` about `folder`. What an
 /// engine lists for a folder comes from its plugins, and one that is still opening the folder answers without
-/// them. So nothing found is an answer only once the folder has its plugins, which it lists all at the same time.
-/// Where that cannot be told, the second answer stands.
+/// them. So nothing found is an answer only once the [folder has its plugins](await_plugins).
 pub(crate) fn find_in_folder<T>(
     connection: &EngineConnectionHandle,
     request: EngineRequest,
@@ -87,11 +103,7 @@ pub(crate) fn find_in_folder<T>(
     if let Some(found) = find(read(connection, &request)?)? {
         return Ok(Some(found));
     }
-    let plugins = at(EngineRequest::get(&["api", "plugin"]), folder);
-    let until = Instant::now() + OPENS_WITHIN;
-    while read_list(connection, &plugins).is_ok_and(|plugins| plugins.is_empty()) && Instant::now() < until {
-        thread::sleep(OPENS_POLL);
-    }
+    await_plugins(connection, folder)?;
     find(read(connection, &request)?)
 }
 

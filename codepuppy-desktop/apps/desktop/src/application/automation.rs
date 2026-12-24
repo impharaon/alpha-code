@@ -173,7 +173,12 @@ pub(crate) struct AutomationWindow {
     instructions: String,
 }
 
-impl WindowPart for AutomationWindow {}
+impl WindowPart for AutomationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.selected = self.selected.take().or(left.selected);
+        put_back(&mut self.instructions, left.instructions);
+    }
+}
 
 impl AutomationWindow {
     pub(crate) const fn selected(&self) -> Option<&AutomationId> {

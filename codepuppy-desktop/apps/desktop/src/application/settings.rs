@@ -50,6 +50,19 @@ impl WindowPart for SettingsWindow {
         let (section, scheme_edit) = (self.section, self.scheme_edit);
         std::mem::replace(self, Self { section, scheme_edit, ..Self::default() })
     }
+
+    fn take_back(&mut self, left: Self, _: bool) {
+        if self.memory.draft.is_none() && self.memory.writing == 0 {
+            self.memory = left.memory;
+        }
+        self.unsaved_scheme = self.unsaved_scheme.or(left.unsaved_scheme);
+        for (field, typed) in left.text_drafts {
+            self.text_drafts.entry(field).or_insert(typed);
+        }
+        if self.refused.error().is_none() {
+            self.refused = left.refused;
+        }
+    }
 }
 
 impl SettingsWindow {

@@ -119,6 +119,14 @@ impl WindowPart for WorkspacePart {
         let region = self.region;
         std::mem::replace(self, Self { region, ..Self::default() })
     }
+
+    /// All of it is of the folder it was opened and typed in.
+    fn take_back(&mut self, left: Self, stayed: bool) {
+        if stayed && self.view == WorkspaceWindow::default() {
+            self.view = left.view;
+            put_back(&mut self.typed, left.typed);
+        }
+    }
 }
 
 impl WorkspacePart {
@@ -240,6 +248,18 @@ impl WorkspaceScope {
     /// The data root was emptied, and which folder the windows went to last goes with it.
     pub(super) fn forget_last_folder(&self) {
         self.service.take_unstored_folder();
+    }
+
+    /// Nothing was removed: `window` finds `page`, which a clear took from it, in the folder it left meanwhile.
+    pub(super) fn park_again(&self, window: WindowId, folder: &WorkspaceId, page: &WorkspacePart) {
+        self.service.with_work(window, |work| {
+            let Some(parked) = work.parked.get_mut(folder) else { return };
+            let previewed = parked.previewed.take();
+            if *parked == ParkedPage::default() {
+                *parked = park_page(page.view.clone(), None, page.typed.clone());
+            }
+            parked.previewed = previewed;
+        });
     }
 
     pub(super) fn start(parts: WorkspaceStart, fence: &EpochFence) -> Self {

@@ -18,7 +18,7 @@ use feature_models::CustomProviderField;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::pages::Place;
-use crate::application::{HostError, WindowParts};
+use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::navigation::Surface;
 
@@ -249,10 +249,7 @@ impl WindowState {
     /// Forgets everything the window typed, selected or was told as the data root is emptied; the page it
     /// shows and its theme stay, and its chat returns to the new-chat slot. Returns what it had.
     pub(crate) fn reset_for_data_clear(&mut self) -> LeftInWindow {
-        let left = LeftInWindow {
-            parts: self.parts.forget(),
-            session: self.chat.as_ref().and_then(|chat| chat.session.clone()),
-        };
+        let left = LeftInWindow { parts: self.parts.forget(), chat: self.chat.clone() };
         self.page_composing = None;
         self.presented = None;
         self.workspace_on_screen = None;
@@ -261,11 +258,15 @@ impl WindowState {
         left
     }
 
-    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took.
-    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow) {
-        self.parts = left.parts;
-        if let Some(chat) = self.chat.as_mut().filter(|chat| chat.session.is_none()) {
-            chat.session = left.session;
+    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took, beside
+    /// what it did since. It is back in its chat unless it went to another folder or chat, or `writes` in a new
+    /// one.
+    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow, writes: bool) {
+        let stayed = left.other_folder(self.chat.as_ref()).is_none();
+        let LeftInWindow { parts, chat: was } = left;
+        self.parts.take_back(parts, stayed);
+        if let Some(chat) = self.chat.as_mut().filter(|chat| stayed && !writes && chat.session.is_none()) {
+            chat.session = was.and_then(|chat| chat.session);
         }
     }
 
@@ -280,7 +281,15 @@ impl WindowState {
 /// What a window had of the data root as a clear began to empty it.
 pub(crate) struct LeftInWindow {
     parts: WindowParts,
-    session: Option<SessionId>,
+    chat: Option<ChatSlot>,
+}
+
+impl LeftInWindow {
+    /// The folder the window was in and what it had of its page, when `now` it is in another one.
+    pub(crate) fn other_folder(&self, now: Option<&ChatSlot>) -> Option<(&WorkspaceId, &WorkspacePart)> {
+        let was = &self.chat.as_ref()?.workspace;
+        now.is_none_or(|now| now.workspace != *was).then_some((was, self.parts.workspace()))
+    }
 }
 
 /// The open windows.

@@ -112,8 +112,8 @@ use self::pages::{Drawing, Place};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::startup::StagedStart;
-use self::use_cases::{Own, WindowPart};
-use self::workspace::{WorkspaceEffect, WorkspacePart, WorkspaceScope, WorkspaceStart};
+use self::use_cases::{Own, WindowPart, put_back};
+use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
@@ -154,8 +154,8 @@ pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 pub(crate) use use_cases::WindowParts;
-pub(crate) use workspace::WorkspaceWindow;
 pub use workspace::{PreviewViewsPort, WorkspaceFacts};
+pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.

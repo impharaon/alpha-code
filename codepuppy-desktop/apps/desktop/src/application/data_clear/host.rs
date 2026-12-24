@@ -192,12 +192,16 @@ impl HostCore {
     /// Nothing of the data root was removed after [`Self::leave_data_root`]: its windows and chats go on.
     fn return_to_data_root(&mut self) {
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
-        self.conversation.returned(chats);
         for (window, left) in windows {
+            let writes = self.draft_key(window).is_some_and(|key| !self.message_written(&key).is_empty());
             if let Some(state) = self.windows.get_mut(&window) {
-                state.return_after_data_clear(left);
+                if let Some((folder, page)) = left.other_folder(state.chat.as_ref()) {
+                    self.workspace.park_again(window, folder, page);
+                }
+                state.return_after_data_clear(left, writes);
             }
         }
+        self.conversation.returned(chats);
         self.kernel.redraw();
     }
 

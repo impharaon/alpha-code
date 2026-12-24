@@ -72,7 +72,17 @@ pub struct CustomizationWindow {
     said: Option<Message>,
 }
 
-impl WindowPart for CustomizationWindow {}
+impl WindowPart for CustomizationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        put_back(&mut self.import_input, left.import_input);
+        self.waiting.extend(left.waiting);
+        self.said = self.said.take().or(left.said);
+        // What was typed is of the entry that is selected.
+        if self.selected.is_none() && self.channel == CustomizationChannel::default() {
+            (self.channel, self.selected, self.option_drafts) = (left.channel, left.selected, left.option_drafts);
+        }
+    }
+}
 
 impl CustomizationWindow {
     pub const fn channel(&self) -> CustomizationChannel {

@@ -65,7 +65,13 @@ pub(crate) struct ApprovalsWindow {
     outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
 }
 
-impl WindowPart for ApprovalsWindow {}
+impl WindowPart for ApprovalsWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.saved_rules = self.saved_rules.take().or(left.saved_rules);
+        self.collapsed.extend(left.collapsed);
+        self.outcome = self.outcome.take().or(left.outcome);
+    }
+}
 
 /// What the user allowed for good, as a window last read it: by the account signed in then, in the
 /// workspace the window was in.

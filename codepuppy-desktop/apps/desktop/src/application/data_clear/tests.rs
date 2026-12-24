@@ -267,7 +267,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     assert_eq!(state.summary, summary, "the page and theme stay");
 
     // Nothing is removed after all.
-    state.return_after_data_clear(left);
+    state.return_after_data_clear(left, false);
     let parts = &state.parts;
     assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));

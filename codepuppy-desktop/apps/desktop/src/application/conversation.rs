@@ -66,7 +66,15 @@ pub(crate) struct ConversationWindow {
     turned_cards: BTreeSet<PartId>,
 }
 
-impl WindowPart for ConversationWindow {}
+impl WindowPart for ConversationWindow {
+    /// How a composition that was open goes on is said by the input method.
+    fn take_back(&mut self, left: Self, _: bool) {
+        put_back(&mut self.attachment_input, left.attachment_input);
+        self.choosing_tier |= left.choosing_tier;
+        self.chat_search = self.chat_search.take().or(left.chat_search);
+        self.turned_cards.extend(left.turned_cards);
+    }
+}
 
 impl ConversationWindow {
     pub(crate) const fn attachment_input(&self) -> &str {

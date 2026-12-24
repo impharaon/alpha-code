@@ -120,7 +120,13 @@ pub(crate) struct ModelsWindow {
     form: Option<CustomProviderForm>,
 }
 
-impl WindowPart for ModelsWindow {}
+impl WindowPart for ModelsWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.early_pick = self.early_pick.take().or(left.early_pick);
+        self.form = self.form.take().or(left.form);
+        put_back(&mut self.picker_query, left.picker_query);
+    }
+}
 
 impl ModelsWindow {
     pub(crate) const fn picker_query(&self) -> &str {

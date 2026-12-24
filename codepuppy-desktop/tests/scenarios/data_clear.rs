@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, WindowId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::permissions::PermissionTier;
@@ -652,4 +652,48 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!(kept.tier(&key), Some(PermissionTier::ReadOnly));
     assert_eq!(kept.picked_models.get(&key).map(|pick| &pick.model), Some(&model));
     assert!(format!("{:?}", host.page(other).unwrap()).contains("/a path"));
+}
+
+/// A window that went to another folder while the clear began to remove stays there when nothing goes. What it
+/// had is in the folder it left.
+#[test]
+fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
+    let root = TempRoot::new("clear-moved", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "one", Surface::Conversation);
+    // It stays open for the chats of it to be found again.
+    let (_, _beside) = window_beside(&host, &outside, "one", Surface::Conversation);
+    let session = SessionId::new("ses_one").unwrap();
+    let act = |action| host.conversation_action(other, action).unwrap();
+    host.open_chat_session(other, Some(session.clone())).unwrap();
+    act(ConversationAction::EditDraft(String::from("of one")));
+    type_into(&host, other, ATTACHMENT_INPUT, "/of one");
+    let notes = outside.folder.path.join("one/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
+    let opens = WorkspaceAction::ToggleFolder { path: String::from("notes"), expand: true };
+    host.workspace_action(other, opens).unwrap();
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    go_to_folder(&host, &outside, other, "two");
+    act(ConversationAction::EditDraft(String::from("of two")));
+    type_into(&host, other, ATTACHMENT_INPUT, "/of two");
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+    let chat = host.chat(other).unwrap();
+    assert!(chat.directory.as_str().ends_with("/two"));
+    assert_eq!((chat.session, host.draft(other).as_str()), (None, "of two"));
+    let page = format!("{:?}", host.page(other).unwrap());
+    assert!(page.contains("/of two") && !page.contains("/of one"), "what was typed since is not written over");
+
+    go_to_folder(&host, &outside, other, "one");
+    host.open_chat_session(other, Some(session)).unwrap();
+    assert_eq!(host.draft(other), "of one");
+    host.set_surface(other, Surface::Workspace);
+    let shows_it = |host: &DesktopHost| format!("{:?}", host.page(other).unwrap()).contains("inner.md");
+    poll_until(&host, "the folder it had open there", shows_it);
 }

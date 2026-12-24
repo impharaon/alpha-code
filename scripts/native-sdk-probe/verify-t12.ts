@@ -2,6 +2,7 @@
 // today and once through the Rust AI SDK. Both run the same turns over the three routes against a model of this process.
 //   bun scripts/native-sdk-probe/verify-t12.ts [receipt.json]
 // packages/ext/dist must be built. Nothing leaves the machine.
+import "./isolation"
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { arch, platform } from "node:os"
@@ -112,16 +113,16 @@ try {
   for (const { id } of DIFFERENCES) expect(`the difference ${id} was seen`, seen.has(id))
 
   // Who asked.
-  const builds = Object.fromEntries(Object.entries(observed).map(([build, { runtime, module, requests, strays, withoutKey }]) => {
+  const builds = Object.fromEntries(Object.entries(observed).map(([build, { runtime, module, requests, strays, elsewhere, withoutKey }]) => {
     const steps = requests + ROUTE_NAMES.length // One step of each route is answered by a hook and not sent.
-    expect(`${build}: nothing went anywhere else`, strays.length === 0, strays)
+    expect(`${build}: nothing went anywhere else`, strays.length + elsewhere.length === 0, [...strays, ...elsewhere])
     if (build === "native267") expect("native267 has no part of the Rust AI SDK", module.file === undefined && !existsSync(join(ts, MODULE)))
     else {
       expect("the Rust AI SDK is the one of this build", module.file === join(rust, MODULE), module.file)
       expect("every step was asked through the Rust AI SDK, once", module.opened === steps, `${module.opened} of ${steps}`)
       expect("no step is held after its end", module.held === 0, module.held)
     }
-    return [build, { sdkMode: module.file ? "rust" : "ts", runtime, module: module.file ? MODULE : null, stepsAsked: module.opened ?? null, stepsNotClosed: module.held ?? null, requests, requestsElsewhere: strays.length, withoutKey }]
+    return [build, { sdkMode: module.file ? "rust" : "ts", runtime, module: module.file ? MODULE : null, stepsAsked: module.opened ?? null, stepsNotClosed: module.held ?? null, requests, requestsElsewhere: strays.length + elsewhere.length, withoutKey }]
   }))
 
   // The axes, and the same axes when the adapter breaks them.
@@ -135,9 +136,10 @@ try {
   const queue = [...SWITCH_AXES]
   await Promise.all([1, 2, 3].map(async () => {
     for (let axis = queue.shift(); axis; axis = queue.shift()) {
-      const wrong = (await broken(axis))[axis]
+      const found = await broken(axis)
+      const wrong = found[axis]
       expect(`the check of ${axis} fails when it is broken`, wrong.length > 0)
-      axes[axis] = { isolatedProof: problemsOf.native267RustAi[axis].length === 0 ? "passed" : "failed", reversal: { what: REVERSALS[axis].what, fails: wrong } }
+      axes[axis] = { isolatedProof: problemsOf.native267RustAi[axis].length === 0 ? "passed" : "failed", reversal: { what: REVERSALS[axis].what, fails: wrong, failsToo: SWITCH_AXES.filter((other) => other !== axis && found[other].length) } }
     }
   }))
 
@@ -186,7 +188,7 @@ try {
     schema: 2, task: "T12", criteria: ["AC-03", "AC-12", "AC-17"], ac03Status: AC03_PENDING,
     codepuppyRevision: git("rev-parse", "HEAD"),
     upstream: { source: "anomalyco/opencode", revision: pins.opencode, crate: "opencode-ai", version: tree.packages.find((item: Json) => item.name === "opencode-ai").version, packagesOutsideUpstreamLock: outside.length },
-    host: `${platform()} ${arch()}`, transport: { kind: "loopback-tcp", sendsToOtherHosts: Object.values(observed).reduce((sum, { strays }) => sum + strays.length, 0) },
+    host: `${platform()} ${arch()}`, transport: { kind: "loopback-tcp", sendsToOtherHosts: Object.values(observed).reduce((sum, { elsewhere }) => sum + elsewhere.length, 0) },
     inputs: t12Inputs(),
     builds, turns,
     differences: DIFFERENCES.map(({ id, what }) => ({ id, what, turns: seen.get(id)?.length ?? 0 })),

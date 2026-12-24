@@ -243,7 +243,7 @@ test("the pins of OpenCode and Rune are one each", () => {
 // ── the T12 receipt ─────────────────────────────────────────────────────────────────────────
 
 /** Sets one value of the receipt, `undefined` takes it away. */
-const receipt = (path: string[], value: unknown): Mutation => options => {
+const receipt = (path: readonly string[], value: unknown): Mutation => options => {
   const document = JSON.parse(options.evidence.raw!)
   const last = path.at(-1)!
   const holder = path.slice(0, -1).reduce((current, key) => current[key], document)
@@ -271,22 +271,24 @@ test("a missing, broken or outdated receipt is refused", () => {
 })
 
 test("every turn of every route asked the model exactly as often as it should, in both engines", () => {
-  for (const route of Object.keys(T12_ROUTES)) for (const [turn, answers] of Object.entries(T12_TURNS)) {
-    const place = ["turns", `${route}: ${turn}`]
-    for (const build of ["native267", "native267RustAi"]) {
-      const at = [...place, build, "answeredWith"]
-      // A request too many, one too few, and another answer.
-      for (const other of [[...answers, 200], answers.slice(1), answers.map(() => 500)]) {
-        if (JSON.stringify(other) !== JSON.stringify(answers)) refused(at, other, `${at.join(".")} is ${JSON.stringify(other)}, not ${JSON.stringify(answers)}`)
-      }
-      refused([...place, build, "keyed"], false, `${place.join(".")}.${build}.keyed is false, not true`)
-    }
-    refused([...place, "same"], false, `${place.join(".")}.same is false, not true`)
-    refused(place, undefined, `${place.join(".")}.native267.answeredWith is undefined`)
+  const turns = Object.keys(T12_ROUTES).flatMap(route => Object.entries(T12_TURNS).map(([turn, answers]): [string[], readonly (number | null)[]] => [["turns", `${route}: ${turn}`], answers]))
+  /** One defect in every turn at once: each has to be named, and nothing else. */
+  const inEach = (key: string[], change: (answers: readonly (number | null)[]) => unknown, only: (turn: string) => boolean = () => true) => {
+    const wrong = turns.filter(([place]) => only(place[1]!)).map(([place, answers]) => [[...place, ...key], change(answers), key.at(-1) === "answeredWith" ? answers : key.at(-1) === "hungUp" ? [true] : true] as const)
+      .filter(([, value, wanted]) => JSON.stringify(value) !== JSON.stringify(wanted))
+    expect(wrong.length).toBeGreaterThan(0)
+    expect(found(both(...wrong.map(([place, value]) => receipt(place, value)))).map(item => item.message).sort()).toEqual(
+      wrong.map(([place, value, wanted]) => `G9 t12-evidence: ${place.join(".")} is ${JSON.stringify(value)}, not ${JSON.stringify(wanted)}`).sort())
   }
-  for (const turn of ["cancelled in the answer", "cancelled before the answer"]) {
-    refused(["turns", "custom: " + turn, "native267RustAi", "hungUp"], [false], "native267RustAi.hungUp is [false], not [true]")
+  for (const build of ["native267", "native267RustAi"]) {
+    inEach([build, "answeredWith"], answers => [...answers, 200])
+    inEach([build, "answeredWith"], answers => answers.slice(1))
+    inEach([build, "answeredWith"], answers => answers.map(() => 500))
+    inEach([build, "keyed"], () => false)
+    inEach([build, "hungUp"], () => [false], turn => turn.includes(": cancelled "))
   }
+  inEach(["same"], () => false)
+  refused(["turns", "custom: text"], undefined, "turns.custom: text.native267.answeredWith is undefined, not [200]")
 })
 
 test("a receipt with a wrong observation is refused", () => {

@@ -1,5 +1,6 @@
 // The managed engine on the standalone Node 24, seen from outside: a built engine.mjs, the real extension, the fence of its
 // tools and a folder of its own, against models of this process. Nothing here talks to a public name.
+import "./isolation"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -136,9 +137,11 @@ async function prepare({ host, root, ...options }: Options) {
   const [home, workspace, userData] = [at("home"), at("workspace"), at("userData")]
   for (const folder of [home, workspace, join(userData, "engine-scratch-cwd")]) mkdirSync(folder, { recursive: true })
   const ledger = packageStoreFixture(userData)
-  const egress = await startEgressPolicyProxy({ resolveEgressRoutes: async () => [{ kind: "direct" }], log: () => {}, authorize: () => false, requestGrant: async () => "not-asked" })
+  // Everything that is not on this machine goes to this proxy, and none of it further.
+  const elsewhere: string[] = []
+  const egress = await startEgressPolicyProxy({ resolveEgressRoutes: async () => [{ kind: "direct" }], log: () => {}, authorize: (name, port) => { elsewhere.push(`${name}:${port}`); return false }, requestGrant: async () => "not-asked" })
   const globalRoot = ledger.paths.engine
-  const env = { HOME: home, XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }
+  const env = { HOME: home, OPENCODE_TEST_HOME: home, XDG_DATA_HOME: join(home, ".local/share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }
   const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env, home, userDataPath: userData })
   const { keys = {}, custom = [] } = options
   const secrets = { CODEPUPPY_API_KEY: PLATFORM_KEY, ...Object.fromEntries(Object.entries(keys).map(([name, { key }]) => [name, key])), ...Object.fromEntries(custom.flatMap(({ id, key }) => (key === undefined ? [] : [[customProviderSecretName(id), key]]))) }
@@ -189,13 +192,13 @@ async function prepare({ host, root, ...options }: Options) {
   const file = at("input.json")
   writeFileSync(file, JSON.stringify(input), { mode: 0o600 })
   return {
-    egress, workspace, storage, plugin, cwd: join(userData, "engine-scratch-cwd"),
+    egress, elsewhere, workspace, storage, plugin, cwd: join(userData, "engine-scratch-cwd"),
     env: { PATH: process.env.PATH!, ...env, TMPDIR: process.env.TMPDIR ?? "/tmp", ...sidecarEgressProxyEnv(egress.port), NO_COLOR: "1", OPENCODE_NODE_PTY_PATH: requireMac.resolve("@lydell/node-pty"), PROBE_INPUT: file, ...options.env },
   }
 }
 
 export async function managedEngine(options: Options) {
-  const { egress, workspace, storage, plugin, cwd, env } = await prepared(options)
+  const { egress, elsewhere, workspace, storage, plugin, cwd, env } = await prepared(options)
   const log: string[] = []
   const marks = new Map<string, any>()
   const child = spawn(NODE, ["--import", join(mac, "test-fixtures/process-fence/engine-parent-port-preload.ts"), join(options.host, "driver/driver.js")], { cwd, env, stdio: ["ignore", "pipe", "pipe", "ipc"] }) as ChildProcess
@@ -265,6 +268,8 @@ export async function managedEngine(options: Options) {
 
   return {
     ready, log, events, workspace, call, storage,
+    /** What the engine wanted to reach outside of this machine. The proxy let none of it out. */
+    elsewhere,
     /** `null` leaves the session without a name, and the engine asks a model for one. */
     session: async (model: { providerID: string; id: string; variant?: string }, title: string | null = "probe", agent = "codepuppy-ask") => {
       const created = await call("POST", "/api/session", { location: { directory: workspace }, model, agent, ...(title === null ? {} : { title }) })

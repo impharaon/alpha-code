@@ -1,5 +1,5 @@
 // Asks a real provider a few times through the managed engine and writes down what each request was. One command for the three routes:
-//   bun scripts/native-sdk-probe/live/run.ts --route platform|byok|custom --model <id> --rounds <n> --profile <new folder>
+//   bun scripts/native-sdk-probe/live/run.ts --route platform|byok|custom --model <id> --rounds <n> --profile <new folder outside of the home>
 //     --ledger <file> --report <folder> (--credential-file <file> | --credential-env <NAME>)
 //     [--base-url <url>]              where the platform or the user's own server answers; byok has the address of the app
 //     [--provider deepseek]           byok: whose key it is (packages/ui-mac/src/main/byok-adapters.ts)
@@ -11,8 +11,9 @@
 // A round is one request that leaves this machine, a retry of the engine as well. It is in the ledger before it leaves. All runs share
 // one ledger, and at the total nothing is sent any more (`./ledger.ts`, `./relay.ts`). Run it with `--rounds 1` first.
 //
-// The engine never gets the key, only a placeholder. The profile is made for the run and removed after it, because the conversation is
+// It needs OPENCODE_TEST_HOME and the four XDG folders in it (`../isolation.ts`). The engine never gets the key, only a placeholder. The profile is made for the run and removed after it, because the conversation is
 // in there. A report has neither the question nor the answer nor the key.
+import "../isolation"
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
@@ -190,7 +191,7 @@ export async function live(args: string[]) {
       for (const file of written) rmSync(file)
       throw new Error(`the key is in ${leaks.join(", ") || "the log of the engine"}`)
     }
-    return { run, sdkMode: common.sdkMode, stepsAskedThroughTheModule: sdk.opened ?? null, sent: reports.filter(({ sent }) => sent).length, refused: reports.filter(({ sent }) => !sent).length, skipped, used: ledger.used(), total: asked.total, reports: written, rounds: reports }
+    return { run, sdkMode: common.sdkMode, stepsAskedThroughTheModule: sdk.opened ?? null, sent: reports.filter(({ sent }) => sent).length, refused: reports.filter(({ sent }) => !sent).length, skipped, elsewhere: engine.elsewhere, used: ledger.used(), total: asked.total, reports: written, rounds: reports }
   } finally {
     if (!process.env.PROBE_BOX) box.remove()
     rmSync(root, { recursive: true, force: true })

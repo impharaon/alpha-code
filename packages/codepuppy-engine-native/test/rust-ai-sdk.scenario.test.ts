@@ -2,11 +2,15 @@
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { join, resolve } from "node:path"
+import { realEnv, testRoot } from "../../../scripts/test-isolation/env"
 
 const own = resolve(import.meta.dir, "..")
 const repo = resolve(own, "../..")
+/** The toolchain is where the real home has it. Everything that is written goes into the folder of this test run. */
+const at = (path: string) => join(realEnv().HOME, path)
+const env = { CARGO_HOME: at(".cargo"), RUSTUP_HOME: at(".rustup"), NODE24: at(".cache/cp-native-u30/node24/bin/node"), ...process.env, OPENCODE_TEST_HOME: testRoot() }
 const run = (program: string, args: string[]) => {
-  const { status, stdout, stderr, error } = spawnSync(program, args, { cwd: own, encoding: "utf8", maxBuffer: 1 << 28 })
+  const { status, stdout, stderr, error } = spawnSync(program, args, { cwd: own, env, encoding: "utf8", maxBuffer: 1 << 28 })
   expect(status, `${program} ${args.join(" ")}\n${error ?? ""}${stdout.slice(-6000)}${stderr.slice(-6000)}`).toBe(0)
 }
 const MINUTES = 60_000

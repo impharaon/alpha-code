@@ -1,6 +1,7 @@
 // T12, the two implementations beside each other: builds `parity-cases.ts` the way an engine with the Rust AI SDK is built, runs it
 // on Node 24 and compares what both sent and said. A difference that is not in the list below fails, and so does one that is in it
 // and was not seen.   bun scripts/native-sdk-probe/parity.ts [out.json] [part of a name]
+import "./isolation"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"

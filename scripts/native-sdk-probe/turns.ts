@@ -236,7 +236,7 @@ export async function runTurns({ host, root, only = () => true, env }: Run) {
     await engine.settled(keyless)
     const withoutKey = { requests: model.requests.length - before, error: (await engine.messages(keyless)).at(-1)?.error?.type as string | undefined }
     const { url: _, ...runtime } = engine.ready
-    return { runtime, module: await engine.sdk(), turns, sessions, withoutKey, refusedRan: existsSync(join(engine.workspace, "refused.txt")), strays, requests: model.requests.length }
+    return { runtime, module: await engine.sdk(), turns, sessions, withoutKey, refusedRan: existsSync(join(engine.workspace, "refused.txt")), strays, elsewhere: engine.elsewhere, requests: model.requests.length }
   } finally {
     await stopped(engine)
     model.close()

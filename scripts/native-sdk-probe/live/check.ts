@@ -1,6 +1,7 @@
 // Runs `./run.ts` against a provider of this process: every route, the refusal at the limit, and a provider that only fails.
 //   bun scripts/native-sdk-probe/live/check.ts
 // Nothing leaves the machine and nothing is paid.
+import "../isolation"
 import assert from "node:assert/strict"
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -43,7 +44,7 @@ const step = (name: string) => console.log(`${name}: ok`)
 try {
   for (const route of ["platform", "byok", "custom"] as const) {
     const { seen, rounds, ...result } = await run(route, 4)
-    assert.deepEqual([result.sent, result.refused, result.lines, result.skipped, result.sdkMode, result.stepsAskedThroughTheModule], [4, 0, 4, [], "rust", 4])
+    assert.deepEqual([result.sent, result.refused, result.lines, result.skipped, result.elsewhere, result.sdkMode, result.stepsAskedThroughTheModule], [4, 0, 4, [], [], "rust", 4])
     assert.equal(seen.length, 4)
     const path = route === "custom" ? "/custom/v1/messages" : `/${route}/v1/chat/completions`
     for (const request of seen) {

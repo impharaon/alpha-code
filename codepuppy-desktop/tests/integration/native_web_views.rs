@@ -36,8 +36,8 @@ mod macos {
     use codepuppy_platform::crypto::sha256;
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
-        McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds, WebsiteSession,
-        preview_document_url, web_view_storage,
+        BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
+        WebsiteSession, preview_document_url, web_view_storage, web_view_stores,
     };
     use codepuppy_platform::{
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
@@ -51,9 +51,11 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 9] = [
+    const CASES: [Case; 11] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
+        ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
+        ("a_storage_nothing_names_any_more_is_found_and_removed", unnamed),
         ("a_preview_is_drawn_without_script_or_network", preview),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
@@ -313,6 +315,41 @@ mod macos {
                 let process: c_int = msg_send![view, _webProcessIdentifier];
                 Some(process).filter(|process| *process > 0)
             })
+        }
+
+        /// The process that keeps the storage and the cache of the page in it.
+        fn writer(self) -> c_int {
+            let writer = move || {
+                on_main(move || unsafe {
+                    let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                    let view: *mut AnyObject = msg_send![views, firstObject];
+                    let configuration: *mut AnyObject = msg_send![view, configuration];
+                    let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                    let process: c_int = msg_send![store, _networkProcessIdentifier];
+                    process
+                })
+            };
+            until(|| writer() > 0).expect("the page has a process for the network");
+            writer()
+        }
+    }
+
+    /// A process that gets no turn, like one on a machine with much to do, until this is dropped.
+    struct Held(c_int);
+
+    impl Held {
+        fn new(process: c_int) -> Self {
+            const STOP: c_int = 17;
+            // Zero would be this program and all it was started with.
+            assert!(process > 1 && unsafe { kill(process, STOP) } == 0);
+            Self(process)
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            const CONTINUE: c_int = 19;
+            unsafe { kill(self.0, CONTINUE) };
         }
     }
 
@@ -640,6 +677,86 @@ mod macos {
         assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
         // Even of a page that was hardly loaded nothing comes back: its cache is written late.
         thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    /// The process of the network writes to the cache a second after a page came, whether its view is still
+    /// open or not, and ends when it has time for that. Its storage is gone after it, and not before.
+    fn written_late(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let host = Host::new(desk, "written-late", Some(&site));
+        let records = || fs::read_dir(&host.partitions).unwrap().count();
+        let opened = |epoch| {
+            let wallet = host.open_wallet(epoch, "anna", &site.url("/wallet"));
+            host.show(wallet);
+            host.heard.is_loaded(wallet, 1);
+            let writer = host.container.writer();
+            (wallet, writer, Held::new(writer))
+        };
+        host.sign_in(FIRST, "anna");
+        let (wallet, writer, held) = opened(FIRST);
+        host.carrier.close(wallet).unwrap();
+        // The account signs out long after that.
+        thread::sleep(Duration::from_millis(1_600));
+        host.sign_in(SECOND, "anna");
+        let store = storages(&desk.home).remove(0);
+        // What the process has not come to yet is written in its place, as it does it, once all was removed.
+        let late = thread::spawn(move || {
+            until(|| !store.exists()).expect("what is there goes at once");
+            let record = store.join("NetworkCache/Version 17/Records/0/Resource");
+            fs::create_dir_all(&record).unwrap();
+            fs::write(record.join("late"), KEPT).unwrap();
+            drop(held);
+        });
+        let wiped = host.carrier.wipe_ended_wallets();
+        late.join().unwrap();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (1, Vec::new()));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it was said to be gone");
+        assert!(!is_running(writer), "and who could write it again has ended");
+        assert_eq!(records(), 0);
+
+        // One that does not end may still write: nobody says that all is gone, and the next wipe knows of it.
+        let (_, writer, held) = opened(SECOND);
+        host.sign_in(AccountEpoch::new(3), "anna");
+        let wiped = host.carrier.wipe_ended_wallets();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (0, vec![BackendOperation::WipePartition]));
+        assert_eq!(records(), 1);
+        drop(held);
+        until(|| !is_running(writer)).expect("the process ends once it has its turn");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((storages(&desk.home), records()), (Vec::new(), 0));
+    }
+
+    /// A run that crashed or a cleared data root leaves a storage without the directory it is known by. The
+    /// next start finds it on the disk, and leaves alone what another data root has there.
+    fn unnamed(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let start = |name| {
+            let host = Host::new(desk, name, Some(&site));
+            host.sign_in(FIRST, "anna");
+            host
+        };
+        let left_by = |name| {
+            let host = start(name);
+            let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+            host.show(wallet);
+            host.heard.is_loaded(wallet, 1);
+            host.carrier.close(wallet).unwrap();
+            host.partitions.clone()
+        };
+        let (other, cleared) = (left_by("another-root"), left_by("cleared-root"));
+        let stores = |partitions: &Path| web_view_stores(partitions).unwrap();
+        let (others, left) = (stores(&other), stores(&cleared));
+        assert_eq!((others.len(), left.len(), storages(&desk.home).len()), (1, 1, 2));
+        fs::remove_dir_all(&cleared).unwrap();
+        assert_eq!(stores(&cleared), left, "it is named without the directory");
+
+        assert_eq!(start("cleared-root").carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((stores(&cleared), storages(&desk.home)), (Vec::new(), others));
+        // That one goes with its own account.
+        let host = start("another-root");
+        host.sign_in(SECOND, "berta");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
     }
 

@@ -6,7 +6,7 @@ use super::{
     Palette, ShadowLayer, Shadows, Swatch, focus, frame, layer, leading, motion, radius, space, tracking, weight,
 };
 use crate::theme::{ColorMode, DEFAULT_FONT_SIZE, Typography};
-use rune::{CubicBezier, Easing};
+use rune::{CubicBezier, Easing, Family};
 
 /// The one file that declares tokens, and the one that hands them to the older pages.
 const DECLARATIONS: &str = include_str!("../../../../../packages/ui-mac/src/renderer/design-system/tokens.css");
@@ -147,13 +147,18 @@ fn native(mode: ColorMode) -> BTreeMap<String, Value> {
         let Easing::CubicBezier(CubicBezier { x1, y1, x2, y2 }) = easing else { panic!("{name} is no curve") };
         (name, Value::Curve([x1, y1, x2, y2]))
     };
-    let families = "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"PingFang SC\", \"Hiragino Sans GB\", \
-                    \"Segoe UI\", \"Microsoft YaHei UI\", system-ui, sans-serif";
+    // The first three names of the list are one font, `System Font` in rune, and no Mac gets past PingFang.
+    let font = |name: &'static str, font: Family, here: &'static str, design: &str| {
+        assert_eq!(font, Family::Named(here), "{name}");
+        (name, Value::Text(design.to_owned()))
+    };
+    let sans = "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"PingFang SC\", \"Hiragino Sans GB\", \
+                \"Segoe UI\", \"Microsoft YaHei UI\", system-ui, sans-serif";
+    let mono = "\"SF Mono\", \"JetBrains Mono\", Menlo, ui-monospace, monospace";
     let rest = [
-        // The fonts of the system: `Family::Sans` and `Family::Mono` are what these lists lead to.
-        ("font-sans", Value::Text(families.to_owned())),
-        ("font-display", Value::Text(families.to_owned())),
-        ("font-mono", Value::Text("\"SF Mono\", \"JetBrains Mono\", Menlo, ui-monospace, monospace".to_owned())),
+        font("font-sans", text.sans, "System Font, PingFang SC", sans),
+        font("font-display", text.sans, "System Font, PingFang SC", sans),
+        font("font-mono", text.mono, "SF Mono, JetBrains Mono, Menlo, ui-monospace, PingFang SC", mono),
         number("text-2xs", text.micro),
         number("text-xs", text.caption),
         number("text-sm", text.small),

@@ -108,22 +108,33 @@ pub struct Typography {
     pub regular_weight: f32,
     pub medium_weight: f32,
     pub strong_weight: f32,
-    /// The interface font.
+    /// The interface font (`font-sans`).
     pub sans: Family,
-    /// The font of code and diffs.
+    /// The font of code and diffs (`font-mono`).
     pub mono: Family,
     /// The font of terminal output.
     pub terminal: Family,
 }
 
-/// The fixed-width font the user named, before the system's own for what it lacks or when it is not
-/// installed: code in the interface font would lose its columns. No name is the system's own.
-fn fixed_width(name: &str) -> Family {
-    let name = name.trim();
-    if name.is_empty() {
-        Family::Mono
-    } else {
-        Family::try_intern(&format!("{name}, ui-monospace")).unwrap_or(Family::Mono)
+/// The interface font of the design (`font-sans`) as it is found on macOS: the system's own, and PingFang
+/// for Chinese. Unnamed, Chinese would be set in a narrower one the system falls back to.
+const SANS: Family = Family::Named("System Font, PingFang SC");
+
+/// The font of code of the design (`font-mono`). SF Mono by its name is only one the user installed, so on
+/// most Macs this is Menlo. Under a name, and not as [`Family::Mono`], wide letters keep their own width
+/// instead of that of two columns.
+const MONO: Family = Family::Named("SF Mono, JetBrains Mono, Menlo, ui-monospace, PingFang SC");
+
+/// PingFang brings a table of wider spacing. macOS leaves it alone, Rune would follow it.
+pub(crate) const PINGFANG: [&str; 2] = ["PingFang SC", "'trak' 0"];
+
+/// The font the user named, before `design` for what it lacks or when it is not installed. No name is
+/// `design`.
+fn chosen(name: &str, design: Family) -> Family {
+    match (name.trim(), design) {
+        ("", _) => design,
+        (name, Family::Named(rest)) => Family::try_intern(&format!("{name}, {rest}")).unwrap_or(design),
+        (name, _) => Family::try_intern(&format!("{name}, ui-monospace")).unwrap_or(design),
     }
 }
 
@@ -150,8 +161,8 @@ impl Typography {
             regular_weight: weight::NORMAL,
             medium_weight: weight::MEDIUM,
             strong_weight: weight::SEMIBOLD,
-            sans: Family::Sans,
-            mono: Family::Mono,
+            sans: SANS,
+            mono: MONO,
             terminal: Family::Mono,
         }
     }
@@ -170,7 +181,12 @@ impl Typography {
 
     /// Code and diffs.
     pub const fn code(&self, size: f32) -> rune::TextStyle {
-        rune::TextStyle::new(size, self.regular_weight).family(self.mono)
+        self.as_code(rune::TextStyle::new(size, self.regular_weight))
+    }
+
+    /// `style` in the font of code. Every letter is drawn by itself: Menlo has one for `fi`.
+    pub const fn as_code(&self, style: rune::TextStyle) -> rune::TextStyle {
+        style.family(self.mono).features("'liga' 0")
     }
 
     /// Terminal output.
@@ -213,9 +229,9 @@ impl DesktopTheme {
     /// This theme in the fonts the user chose. A font without a name is the default one, and so is one
     /// that is not installed.
     pub fn with_fonts(mut self, fonts: &AppearanceSettings) -> DesktopTheme {
-        self.typography.sans = Family::try_intern(&fonts.sans).unwrap_or_default();
-        self.typography.mono = fixed_width(&fonts.mono);
-        self.typography.terminal = fixed_width(&fonts.terminal);
+        self.typography.sans = chosen(&fonts.sans, SANS);
+        self.typography.mono = chosen(&fonts.mono, MONO);
+        self.typography.terminal = chosen(&fonts.terminal, Family::Mono);
         self
     }
 
@@ -265,10 +281,11 @@ impl DesktopTheme {
 }
 
 /// What every window of the application is opened with: its letters are as thin as those of the released
-/// client, which turns the font smoothing of macOS off, and Tab stops at every control and not at text
-/// fields alone, whatever the system's keyboard navigation says.
+/// client, which turns the font smoothing of macOS off, Chinese is as wide as macOS sets it, and Tab stops at
+/// every control and not at text fields alone, whatever the system's keyboard navigation says.
 pub fn dress_app<S: 'static>(app: rune::App<S>) -> rune::App<S> {
-    app.font_smoothing(rune::FontSmoothing::Off).tab_visits_controls(true)
+    let [family, features] = PINGFANG;
+    app.font_smoothing(rune::FontSmoothing::Off).tab_visits_controls(true).family_features(family, features)
 }
 
 #[cfg(test)]
@@ -320,6 +337,36 @@ mod tests {
         assert_eq!(theme.space(3), 12.0);
     }
 
+    /// Words in the styles of a page, and how wide the released renderer sets them on a Mac.
+    fn set_words() -> [(&'static str, rune::TextStyle, f32); 5] {
+        let scale = Typography::for_font_size(14);
+        [
+            ("https://example.com/auto", scale.regular(scale.body), 164.0),
+            // With one letter for `fi` it would be a column shorter.
+            ("src/config/pricing.ts", scale.code(scale.small), 158.0),
+            // A Chinese letter is as wide as the text is high.
+            ("外观", scale.regular(scale.body), 28.0),
+            ("外观", scale.strong(28.0), 56.0),
+            ("外观", scale.code(12.0), 24.0),
+        ]
+    }
+
+    #[test]
+    fn letters_are_as_wide_as_in_the_released_client() {
+        fn page(_: &(), _: &mut Cx<()>) -> rune::El {
+            rune::col().items_start().children(set_words().map(|(words, style, _)| rune::text(words).font(style)))
+        }
+        let size = (400.0, 300.0);
+        let app = dress_app(rune::App::new(rune::AppSpec::new("Letters", size, || (), page)));
+        let mut rt = app.headless_runtime(size, Env::new(false, 2.0));
+        rt.frame(0.0);
+        let drawn: Vec<_> = rt.elements().into_iter().filter(|info| info.text.is_some()).collect();
+        assert_eq!(drawn.len(), set_words().len());
+        for (info, (words, style, wide)) in drawn.iter().zip(set_words()) {
+            assert!((info.rect[2] - wide).abs() < 0.3, "{words} at {}: {}, not {wide}", style.size, info.rect[2]);
+        }
+    }
+
     #[test]
     fn the_fonts_of_the_settings_are_the_fonts_of_every_text_style() {
         let fonts = |sans: &str, mono: &str, terminal: &str| {
@@ -332,7 +379,7 @@ mod tests {
                 .map(|style| style.family)
         };
         let plain = DesktopTheme::resolve(ThemeChoice::Dark, false, 18);
-        let defaults = [Family::Sans, Family::Sans, Family::Mono, Family::Mono];
+        let defaults = [SANS, SANS, MONO, Family::Mono];
         assert_eq!(families(plain), defaults);
         assert_eq!(plain.with_fonts(&fonts("", "  ", "")), plain, "no name is the default font");
 
@@ -340,7 +387,12 @@ mod tests {
         let named = Family::Named;
         assert_eq!(
             families(chosen),
-            [named("苹方-简"), named("苹方-简"), named("Iosevka, ui-monospace"), named("Menlo, ui-monospace")]
+            [
+                named("苹方-简, System Font, PingFang SC"),
+                named("苹方-简, System Font, PingFang SC"),
+                named("Iosevka, SF Mono, JetBrains Mono, Menlo, ui-monospace, PingFang SC"),
+                named("Menlo, ui-monospace")
+            ]
         );
         let size = chosen.typography.code(chosen.typography.body).size;
         assert_eq!((size, chosen.palette), (18.0, plain.palette), "only the fonts change");

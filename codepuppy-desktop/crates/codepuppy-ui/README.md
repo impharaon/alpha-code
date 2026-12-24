@@ -178,7 +178,7 @@ A page says what a thing is: `Tone`, `Ink`, `Risk`, `TextSize`. Only the frame o
 
 What the application does once for each window:
 
-1. `dress_app(App::new(spec))` opens it: thin letters as in the released client, and Tab stops at every control.
+1. `dress_app(App::new(spec))` opens it: letters as thin and as wide as in the released client, and Tab stops at every control.
 2. The view calls `theme.dress(cx)` on every run: the ring of the keyboard, the pointer, tooltips.
 3. The page is drawn with `render_node_in(&page, context, WindowParts { selected, slots: Some(&slots) }, dispatch)`. The `NativeSlots` of the window remember what is open, folded and sorted.
 4. `components::overlay_layer()` is the last child of the root. Without it no menu, dialog or toast is seen.

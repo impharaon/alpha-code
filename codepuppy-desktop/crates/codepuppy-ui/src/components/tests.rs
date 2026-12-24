@@ -6,7 +6,7 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
 use crate::i18n::{I18nCatalog, Locale};
-use crate::theme::{DesktopTheme, Palette, ThemeChoice};
+use crate::theme::{DesktopTheme, PINGFANG, Palette, ThemeChoice};
 use crate::{IconName, NativeSlots, RenderContext, WindowParts, render_node_in};
 
 mod controls;
@@ -40,6 +40,8 @@ fn window(nodes: Vec<Node>) -> Runtime<Window> {
     let page = Stack::column("test/page").gap(12).padding([24, 24, 24, 24]).children(nodes).into();
     let window = Window { page, intents: Vec::new(), slots: NativeSlots::default() };
     let mut rt = Runtime::new(window, view, WINDOW, Env::new(false, 2.0));
+    let [family, features] = PINGFANG;
+    rt.set_family_features(family, features);
     settle(&mut rt);
     rt
 }

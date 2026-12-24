@@ -1,5 +1,5 @@
 // What makes a T25 report no record of the matrix, one change at a time. The one place that runs it is
-// `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
+// `scripts/native-architecture/gates.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"

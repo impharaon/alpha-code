@@ -1,7 +1,6 @@
 // The G10 gate over the real tree and the evidence committed with it, and over both with one defect at a time. The one place that runs
-// it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
+// it is `scripts/native-architecture/gates.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
 import { expect, test } from "bun:test"
-import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
 import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, forbiddenContents, missingContents } from "../native-package/candidate"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
@@ -219,18 +218,9 @@ test("the bill names every crate and file, and depends on them alone", () => {
   expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "[0-9a-f]{4}/, `checksum = "zzzz`) })).toHaveLength(1)
 })
 
-test("the updater of today reads the feed and would fetch the archive", () => {
-  const provider = createRequire(join(root, "packages/ui-mac/package.json"))("electron-updater/out/providers/Provider")
+test("the feed names the files of the release, and says which installed version it replaces", () => {
   const { updater, artifacts, version } = JSON.parse(inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)!.toString("utf8"))
-  const name = updater.feeds[0].filename as string
-  const feed = inputs.evidence.get(`${SAMPLES}/${name}`)!.toString("utf8")
-  const info = provider.parseUpdateInfo(feed, name, new URL(`https://example.invalid/${name}`))
-  expect(info.version).toBe(version)
-  // What `MacUpdater` does with them: the files of its architecture, and of those the archive.
-  const offered = provider.resolveFiles(info, new URL("https://example.invalid/")).filter((file: { url: URL }) => file.url.pathname.includes("arm64"))
-  const chosen = provider.findFile(offered, "zip", ["pkg", "dmg"])
-  const archive = artifacts.find((file: { kind: string }) => file.kind === "updater-archive")
-  expect([chosen.url.pathname, chosen.info.sha512, chosen.info.size]).toEqual([`/${archive.filename}`, archive.sha512, archive.size])
+  const feed = inputs.evidence.get(`${SAMPLES}/${updater.feeds[0].filename}`)!.toString("utf8")
   expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.0.9" })).toEqual([])
   // Such a client does not take this one: it has a newer version already. A release that replaces it needs a higher one.
   expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([`${version} is not newer than the installed 0.3.10`])

@@ -1,5 +1,5 @@
 // Which build a candidate is: chosen once, and then said alike by its manifest, by the engine that runs and by what the model gets.
-// The one place that runs it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`.
+// The one place that runs it is `scripts/native-architecture/gates.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, smokeProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
 import { versionProblems } from "./candidate"

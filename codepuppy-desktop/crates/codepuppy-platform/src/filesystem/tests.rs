@@ -494,3 +494,27 @@ fn a_long_diff_is_cut_and_says_how_much_is_missing() {
     let wide = format!("@@ -1 +1 @@\n+{}\n", "宽".repeat(DIFF_LINE_CHARS + 1));
     assert_eq!(parse_hunks(&wide)[0].lines[0].1.chars().count(), DIFF_LINE_CHARS + 1);
 }
+
+/// A file the user may not read is there: it is neither gone nor broken.
+#[cfg(unix)]
+#[test]
+fn a_file_closed_to_the_user_is_told_from_one_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("closed-files");
+    let (folder, file) = (scratch.path().join("closed"), scratch.path().join("closed/note.md"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&file, b"note").unwrap();
+    let allow = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let reader = PlatformPreviewReader::default();
+    let read = || reader.read_chunks(&grant(scratch.path(), &file));
+    allow(&file, 0o000);
+    assert_eq!(read(), Err(PreviewReadError::NoPermission));
+    assert_eq!(read_named_file(&file, 9), Err(PreviewReadError::NoPermission));
+    allow(&file, 0o600);
+    allow(&folder, 0o000);
+    let closed = (read(), read_folder(scratch.path(), 9, 9));
+    allow(&folder, 0o700);
+    assert_eq!(closed, (Err(PreviewReadError::NoPermission), Err(PreviewReadError::NoPermission)));
+    assert_eq!(read().unwrap().concat(), b"note");
+}

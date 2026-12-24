@@ -47,6 +47,7 @@ pub const PREVIEW_SURFACE_KEY: &str = "workspace/preview-surface";
 pub const PICTURE_KEY: &str = "workspace/preview-picture";
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
+pub const PREVIEW_RELOAD_COMMAND: &str = "workspace.preview.reload";
 pub const OPEN_FOLDER_COMMAND: &str = "workspace.folder.open";
 pub const CLOSE_FOLDER_COMMAND: &str = "workspace.folder.close";
 pub const KEEP_FOLDER_COMMAND: &str = "workspace.folder.keep";
@@ -342,6 +343,12 @@ pub enum PreviewPaneState {
     Unsupported,
     /// Reading it again would not help.
     TooLarge,
+    /// The file was deleted or moved away.
+    Gone,
+    /// The operating system does not let this user read it.
+    NoPermission,
+    /// The document could not be turned into pages.
+    NotConverted,
     Failed,
 }
 
@@ -349,7 +356,17 @@ pub enum PreviewPaneState {
 pub struct PreviewPaneView {
     pub can_back: bool,
     pub can_forward: bool,
+    /// The file of the folder it is on, by its path in it; `None` for anything else.
+    pub file: Option<String>,
     pub state: PreviewPaneState,
+}
+
+impl PreviewPaneView {
+    /// The file to load again after its last load failed.
+    fn to_reload(&self) -> Option<&String> {
+        use PreviewPaneState::{Failed, Gone, NoPermission, NotConverted};
+        self.file.as_ref().filter(|_| matches!(self.state, Gone | NoPermission | NotConverted | Failed))
+    }
 }
 
 /// What puts an edit into its file after a save that did not work.
@@ -1077,9 +1094,21 @@ fn image(image: &ImageView) -> Vec<Node> {
     children
 }
 
-fn preview_body(state: &PreviewPaneState) -> Node {
+/// Why nothing is shown, with the button that loads the file again.
+fn preview_problem(preview: &PreviewPaneView, message: Message) -> Node {
+    let mut children = vec![Node::Alert { key: "workspace/preview-failed", message: message.key() }];
+    children.extend(preview.to_reload().map(|_| Node::Button {
+        key: "workspace/preview-reload",
+        message: Message::WorkspacePreviewReload.key(),
+        command: PREVIEW_RELOAD_COMMAND,
+        enabled: true,
+    }));
+    Node::Column { key: "workspace/preview-problem", children }
+}
+
+fn preview_body(preview: &PreviewPaneView) -> Node {
     let surface = |children| Node::Column { key: PREVIEW_SURFACE_KEY, children };
-    match state {
+    match &preview.state {
         PreviewPaneState::Empty => {
             Node::Notice { key: "workspace/preview-empty", message: Message::WorkspacePreviewEmpty.key() }
         }
@@ -1104,14 +1133,15 @@ fn preview_body(state: &PreviewPaneState) -> Node {
         PreviewPaneState::TooLarge => {
             Node::Notice { key: "workspace/preview-too-large", message: Message::WorkspacePreviewTooLarge.key() }
         }
-        PreviewPaneState::Failed => {
-            Node::Alert { key: "workspace/preview-failed", message: Message::WorkspacePreviewFailed.key() }
-        }
+        PreviewPaneState::Gone => preview_problem(preview, Message::WorkspaceFileGone),
+        PreviewPaneState::NoPermission => preview_problem(preview, Message::WorkspaceFileNoPermission),
+        PreviewPaneState::NotConverted => preview_problem(preview, Message::WorkspacePreviewNotConverted),
+        PreviewPaneState::Failed => preview_problem(preview, Message::WorkspacePreviewFailed),
     }
 }
 
 fn preview_pane(props: &ViewProps) -> Node {
-    let body = props.draft.as_ref().map_or_else(|| preview_body(&props.preview.state), |draft| editor(props, draft));
+    let body = props.draft.as_ref().map_or_else(|| preview_body(&props.preview), |draft| editor(props, draft));
     Node::Section {
         key: "workspace/preview",
         title_message: Message::WorkspacePreviewLabel.key(),
@@ -1127,6 +1157,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(PREVIEW_BACK_COMMAND) => props.preview.can_back.then_some(FeatureAction::PreviewBack),
         UiIntent::Command(PREVIEW_FORWARD_COMMAND) => {
             props.preview.can_forward.then_some(FeatureAction::PreviewForward)
+        }
+        UiIntent::Command(PREVIEW_RELOAD_COMMAND) => {
+            props.preview.to_reload().map(|path| FeatureAction::OpenFile { path: path.clone() })
         }
         UiIntent::Command(NEW_TERMINAL_COMMAND) => open.then_some(FeatureAction::NewTerminal),
         UiIntent::Command(CLOSE_TERMINAL_COMMAND) => props

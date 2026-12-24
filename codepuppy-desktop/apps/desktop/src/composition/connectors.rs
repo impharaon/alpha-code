@@ -531,7 +531,7 @@ impl EngineConnectors {
         turn: u64,
     ) -> Result<(), AuthorizationFailure> {
         let page = HttpUrl::parse(&sign_in.page).map_err(|_| AuthorizationFailure::Refused)?;
-        self.browser.open(&page).map_err(|_| AuthorizationFailure::Unreachable)?;
+        self.browser.open(&page).map_err(|_| AuthorizationFailure::BrowserFailed)?;
         let until = Instant::now() + SIGN_IN_LIMIT;
         while Instant::now() < until && self.is_turn(turn) {
             match engine.sign_in_state(sign_in).map_err(unanswered)? {

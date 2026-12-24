@@ -98,6 +98,10 @@ name = "data_clear"
 path = "../../tests/scenarios/data_clear.rs"
 
 [[test]]
+name = "failure_reasons"
+path = "../../tests/scenarios/failure_reasons.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 

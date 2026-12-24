@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
@@ -123,6 +123,10 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewFailure, PreviewStatus};
     use feature_workspace::{IntegrityBadge, PreviewBodyView, PreviewPaneState, PreviewPaneView};
     let Some(pane) = pane else { return PreviewPaneView::default() };
+    let file = pane.current().and_then(|entry| match &entry.resource {
+        PreviewResourceRef::WorkspaceFile { relative_path, .. } => Some(relative_path.clone()),
+        _ => None,
+    });
     let state = match &pane.status {
         PreviewStatus::Empty => PreviewPaneState::Empty,
         PreviewStatus::Loading { kind, progress, .. } => {
@@ -156,11 +160,13 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::IntegrityMismatch => PreviewPaneState::IntegrityMismatch,
         PreviewStatus::Unsupported => PreviewPaneState::Unsupported,
         PreviewStatus::Failed(PreviewFailure::TooLarge) => PreviewPaneState::TooLarge,
+        PreviewStatus::Failed(PreviewFailure::Gone) => PreviewPaneState::Gone,
+        PreviewStatus::Failed(PreviewFailure::NoPermission) => PreviewPaneState::NoPermission,
         PreviewStatus::Failed(
             PreviewFailure::FetchFailed | PreviewFailure::ConversionFailed | PreviewFailure::Cancelled,
         ) => PreviewPaneState::Failed,
     };
-    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
+    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), file, state }
 }
 
 /// The rows a listing found, as the page holds them, with the paths of those that are `protected`.

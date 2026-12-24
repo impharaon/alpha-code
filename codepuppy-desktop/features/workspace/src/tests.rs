@@ -1,6 +1,8 @@
 //! Workspace page states rendered headlessly, their accessibility tree and their intents.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
@@ -109,6 +111,7 @@ fn page() -> ViewProps {
         ],
         selected_terminal: Some(LeaseId::new(7)),
         preview: PreviewPaneView {
+            file: Some(String::from("src/main.rs")),
             can_back: true,
             can_forward: false,
             state: PreviewPaneState::Ready {
@@ -163,6 +166,9 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::IntegrityMismatch,
         PreviewPaneState::Unsupported,
         PreviewPaneState::TooLarge,
+        PreviewPaneState::Gone,
+        PreviewPaneState::NoPermission,
+        PreviewPaneState::NotConverted,
         PreviewPaneState::Failed,
     ]
 }
@@ -402,6 +408,41 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
         assert!(!has(&rt, "workspace/preview-text") && !has(&rt, PREVIEW_SURFACE_KEY), "{state:?}");
         assert!(!has(&rt, "workspace/preview-format") && !has(&rt, "workspace/preview-integrity"), "{state:?}");
     }
+}
+
+/// Each reason has words of its own. The button loads the entry that failed, not the file chosen in the
+/// tree; what is no file of the folder has none.
+#[test]
+fn a_preview_that_did_not_load_says_why_and_loads_the_same_file_again() {
+    let mut said = BTreeSet::new();
+    for state in preview_states() {
+        let failed = matches!(
+            state,
+            PreviewPaneState::Gone
+                | PreviewPaneState::NoPermission
+                | PreviewPaneState::NotConverted
+                | PreviewPaneState::Failed
+        );
+        let mut props = page();
+        props.preview =
+            PreviewPaneView { file: Some(String::from("docs/plan.md")), state, ..PreviewPaneView::default() };
+        let mut rt = runtime(view(&props), Locale::ZhCn);
+        assert_eq!(has(&rt, "workspace/preview-reload"), failed, "{:?}", props.preview.state);
+        let reload = UiIntent::Command(PREVIEW_RELOAD_COMMAND);
+        if !failed {
+            assert_eq!(intent_action(&props, reload), None);
+            continue;
+        }
+        let alert = a11y(&rt, "workspace/preview-failed");
+        assert_eq!(alert.role(), A11yRole::Alert);
+        said.insert(alert.label().unwrap().to_owned());
+        let again = Some(FeatureAction::OpenFile { path: String::from("docs/plan.md") });
+        assert_eq!(press(&mut rt, "workspace/preview-reload").and_then(|intent| intent_action(&props, intent)), again);
+        props.preview.file = None;
+        assert_eq!(intent_action(&props, reload), None);
+        assert!(!has(&runtime(view(&props), Locale::ZhCn), "workspace/preview-reload"));
+    }
+    assert_eq!(said.len(), 4, "{said:?}");
 }
 
 #[test]

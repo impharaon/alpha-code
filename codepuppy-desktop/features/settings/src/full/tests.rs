@@ -663,6 +663,15 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         assert!(matches!(tree.find("settings/health"), Some(Node::Alert { .. })));
         assert!(matches!(tree.find("settings/repair"), Some(Node::Button { enabled: true, .. })));
         assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), Some(FeatureAction::Repair));
+        let Node::Column { children, .. } = &tree else { panic!("{tree:?}") };
+        let place = |key| children.iter().position(|child| child.key() == key);
+        assert_eq!(place("settings/repair"), place("settings/health").map(|reason| reason + 1), "{health:?}");
+        let unread = ViewProps { last_error: Some(SettingsWriteError::ReadFailed), ..props.clone() };
+        let said = Message::SettingsErrorNeedsRepair.key();
+        assert!(
+            matches!(view(&unread).find("settings/error"), Some(Node::Alert { message, .. }) if *message == said),
+            "trying again would not help"
+        );
         assert!(matches!(
             tree.find("settings/error"),
             Some(Node::Alert { message: "settings.error.write-failed", .. })

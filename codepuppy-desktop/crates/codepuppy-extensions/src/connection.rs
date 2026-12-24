@@ -74,6 +74,9 @@ pub struct AuthorizationRequest {
 pub enum AuthorizationFailure {
     #[error("the user did not finish the authorization")]
     Cancelled,
+    /// The user never saw the page to sign in on.
+    #[error("the browser did not open")]
+    BrowserFailed,
     #[error("the service refused the authorization")]
     Refused,
     #[error("the service could not be reached")]

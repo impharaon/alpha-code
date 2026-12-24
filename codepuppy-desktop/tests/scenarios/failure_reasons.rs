@@ -1,0 +1,347 @@
+//! Scenario (T10, T14, T16, T18): a failure with a next step of its own is told in words of its own, and the
+//! step it names works in that window. What the user typed and what is on the disk stay as they were.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalToolId, InstallScope, SessionId, ToolOrigin};
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::models::ProviderId;
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
+use entrypoints::*;
+use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
+use packages::pid;
+use support::*;
+use wave2::{RecordingReplies, Reply, start_host};
+
+fn window(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
+    opened(host.open_window(surface).headless(VIEWPORT, Env::new(false, 2.0)))
+}
+
+/// Why the last press of the window failed, as its status line says it.
+fn failure(rt: &Runtime<WindowShell>) -> Option<Message> {
+    let said = label_of(rt, WINDOW_ERROR_KEY)?;
+    let is_said = |message: &&Message| Locale::ALL.iter().any(|to| I18nCatalog::new(*to).text(**message) == said);
+    Some(*Message::ALL.iter().find(is_said).unwrap_or_else(|| panic!("no message reads {said:?}")))
+}
+
+fn allow(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn stored(world: &World, key: LayoutKey) -> std::path::PathBuf {
+    world.root.compose().layout.path(key).to_owned()
+}
+
+// ── a file in the preview ───────────────────────────────────────────────────────────────────
+
+/// A file that was moved away and one in a folder that was closed are two reasons, and neither is a
+/// refusal of this application. Once it is back, the button beside the reason shows it.
+#[test]
+fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there() {
+    let world = World::new("reasons-preview");
+    let folder = &world.folder.path;
+    write(&folder.join("notes.md"), b"the notes\n");
+    write(&folder.join("closed/plan.md"), b"the plan\n");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Workspace);
+    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
+    choose(&mut rt, "workspace/file", "▸ closed");
+    until(&mut rt, "the file below", |rt| offers(rt, "workspace/file", "  plan.md").is_some());
+    let text = |rt: &Runtime<WindowShell>| match node(rt, "workspace/preview-text")? {
+        Node::TextInput { value, .. } => Some(value),
+        other => panic!("{other:?}"),
+    };
+    let reason = |rt: &Runtime<WindowShell>| {
+        ["workspace/preview-failed", "workspace/preview-blocked"].iter().find_map(|key| says(rt, key))
+    };
+
+    let (kept, away) = (folder.join("notes.md"), folder.join("notes.away"));
+    std::fs::rename(&kept, &away).unwrap();
+    choose(&mut rt, "workspace/file", "notes.md");
+    assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
+    assert_eq!(text(&rt), None);
+    std::fs::rename(&away, &kept).unwrap();
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the notes", |rt| text(rt).is_some());
+    assert_eq!((text(&rt).as_deref(), reason(&rt)), (Some("the notes\n"), None));
+    assert!(element(&rt, "workspace/preview-reload").is_none(), "there is nothing to load again");
+
+    allow(&folder.join("closed"), 0o000);
+    choose(&mut rt, "workspace/file", "  plan.md");
+    let closed = reason(&rt);
+    allow(&folder.join("closed"), 0o700);
+    assert_eq!(closed, Some(Message::WorkspaceFileNoPermission.key()));
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the plan", |rt| text(rt).is_some());
+    assert_eq!(text(&rt).as_deref(), Some("the plan\n"));
+
+    // Back at the notes they are what is loaded again, not the file that was chosen last.
+    std::fs::rename(&kept, &away).unwrap();
+    press(&mut rt, "workspace/preview-back");
+    assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
+    std::fs::rename(&away, &kept).unwrap();
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the notes again", |rt| text(rt).as_deref() == Some("the notes\n"));
+    assert_eq!(host.job_error(id_of(&rt)), None);
+}
+
+// ── the settings file ───────────────────────────────────────────────────────────────────────
+
+/// Trying again never helps a settings file that cannot be used. Every section says so, with the repair
+/// right below the reason. It keeps the old file, and what was typed can be applied after it.
+#[test]
+fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
+    const EDITOR: &str = "dev.zed.Zed";
+    let damaged: [&[u8]; 2] = [br#"{"v":1,"ui":{"appear"#, br#"{"v":1,"ui":{"general":{"followup":"later"}}}"#];
+    for bytes in damaged {
+        let world = World::new("reasons-settings");
+        let path = stored(&world, LayoutKey::Settings);
+        let host = world.start();
+        let mut rt = window(&host, Surface::Settings);
+        fill(&mut rt, "settings/open-files-with", EDITOR);
+        write(&path, bytes);
+        press(&mut rt, "settings/open-files-with-apply");
+        until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
+        assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the refused save wrote nothing");
+        for tab in ["appearance", "keybinds", "permissions", "general"] {
+            press(&mut rt, &format!("settings/tab-{tab}"));
+            let [reason, repair] = ["settings/health", "settings/repair"].map(|key| element(&rt, key).unwrap().rect);
+            let gap = repair[1] - (reason[1] + reason[3]);
+            assert!((0.0..40.0).contains(&gap), "{tab}: the repair is not beside the reason: {reason:?} {repair:?}");
+            assert_eq!(out_of_view(&rt, &["settings/health", "settings/repair"]), [""; 0], "{tab}");
+        }
+        press(&mut rt, "settings/repair");
+        until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
+        assert_eq!((says(&rt, "settings/health"), says(&rt, "settings/error")), (None, None));
+        assert_eq!(value(&rt, "settings/open-files-with"), EDITOR, "what was typed is still there");
+        press(&mut rt, "settings/open-files-with-apply");
+        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains(EDITOR)));
+        let backups = std::fs::read_dir(stored(&world, LayoutKey::Backups)).unwrap();
+        let kept: Vec<Vec<u8>> = backups.map(|entry| std::fs::read(entry.unwrap().path()).unwrap()).collect();
+        assert_eq!(kept, [bytes], "the old file is kept as it was");
+    }
+}
+
+// ── the endpoints of the user's own ─────────────────────────────────────────────────────────
+
+fn type_endpoint(rt: &mut Runtime<WindowShell>) {
+    press(rt, "models/picker");
+    press(rt, "models/custom-add");
+    fill(rt, "models/custom-id", "my-lab");
+    fill(rt, "models/custom-name", "Lab");
+    fill(rt, "models/custom-url", "https://lab.example.test/v1");
+    fill(rt, "models/custom-model", "lab-large");
+}
+
+/// The document took the endpoint and nobody could confirm that it lasts. That is not "not saved": the
+/// document is read, the endpoint is in the list, and what was typed is still in the form.
+#[test]
+fn an_endpoint_whose_save_nobody_confirmed_is_looked_up_and_not_called_lost() {
+    let world = World::new("reasons-unconfirmed");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    type_endpoint(&mut rt);
+    let document = stored(&world, LayoutKey::CustomProviders);
+    let folder = document.parent().unwrap();
+    // It can be written and looked up in, but not opened to have it put on the disk.
+    allow(folder, 0o300);
+    press(&mut rt, "models/custom-save");
+    until(&mut rt, "the end of the save", |rt| host_of(rt).job_error(id_of(rt)).is_some());
+    allow(folder, 0o700);
+    assert_eq!(failure(&rt), Some(Message::ModelsCustomUnconfirmed));
+    let bytes = std::fs::read(&document).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("lab-large"));
+    let lab = ProviderId::new("my-lab").unwrap();
+    assert!(host.models_snapshot().custom_providers.unwrap().contains(&lab), "it was read again");
+    assert_eq!(entries(&rt, "models/custom-enabled"), ["Lab"]);
+    assert_eq!(value(&rt, "models/custom-model"), "lab-large");
+
+    press(&mut rt, "models/custom-save");
+    until(&mut rt, "the confirmed save", |rt| element(rt, "models/custom-id").is_none());
+    assert_eq!((failure(&rt), entries(&rt, "models/custom-enabled")), (None, vec![String::from("Lab")]));
+    assert_eq!(std::fs::read(&document).unwrap(), bytes, "one endpoint, once");
+}
+
+/// Endpoints that are stored and cannot be read are neither the settings nor lost: they are never
+/// written over.
+#[test]
+fn endpoints_that_cannot_be_read_are_named_and_kept() {
+    let world = World::new("reasons-endpoints");
+    let document = stored(&world, LayoutKey::CustomProviders);
+    // Of another version than this build knows.
+    let foreign = br#"{"v":9,"providers":[]}"#;
+    write(&document, foreign);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    type_endpoint(&mut rt);
+    press(&mut rt, "models/custom-save");
+    until(&mut rt, "the refusal", |rt| host_of(rt).job_error(id_of(rt)).is_some());
+    assert_eq!(failure(&rt), Some(Message::ModelsCustomUnreadable));
+    assert_eq!(std::fs::read(&document).unwrap(), foreign);
+    assert_eq!(value(&rt, "models/custom-url"), "https://lab.example.test/v1");
+}
+
+/// Another window removed the endpoint first. Pressing again would never work; choosing again does.
+#[test]
+fn an_endpoint_another_window_removed_is_not_there_to_be_removed() {
+    let world = World::new("reasons-removed");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    type_endpoint(&mut rt);
+    press(&mut rt, "models/custom-save");
+    until(&mut rt, "the endpoint", |rt| !entries(rt, "models/custom-enabled").is_empty());
+    let mut other = window(&host, Surface::Models);
+    press(&mut other, "models/picker");
+    let remove = action_list_key("models/custom-enabled", 0, "remove");
+    press_only(&mut rt, &remove);
+    press_only(&mut other, &remove);
+    settle_writes(&mut rt);
+    settle_writes(&mut other);
+    assert_eq!((failure(&rt), failure(&other)), (None, Some(Message::AppItemChanged)));
+    assert_eq!(entries(&other, "models/custom-enabled"), [""; 0]);
+}
+
+// ── extensions ──────────────────────────────────────────────────────────────────────────────
+
+/// A folder that cannot be written and a package another window took away are two reasons with two ways
+/// out, and neither is a save to press again.
+#[test]
+fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
+    let world = World::new("reasons-extensions");
+    publish_catalog(&world.platform);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization);
+    press(&mut rt, "customization/tab-connectors");
+    press(&mut rt, "customization/refresh");
+    let video = pid("package:video");
+    let packages = stored(&world, LayoutKey::Packages);
+    std::fs::create_dir_all(&packages).unwrap();
+    allow(&packages, 0o500);
+    let offered = entries(&rt, "customization/catalog");
+    let at = offered.iter().position(|name| name == "Audio and video").unwrap();
+    press(&mut rt, &action_list_key("customization/catalog", at, "install"));
+    until(&mut rt, "the refusal", |rt| host_of(rt).job_error(id_of(rt)).is_some());
+    allow(&packages, 0o700);
+    assert_eq!(failure(&rt), Some(Message::WorkspaceFileNoPermission));
+    assert_eq!(host.package_state(&video, &InstallScope::Global), None, "nothing is installed");
+    install_offered(&mut rt, "Audio and video", &video);
+    assert_eq!(failure(&rt), None);
+
+    let mut other = window(&host, Surface::Customization);
+    press(&mut other, "customization/tab-connectors");
+    choose(&mut other, "customization/installed-item", video.as_str());
+    press_only(&mut rt, "customization/detail-uninstall");
+    press_only(&mut other, "customization/detail-uninstall");
+    settle_writes(&mut rt);
+    settle_writes(&mut other);
+    assert_eq!((failure(&rt), failure(&other)), (None, Some(Message::AppItemChanged)));
+    assert_eq!(host.package_state(&video, &InstallScope::Global), None);
+}
+
+// ── approvals ───────────────────────────────────────────────────────────────────────────────
+
+struct Asking {
+    composition: Composition,
+    replies: Arc<RecordingReplies>,
+    host: DesktopHost,
+    _root: TempRoot,
+}
+
+fn asking(name: &str) -> Asking {
+    let root = TempRoot::new(name, BuildChannel::Dev);
+    let composition = fixtures::sealed_composition(&root);
+    let replies = RecordingReplies::new(&composition);
+    let mut world = wave2::World::new(clock());
+    world.replies = Some(Arc::clone(&replies));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    Asking { composition, replies, host, _root: root }
+}
+
+fn chat(host: &DesktopHost) -> Runtime<WindowShell> {
+    let rt = runtime(host.open_window(Surface::Conversation), false);
+    host.open_chat_session(rt.state.window(), Some(SessionId::new("ses_reasons").unwrap())).unwrap();
+    rt
+}
+
+/// The engine asks to run `line` in the chat of `rt`.
+fn ask(rt: &mut Runtime<WindowShell>, name: &str, line: &str) {
+    let host = host_of(rt).clone();
+    let chat = host.chat(rt.state.window()).unwrap();
+    let facts = ApprovalFacts {
+        canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
+        origin: ToolOrigin::Builtin,
+        namespace: None,
+        action: ApprovalAction::Shell { program: String::from("cargo") },
+        normalized_resources: vec![line.to_owned()],
+        binding_evidence_digest: None,
+        workspace_directory: Some(chat.directory),
+        target_identity: None,
+    };
+    host.approval_asked(ApprovalRequestId::new(name).unwrap(), chat.session.unwrap(), facts, name).unwrap();
+    refresh(rt);
+}
+
+/// An answer that was not remembered, one that nobody confirmed and one that came too late are three
+/// reasons. The first two leave the request to be answered in the way they name, the last needs nothing.
+#[test]
+fn an_answer_that_did_not_settle_says_how_the_request_is_settled() {
+    let Asking { composition, replies, host, _root } = asking("reasons-approval");
+    let (mut rt, mut other) = (chat(&host), chat(&host));
+    let sent = || replies.sent().into_iter().map(|sent| sent.reply).collect::<Vec<_>>();
+    press(&mut rt, COMPOSER);
+    type_text(&mut rt, "meanwhile");
+
+    ask(&mut rt, "apr_kept", "cargo build");
+    let rules = composition.policy.path(PolicyDocument::CapabilityRules).to_path_buf();
+    let folder = rules.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    allow(folder, 0o500);
+    press(&mut rt, &card("allow-always"));
+    allow(folder, 0o700);
+    assert_eq!(failure(&rt), Some(Message::ApprovalNotRemembered));
+    assert!(sent().is_empty() && !rules.exists());
+    press(&mut rt, &card("allow-once"));
+    assert_eq!((failure(&rt), sent()), (None, vec![Reply::Once]));
+
+    ask(&mut rt, "apr_lost", "cargo test");
+    *replies.lose.lock().unwrap() = 1;
+    press(&mut rt, &card("allow-once"));
+    assert_eq!(failure(&rt), Some(Message::ApprovalUnconfirmed));
+    press(&mut rt, &card("allow-once"));
+    assert_eq!((failure(&rt), host.pending_approvals().len()), (None, 0), "the same answer settles it");
+
+    ask(&mut rt, "apr_late", "cargo doc");
+    refresh(&mut other);
+    press_only(&mut rt, &card("deny"));
+    // As a press on the card the other window still draws: the button goes with the next frame.
+    let late = FeatureAction::AnswerApproval(ApprovalAnswer::AllowOnce);
+    host.conversation_action(other.state.window(), late).unwrap();
+    settle_writes(&mut rt);
+    settle_writes(&mut other);
+    assert_eq!(failure(&other), Some(Message::ApprovalGone));
+    assert_eq!(sent().last(), Some(&Reply::Reject), "the late answer reached nobody");
+    assert_eq!(host.draft(rt.state.window()), "meanwhile");
+}

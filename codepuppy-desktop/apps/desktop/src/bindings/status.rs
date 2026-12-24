@@ -9,13 +9,28 @@ use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_models::Snapshot as ModelsSnapshot;
+use codepuppy_extensions::DomainError as ExtensionsError;
+use codepuppy_extensions::admission::InstallRefusal;
+use codepuppy_extensions::archive::ArchiveRefusal;
+use codepuppy_extensions::catalog_trust::CatalogTrustError;
+use codepuppy_extensions::connection::AuthorizationFailure;
+use codepuppy_extensions::settings::SettingRefusal;
+use codepuppy_extensions::supervisor::SupervisorError;
+use codepuppy_models::custom_providers::CustomProviderError;
+use codepuppy_models::{DomainError as ModelsError, Snapshot as ModelsSnapshot};
+use codepuppy_permissions::DomainError as PermissionsError;
+use codepuppy_permissions::egress_cua::ComputerUseError;
+use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
 use codepuppy_settings::Snapshot as SettingsSnapshot;
-use codepuppy_storage::AppStateWriteError;
+use codepuppy_storage::packages_db::PackagesDbError;
+use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::{Message, Node};
+use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError};
 
 use crate::application::HostError;
+use crate::application::approval_desk::ApprovalError;
 use crate::application::automation_host::AutomationError;
+use crate::application::extensions_host::CustomizationError;
 use crate::bindings::workspace;
 use crate::runtime::TaskSubmitError;
 
@@ -45,7 +60,6 @@ pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSu
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
 /// same way share theirs.
 fn window_error(error: &HostError) -> Message {
-    use codepuppy_preview::DomainError as PreviewError;
     use codepuppy_session::{ControlFailure, DomainError as SessionError};
     use codepuppy_settings::DomainError as SettingsError;
     match error {
@@ -54,27 +68,34 @@ fn window_error(error: &HostError) -> Message {
             Message::ConversationEngineOffline
         }
         // Nothing was accepted; what was typed or chosen is still there.
-        HostError::Busy(TaskSubmitError::QueueFull) | HostError::Session(SessionError::SubmissionInFlight) => {
-            Message::AppBusy
-        }
+        HostError::Busy(TaskSubmitError::QueueFull)
+        | HostError::Session(SessionError::SubmissionInFlight)
+        | HostError::DeepLink(DeepLinkError::QueueFull)
+        | HostError::Clear(ClearError::AlreadyRunning) => Message::AppBusy,
+        HostError::DeepLink(_) => Message::AppLinkUnusable,
         HostError::Busy(TaskSubmitError::WorkerStopped) => Message::AppWorkerStopped,
         // It was accepted, and nobody can say what became of it.
         HostError::Interrupted | HostError::Control(ControlFailure::Unconfirmed) => Message::AppOperationUnconfirmed,
-        HostError::CustomProvidersNotSaved(_) | HostError::Customization(_) => Message::SettingsErrorWriteFailed,
-        HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
-        HostError::Settings(SettingsError::DocumentCorrupt) | HostError::CustomProvidersUnreadable => {
-            Message::SettingsErrorReadFailed
+        // The document was read again: the list shows whether the endpoint is in it.
+        HostError::CustomProvidersNotSaved(None) => Message::ModelsCustomUnconfirmed,
+        HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(failure))) => {
+            storage_error(*failure)
         }
+        HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Invalid(_))) => {
+            Message::SettingsErrorInvalidInput
+        }
+        HostError::CustomProvidersUnreadable => Message::ModelsCustomUnreadable,
+        HostError::Customization(error) => customization_error(error),
+        HostError::Approval(error) => approval_error(error),
+        HostError::Models(error) => models_error(error),
+        HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
+        HostError::Settings(SettingsError::DocumentCorrupt) => Message::SettingsErrorNeedsRepair,
         HostError::NoWorkspace => Message::WorkspaceChoose,
         HostError::Workspace(error) => workspace::error_message(error),
         HostError::NoChatSession => Message::ConversationNoChat,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
         HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
-        HostError::Preview(PreviewError::NotAuthorised) => Message::WorkspacePreviewNotAuthorised,
-        HostError::Preview(PreviewError::IntegrityMismatch) => Message::WorkspaceIntegrityMismatch,
-        HostError::Preview(PreviewError::TooLarge) => Message::WorkspacePreviewTooLarge,
-        HostError::Preview(PreviewError::UnsupportedProfile) => Message::WorkspacePreviewUnsupported,
-        HostError::Preview(PreviewError::NoHistory) => Message::WorkspacePreviewFailed,
+        HostError::Preview(error) => preview_error(error),
         HostError::Account(error) => account_error(error),
         HostError::Gateway(error) => gateway_error(*error),
         HostError::AccountUnavailable => Message::AccountUnreachable,
@@ -96,10 +117,174 @@ fn window_error(error: &HostError) -> Message {
         | HostError::AppState(AppStateWriteError::Conflict)
         | HostError::UnknownWindow
         | HostError::RandomSource
-        | HostError::DeepLink(_)
-        | HostError::Clear(_)
-        | HostError::Approval(_)
-        | HostError::Models(_) => Message::AppOperationFailed,
+        | HostError::Clear(ClearError::StaleGeneration | ClearError::WrongPhase) => Message::AppOperationFailed,
+    }
+}
+
+const fn preview_error(error: &PreviewError) -> Message {
+    match error {
+        PreviewError::NotAuthorised | PreviewError::Unread(PreviewReadError::NotContained) => {
+            Message::WorkspacePreviewNotAuthorised
+        }
+        PreviewError::IntegrityMismatch => Message::WorkspaceIntegrityMismatch,
+        PreviewError::TooLarge | PreviewError::Unread(PreviewReadError::TooLarge) => Message::WorkspacePreviewTooLarge,
+        PreviewError::UnsupportedProfile | PreviewError::Unread(PreviewReadError::NotAFile) => {
+            Message::WorkspacePreviewUnsupported
+        }
+        // There is nothing to go back to: another file has to be chosen.
+        PreviewError::NoHistory => Message::AppItemChanged,
+        PreviewError::Unread(PreviewReadError::NotFound) => Message::WorkspaceFileGone,
+        PreviewError::Unread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
+        PreviewError::Unread(PreviewReadError::Io) => Message::WorkspacePreviewFailed,
+    }
+}
+
+const fn models_error(error: &ModelsError) -> Message {
+    match error {
+        ModelsError::Catalog(_) => Message::ModelsCatalogFailed,
+        ModelsError::StaleAccountEpoch => Message::AccountChanged,
+        ModelsError::StaleGeneration => Message::AppItemChanged,
+        ModelsError::CustomProvider(error) => match error {
+            CustomProviderError::DuplicateProvider(_) | CustomProviderError::UnknownProvider(_) => {
+                Message::AppItemChanged
+            }
+            CustomProviderError::NotLoaded => Message::AppBusy,
+            CustomProviderError::Unreadable => Message::ModelsCustomUnreadable,
+            CustomProviderError::Damaged => Message::ModelsCustomDamaged,
+            CustomProviderError::InvalidId
+            | CustomProviderError::ReservedId(_)
+            | CustomProviderError::MissingName
+            | CustomProviderError::BaseUrl(_)
+            | CustomProviderError::NoModels
+            | CustomProviderError::DuplicateModel(_) => Message::SettingsErrorInvalidInput,
+        },
+    }
+}
+
+/// How a request whose answer did not settle is settled. While it can be, its card is still there.
+const fn approval_error(error: &ApprovalError) -> Message {
+    match error {
+        ApprovalError::Unknown
+        | ApprovalError::Permissions(
+            PermissionsError::UnknownRequest | PermissionsError::StaleFence | PermissionsError::DecisionReused,
+        )
+        | ApprovalError::ComputerUse(ComputerUseError::StaleFence) => Message::ApprovalGone,
+        ApprovalError::Permissions(PermissionsError::FingerprintMismatch) => Message::ApprovalChanged,
+        ApprovalError::Permissions(PermissionsError::SaveFailed) => Message::ApprovalNotRemembered,
+        ApprovalError::Permissions(PermissionsError::ReplyRefused | PermissionsError::FenceGrantFailed) => {
+            Message::ApprovalNotDelivered
+        }
+        // The same answer goes out under the same decision, which finds out what became of the first.
+        ApprovalError::Permissions(
+            PermissionsError::ReplyUnconfirmed
+            | PermissionsError::DecisionPendingReconciliation
+            | PermissionsError::FenceGrantUnconfirmed,
+        ) => Message::ApprovalUnconfirmed,
+        ApprovalError::Permissions(PermissionsError::ProtectedTarget) => Message::ApprovalProtected,
+        ApprovalError::Permissions(PermissionsError::TargetUnavailable) => Message::WorkspaceFolderMissing,
+        ApprovalError::ComputerUse(ComputerUseError::ScreenUnavailable) => Message::ApprovalScreenUnavailable,
+        ApprovalError::NoDecisionId
+        | ApprovalError::RuleGone
+        | ApprovalError::Permissions(
+            PermissionsError::NotADirectoryTarget
+            | PermissionsError::DirectoryWriteNeedsIdentityCheck
+            | PermissionsError::NoFence,
+        )
+        | ApprovalError::ComputerUse(
+            ComputerUseError::Unattended
+            | ComputerUseError::InvalidLifetime
+            | ComputerUseError::LeaseInUse
+            | ComputerUseError::NoGrant
+            | ComputerUseError::Expired,
+        ) => Message::AppOperationFailed,
+    }
+}
+
+const fn ledger_error(error: &PackagesDbError) -> Message {
+    match error {
+        PackagesDbError::Busy => Message::AppBusy,
+        PackagesDbError::Integrity | PackagesDbError::UnsupportedVersion => Message::AppRecordUnreadable,
+        PackagesDbError::NotRecovered => Message::CustomizationReopen,
+        PackagesDbError::ComponentConflict => Message::CustomizationNameConflict,
+        PackagesDbError::NotInstalled | PackagesDbError::TransactionState => Message::AppItemChanged,
+        PackagesDbError::ChannelRollback => Message::CustomizationCatalogUntrusted,
+        PackagesDbError::Storage(failure) => storage_error(*failure),
+        PackagesDbError::Tombstoned | PackagesDbError::InvalidInput | PackagesDbError::Constraint => {
+            Message::AppOperationFailed
+        }
+    }
+}
+
+/// Why nothing changed in the Customization Center.
+const fn customization_error(error: &CustomizationError) -> Message {
+    match error {
+        CustomizationError::LedgerUnavailable(error) | CustomizationError::Ledger(error) => ledger_error(error),
+        CustomizationError::FilesUnwritten(failure) => write_error(failure),
+        CustomizationError::Domain(ExtensionsError::Ledger(failure)) => storage_error(*failure),
+        CustomizationError::Domain(ExtensionsError::LedgerUnconfirmed { .. }) => Message::AppOperationUnconfirmed,
+        CustomizationError::SnapshotUnpublished => Message::CustomizationReopen,
+        CustomizationError::Domain(ExtensionsError::NotInstalled)
+        | CustomizationError::NotOffered
+        | CustomizationError::RequestGone
+        | CustomizationError::NothingToAuthorize
+        | CustomizationError::Setting(SettingRefusal::Unknown)
+        | CustomizationError::Supervisor(
+            SupervisorError::DuplicateAttempt
+            | SupervisorError::UnknownAttempt
+            | SupervisorError::InvalidTransition
+            | SupervisorError::NotQuarantined,
+        ) => Message::AppItemChanged,
+        CustomizationError::Supervisor(SupervisorError::Quarantined) => Message::CustomizationQuarantined,
+        CustomizationError::Supervisor(SupervisorError::GenerationUnavailable) => Message::ConversationEngineOffline,
+        CustomizationError::Withdrawn => Message::CustomizationWithdrawn,
+        CustomizationError::ConsentChanged | CustomizationError::Refused(InstallRefusal::UndeclaredGrant(_)) => {
+            Message::CustomizationConsentChanged
+        }
+        CustomizationError::CatalogUntrusted(CatalogTrustError::PersistenceFailed { ambiguous: true, .. }) => {
+            Message::AppOperationUnconfirmed
+        }
+        CustomizationError::CatalogUntrusted(CatalogTrustError::PersistenceFailed { ambiguous: false, .. }) => {
+            Message::SettingsErrorWriteFailed
+        }
+        CustomizationError::CatalogUntrusted(_) | CustomizationError::CatalogUnreadable(_) => {
+            Message::CustomizationCatalogUntrusted
+        }
+        CustomizationError::Refused(_)
+        | CustomizationError::HostCode(_)
+        | CustomizationError::Archive(ArchiveRefusal::Unsupported) => Message::CustomizationCannotRun,
+        CustomizationError::WrongSize | CustomizationError::WrongContent | CustomizationError::Archive(_) => {
+            Message::CustomizationNotVerified
+        }
+        CustomizationError::AddressRefused
+        | CustomizationError::Unreachable(_)
+        | CustomizationError::Answered(_)
+        | CustomizationError::Authorization(AuthorizationFailure::Unreachable) => Message::CustomizationConnectorFailed,
+        CustomizationError::Authorization(AuthorizationFailure::BrowserFailed) => Message::AccountBrowserFailed,
+        CustomizationError::SecretsMissing
+        | CustomizationError::AwaitsAuthorization
+        | CustomizationError::Authorization(AuthorizationFailure::Cancelled | AuthorizationFailure::Refused) => {
+            Message::CustomizationNeedsAuth
+        }
+        CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
+        CustomizationError::ImportUnread(PreviewReadError::NotFound) => Message::WorkspaceFileGone,
+        CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
+        CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
+            Message::CustomizationImportFailed
+        }
+        CustomizationError::Untestable => Message::CustomizationCannotTest,
+        CustomizationError::NotConnected(_)
+        | CustomizationError::ConnectionRecord(_)
+        | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => Message::AppOperationFailed,
+    }
+}
+
+/// What a clear that ended early left behind.
+pub const fn clear_error(reason: &ClearAbortReason) -> Message {
+    match reason {
+        ClearAbortReason::SubsystemFailedToQuiesce(_)
+        | ClearAbortReason::QuiesceTimedOut { .. }
+        | ClearAbortReason::Cancelled => Message::SettingsClearNotStarted,
+        ClearAbortReason::WipeFailed => Message::SettingsClearIncomplete,
     }
 }
 
@@ -164,6 +349,7 @@ const fn cloud_error(error: &CloudError) -> Message {
         CloudError::UploadChanged
         | CloudError::UnknownRequest
         | CloudError::UnknownJob
+        | CloudError::Refused(CloudFailure::NotFound | CloudFailure::Conflict)
         | CloudError::InvalidState
         | CloudError::TicketExpired => Message::AppItemChanged,
         _ => Message::CloudRefused,
@@ -212,13 +398,12 @@ mod tests {
         assert_eq!(window_error(&refused), Message::WorkspaceAuthorizationRequired);
         let conflict = HostError::from(SettingsError::Write(SettingsWriteError::RevisionConflict));
         assert_eq!(window_error(&conflict), Message::SettingsErrorRevisionConflict);
-        assert_eq!(window_error(&SettingsError::DocumentCorrupt.into()), Message::SettingsErrorReadFailed);
+        assert_eq!(window_error(&SettingsError::DocumentCorrupt.into()), Message::SettingsErrorNeedsRepair);
     }
 
     /// Per domain, failures the user gets out of in different ways: each line has words of its own.
     #[test]
     fn failures_with_another_next_step_have_other_words_and_none_only_says_failed() {
-        use codepuppy_preview::DomainError as PreviewError;
         use codepuppy_session::ControlFailure;
         use codepuppy_workspace::{DomainError as WorkspaceError, FileError, FileFailure, GitError};
         let unconfirmed = || MutationFailure::Ambiguous {
@@ -227,7 +412,7 @@ mod tests {
         };
         let file = |error: FileError| HostError::Workspace(error.into());
         let git = |error: GitError| HostError::Workspace(error.into());
-        let domains: [Vec<HostError>; 7] = [
+        let domains: [Vec<HostError>; 12] = [
             vec![
                 file(FileError::Protected),
                 file(FileError::NotInFolder),
@@ -255,7 +440,63 @@ mod tests {
                 PreviewError::TooLarge.into(),
                 PreviewError::UnsupportedProfile.into(),
                 PreviewError::NoHistory.into(),
+                PreviewError::Unread(PreviewReadError::NotFound).into(),
+                PreviewError::Unread(PreviewReadError::NoPermission).into(),
+                PreviewError::Unread(PreviewReadError::Io).into(),
             ],
+            vec![
+                HostError::CustomProvidersNotSaved(None),
+                HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(
+                    StorageFailure::StorageFull,
+                ))),
+                HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(StorageFailure::Other))),
+                HostError::CustomProvidersUnreadable,
+                ModelsError::CustomProvider(CustomProviderError::Damaged).into(),
+                ModelsError::CustomProvider(CustomProviderError::NotLoaded).into(),
+                ModelsError::CustomProvider(CustomProviderError::NoModels).into(),
+                ModelsError::StaleGeneration.into(),
+                ModelsError::StaleAccountEpoch.into(),
+                ModelsError::Catalog(codepuppy_models::CatalogError::Unavailable).into(),
+            ],
+            vec![
+                ApprovalError::Unknown.into(),
+                PermissionsError::FingerprintMismatch.into_host(),
+                PermissionsError::SaveFailed.into_host(),
+                PermissionsError::ReplyRefused.into_host(),
+                PermissionsError::ReplyUnconfirmed.into_host(),
+                PermissionsError::ProtectedTarget.into_host(),
+                PermissionsError::TargetUnavailable.into_host(),
+                ApprovalError::ComputerUse(ComputerUseError::ScreenUnavailable).into(),
+            ],
+            vec![
+                CustomizationError::Ledger(PackagesDbError::Busy).into(),
+                CustomizationError::Ledger(PackagesDbError::Integrity).into(),
+                CustomizationError::Ledger(PackagesDbError::ComponentConflict).into(),
+                CustomizationError::FilesUnwritten(MutationFailure::definite(StorageFailure::PermissionDenied)).into(),
+                CustomizationError::FilesUnwritten(MutationFailure::definite(StorageFailure::Other)).into(),
+                CustomizationError::FilesUnwritten(unconfirmed()).into(),
+                CustomizationError::SnapshotUnpublished.into(),
+                CustomizationError::RequestGone.into(),
+                CustomizationError::Supervisor(SupervisorError::Quarantined).into(),
+                CustomizationError::Supervisor(SupervisorError::GenerationUnavailable).into(),
+                CustomizationError::Withdrawn.into(),
+                CustomizationError::ConsentChanged.into(),
+                CustomizationError::Ledger(PackagesDbError::ChannelRollback).into(),
+                CustomizationError::Archive(ArchiveRefusal::Unsupported).into(),
+                CustomizationError::WrongContent.into(),
+                CustomizationError::AddressRefused.into(),
+                CustomizationError::Authorization(AuthorizationFailure::BrowserFailed).into(),
+                CustomizationError::Authorization(AuthorizationFailure::Refused).into(),
+                CustomizationError::ImportUnread(PreviewReadError::Io).into(),
+                CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
+                CustomizationError::Untestable.into(),
+            ],
+            vec![
+                HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
+                HostError::OperationRefused(clear_error(&ClearAbortReason::WipeFailed)),
+                ClearError::AlreadyRunning.into(),
+            ],
+            vec![DeepLinkError::QueueFull.into(), DeepLinkError::UnknownRoute.into()],
             vec![
                 AccountError::NotSignedIn.into(),
                 AccountError::ReauthRequired.into(),
@@ -313,6 +554,12 @@ mod tests {
 
     trait IntoHost {
         fn into_host(self) -> HostError;
+    }
+
+    impl IntoHost for PermissionsError {
+        fn into_host(self) -> HostError {
+            ApprovalError::from(self).into()
+        }
     }
 
     impl IntoHost for AutomationDomainError {

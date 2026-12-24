@@ -271,7 +271,7 @@ fn document(pages: &[DocumentPageView], more: bool) -> Node {
 const PAGE: [u16; 4] = [16; 4];
 
 /// What lies around a text that is read.
-const READ_PAGE: [u16; 4] = [28, 32, 28, 32];
+const READ_PAGE: [u16; 4] = [28, 32, 56, 32];
 
 fn byte_size(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -398,7 +398,7 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
             } else if let TextLaid::Tree { rows, .. } = laid {
                 paper(JsonView::new("workspace/preview-json", title(preview), rows.as_slice()).into())
             } else if format == PreviewFormat::Markdown && !props.shows_source {
-                around(READ_PAGE, Markdown::new(MARKDOWN_KEY, &**text).into())
+                around(READ_PAGE, Markdown::new(MARKDOWN_KEY, &**text).file().into())
             } else {
                 let language = if format == PreviewFormat::Markdown { Some("md".to_owned()) } else { ending(preview) };
                 nodes![CodeView::new("workspace/preview-text", title(preview), Arc::clone(text)).language(language)]

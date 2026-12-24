@@ -1,20 +1,23 @@
-//! The blocks of a Markdown text as the released client draws them: the styles of a browser with what
-//! `.a-tl-md-engine` changes in them (`session-timeline.css`).
+//! The blocks of a Markdown text as the released client draws them, in the measures of an answer or of a file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 use rune::text::{RichLayoutOptions, advance, content_widths_styled};
-use rune::{El, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich, row, text};
+use rune::{
+    Align, El, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich, row, text,
+};
+use rune_markdown::Alignment;
 
-use super::link_key;
+use super::measures::{Heading, Measures, Room};
 use super::parse::{Block, Look, Words};
-use crate::components::code::code_block;
+use super::{WIDEST, link_key};
+use crate::components::code::{code_block, code_in_file};
 use crate::components::draw::{Draw, outlined};
-use crate::tokens::{focus, leading, radius, tracking};
-
-/// How far a quote stands in, and a list whose marks have room there.
-const INDENT: f32 = 40.0;
+use crate::components::notice::tone_icon;
+use crate::icons::icon;
+use crate::theme::{Swatch, Tone};
+use crate::tokens::{focus, radius};
 
 /// How far before the words of an item its bullet begins, and how wide that is, in sizes of the text.
 const BULLET: [f32; 2] = [16.0 / 14.0, 5.0 / 14.0];
@@ -24,27 +27,34 @@ const BULLET: [f32; 2] = [16.0 / 14.0, 5.0 / 14.0];
 const LETTERS: &str = "'tnum' 1, 'ss01' 1, 'cv01' 1";
 
 /// The line of an answer, in sizes of its text.
-const LINE: f32 = 1.7;
+pub(super) const LINE: f32 = 1.7;
 
-/// Under a paragraph, a table and code.
-const UNDER: f32 = 10.0;
+pub(super) const BOLD: f32 = 700.0;
 
-/// The size of the headings in sizes of the text, and the room above and under each in its own size.
-const HEADINGS: [(f32, f32); 6] = [(2.0, 0.0), (1.5, 0.0), (1.17, 0.0), (1.0, 0.0), (0.83, 1.67), (0.67, 2.33)];
-
-const BOLD: f32 = 700.0;
-
-/// The room at the sides of a cell, and above and under its words.
-const CELL: [f32; 2] = [10.0, 6.0];
+/// The bar at the left of a quote and of a note, and the height of a line of a note in sizes of its text.
+const BAR: f32 = 2.0;
+const NOTE_BAR: f32 = 3.0;
+const NOTE_LINE: f32 = 1.6;
 
 /// The room at the sides of code in a line.
 const CODE_SIDE: f32 = 5.0;
+
+/// The size of the words, the height of a line and the colour.
+#[derive(Clone, Copy)]
+struct Prose {
+    em: f32,
+    line: f32,
+    ink: Swatch,
+}
 
 /// What the blocks of one text are drawn with.
 pub(super) struct Page<'a> {
     draw: &'a Draw<'a>,
     /// The key of the text.
     key: &'a str,
+    measures: &'static Measures,
+    /// How the words look; in a quote and a note they look different.
+    prose: Cell<Prose>,
     /// Sends the number of a pressed link.
     press: LinkHandler,
     /// What copying puts before the next words: the mark of the item they begin.
@@ -56,51 +66,63 @@ fn numbered(number: u64) -> String {
     format!("{number}.\u{a0}")
 }
 
-fn size_of(level: u8) -> (f32, f32) {
-    HEADINGS[usize::from(level).clamp(1, HEADINGS.len()) - 1]
-}
-
 impl<'a> Page<'a> {
-    pub fn new(draw: &'a Draw<'a>, key: &'a str, press: LinkHandler) -> Page<'a> {
-        Page { draw, key, press, mark: RefCell::default() }
+    pub fn new(draw: &'a Draw<'a>, key: &'a str, measures: &'static Measures, press: LinkHandler) -> Page<'a> {
+        let em = draw.theme.typography.body;
+        let prose = Prose { em, line: em * measures.line, ink: draw.palette().text_primary };
+        Page { draw, key, measures, prose: Cell::new(prose), press, mark: RefCell::default() }
     }
 
     fn em(&self) -> f32 {
-        self.draw.theme.typography.body
+        self.prose.get().em
     }
 
-    /// The height of a line of an answer.
+    /// The height of a line of the text.
     pub fn line(&self) -> f32 {
-        self.em() * LINE
+        self.prose.get().line
+    }
+
+    fn heading(&self, level: u8) -> &'static Heading {
+        let headings = &self.measures.headings;
+        &headings[usize::from(level).clamp(1, headings.len()) - 1]
+    }
+
+    fn points(&self, room: Room) -> (f32, f32) {
+        match room {
+            Room::Points(above, under) => (above, under),
+            Room::Ems(above, under) => (self.em() * above, self.em() * under),
+            Room::Mixed(above, under) => (self.em() * above, under),
+        }
     }
 
     /// The room `block` asks for above and under it. The first and the last block in a list or a quote ask
     /// for theirs outside of it. `depth` is the number of lists around.
     pub fn room(&self, block: &Block, depth: usize) -> (f32, f32) {
-        let em = self.em();
+        let measures = self.measures;
         match block {
             Block::Line(_) => (0.0, 0.0),
-            Block::Paragraph(_) => (em, UNDER),
-            Block::Heading(level, _) => {
-                let (size, room) = size_of(*level);
-                (em * size * room, em * size * room)
+            Block::Paragraph(_) => self.points(measures.paragraph),
+            Block::Heading(level, _) => self.points(self.heading(*level).room),
+            Block::Quote(blocks) if !measures.has_bars => {
+                self.room_with(self.points(measures.quote), blocks, blocks, depth)
             }
-            Block::Quote(blocks) => self.room_with(em, blocks, blocks, depth),
+            Block::Quote(_) | Block::Note(..) => self.points(measures.quote),
             Block::List { items, .. } => {
-                let own = if depth == 0 { em } else { 0.0 };
+                let own = self.points(measures.lists[depth.min(1)]);
                 let edges = [items.first(), items.last()].map(|item| item.map_or(&[][..], Vec::as_slice));
                 self.room_with(own, edges[0], edges[1], depth + 1)
             }
-            Block::Code { .. } | Block::Table { .. } => (0.0, UNDER),
-            Block::Rule => (em / 2.0, em / 2.0),
+            Block::Code { .. } => self.points(measures.code_block),
+            Block::Table { .. } => self.points(measures.table),
+            Block::Rule => self.points(measures.rule),
         }
     }
 
     /// The room of something that asks for `own` and begins with `first` and ends with `last`.
-    fn room_with(&self, own: f32, first: &[Block], last: &[Block], depth: usize) -> (f32, f32) {
+    fn room_with(&self, own: (f32, f32), first: &[Block], last: &[Block], depth: usize) -> (f32, f32) {
         let above = first.first().map_or(0.0, |block| self.room(block, depth).0);
         let under = last.last().map_or(0.0, |block| self.room(block, depth).1);
-        (own.max(above), own.max(under))
+        (own.0.max(above), own.1.max(under))
     }
 
     /// `blocks` one under the other. Where two meet, the larger room of both is left.
@@ -121,29 +143,81 @@ impl<'a> Page<'a> {
         match block {
             Block::Line(words) => self.words(words, prose).copy_breaks(1, 1),
             Block::Paragraph(words) => self.words(words, prose).copy_breaks(2, 2),
-            Block::Heading(level, words) => {
-                let size = self.em() * size_of(*level).0;
-                let style = if *level < 5 {
-                    scale.strong(size).lh(size * leading::TIGHT).tracking(size * tracking::TIGHT)
-                } else {
-                    TextStyle::new(size, BOLD).family(scale.sans).lh(size * LINE)
-                };
-                let words = self.words(words, style.features(LETTERS)).copy_breaks(2, 2);
-                words.role("heading").level(u32::from(*level))
+            Block::Heading(level, words) => self.headline(*level, words),
+            Block::Quote(blocks) if self.measures.has_bars => {
+                let prose = Prose { ink: palette.text_secondary, ..self.prose.get() };
+                let quoted = self.apart(prose, || {
+                    let (above, under) = self.room_with((0.0, 0.0), blocks, blocks, depth);
+                    self.column(key, blocks, depth).pt(2.0 + above).pb(2.0 + under)
+                });
+                let bar = [0.0, 0.0, 0.0, BAR];
+                quoted.pl(14.0).border_sides(bar, palette.border_strong.color()).role("blockquote")
             }
-            Block::Quote(blocks) => self.column(key, blocks, depth).px(INDENT).role("blockquote"),
+            Block::Quote(blocks) => self.column(key, blocks, depth).px(self.measures.indent).role("blockquote"),
+            Block::Note(tone, blocks) => self.note(key, *tone, blocks, depth),
             Block::List { start, items } => self.list(key, *start, items, depth),
+            Block::Code { language, code } if self.measures.has_code_head => {
+                code_in_file(self.draw, key, code, language)
+            }
             Block::Code { language, code } => code_block(self.draw, key, code, language),
-            Block::Table { head, rows } => self.table(key, head, rows),
+            Block::Table { head, rows, sides } => self.table(key, head, rows, sides),
             Block::Rule => el().w_full().h(1.0).fill(palette.border_faint.color()).role("separator"),
         }
     }
 
+    fn headline(&self, level: u8, words: &Words) -> El {
+        let palette = self.draw.palette();
+        let scale = &self.draw.theme.typography;
+        let heading = self.heading(level);
+        let size = (heading.size)(scale, self.em());
+        let style = TextStyle::new(size, heading.weight).family(scale.sans).lh(size * heading.line);
+        let style = style.tracking(size * heading.tracking).features(LETTERS);
+        let ink = if heading.is_quiet { palette.text_secondary } else { palette.text_primary };
+        let words = self.apart(Prose { ink, ..self.prose.get() }, || self.words(words, style));
+        let words = words.copy_breaks(2, 2).role("heading").level(u32::from(level));
+        match heading.underline {
+            Some(room) => {
+                let line = [0.0, 0.0, 1.0, 0.0];
+                col().w_full().pb(room).border_sides(line, palette.border_faint.color()).child(words)
+            }
+            None => words,
+        }
+    }
+
+    /// What `made` draws, with words that look like `prose`.
+    fn apart(&self, prose: Prose, made: impl FnOnce() -> El) -> El {
+        let around = self.prose.replace(prose);
+        let drawn = made();
+        self.prose.set(around);
+        drawn
+    }
+
+    fn note(&self, key: &str, tone: Tone, blocks: &[Block], depth: usize) -> El {
+        let palette = self.draw.palette();
+        let colours = palette.tone(tone);
+        let em = self.draw.theme.typography.small;
+        let words = self.apart(Prose { em, line: em * NOTE_LINE, ink: palette.text_primary }, || {
+            // The last paragraph asks for no room.
+            let under = match blocks.last() {
+                Some(Block::Paragraph(_)) => 0.0,
+                _ => self.room_with((0.0, 0.0), &[], blocks, depth).1,
+            };
+            let above = self.room_with((0.0, 0.0), blocks, &[], depth).0;
+            self.column(key, blocks, depth).pt(above).pb(under)
+        });
+        let mark = icon(tone_icon(tone), 16.0, colours.foreground).mt(2.0);
+        let frame = row().w_full().items_start().gap(10.0).px(14.0).py(10.0).radius(radius::MD);
+        let frame = frame.clip_rounded(radius::MD).fill(colours.surface.color());
+        let frame = frame.border_sides([0.0, 0.0, 0.0, NOTE_BAR], colours.foreground.color());
+        frame.role("note").child(mark).child(words.grow(1.0).shrink())
+    }
+
     // ── words ───────────────────────────────────────────────────────────────────────────
 
-    /// The looks of `words` that change how wide they are.
-    fn looks(&self, words: &Words) -> (Vec<Span>, Vec<SpanStyle>) {
+    /// The looks of `words` that change how wide they are, among letters of this `size`.
+    fn looks(&self, words: &Words, size: f32) -> (Vec<Span>, Vec<SpanStyle>) {
         let scale = &self.draw.theme.typography;
+        let code = self.measures.code.map_or(scale.small, |share| size * share);
         let mut spans = Vec::new();
         let mut families = Vec::new();
         for (Range { start, end }, look) in &words.looks {
@@ -152,7 +226,7 @@ impl<'a> Page<'a> {
                 Look::Strong => spans.push(span.weight(BOLD)),
                 Look::Slanted => spans.push(span.italic()),
                 Look::Code => {
-                    spans.push(span.size(scale.small));
+                    spans.push(span.size(code));
                     families.push(SpanStyle::new(*start, *end).family(scale.mono).feature(*b"liga", 0));
                 }
                 Look::Struck => {}
@@ -165,13 +239,13 @@ impl<'a> Page<'a> {
     fn words(&self, words: &Words, style: TextStyle) -> El {
         let palette = self.draw.palette();
         let accent = palette.accent.color();
-        let (mut spans, families) = self.looks(words);
+        let (mut spans, families) = self.looks(words, style.size);
         spans.extend(words.links.iter().map(|link| Span::new(link.place.start, link.place.end).color(accent)));
         let ground = SpanBox::new().bg(palette.muted_background.color()).pad(CODE_SIDE).vpad(1.0).radius(radius::XS);
         let of =
             |wanted: Look| words.looks.iter().filter(move |(_, look)| *look == wanted).map(|(place, _)| place.clone());
 
-        let drawn = rich(&*words.text, spans).font(style).color(palette.text_primary.color());
+        let drawn = rich(&*words.text, spans).font(style).color(self.prose.get().ink.color());
         let drawn = drawn.wrap_anywhere().selectable(true).copy_prefix(self.mark.take()).span_styles(families);
         let drawn = drawn.span_boxes(of(Look::Code).map(|place| (place, ground)));
         let mut drawn = drawn.strikes(of(Look::Struck).map(|place| (place.start, place.end, None)));
@@ -196,10 +270,10 @@ impl<'a> Page<'a> {
         let number = |index: usize| start.map(|start| start.saturating_add(index as u64));
         // Of the numbers the last is the widest.
         let widest = number(count.saturating_sub(1)).map(|number| advance(&numbered(number), self.number_style()));
-        let room = widest.unwrap_or(self.em() * BULLET[0]).ceil().max(INDENT);
+        let room = widest.unwrap_or(self.em() * BULLET[0]).ceil().max(self.measures.indent);
         let items = items.iter().enumerate().map(|(index, item)| {
-            let (above, under) = self.room_with(0.0, item, item, depth + 1);
-            let gap = last.replace(under).map_or(0.0, |last| last.max(above));
+            let (above, under) = self.room_with((0.0, 0.0), item, item, depth + 1);
+            let gap = last.replace(under).map_or(0.0, |last| last.max(above).max(self.measures.item));
             let mark = number(index).map_or_else(|| String::from("- "), |number| format!("{number}. "));
             self.mark.replace("  ".repeat(depth) + &mark);
             let marker = match number(index) {
@@ -219,7 +293,7 @@ impl<'a> Page<'a> {
 
     /// The number of an item, at the right of the `room` before its words.
     fn number(&self, number: u64, room: f32) -> El {
-        let ink = self.draw.palette().text_primary.color();
+        let ink = self.prose.get().ink.color();
         let words = text(numbered(number)).font(self.number_style()).color(ink).nowrap().role("list-marker");
         row().w(room).shrink_by(0.0).justify_end().child(words)
     }
@@ -228,9 +302,10 @@ impl<'a> Page<'a> {
     /// further in.
     fn bullet(&self, depth: usize, room: f32) -> El {
         let em = self.em();
-        let ink = self.draw.palette().text_primary.color();
+        let ink = self.prose.get().ink.color();
         let [before, size] = BULLET.map(|share| em * share);
-        let mark = el().absolute(room - before, em * 10.4 / 14.0).size(size, size);
+        let above = em * 10.4 / 14.0 + (self.line() - em * LINE) / 2.0;
+        let mark = el().absolute(room - before, above).size(size, size);
         let mark = match depth {
             0 => mark.radius(size / 2.0).fill(ink),
             1 => mark.radius(size / 2.0).border(1.0, ink),
@@ -243,15 +318,16 @@ impl<'a> Page<'a> {
 
     fn cell_style(&self, is_head: bool) -> TextStyle {
         let scale = &self.draw.theme.typography;
-        let style = if is_head { scale.medium(scale.small) } else { scale.regular(scale.small) };
-        style.lh(scale.small * LINE).features(LETTERS)
+        let size = if is_head && self.measures.is_table_wide { scale.caption } else { scale.small };
+        let style = if is_head { scale.medium(size) } else { scale.regular(size) };
+        style.lh(size * self.measures.line).features(LETTERS)
     }
 
     /// The narrowest a cell can be and the widest it needs, in half points.
     fn cell_widths(&self, words: &Words, is_head: bool) -> [f32; 2] {
         let widths = |words: &Words| {
-            let (spans, families) = self.looks(words);
             let style = self.cell_style(is_head);
+            let (spans, families) = self.looks(words, style.size);
             content_widths_styled(&words.text, &spans, &families, style, RichLayoutOptions::default())
         };
         let (mut least, mut most) = widths(words);
@@ -264,14 +340,17 @@ impl<'a> Page<'a> {
             least = least.max(narrow + sides * CODE_SIDE);
             most += 2.0 * CODE_SIDE;
         }
-        [least, most].map(|width| ((width + 2.0 * CELL[0]) * 2.0).ceil() / 2.0)
+        let least = if is_head && self.measures.is_table_wide { most } else { least };
+        [least, most].map(|width| ((width + 2.0 * self.measures.cell[0]) * 2.0).ceil() / 2.0)
     }
 
-    /// Columns as wide as their widest cell. Where that is too wide each gives way as far as its longest
-    /// word lets it, the more the wider it is, and what is still too wide scrolls in the frame of the table.
-    fn table(&self, key: &str, head: &[Words], rows: &[Vec<Words>]) -> El {
+    /// Columns as wide as their widest cell, and in a wide table wider by the same share. Where that is too
+    /// wide each gives way as far as its longest word lets it, the more the wider it is, and what is still too
+    /// wide scrolls in the frame of the table.
+    fn table(&self, key: &str, head: &[Words], rows: &[Vec<Words>], sides: &[Alignment]) -> El {
         let palette = self.draw.palette();
         let faint = palette.border_faint.color();
+        let (is_wide, [side, edge]) = (self.measures.is_table_wide, self.measures.cell);
         let widths: Vec<[f32; 2]> = (0..head.len())
             .map(|column| {
                 let cells = rows.iter().filter_map(|row| row.get(column)).map(|words| self.cell_widths(words, false));
@@ -285,12 +364,23 @@ impl<'a> Page<'a> {
             let cells = widths.iter().enumerate().map(|(column, [least, most])| {
                 let empty = Words::default();
                 let words = cells.get(column).unwrap_or(&empty);
-                let words = self.words(words, self.cell_style(is_head));
+                let mut prose = self.prose.get();
+                if is_head && is_wide {
+                    prose.ink = palette.text_muted;
+                }
+                let words = self.apart(prose, || self.words(words, self.cell_style(is_head)));
+                let words = match sides.get(column).filter(|_| is_wide) {
+                    Some(Alignment::Center) => words.w_full().align(Align::Center),
+                    Some(Alignment::Right) => words.w_full().align(Align::End),
+                    _ => words,
+                };
                 let cell = col().role(if is_head { "columnheader" } else { "cell" }).column_index(column + 1);
                 // A cell shrinks by this share of its words. In a browser it does by what it can give way.
-                let share = (most - least) / (most - 2.0 * CELL[0]).max(1.0);
+                let share = (most - least) / (most - 2.0 * side).max(1.0);
+                // Growing begins at nothing unless the basis is said after it.
+                let cell = if is_wide { cell.grow(*most) } else { cell };
                 let cell = cell.flex_basis(*most).min_w(*least).shrink_by(100.0 * share);
-                cell.px(CELL[0]).py(CELL[1]).child(words.copy_breaks(1, 1))
+                cell.px(side).py(edge).child(words.copy_breaks(1, 1))
             });
             let line = row().role("row").row_index(index + 1).w_full().children(cells);
             let line = if is_head { line.fill(palette.subtle_background.color()) } else { line };
@@ -300,10 +390,15 @@ impl<'a> Page<'a> {
         let sum = |which: usize| widths.iter().map(|width| width[which]).sum::<f32>();
         let table = col().role("table").row_count(rows.len() + 1).column_count(head.len());
         // What scrolls gives way only when it says how wide it is itself.
-        let table = table.w(sum(1)).max_w_full().min_w(sum(0));
+        let width = if is_wide { sum(1).max(WIDEST) } else { sum(1) };
+        let table = table.w(width).max_w_full().min_w(sum(0));
         let table = table.children(lines.map(|(index, cells)| line(cells, index)));
         let scroller = col().key(format!("{key}:rows")).w_full().scroll_x().child(table);
-        let frame = col().w(sum(1) + 2.0).max_w_full().padding(1.0).radius(radius::MD).clip_rounded(radius::MD);
-        col().w_full().items_start().child(outlined(frame, palette.border_faint).child(scroller))
+        let (frame, line) = match is_wide {
+            true => (col().w_full(), palette.border),
+            false => (col().w(sum(1) + 2.0).max_w_full(), palette.border_faint),
+        };
+        let frame = frame.padding(1.0).radius(radius::MD).clip_rounded(radius::MD);
+        col().w_full().items_start().child(outlined(frame, line).child(scroller))
     }
 }

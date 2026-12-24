@@ -25,7 +25,7 @@ pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
 
-use codepuppy_ui::components::{Item, JsonRow, TabbedPage, Tabs, markdown_link};
+use codepuppy_ui::components::{Item, JsonRow, TabbedPage, Tabs, markdown_file_link};
 use codepuppy_ui::{Command, IconName, Message, Node, TerminalAct, UiIntent};
 
 /// Key of the tabs of the page.
@@ -1124,7 +1124,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             (index < 2).then_some(FeatureAction::ShowSource(index == 1))
         }
         UiIntent::Choose { listbox: MARKDOWN_KEY, index } if props.reads_markdown() && !props.shows_source => {
-            props.markdown().and_then(|text| markdown_link(text, index)).map(FeatureAction::OpenLink)
+            props.markdown().and_then(|text| markdown_file_link(text, index)).map(FeatureAction::OpenLink)
         }
         UiIntent::Choose { listbox: WAY_KEY, index } if props.lists(FilesShown::All) => {
             let names: Vec<&str> = files::folder_names(&props.folder).collect();

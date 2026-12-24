@@ -14,7 +14,7 @@ use crate::theme::Tone;
 use crate::tokens::radius;
 
 /// The icon that goes with a tone.
-const fn tone_icon(tone: Tone) -> IconName {
+pub(super) const fn tone_icon(tone: Tone) -> IconName {
     match tone {
         Tone::Neutral | Tone::Info => IconName::Info,
         Tone::Success => IconName::CircleCheck,

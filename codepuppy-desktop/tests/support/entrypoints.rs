@@ -541,10 +541,21 @@ pub struct Engine {
     pub watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
 }
 
+/// An attached file as the engine keeps it: one that came with its bytes is there as those
+/// (`packages/core/src/session/prompt.ts`).
+fn taken_in(file: &Value) -> Value {
+    let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
+    inline.map_or_else(
+        || file.clone(),
+        |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
+    )
+}
+
 impl EngineState {
+    /// Ids that sort in the order they were given out, as those of the engine do.
     pub fn mint(&mut self, prefix: &str) -> String {
         self.minted += 1;
-        format!("{prefix}_{}", self.minted)
+        format!("{prefix}_{:06}", self.minted)
     }
 
     pub fn publish(&mut self, kind: &str, data: &Value, session: &str) {
@@ -771,6 +782,9 @@ impl Engine {
                     if !asked.body[field].is_null() {
                         payload[field] = asked.body[field].clone();
                     }
+                }
+                for file in payload["files"].as_array_mut().into_iter().flatten() {
+                    *file = taken_in(file);
                 }
                 let item = json!({
                     "id": message, "sessionID": id, "time": { "created": NOW }, "type": "user",

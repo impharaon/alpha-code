@@ -23,6 +23,8 @@ use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::attached;
+
 /// The member of a tool call's metadata the shipped extension writes its provenance to.
 pub(crate) const DISPLAY_KEY: &str = "codepuppyDisplay";
 /// Most tool calls whose provenance is remembered while they run.
@@ -109,6 +111,11 @@ pub(crate) fn error_part_id(message: &str) -> String {
 fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
     let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let attachment = |(index, file): (usize, &Value)| {
+        let recorded =
+            text(file, "name").zip(text(file, "data")).and_then(|(name, data)| attached::recorded(name, data));
+        if let Some(recorded) = recorded {
+            return part(format!("{message_id}:file:{index}"), PartPayload::Attachment(recorded));
+        }
         let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
         let url = match file.get("source").and_then(|source| text(source, "uri")) {
             Some(uri) => uri.to_owned(),

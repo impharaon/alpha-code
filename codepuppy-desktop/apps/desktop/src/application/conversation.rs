@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{ElicitationRequestId, PartId};
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution};
+use codepuppy_contracts::session::{ElicitationFieldKind, ElicitationPrompt, ElicitationResolution};
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
@@ -74,6 +74,8 @@ pub(crate) struct ConversationWindow {
     info: Option<ChatInfo>,
     /// A chat that is written out once the user said where to.
     exports: Option<Export>,
+    /// The address of a page the user wants to see.
+    opens: Option<String>,
 }
 
 impl WindowPart for ConversationWindow {}
@@ -823,6 +825,24 @@ impl HostCore {
         self.kernel.redraw();
     }
 
+    /// The page that the field `field` of the question in `window` points to is what the user wants to see.
+    fn open_elicitation_page(&mut self, window: WindowId, field: usize) {
+        if self.pressed_elicitation(window).is_none() {
+            return;
+        }
+        let asked = self.elicitation_in(window).and_then(|asked| asked.prompt.fields.get(field));
+        let Some(ElicitationFieldKind::External { url }) = asked.map(|field| field.kind.clone()) else { return };
+        if let Some(part) = self.own::<ConversationScope>().window(window) {
+            part.opens = Some(url);
+        }
+        self.windows.redraw(window);
+    }
+
+    /// The address of the page the user wants to see, once for every press.
+    pub(super) fn take_page(&mut self, window: WindowId) -> Option<String> {
+        self.own::<ConversationScope>().window(window)?.opens.take()
+    }
+
     /// The question a press in `window` is about: the one it shows, unless its last frame drew another.
     fn pressed_elicitation(&self, window: WindowId) -> Option<ElicitationRequestId> {
         let shown = self.elicitation_in(window)?.prompt.id.clone();
@@ -1027,6 +1047,10 @@ impl DesktopHost {
             ConversationAction::OpenChat(session) => return self.go_to_chat(window, Some(session)),
             ConversationAction::PickElicitation { field, option } => {
                 self.core.borrow_mut().fill_elicitation(window, field, ElicitationEdit::Pick(option));
+                return Ok(());
+            }
+            ConversationAction::OpenElicitationPage { field } => {
+                self.core.borrow_mut().open_elicitation_page(window, field);
                 return Ok(());
             }
             ConversationAction::SubmitElicitation => {

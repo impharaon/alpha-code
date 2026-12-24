@@ -211,6 +211,40 @@ fn a_new_session_is_created_and_configured_before_its_one_prompt() {
     );
 }
 
+/// A document or a clip the user attached goes as the record of it. One the message mentions is the engine's to
+/// read, and one that is not there any more sends nothing.
+#[test]
+fn an_attached_document_goes_as_the_record_of_its_copy() {
+    let server = prompting(admitted);
+    let engine = external(&server);
+    let folder = std::env::temp_dir().canonicalize().unwrap().join(format!("cp-prompt-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let report = folder.join("report.pdf");
+    std::fs::write(&report, b"%PDF").unwrap();
+    let file = |mime: &str, path: &std::path::Path| PromptPartSnapshotV1::File {
+        mime: mime.to_owned(),
+        url: format!("file://{}", path.display()),
+        filename: Some(String::from("report.pdf")),
+    };
+    let sent = |part| PromptSubmissionSnapshot {
+        directory: CanonicalDirectory::new(folder.to_str().unwrap()).unwrap(),
+        parts: vec![part],
+        ..submission()
+    };
+    let admission = engine.submit(&sent(file("", &report)));
+    let mentioned = engine.submit(&sent(file("text/plain", &report)));
+    let gone = engine.submit(&sent(file("", &folder.join("gone.pdf"))));
+    std::fs::remove_dir_all(&folder).ok();
+    assert_eq!([admission, mentioned], [PromptAdmission::Admitted, PromptAdmission::Admitted]);
+    assert_eq!(gone, definite(DefiniteSendError::InvalidRequest));
+    let requests = server.requests();
+    let prompts = requests.iter().filter(|request| request.line().ends_with("/prompt"));
+    let files: Vec<Value> = prompts.map(|request| request.json()["files"].clone()).collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files[0][0]["name"], "codepuppy-attachment.json");
+    assert_eq!(files[1], json!([{ "uri": format!("file://{}", report.display()), "name": "report.pdf" }]));
+}
+
 #[test]
 fn a_selection_already_in_force_is_not_repeated_and_a_failed_one_sends_no_prompt() {
     let selected = PromptSubmissionSnapshot {

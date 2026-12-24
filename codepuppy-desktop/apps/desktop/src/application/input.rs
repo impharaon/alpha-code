@@ -225,6 +225,16 @@ impl DesktopHost {
         self.record_intent_result(window, placed);
     }
 
+    /// The address of the page `window` wants to show the user.
+    pub(crate) fn take_page(&self, window: WindowId) -> Option<String> {
+        self.core.borrow_mut().take_page(window)
+    }
+
+    /// `window` wanted to show a page and no browser came up.
+    pub(crate) fn page_not_opened(&self, window: WindowId) {
+        self.record_intent_result(window, Err(HostError::OperationRefused(Message::AccountBrowserFailed)));
+    }
+
     /// Paths were dropped on `window`. Which of them are folders is looked up off the frame, and left in
     /// `inbox` for [`Self::take_dropped`], with the chat they were dropped on.
     pub(crate) fn drop_paths(&self, window: WindowId, paths: &[PathBuf], inbox: &DropInbox) {

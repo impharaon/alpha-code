@@ -227,17 +227,15 @@ impl MediaPrefetchCoordinator {
         self.reading.iter().any(|holder| &holder.draft == draft && holder.url == url)
     }
 
-    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the
-    /// same window and workspace its attachment moved to when a new chat became a session.
+    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the same window
+    /// its attachment moved to when a new chat became a session or went to another folder.
     pub fn reading_draft(&self, asked: &DraftKey, url: &str) -> Option<DraftKey> {
         if self.is_reading(asked, url) {
             return Some(asked.clone());
         }
         self.reading
             .iter()
-            .find(|holder| {
-                holder.url == url && holder.draft.window == asked.window && holder.draft.workspace == asked.workspace
-            })
+            .find(|holder| holder.url == url && holder.draft.window == asked.window)
             .map(|holder| holder.draft.clone())
     }
 

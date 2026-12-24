@@ -82,6 +82,13 @@ pub fn choose_place<S: 'static>(
     tx.save_file(options, move |state, place, tx| on_answer(state, place.map_err(|refused| refused.kind()), tx));
 }
 
+/// Opens `address` where the user reads such pages, or writes such letters. Says whether it is one: an address may
+/// as well name a file or a program, and the system would run it.
+pub fn open_page(tx: &mut Tx, address: &str) -> bool {
+    let begins = |scheme: &&str| address.get(..scheme.len()).is_some_and(|begin| begin.eq_ignore_ascii_case(scheme));
+    ["https://", "http://", "mailto:"].iter().any(|scheme| begins(&scheme)) && tx.open_url(address).is_ok()
+}
+
 /// The date and time the clock of the user showed at `at`. The system is asked for its time zone: never on the
 /// thread that draws.
 pub fn local_time(at: UtcTimestamp) -> String {

@@ -24,7 +24,7 @@ use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
     ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
-    elicitation_options,
+    elicitation_options, elicitation_page,
 };
 
 /// Rows of the timeline mounted at once.
@@ -625,6 +625,10 @@ pub enum FeatureAction {
     PickElicitation {
         field: usize,
         option: usize,
+    },
+    /// Open the page the field of the question points to, by its index.
+    OpenElicitationPage {
+        field: usize,
     },
     /// Send what was filled in as the answer of the question.
     SubmitElicitation,

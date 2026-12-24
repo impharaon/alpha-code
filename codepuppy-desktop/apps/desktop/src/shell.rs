@@ -23,7 +23,7 @@ use codepuppy_ui::host::{
     App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
     Mods, Runtime, Tx, WindowSpec, open_window,
 };
-use codepuppy_ui::system::{choose_files, choose_place};
+use codepuppy_ui::system::{choose_files, choose_place, open_page};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NativeSlots, NavTab, Node,
     RenderContext, UiIntent, WindowParts, app_frame, name_menus, press_scope, render_node, render_node_in,
@@ -671,6 +671,9 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         choose_place(tx, title.to_owned(), directory, name, move |shell: &mut WindowShell, place, _| {
             shell.host.export_placed(shell.window, export, place);
         });
+    }
+    if shell.host.take_page(shell.window).is_some_and(|address| !open_page(tx, &address)) {
+        shell.host.page_not_opened(shell.window);
     }
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();

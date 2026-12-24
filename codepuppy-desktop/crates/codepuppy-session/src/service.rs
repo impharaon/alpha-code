@@ -197,6 +197,7 @@ impl SessionService {
                     self.edit_draft(key, |draft| draft.text = text);
                 }
             }
+            Command::NewChatMoved { from, to } => self.move_new_chat(&from, &to),
             Command::CheckpointAnswered { session, result } => self.checkpoint_answered(&session, result),
             Command::AdmissionSettled { message_id, admission } => self.settle(&message_id, admission)?,
             Command::AttachToDraft { key, attachment, content } => self.attach(key, attachment, content),
@@ -560,20 +561,35 @@ impl SessionService {
         if follows && let Some(latest) = self.snapshot.latest.remove(slot) {
             self.snapshot.latest.insert(bound.clone(), latest);
         }
-        if let Some(tier) = self.snapshot.chosen_tiers.remove(slot) {
-            self.snapshot.chosen_tiers.entry(bound.clone()).or_insert(tier);
+        self.hand_over(slot, &bound);
+    }
+
+    /// The new chat of `from` is in the folder of `to` now, with everything written in it. A message that is on
+    /// its way stays with the chat it starts, and so does the draft of it.
+    fn move_new_chat(&mut self, from: &DraftKey, to: &DraftKey) {
+        let sent = self.snapshot.latest_submission(from);
+        if sent.is_none_or(|record| matches!(record.state, SubmissionState::Rejected { .. })) {
+            self.hand_over(from, to);
         }
-        if let Some(pick) = self.snapshot.picked_models.remove(slot) {
-            self.snapshot.picked_models.entry(bound.clone()).or_insert(pick);
+    }
+
+    /// What was typed, attached and chosen in the chat of `from` is in that of `to` now. What `to` has of its own
+    /// stays there.
+    fn hand_over(&mut self, from: &DraftKey, to: &DraftKey) {
+        if let Some(tier) = self.snapshot.chosen_tiers.remove(from) {
+            self.snapshot.chosen_tiers.entry(to.clone()).or_insert(tier);
         }
-        if !self.snapshot.drafts.contains_key(&bound)
-            && let Some(draft) = self.snapshot.drafts.remove(slot)
+        if let Some(pick) = self.snapshot.picked_models.remove(from) {
+            self.snapshot.picked_models.entry(to.clone()).or_insert(pick);
+        }
+        if !self.snapshot.drafts.contains_key(to)
+            && let Some(draft) = self.snapshot.drafts.remove(from)
         {
-            self.snapshot.media.rebind(slot, &bound);
-            self.snapshot.drafts.insert(bound.clone(), draft);
+            self.snapshot.media.rebind(from, to);
+            self.snapshot.drafts.insert(to.clone(), draft);
         }
-        self.snapshot.keep_unsent(slot);
-        self.snapshot.keep_unsent(&bound);
+        self.snapshot.keep_unsent(from);
+        self.snapshot.keep_unsent(to);
     }
 
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before

@@ -1116,6 +1116,16 @@ impl LazyEngine {
         self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
+    /// Runs `call` on the connection to the engine of `generation`, for what a page only shows: that is no use of
+    /// the engine, which may be reclaimed meanwhile. `None` once it is gone.
+    pub fn glance<T>(
+        &self,
+        generation: EngineGeneration,
+        call: impl FnOnce(&EngineConnectionHandle) -> T,
+    ) -> Option<T> {
+        self.live_of(generation)?.connection().map(call)
+    }
+
     /// Sends `submission` once on the engine `held` holds. The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
     /// the current one, and the receipt then says that no answer came.

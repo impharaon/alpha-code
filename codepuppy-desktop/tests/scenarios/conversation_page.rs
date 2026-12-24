@@ -31,7 +31,7 @@ use entrypoints::*;
 use feature_conversation::{
     ATTACHED_FILES, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES,
     EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON, INFO_FIGURES, NEW_CHAT, OFFERS, OFFERS_MARKED, OFFERS_NONE,
-    REVERTED, REVERTED_DETAIL, STOP, UNDO_EDIT, offer_lines,
+    REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page, offer_lines,
 };
 use feature_settings::FeatureAction as SettingsAction;
 use production::poll_until;
@@ -556,9 +556,54 @@ fn files_come_from_the_dialog_and_from_the_clipboard() {
     until(&mut rt, "the prompt", |_| !world.engine.state().posted.is_empty());
     let files = last_prompt(&world)["files"].clone();
     let names: Vec<&str> = files.as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["plan.pdf", "pasted image.png", "notes.txt"]);
+    // The document goes as the record of its copy (`packages/ext/src/staged-attachment-part.ts`).
+    assert_eq!(names, ["codepuppy-attachment.json", "pasted image.png", "notes.txt"]);
     assert!(files[1]["uri"].as_str().unwrap().starts_with("data:image/png;base64,iVBOR"), "{files}");
     assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+    quit(host, vec![rt]);
+}
+
+/// What is written in a new chat stays there when the user takes another folder for it, and goes to that folder.
+#[test]
+fn a_new_chat_goes_along_to_another_folder() {
+    let world = World::new("chat-folder");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    fill(&mut rt, COMPOSER, "tidy this up");
+    key(&mut rt, Key::Tab, Mods { shift: true, ..Mods::NONE });
+    press(&mut rt, CHOOSE_FILES);
+    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    let notes = PathBuf::from(world.directory().as_str()).join("notes.txt");
+    std::fs::write(&notes, b"friday").unwrap();
+    rt.resolve_file_dialog_files(Some(vec![notes])).unwrap();
+    until(&mut rt, "the file", |rt| attached(rt).len() == 1);
+    let tier = label_of(&rt, TIER_BADGE);
+
+    let other = std::fs::canonicalize(&world.root.path).unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    go(&mut rt, Surface::Workspace);
+    press(&mut rt, "workspace/switch");
+    fill(&mut rt, "workspace/folder-input", other.to_str().unwrap());
+    press(&mut rt, "workspace/open-folder");
+    let window = id_of(&rt);
+    until(&mut rt, "the other folder", |_| {
+        host.chat(window).is_some_and(|chat| chat.directory.as_str() == other.to_str().unwrap())
+    });
+    go(&mut rt, Surface::Conversation);
+    assert_eq!(value(&rt, COMPOSER), "tidy this up");
+    assert_eq!(attached(&rt).len(), 1);
+    assert_eq!(label_of(&rt, TIER_BADGE), tier);
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the turn", |rt| world.engine.prompts_of("tidy this up") == 1 && node(rt, STOP).is_some());
+    let session = world.engine.session_of("tidy this up");
+    let (place, agent) = {
+        let state = world.engine.state();
+        let chat = &state.chats[&session];
+        (chat.location["directory"].clone(), chat.agent.clone())
+    };
+    assert_eq!((place, agent), (json!(other), json!("plan")));
+    assert_eq!(last_prompt(&world)["files"].as_array().map(Vec::len), Some(1));
     quit(host, vec![rt]);
 }
 
@@ -590,6 +635,30 @@ fn the_keys_of_the_composer_do_what_they_did() {
         world.engine.end_turn(&world.engine.session_of(text));
         until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
     }
+    quit(host, vec![rt]);
+}
+
+/// A question that is answered on a page of the web opens that page. An address that is none is not handed to the
+/// system.
+#[test]
+fn a_question_opens_the_page_it_points_to() {
+    let world = World::new("chat-question");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, TALK[0]);
+    let page = "https://example.com/authorize?state=1";
+    let field = |key: &str, url: &str| json!({ "key": key, "type": "external", "title": key, "url": url });
+    let form = json!({ "id": "frm_1", "sessionID": session, "title": "Sign in to the calendar",
+        "fields": [field("page", page), field("program", "file:///bin/sh")] });
+    world.engine.state().publish("form.created", &json!({ "form": form }), "");
+    until(&mut rt, "the question", |rt| node(rt, elicitation_page(0)).is_some());
+    press(&mut rt, elicitation_page(0));
+    assert_eq!(rt.take_url_requests(), [page]);
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
+    press(&mut rt, elicitation_page(1));
+    until(&mut rt, "the refusal", |rt| element(rt, WINDOW_ERROR_KEY).is_some());
+    assert!(rt.take_url_requests().is_empty());
     quit(host, vec![rt]);
 }
 
@@ -732,6 +801,7 @@ fn a_finished_turn_is_archived_also_when_the_website_was_away() {
     assert!(world.platform.state().archived.is_empty());
 
     world.platform.state().offline = false;
+    world.clock.advance_millis(1_000);
     asked(&world, &mut rt, TALK[2], TALK[3]);
     until(&mut rt, "both turns", |_| world.platform.state().archived.len() == 2);
     let archived = world.platform.state().archived.clone();

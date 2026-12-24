@@ -845,7 +845,7 @@ impl HostCore {
         self.workspace.sync_roots();
         match (asked, found) {
             (Some(Opening::Folder(_)), Ok((workspace, directory))) => {
-                self.enter_chat(window, workspace, directory, None);
+                self.take_folder(window, workspace, directory);
             }
             (Some(Opening::Link(route)), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
@@ -1074,6 +1074,13 @@ impl HostCore {
         Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
     }
 
+    /// The user took the folder `directory` for `window`. A new chat goes there with everything that is written in
+    /// it.
+    fn take_folder(&mut self, window: WindowId, workspace: WorkspaceId, directory: CanonicalDirectory) {
+        self.move_new_chat(window, &workspace);
+        self.enter_chat(window, workspace, directory, None);
+    }
+
     /// Switches `window` to a chat in `workspace`, which it is attached to: the session `session`
     /// (`None` is the new-chat slot). The workspace it leaves waits for it with its terminals and its
     /// page as they are, until the window closes it or is closed itself; the drafts it left behind stay
@@ -1187,7 +1194,7 @@ impl HostCore {
         // New windows start in the folder chosen last.
         self.workspace.default_directory = Some(directory.clone());
         if state.chat.as_ref().is_none_or(|chat| chat.workspace != workspace) {
-            self.enter_chat(window, workspace, directory, None);
+            self.take_folder(window, workspace, directory);
         } else {
             // The folder that was typed is the one the window is in.
             self.own::<WorkspaceScope>().type_for_page(window);

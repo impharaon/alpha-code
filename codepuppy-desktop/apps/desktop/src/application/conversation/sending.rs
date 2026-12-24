@@ -140,6 +140,17 @@ impl HostCore {
         self.conversation.session.leave_unanswered_chat(&slot);
     }
 
+    /// The new chat of `window` goes on in the folder of `workspace`, unless its message is on its way or waits.
+    pub(in crate::application) fn move_new_chat(&mut self, window: WindowId, workspace: &WorkspaceId) {
+        let from = self.draft_key(window).filter(|from| from.session.is_none() && &from.workspace != workspace);
+        let ConversationScope { session, waiting, .. } = &mut self.conversation;
+        if let Some(from) = from.filter(|from| !waiting.iter().any(|send| send.key() == from)) {
+            let to = DraftKey { workspace: workspace.clone(), ..from.clone() };
+            // Moving a draft cannot fail.
+            session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
+        }
+    }
+
     /// Sends the draft of `key` as it is now, on the model its chat is on by `settings`. A press is a send: while
     /// it is not known which model that is, or no engine runs, the message waits and goes out by itself, or
     /// comes back with its reason. The engine is called on the prompt lane, once. The draft stays until the

@@ -83,9 +83,7 @@ impl HostCore {
         let project = open.into_iter().find(|open| open.directory == directory).map(|open| open.project);
         let asked = session.clone();
         let read = move || -> Settle<ConversationScope> {
-            let demand = EngineDemand::user("conversation.context");
-            let reading = engine
-                .on_connection_of(generation, demand, |connection| connection.context_of(&asked, &directory).ok());
+            let reading = engine.glance(generation, |connection| connection.context_of(&asked, &directory).ok());
             let usage = reading.flatten().map(|reading| {
                 let remembered = memory.injection(project.as_ref(), &ui_value(&settings).memory);
                 ContextUsage::of(reading, &remembered.render())
@@ -104,7 +102,9 @@ impl HostCore {
         };
         let lost = session.clone();
         let read = Job::on(LaneName::Engine, read).within(&[Scope::Account]).lost_untold();
-        let read = read.if_lost(move |own, _, _| drop(own.usages.reading.remove(&lost)));
+        let read = read.if_lost(move |own, _, _| {
+            own.usages.reading.remove(&lost);
+        });
         // A lane that is full says it after the next answer.
         if self.submit(read).is_ok() {
             self.conversation.usages.reading.insert(session, false);

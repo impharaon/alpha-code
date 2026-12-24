@@ -1,5 +1,7 @@
 //! The texts that were typed and not sent, over the end of the application.
 
+use codepuppy_contracts::entities::WorkspaceId;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
@@ -134,6 +136,39 @@ fn a_new_chat_that_starts_takes_its_text_along() {
     sessions.settle_prompt_submission(&message, admitted).unwrap();
     let next = kept(&sessions);
     assert_eq!((next.of(None), next.of(started.as_ref())), (None, Some("and one more thing")));
+}
+
+/// A new chat goes along to another folder with everything written in it; what is there already stays, and the
+/// message that is on its way stays with the chat it starts.
+#[test]
+fn a_new_chat_takes_what_is_written_in_it_to_another_folder() {
+    let mut sessions = SessionService::new();
+    let apply = |sessions: &mut SessionService, command| {
+        sessions.apply(command).unwrap();
+    };
+    let (from, to) = (key(1, None), DraftKey { workspace: WorkspaceId::new("ws_other").unwrap(), ..key(1, None) });
+    let file = AttachmentRef { mime: String::new(), url: String::from("file:///a.mp4"), filename: None };
+    apply(&mut sessions, Command::EditDraft { key: from.clone(), text: String::from("tidy up") });
+    apply(&mut sessions, Command::SelectTier { key: from.clone(), tier: PermissionTier::ReadOnly });
+    apply(&mut sessions, Command::AttachUnread { key: from.clone(), attachment: file.clone() });
+    apply(&mut sessions, Command::NewChatMoved { from: from.clone(), to: to.clone() });
+    let snapshot = sessions.snapshot();
+    assert_eq!(snapshot.drafts.keys().collect::<Vec<_>>(), [&to]);
+    assert_eq!((snapshot.drafts[&to].text.as_str(), snapshot.drafts[&to].attachments.len()), ("tidy up", 1));
+    assert_eq!(
+        (snapshot.tier(&to), snapshot.tier(&from)),
+        (Some(PermissionTier::ReadOnly), Some(PermissionTier::default()))
+    );
+    assert_eq!(snapshot.unsent.of(None), Some("tidy up"));
+    // The file was asked for where the chat was then.
+    assert!(snapshot.media.is_reading(&to, &file.url));
+    apply(&mut sessions, Command::AttachmentRead { key: from.clone(), url: file.url.clone(), content: None });
+    assert!(!sessions.snapshot().media.is_reading(&to, &file.url));
+
+    apply(&mut sessions, Command::EditDraft { key: from.clone(), text: String::from("another") });
+    apply(&mut sessions, Command::NewChatMoved { from: from.clone(), to: to.clone() });
+    let texts = |sessions: &SessionService| [&from, &to].map(|key| sessions.snapshot().drafts[key].text.clone());
+    assert_eq!(texts(&sessions), ["another", "tidy up"]);
 }
 
 /// A file that comes or goes is no word typed: what another window typed in the chat stays its text.

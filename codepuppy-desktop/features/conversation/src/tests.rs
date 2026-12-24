@@ -682,6 +682,8 @@ fn a_question_is_filled_in_and_answered_while_the_chat_stays_usable() {
         (None, None, None, None),
         "nothing like it is offered"
     );
+    let opens = press(&mut rt, elicitation_page(5)).unwrap();
+    assert_eq!(intent_action(&props, opens), Some(FeatureAction::OpenElicitationPage { field: 5 }));
     let submit = press(&mut rt, ELICITATION_SUBMIT).unwrap();
     let cancel = press(&mut rt, ELICITATION_CANCEL).unwrap();
     assert_eq!(intent_action(&props, submit), Some(FeatureAction::SubmitElicitation));

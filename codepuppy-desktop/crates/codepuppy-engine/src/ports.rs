@@ -2,6 +2,7 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,7 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
+use codepuppy_platform::network::cloud::attachment::attachment_path;
 use codepuppy_session::{
     CallKind, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
     PromptTransportPort, ReconcileOutcome, SlashCall,
@@ -23,6 +25,7 @@ use codepuppy_session::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::attached;
 use crate::catalog::{LiveModelsFileAdapter, RegistersFor};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
@@ -281,10 +284,20 @@ impl EngineConnectionHandle {
         let mut texts: Vec<&str> = Some(said).filter(|text| !text.is_empty()).into_iter().collect();
         let mut files = Vec::new();
         let mut agents = Vec::new();
-        for part in &submission.parts {
+        for (index, part) in submission.parts.iter().enumerate() {
             match part {
                 PromptPartSnapshotV1::Text { text } => texts.push(text),
-                PromptPartSnapshotV1::File { url, filename, .. } => {
+                PromptPartSnapshotV1::File { mime, url, filename } => {
+                    // A file the user attached by its path has no kind yet. One the message mentions is the
+                    // engine's to read.
+                    if let Some(path) = attachment_path(url).filter(|_| mime.is_empty()) {
+                        let folder = Path::new(submission.directory.as_str());
+                        let record = attached::record_of(&path, folder, &submission.message_id, index);
+                        if let Some(record) = record.map_err(|_| DefiniteSendError::InvalidRequest)? {
+                            files.push(record);
+                            continue;
+                        }
+                    }
                     let uri = self.directories().url_to_engine(url).map_err(|_| DefiniteSendError::InvalidRequest)?;
                     let mut file = json!({ "uri": uri });
                     if let Some(name) = filename {

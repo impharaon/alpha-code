@@ -322,6 +322,11 @@ pub enum Command {
         key: DraftKey,
         picked: composer::Picked,
     },
+    /// The user took another folder for the new chat of `from`, which is that of `to` now.
+    NewChatMoved {
+        from: DraftKey,
+        to: DraftKey,
+    },
     /// Adds a file to a draft while its content is still being read. [`Command::AttachmentRead`]
     /// ends the reading.
     AttachUnread {

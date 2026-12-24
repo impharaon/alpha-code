@@ -30,8 +30,8 @@ use codepuppy_ui::action_list_key;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::{
-    COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON,
-    INFO_FIGURES, REVERTED, STOP, UNDO_EDIT,
+    ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN,
+    EXPORTED, INFO_BUTTON, INFO_FIGURES, REVERTED, STOP, UNDO_EDIT,
 };
 use production::poll_until;
 use support::*;
@@ -259,6 +259,51 @@ fn text_of(rt: &Runtime<WindowShell>, key: &str) -> String {
     element(rt, key).and_then(|shown| shown.text).unwrap_or_default()
 }
 
+/// A document goes to the tool of this computer that reads it and a clip is named where it is. Neither is loaded
+/// into the message, however large it is, and the chat shows them by their names.
+#[test]
+fn a_document_and_a_long_clip_are_read_on_this_computer() {
+    let machine = machine("chat-attached");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let inbox = std::fs::canonicalize(&machine.world.root.path).unwrap().join("inbox");
+    let [report, meeting] = ["季度报告.docx", "会议.mov"].map(|name| inbox.join(name));
+    write(&report, b"PK\x03\x04 report");
+    write(&meeting, b"");
+    // More than the engine takes of any one file.
+    std::fs::File::options().write(true).open(&meeting).unwrap().set_len(21 * 1024 * 1024).unwrap();
+    for file in [&report, &meeting] {
+        fill(&mut run.rt, ATTACHMENT_INPUT, file.to_str().unwrap());
+        press(&mut run.rt, ATTACH);
+    }
+    let window = id_of(&run.rt);
+    let host = run.host.clone();
+    run.wait("the files", |rt| {
+        let snapshot = host.session_snapshot();
+        let key = host.draft_key(window).unwrap();
+        let held = snapshot.drafts.get(&key).map(|draft| draft.attachments.clone()).unwrap_or_default();
+        held.len() == 2
+            && !held.iter().any(|file| snapshot.media.is_reading(&key, &file.url))
+            && node(rt, SEND).is_some()
+    });
+    run.asks("what do they say", "they say friday");
+    let turns = told(&machine);
+    let asked = turns.last().unwrap().join("\n");
+    assert!(asked.contains("季度报告.docx") && asked.contains(meeting.to_str().unwrap()), "{asked}");
+    let copies = std::path::Path::new(machine.world.directory().as_str()).join(".codepuppy/attachments");
+    let copy = std::fs::read_dir(copies).unwrap().next().unwrap().unwrap().path().join("季度报告.docx");
+    assert_eq!(std::fs::read(copy).unwrap(), b"PK\x03\x04 report");
+    let names: Vec<String> = run.rt.elements().into_iter().filter_map(|shown| shown.label).collect();
+    for name in ["季度报告.docx", "会议.mov"] {
+        assert!(names.iter().any(|shown| shown == name), "{names:?}");
+    }
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// What the engine says of a summary without its headings.
+const UNFIT_SUMMARY: &str = "Compaction summary did not match the required template";
+
 /// How full a chat is and what it comes to is what the engine counted. Summed up, it goes on from the summary,
 /// and all of it is still in the file.
 #[test]
@@ -266,7 +311,9 @@ fn a_chat_is_measured_summed_up_and_written_into_a_file() {
     let machine = machine("chat-record");
     let mut run = Run::start(&machine);
     run.begins();
-    run.asks("friday", "the report");
+    machine.gateway.says_next_of("the report", 40_000);
+    run.send("friday", SEND);
+    run.ends_with("the report");
     run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some());
     press(&mut run.rt, CONTEXT_BUTTON);
     let groups = text_of(&run.rt, CONTEXT_GROUPS);
@@ -277,13 +324,16 @@ fn a_chat_is_measured_summed_up_and_written_into_a_file() {
     }
 
     // The engine takes no answer without its headings for a summary and asks once more. The chat stays as it was.
-    ["no", "no again"].map(|answer| machine.gateway.says_next(answer));
+    for answer in ["no", "no again"] {
+        machine.gateway.says_next(answer);
+    }
     press(&mut run.rt, COMPACT);
-    run.wait("why there is none", |rt| shows(rt, "did not match the required template") && node(rt, STOP).is_none());
+    run.wait("why there is none", |rt| shows(rt, UNFIT_SUMMARY) && node(rt, STOP).is_none());
     press(&mut run.rt, CONTEXT_BUTTON);
-    machine.gateway.says_next("## Objective\nwhat was said so far");
+    let summary = "## Objective\nwhat was said so far";
+    machine.gateway.says_next(summary);
     press(&mut run.rt, COMPACT);
-    run.wait("the summary", |rt| shows(rt, "what was said so far") && node(rt, STOP).is_none());
+    run.wait("the summary", |rt| shows(rt, summary) && node(rt, STOP).is_none());
     run.asks("monday", "the slides");
     let turns = told(&machine);
     assert!(turns.last().unwrap().iter().any(|text| text.contains("what was said so far")), "{turns:?}");

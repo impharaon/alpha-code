@@ -3,6 +3,7 @@
 //! nothing; the approval card it shows is the approval desk's.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PartId, SessionId, ToolOrigin};
@@ -10,6 +11,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
+use codepuppy_platform::ContainmentError;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent, TimelineRow};
 use codepuppy_session::tool_display::{ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance};
@@ -17,6 +19,7 @@ use codepuppy_session::{
     AttachmentRef, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
     TranscriptPrefetchState, ViewportKey,
 };
+use codepuppy_ui::Message;
 use feature_conversation::{
     AttachmentChipView, ChatView, ChipStatus, ElicitationControl, ElicitationFieldView, ElicitationStatus,
     ElicitationView, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView, SubmissionState,
@@ -71,6 +74,16 @@ fn file_url(path: &str) -> String {
         }
     }
     url
+}
+
+/// Why the file whose path was typed or dropped is not attached, in words that name what to do next.
+pub const fn not_attached(error: ContainmentError) -> Message {
+    match error {
+        ContainmentError::Missing | ContainmentError::Io(ErrorKind::NotADirectory) => Message::WorkspaceFileGone,
+        ContainmentError::Io(ErrorKind::PermissionDenied) => Message::WorkspaceFileNoPermission,
+        ContainmentError::Outside | ContainmentError::NotAFile => Message::ConversationAttachmentUnusable,
+        ContainmentError::Io(_) => Message::WorkspaceDiskFailed,
+    }
 }
 
 /// The attachment that names the file at the absolute `path`. What kind of file it is follows from
@@ -301,6 +314,20 @@ pub fn props(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_not_attached_is_told_by_what_helps() {
+        let refusals = [
+            ContainmentError::Missing,
+            ContainmentError::Io(ErrorKind::PermissionDenied),
+            ContainmentError::NotAFile,
+            ContainmentError::Io(ErrorKind::Other),
+        ];
+        let words: BTreeSet<&str> = refusals.into_iter().map(|refusal| not_attached(refusal).key()).collect();
+        assert_eq!(words.len(), refusals.len(), "{words:?}");
+        let below_a_file = ContainmentError::Io(ErrorKind::NotADirectory);
+        assert_eq!(not_attached(below_a_file), not_attached(ContainmentError::Missing));
+    }
 
     #[test]
     fn a_path_becomes_the_file_url_the_engine_reads() {

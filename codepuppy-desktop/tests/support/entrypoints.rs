@@ -22,7 +22,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
@@ -42,8 +42,8 @@ use codepuppy_engine::{
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::{
-    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, RunningInstance, SystemHttpClient,
-    TransportFailure,
+    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, PtyError, PtyOutputChunk, PtySessionHandle,
+    PtySessionSpec, PtySize, PtySupervisor, RunningInstance, SystemHttpClient, TransportFailure,
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
@@ -1311,6 +1311,36 @@ pub fn card(part: &str) -> String {
 }
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
+
+/// The terminals of Production with a plain shell: the user's own would read and write their files.
+pub struct PlainShells(pub Arc<dyn PtySupervisor>);
+
+impl PtySupervisor for PlainShells {
+    fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
+        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        self.0.open(lease, &PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), env, ..spec.clone() })
+    }
+
+    fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
+        self.0.write(session, input)
+    }
+
+    fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
+        self.0.resize(session, size)
+    }
+
+    fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
+        self.0.take_output(session)
+    }
+
+    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
+        self.0.release(session, grace)
+    }
+
+    fn shutdown(&self, deadline: Instant) -> usize {
+        self.0.shutdown(deadline)
+    }
+}
 
 /// Files with everything staged, which is what later changes are compared with.
 pub fn repository(folder: &Path, files: &[(&str, &str)]) {

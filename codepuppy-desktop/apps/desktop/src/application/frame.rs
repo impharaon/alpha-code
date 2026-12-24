@@ -10,6 +10,7 @@ fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
     match stopped {
         SendNotice::Blocked(reason) => Some(HostError::OperationRefused(codepuppy_ui::Message::send_block(reason))),
         SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
+        SendNotice::EngineStuck => Some(HostError::OperationRefused(codepuppy_ui::Message::ConversationEngineStuck)),
         SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }

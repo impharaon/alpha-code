@@ -19,11 +19,17 @@ mod wave2;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalToolId, InstallScope, SessionId, ToolOrigin};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, CanonicalToolId, InstallScope, ServerOwner, SessionId, ToolOrigin,
+};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::composition::egress::EngineEgress;
+use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart};
+use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_storage::PolicyDocument;
@@ -415,4 +421,181 @@ fn an_answer_that_did_not_settle_says_how_the_request_is_settled() {
     assert_eq!(failure(&other), Some(Message::ApprovalGone));
     assert_eq!(sent().last(), Some(&Reply::Reject), "the late answer reached nobody");
     assert_eq!(host.draft(rt.state.window()), "meanwhile");
+}
+
+// ── what the host hears from an adapter ─────────────────────────────────────────────────────
+
+/// A file that is found and then not read, and a document nothing makes pages of: each says which, and
+/// the button beside it loads the same file once that is mended.
+#[test]
+fn a_file_that_is_not_read_and_a_document_that_is_not_converted_are_two_reasons() {
+    let world = World::new("reasons-read");
+    let folder = &world.folder.path;
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/codepuppy-preview/samples");
+    write(&folder.join("notes.md"), b"the notes\n");
+    write(&folder.join("minutes.docx"), b"no document");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Workspace);
+    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "notes.md").is_some());
+    let reason = |rt: &Runtime<WindowShell>| says(rt, "workspace/preview-failed");
+    let shows_text = |rt: &Runtime<WindowShell>, text: &str| {
+        rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|shown| shown.contains(text)))
+    };
+
+    allow(&folder.join("notes.md"), 0o000);
+    choose(&mut rt, "workspace/file", "notes.md");
+    until(&mut rt, "a reason", |rt| reason(rt).is_some());
+    allow(&folder.join("notes.md"), 0o600);
+    assert_eq!(reason(&rt), Some(Message::WorkspaceFileNoPermission.key()));
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the notes", |rt| shows_text(rt, "the notes"));
+
+    choose(&mut rt, "workspace/file", "minutes.docx");
+    until(&mut rt, "a reason", |rt| reason(rt).is_some());
+    assert_eq!(reason(&rt), Some(Message::WorkspacePreviewNotConverted.key()));
+    std::fs::copy(samples.join("textutil.docx"), folder.join("minutes.docx")).unwrap();
+    press(&mut rt, "workspace/preview-reload");
+    until(&mut rt, "the pages", |rt| shows_text(rt, "会议纪要"));
+    assert_eq!(reason(&rt), None);
+}
+
+/// A file that is not attached is not a run that failed. The path is in its field again, so that the same
+/// press attaches it once the file is there, may be read, or is one.
+#[test]
+fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
+    let world = World::new("reasons-attach");
+    let folder = &world.folder.path;
+    write(&folder.join("closed.mp3"), b"no tune");
+    allow(&folder.join("closed.mp3"), 0o000);
+    let pipe = folder.join("pipe.txt");
+    assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    fill(&mut rt, COMPOSER, "typed before");
+    let field = feature_conversation::ATTACHMENT_INPUT;
+    let mends: [(&str, Message, &dyn Fn()); 3] = [
+        ("later.txt", Message::WorkspaceFileGone, &|| write(&folder.join("later.txt"), b"here")),
+        ("closed.mp3", Message::WorkspaceFileNoPermission, &|| allow(&folder.join("closed.mp3"), 0o600)),
+        ("pipe.txt", Message::ConversationAttachmentUnusable, &|| {
+            std::fs::remove_file(&pipe).unwrap();
+            write(&pipe, b"a file now");
+        }),
+    ];
+    let chips = |rt: &Runtime<WindowShell>| {
+        (0..9).take_while(|index| node(rt, &format!("conversation/chip-{index}")).is_some()).count()
+    };
+    for (attached, (name, reason, mend)) in mends.into_iter().enumerate() {
+        assert_eq!(chips(&rt), attached);
+        fill(&mut rt, field, name);
+        press(&mut rt, feature_conversation::ATTACH);
+        until(&mut rt, "a reason", |rt| failure(rt).is_some());
+        assert_eq!(failure(&rt), Some(reason), "{name}");
+        assert_eq!((value(&rt, field).as_str(), value(&rt, COMPOSER).as_str()), (name, "typed before"));
+        mend();
+        press(&mut rt, feature_conversation::ATTACH);
+        until(&mut rt, "the attachment", |rt| chips(rt) == attached + 1);
+        assert_eq!(value(&rt, field), "");
+    }
+}
+
+/// No terminal starts in a folder that is gone or closed. That is not one to simply try again, and a
+/// terminal starts there once the folder is as it was.
+#[test]
+fn a_terminal_without_its_folder_names_the_folder() {
+    let world = World::new("reasons-terminal");
+    let mut composed = world.compose();
+    let terminals = composed.environment.pty.take().unwrap();
+    composed.environment.pty = Some(Arc::new(PlainShells(terminals)));
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Workspace);
+    until(&mut rt, "the folder", |rt| element(rt, "workspace/terminal-new").is_some());
+    let folder = &world.folder.path;
+    let away = folder.with_extension("away");
+    let gone = |is_gone| {
+        let (from, to) = if is_gone { (folder, &away) } else { (&away, folder) };
+        std::fs::rename(from, to).unwrap();
+    };
+    let closed = |is_closed| allow(folder, if is_closed { 0o000 } else { 0o700 });
+    let ways: [(Message, &dyn Fn(bool)); 2] =
+        [(Message::WorkspaceFolderMissing, &gone), (Message::WorkspaceAuthorizationRequired, &closed)];
+    for (reason, happens) in ways {
+        happens(true);
+        press(&mut rt, "workspace/terminal-new");
+        until(&mut rt, "a reason", |rt| failure(rt).is_some());
+        let said = failure(&rt);
+        happens(false);
+        assert_eq!(said, Some(reason));
+        assert!(element(&rt, "workspace/terminal-send").is_none(), "nothing runs");
+        press(&mut rt, "workspace/terminal-new");
+        until(&mut rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
+        press(&mut rt, "workspace/terminal-close");
+        until(&mut rt, "its end", |rt| element(rt, "workspace/terminal-send").is_none());
+    }
+}
+
+/// The engine, of which nobody can say that it ended when it was told to.
+#[derive(Clone)]
+struct Lingering {
+    engine: Arc<Engine>,
+    told: Arc<AtomicBool>,
+}
+
+impl EngineActivatorPort for Lingering {
+    fn engine_owner(&self) -> ServerOwner {
+        self.engine.engine_owner()
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        self.engine.activate_engine(start)
+    }
+
+    fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+        self.engine.deactivate_engine(instance, within_ms);
+        self.told.store(true, Ordering::SeqCst);
+        StopReport::Unconfirmed
+    }
+
+    fn disconnect_engine(&self, instance: EngineInstanceId) {
+        self.engine.disconnect_engine(instance);
+    }
+
+    fn leave_through(&self, egress: Arc<EngineEgress>) {
+        self.engine.leave_through(egress);
+    }
+}
+
+/// While an engine of before may still run no other one starts, however often it is asked for. The window
+/// says so instead of "not connected yet", keeps the draft to be copied, and the reopened app sends it.
+#[test]
+fn a_prompt_no_engine_can_take_any_more_says_to_reopen_the_app() {
+    let world = World::new("reasons-stuck");
+    let lingering = Lingering { engine: world.engine.clone(), told: Arc::default() };
+    let host = world.compose_with(Arc::new(lingering.clone()));
+    let host = host.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_c");
+    // Nobody uses it, so it is told to end.
+    until(&mut rt, "the idle stop", |_| {
+        world.clock.advance_millis(60_000);
+        lingering.told.load(Ordering::SeqCst)
+    });
+    fill(&mut rt, COMPOSER, "整理会议记录");
+    for press_of in ["the first press", "the next one"] {
+        press(&mut rt, "conversation/send");
+        until(&mut rt, press_of, |rt| failure(rt).is_some() && host_of(rt).pending_background_jobs() == 0);
+        assert_eq!(failure(&rt), Some(Message::ConversationEngineStuck), "{press_of}");
+        assert_eq!(value(&rt, COMPOSER), "整理会议记录");
+    }
+    go(&mut rt, Surface::Models);
+    assert_eq!(says(&rt, "models/send-blocked"), Some(Message::ConversationEngineStuck.key()));
+    drop((rt, host));
+
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    until(&mut rt, "the models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
+    choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
+    go(&mut rt, Surface::Conversation);
+    send(&world, &mut rt, "整理会议记录");
+    assert_eq!(world.engine.prompts_of("整理会议记录"), 1);
 }

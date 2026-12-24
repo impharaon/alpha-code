@@ -239,9 +239,9 @@ impl Own<'_, ConversationScope> {
                 // The chip says when nobody makes its transcript.
                 effects.look_again(ConversationEffect::Drain);
             }
-            Err(_) => {
+            Err(error) => {
                 if self.attachment_refused(file, effects) {
-                    let error = HostError::OperationRefused(Message::AutomationRunFailed);
+                    let error = HostError::OperationRefused(conversation_binding::not_attached(error));
                     effects.raise(HostEffect::Tell { window: file.window, error });
                 }
             }

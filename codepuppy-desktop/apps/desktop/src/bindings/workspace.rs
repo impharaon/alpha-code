@@ -165,9 +165,8 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::Failed(PreviewFailure::TooLarge) => PreviewPaneState::TooLarge,
         PreviewStatus::Failed(PreviewFailure::Gone) => PreviewPaneState::Gone,
         PreviewStatus::Failed(PreviewFailure::NoPermission) => PreviewPaneState::NoPermission,
-        PreviewStatus::Failed(
-            PreviewFailure::FetchFailed | PreviewFailure::ConversionFailed | PreviewFailure::Cancelled,
-        ) => PreviewPaneState::Failed,
+        PreviewStatus::Failed(PreviewFailure::ConversionFailed) => PreviewPaneState::NotConverted,
+        PreviewStatus::Failed(PreviewFailure::FetchFailed | PreviewFailure::Cancelled) => PreviewPaneState::Failed,
     };
     PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), file, state }
 }

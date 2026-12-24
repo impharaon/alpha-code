@@ -299,9 +299,9 @@ impl HostCore {
     }
 
     /// The engine did not come up: nothing was sent and the draft is as it was.
-    fn not_sent(&mut self, window: WindowId, _error: &AcquireError) {
+    fn not_sent(&mut self, window: WindowId, error: &AcquireError) {
         self.kernel.redraw();
-        self.own::<ConversationScope>().say_unsent(window, Some(SendNotice::EngineOffline));
+        self.own::<ConversationScope>().say_unsent(window, Some(engine_notice(error)));
     }
 
     /// Settles one waiting prompt by how its request for the engine ended.
@@ -368,6 +368,16 @@ impl HostCore {
     }
 }
 
+/// What the window says when no engine came up. One of before that is not known to have ended lets no
+/// other start in this process, so asking again would not help.
+fn engine_notice(error: &AcquireError) -> SendNotice {
+    match error {
+        AcquireError::Quarantined | AcquireError::StopTimedOut => SendNotice::EngineStuck,
+        AcquireError::StartFailed(failure) if !failure.cleaned_up => SendNotice::EngineStuck,
+        _ => SendNotice::EngineOffline,
+    }
+}
+
 /// What tests make of a send without an engine.
 #[cfg(test)]
 impl HostCore {
@@ -389,5 +399,25 @@ impl HostCore {
             own.prompt_ended(window, &message, receipt, Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::StartFailure;
+
+    #[test]
+    fn only_an_engine_that_may_still_run_is_no_reason_to_ask_again() {
+        for (error, notice) in [
+            (AcquireError::Quarantined, SendNotice::EngineStuck),
+            (AcquireError::StopTimedOut, SendNotice::EngineStuck),
+            (StartFailure::with_leftovers("engine-not-answering").into(), SendNotice::EngineStuck),
+            (StartFailure::clean("engine-exited").into(), SendNotice::EngineOffline),
+            (AcquireError::TimedOut, SendNotice::EngineOffline),
+            (AcquireError::Invalidated, SendNotice::EngineOffline),
+        ] {
+            assert_eq!(engine_notice(&error), notice, "{error:?}");
+        }
     }
 }

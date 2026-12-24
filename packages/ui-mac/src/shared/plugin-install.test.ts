@@ -1,6 +1,6 @@
 // #2000(样张 #hub-stage-status):详情页头写出远程连接器连的主机名;本地连接器与读不出的地址不写。
 import { expect, test } from "bun:test"
-import { packageRemoteHosts, type PackageDeclarationV1 } from "./plugin-install"
+import { packageRemoteHosts, type PackageDeclarationV1 } from "../../../ext/host/shared/plugin-install"
 
 const mcp = (sourceName: string, leaf: PackageDeclarationV1["mcp"]): PackageDeclarationV1 => ({ componentId: `mcp:${sourceName}`, kind: "mcp", hostName: sourceName, sourceName, mcp: leaf, secretNeeds: [] })
 

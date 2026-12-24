@@ -1919,7 +1919,7 @@ test("review B7 one search finds own agents and local/created/Git packages acros
   ]
   const previous = window.api.ext.sourcesSearch
   // main's real shape for a search no source matched: all five sources settled ok, zero candidates (B5: no-match needs all five).
-  const { PLUGIN_SOURCE_ORDER } = await import("../src/shared/plugin-install")
+  const { PLUGIN_SOURCE_ORDER } = await import("../../ext/host/shared/plugin-install")
   Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "local-search", query, sources: PLUGIN_SOURCE_ORDER.map((source) => ({ source, status: "ok" as const, matched: 0, skipped: 0 })), candidates: [] }) })
   try {
     mount("skills")
@@ -2225,12 +2225,12 @@ test("runtime folder install reaches one risk modal and an installed code row on
   reset()
   const { createPluginSources } = await import("../src/main/plugin-sources")
   const { captureFixture } = await import("../test-fixtures/plugin-helper/fixture")
-  const { HOST_CODE_DISCLOSURE } = await import("../src/shared/host-code")
+  const { HOST_CODE_DISCLOSURE } = await import("../../ext/host/shared/host-code")
   const sources = createPluginSources({ catalog: async () => [] })
   const prepared = await sources.prepareCapture(await captureFixture("superpowers", {}, "opencode"))
   const previous = { preparePluginSource: window.api.ext.preparePluginSource, installFromSource: window.api.ext.installFromSource, hostCode: window.api.ext.hostCode }
   const confirmations: unknown[] = []
-  const rows: import("../src/shared/host-code").HostCodeRuntimeView[] = []
+  const rows: import("../../ext/host/shared/host-code").HostCodeRuntimeView[] = []
   Object.assign(window.api.ext, {
     preparePluginSource: async () => ({ ok: true, prepared }),
     installFromSource: async () => ({ ok: false, code: "consent-required", detail: "host-code" }),
@@ -3510,7 +3510,7 @@ test("AC-12 an empty installed list says reading until the first read, then empt
 // 焦点回到按钮、页面不退一层;接着按原词重试来源,只重跑查询,不碰助手配置。
 test("C2 AC-12 same-named agents carry their source; Esc closes the agent menu back to its button; a source retry then leaves agent settings alone", async () => {
   reset()
-  const { PLUGIN_SOURCE_ORDER } = await import("../src/shared/plugin-install")
+  const { PLUGIN_SOURCE_ORDER } = await import("../../ext/host/shared/plugin-install")
   const queries: string[] = []
   const previous = window.api.ext.sourcesSearch
   Object.assign(window.api.ext, { sourcesSearch: async (query: string) => {

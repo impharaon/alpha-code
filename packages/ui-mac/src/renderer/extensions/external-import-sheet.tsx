@@ -2,7 +2,7 @@
 // 打开时一项都不勾;已安装的那几行不能再选。勾选与导入都只经 main 给的候选 id,renderer 不碰来源路径。
 import { createEffect, createMemo, createSignal, on, Show } from "solid-js"
 import { Badge, Button, Checkbox, DataTable, InlineNotice, SegmentedControl, Sheet, type DataColumn } from "../design-system"
-import type { ExtensionScope, ExternalCandidate, ExternalCandidateSource } from "../../shared/extension-status-projection"
+import type { ExtensionScope, ExternalCandidate, ExternalCandidateSource } from "../../../../ext/host/shared/extension-status-projection"
 import { extensionsIpc } from "./ext-ipc"
 import { EXTERNAL_IMPORT_COPY } from "./package-copy"
 

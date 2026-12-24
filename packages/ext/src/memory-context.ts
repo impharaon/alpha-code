@@ -7,8 +7,8 @@
 // (v1「每一步重读」的同一语义);文件缺席、为空、过大 ⇒ 什么都不加,对话照常(ADR-031 §5b:记忆源不可达只降级,不阻断)。
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { MEMORY_CONTEXT_DIR, memoryProjectKey } from "../../ui-mac/src/shared/memory-context"
-import { readMemoryContext } from "../../ui-mac/src/shared/memory-context-file"
+import { MEMORY_CONTEXT_DIR, memoryProjectKey } from "../host/shared/memory-context"
+import { readMemoryContext } from "../host/shared/memory-context-file"
 import { USER_MEMORY_CONTEXT_ID, renderWrapper } from "./context-injection"
 
 /** 本 Location 要带进对话的那一段(「所有项目」的条目 + 本项目的条目);没有 ⇒ undefined。 */

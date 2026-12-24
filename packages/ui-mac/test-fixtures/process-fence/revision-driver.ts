@@ -4,7 +4,7 @@ import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { Effect } from "effect"
 import { executionHost } from "@opencode/util/codepuppy-execution"
-import { installExecutionHost } from "../../src/main/execution-host"
+import { installExecutionHost } from "../../../ext/host/main/execution-host"
 const input = JSON.parse(readFileSync(0, "utf8"))
 const control = await installExecutionHost({
   profile: input.initial,

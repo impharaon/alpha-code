@@ -3,7 +3,7 @@
 // chunk made one 40.7 MB keychain store cost ~1.1 s of engine event-loop time on the first tool call after a restart.
 // Red on 6f7df44e8b: a 4 MiB reply in 64 KiB chunks copied ~33x its own size.
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { fileMessageReader, frameFileMessage, type FileReply } from "./execution-file-protocol"
+import { fileMessageReader, frameFileMessage, type FileReply } from "../../../ext/host/main/execution-file-protocol"
 
 const spies: { mockRestore(): void }[] = []
 afterEach(() => spies.splice(0).forEach((spy) => spy.mockRestore()))

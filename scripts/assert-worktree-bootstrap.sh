@@ -437,7 +437,7 @@ if [ -n "$REAL_BUN" ]; then
   chmod +x "$COPY_PROBE/bun"
 fi
 fence_tests_in() {
-  [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ui-mac/scripts/build-fence-addon.ts" ] || return 0
+  [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ext/scripts/build-fence-addon.ts" ] || return 0
   local f rc=0
   for f in $FENCE_FILES; do
     (cd "$MAIN/.worktrees/$1/packages/ui-mac" && bun test --timeout 120000 "./src/main/$f.test.ts") || rc=1
@@ -471,7 +471,7 @@ fi
 if ! grep -aq "Cannot find module 'bun:test'" <<<"$neg_out"; then
   red "未 bootstrap 的 worktree 没有出现票面点名的 \`Cannot find module 'bun:test'\`"
 fi
-if [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ui-mac/scripts/build-fence-addon.ts" ]; then
+if [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ext/scripts/build-fence-addon.ts" ]; then
   # HUSKY=0:这次 install 同样跑在共享 .git 上,husky 写的是所有 lane 共用的 core.hooksPath。
   if ! run_owned env "PATH=$COPY_PROBE:$PATH" HUSKY=0 bash -c 'cd "$1" && bun install' bash "$MAIN/.worktrees/$NEG" >/dev/null 2>&1; then
     note_bootstrap_failure "建不出 bare bun install 的围栏反向探针"
@@ -509,7 +509,7 @@ else
   else
     echo "    ✓ bootstrap 后:rc=0,TS2307 0 条"
   fi
-  if [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ui-mac/scripts/build-fence-addon.ts" ]; then
+  if [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ext/scripts/build-fence-addon.ts" ]; then
     grep -Fqx -- '-Rc' "$COPY_PROBE/cp.calls" && grep -Fqx -- '-R' "$COPY_PROBE/cp.calls" ||
       red "Electron 没有先尝试 clone 并回退普通复制"
     # 三个围栏测试在 [4/6] 重跑之后跑一次(理由见文件头 [2/6])。
@@ -558,7 +558,7 @@ else
   [ "$fence_before" = "$fence_after" ] || red "重跑重复复制 Electron 或编译 addon(产物身份/时间变了)"
   # 产物身份没变 ⇒ 这一次跑的就是 [2/6] 那次 bootstrap 备好的 Electron 与 addon:一次同时判「bootstrap 后」与「重跑后」。
   if fence_tests_in "$POS"; then
-    [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ui-mac/scripts/build-fence-addon.ts" ] &&
+    [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ext/scripts/build-fence-addon.ts" ] &&
       echo "    ✓ bootstrap 与重跑之后:三个围栏测试文件全绿(Electron 镜像不可达,clone 失败后普通复制;产物身份未变)"
   else
     red "bootstrap 与重跑之后围栏测试红 —— bootstrap 没备好 Electron / addon,或重跑把它们弄坏了"
@@ -566,7 +566,7 @@ else
 fi
 
 # AC2:复制两路都失败时,已存在的树保留,但不能留下半装的 Electron。
-if [ "$pos_ready" -eq 1 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ui-mac/scripts/build-fence-addon.ts" ]; then
+if [ "$pos_ready" -eq 1 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SELF_ROOT/packages/ext/scripts/build-fence-addon.ts" ]; then
   electron="$MAIN/.worktrees/$POS/packages/ui-mac/node_modules/electron"
   rm -rf "$electron/dist" "$electron/path.txt"
   printf '#!/usr/bin/env bash\nfor target; do :; done\nmkdir -p "$target/dist"\n: > "$target/path.txt"\nexit 47\n' > "$COPY_PROBE/cp"

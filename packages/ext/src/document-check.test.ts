@@ -5,9 +5,9 @@ import { tmpdir } from "node:os"
 import { createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
 import { createDocumentChecks } from "../../ui-mac/src/main/document-checks"
-import { documentCheckRoot, writeDocumentRecord } from "../../ui-mac/src/shared/document-check-records"
+import { documentCheckRoot, writeDocumentRecord } from "../host/shared/document-check-records"
 import { createDocumentPythonProjections } from "../../ui-mac/src/main/document-python"
-import { documentSha256 } from "../../ui-mac/src/shared/document-check-records"
+import { documentSha256 } from "../host/shared/document-check-records"
 import type {
   DocumentCaller,
   DocumentCheckReport,

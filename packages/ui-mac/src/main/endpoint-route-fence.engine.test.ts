@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { expect, test } from "bun:test"
 import fs from "node:fs"
 import { join } from "node:path"

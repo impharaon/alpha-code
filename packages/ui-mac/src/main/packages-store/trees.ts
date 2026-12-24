@@ -1,9 +1,9 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { pluginRelativePath, pluginTreeDigest, sha256Hex, validPluginTree, type Sha256, type TreeNode } from "@codepuppy/kernel"
-import { fsyncDirSync, fsyncDirTreeSync, fsyncFileSync, renameAtomicSync } from "../ext-atomic-fs"
+import { fsyncDirSync, fsyncDirTreeSync, fsyncFileSync, renameAtomicSync } from "../../../../ext/host/main/ext-atomic-fs"
 import { PackagesStoreError, type Staging, type Writer } from "./index"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 
 /** Files are verified before publication; executable modes survive the sealed copy. */
 export async function materializePackageTree(input: {

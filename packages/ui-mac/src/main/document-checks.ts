@@ -16,7 +16,7 @@ import {
   readDocumentCheck,
   requireDocumentCoverage,
   writeDocumentRecord,
-} from "../shared/document-check-records"
+} from "../../../ext/host/shared/document-check-records"
 import type { createDocumentRuntime } from "./document-runtime"
 
 /** This feature's durable handoff records; Session scheduling stays with session.synthetic. */

@@ -78,7 +78,7 @@ test("registerPolicy 是 setup 里第一个被 await 的,seal 是最后一个;ex
   const project = join(root, "project")
   mkdirSync(join(project, ".codepuppy", "plugins"), { recursive: true })
   // Main publishes the trusted project in the runtime snapshot before extension setup.
-  const { projectTrustIdentity } = await import("../../ui-mac/src/main/project-trust-truth")
+  const { projectTrustIdentity } = await import("../host/main/project-trust-truth")
   const { publishRuntimeTrust } = await import("../test/runtime-fixture")
   publishRuntimeTrust(globalRoot, projectTrustIdentity(project)!.directory, true)
   writeFileSync(

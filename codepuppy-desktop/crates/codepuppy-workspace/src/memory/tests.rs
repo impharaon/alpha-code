@@ -348,7 +348,7 @@ fn an_edit_saved_between_the_read_and_the_commit_is_a_conflict_not_an_overwrite(
 }
 
 /// What the engine side reads out of a context file (`memoryContextItems` and `readMemoryContext` in
-/// `packages/ui-mac/src/shared/memory-context{,-file}.ts`).
+/// `packages/ext/host/shared/memory-context{,-file}.ts`).
 fn items_read(file: &str) -> Vec<&str> {
     if file.len() > MEMORY_INJECTION_MAX_BYTES + 4 * 1024 {
         return Vec::new();

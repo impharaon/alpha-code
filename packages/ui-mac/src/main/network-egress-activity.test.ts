@@ -1,7 +1,7 @@
 import { unattendedRuns } from "./codepuppy-unattended"
 import { expect, test } from "bun:test"
 import { createNetworkEgressActivity } from "./network-egress-activity"
-import type { NetworkActivity, NetworkInbound, NetworkOutbound } from "../shared/network-egress-wire"
+import type { NetworkActivity, NetworkInbound, NetworkOutbound } from "../../../ext/host/shared/network-egress-wire"
 
 test("活动快照按代次和序列恢复，共 callID 的 invocation 独立，旧 child 不能写新集合", async () => {
   const activity = createNetworkEgressActivity()

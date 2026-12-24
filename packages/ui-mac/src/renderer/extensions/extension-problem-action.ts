@@ -1,6 +1,6 @@
 // #2000:问题入口、对话里的提醒与对话里的安装卡上的那一个动作 —— 同一个包、同一份投影、同一条路。
 // 授权与填写密钥都打开定制中心里那一个对话框(管理页的 prompt_oauth / prompt_api_key),不另起一套。
-import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { ExtensionStatusProjectionV1 } from "../../../../ext/host/shared/extension-status-projection"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { installedRowKey, openExtHubAt, openPackageManagement, type HubSection, type PackageScopeRef } from "./ext-hub-state"
 import type { ExtensionProblemAction } from "./extension-status-word"

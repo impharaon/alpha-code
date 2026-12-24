@@ -1,21 +1,29 @@
 // What a native candidate is: its names, its layout and what may never be in it. The builder, the detached check and the
 // G10 gate read this one description (ADR-059#runtime, ADR-060#boundaries).
 import { createHash } from "node:crypto"
-import { join } from "node:path"
+import { basename, join } from "node:path"
+import { APP_IDS, PRODUCT_NAMES, RELEASE_FILE, URL_SCHEMES, type Channel } from "./identity"
 
-export const APP_NAME = "CodePuppyNative"
-export const APP_BUNDLE = `${APP_NAME}.app`
-export const EXECUTABLE = "codepuppy-desktop"
-export const URL_SCHEME = "codepuppy"
+export { APP_IDS, CHANNELS, PRODUCT_NAMES, URL_SCHEMES, type Channel } from "./identity"
+
+/** The application folder of a candidate, which takes the place of the released one of its channel. */
+export const appBundle = (channel: Channel) => `${PRODUCT_NAMES[channel]}.app`
+/** The name of a released file: that of the released client, so what is offered under it goes on being found. */
+export const releaseFile = (extension: "zip" | "dmg") => `${RELEASE_FILE}-mac-arm64.${extension}`
+/** What a bill calls the client. The product has one name; a bill tells which of the two clients it is of. */
+export const BILL_NAME = "CodePuppyNative"
+/** The crate of the desktop, and what cargo calls the program it makes of it. */
+export const DESKTOP_CRATE = "codepuppy-desktop"
 export const ENGINE_DIRECTORY = "Contents/Resources/runtimes/engine"
 export const SBOM_FILE = "sbom.cdx.json"
 /** Names every file of the packaged engine by its digest. */
 export const RUNTIME_MANIFEST = "runtime-manifest.json"
 
-export type Channel = "dev" | "beta" | "prod"
-export const CHANNELS: readonly Channel[] = ["dev", "beta", "prod"]
-/** Also the name of the channel's data root (`native_data_dir` in `codepuppy-platform/src/data_root.rs`). */
-export const BUNDLE_IDS: Readonly<Record<Channel, string>> = {
+/**
+ * The data root of a channel (`native_data_dir` in `codepuppy-platform/src/data_root.rs`). It is not the identifier: the data of the
+ * client that was replaced lies there, and stays as it is.
+ */
+export const DATA_ROOTS: Readonly<Record<Channel, string>> = {
   dev: "com.tide.codepuppy.native.dev",
   beta: "com.tide.codepuppy.native.beta",
   prod: "com.tide.codepuppy.native",
@@ -34,7 +42,11 @@ export const ENGINE_FILES = {
 } as const
 
 export const engineDirectory = (bundle: string) => join(bundle, ENGINE_DIRECTORY)
-export const executable = (bundle: string) => join(bundle, "Contents/MacOS", EXECUTABLE)
+/**
+ * The program of an application, which has the name of the application. When the two of an installed one are alike, as they are in the
+ * released client, its updater names the application after the program of the update: another name would move it to another place.
+ */
+export const executable = (bundle: string) => join(bundle, "Contents/MacOS", basename(bundle, ".app"))
 
 export interface BundleFile {
   /** Relative to the bundle, with `/`. */
@@ -48,11 +60,13 @@ export function bundleDigest(files: readonly BundleFile[]) {
   return digest(files.map((file) => `${file.path}\0${digest(file.bytes)}\n`).sort().join(""))
 }
 
+const PROGRAM = new RegExp(`^Contents/MacOS/(${Object.values(PRODUCT_NAMES).join("|")})$`)
+
 /** Everything a candidate may contain. A file outside of these places is refused, whatever it is. */
 const PLACES: readonly RegExp[] = [
   /^Contents\/(Info\.plist|PkgInfo)$/,
   /^Contents\/_CodeSignature\/CodeResources$/,
-  new RegExp(`^Contents/MacOS/${EXECUTABLE}$`),
+  PROGRAM,
   /^Contents\/Resources\/(sbom\.cdx\.json|[\w-]+\.icns)$/,
   new RegExp(`^${ENGINE_DIRECTORY}/(${[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].join("|").replaceAll(".", "\\.")})$`),
   new RegExp(`^${ENGINE_DIRECTORY}/node/LICENSE$`),
@@ -102,10 +116,59 @@ export function forbiddenContents(files: Iterable<BundleFile>, machine: readonly
   return problems
 }
 
+/** What the text of an `Info.plist` says under `key`: a word, or the words of a list. */
+const inPlist = (plist: string, key: string) => {
+  const value = plist.match(new RegExp(`<key>${key}</key>\\s*(<string>[^<]*</string>|<array>(?:\\s*<string>[^<]*</string>)*\\s*</array>)`))?.[1] ?? ""
+  return [...value.matchAll(/<string>([^<]*)<\/string>/g)].map((found) => found[1]!)
+}
+
+/**
+ * Why the application at `bundle`, whose `Info.plist` reads `plist`, does not take the place of the released one of `channel`. The
+ * updater of an installed one refuses another identifier. Under another name it would be a second application beside the first.
+ */
+export function identityProblems(channel: Channel, bundle: string, plist: string): string[] {
+  const said: [string, string, string][] = [
+    ["the application folder", basename(bundle), appBundle(channel)],
+    ["CFBundleIdentifier", inPlist(plist, "CFBundleIdentifier").join(), APP_IDS[channel]],
+    ["CFBundleExecutable", inPlist(plist, "CFBundleExecutable").join(), PRODUCT_NAMES[channel]],
+    ["CFBundleName", inPlist(plist, "CFBundleName").join(), PRODUCT_NAMES[channel]],
+    ["CFBundleDisplayName", inPlist(plist, "CFBundleDisplayName").join(), PRODUCT_NAMES[channel]],
+    ["CFBundleURLSchemes", inPlist(plist, "CFBundleURLSchemes").join(), Object.values(URL_SCHEMES).join()],
+  ]
+  return said.filter(([, value, released]) => value !== released).map(([name, value, released]) => `${name} is ${value || "missing"}, and the released client has ${released}`)
+}
+
+/** The version as an `Info.plist` gives it, which takes numbers only. */
+export const bundleVersion = (version: string) => version.split("-")[0]!
+
+/** Everything that says which version a candidate is. */
+export interface SaidVersions {
+  /** What the program printed for `--headless-smoke`; left out where nothing of the candidate may run yet. */
+  program?: string
+  /** The text of `Info.plist`. */
+  plist: string
+  runtimeManifest: string
+  bill: string
+  releaseManifest?: string
+  candidate?: string
+}
+
+/** Why what `said` holds is not all of `version`, the one the workspace gives the client. */
+export function versionProblems(version: string, said: SaidVersions): string[] {
+  const { program, plist, ...others } = said
+  const found: [string, string | undefined, string][] = [
+    ["CFBundleShortVersionString", inPlist(plist, "CFBundleShortVersionString")[0], bundleVersion(version)],
+    ["CFBundleVersion", inPlist(plist, "CFBundleVersion")[0], bundleVersion(version)],
+    ...("program" in said ? [["the program", program?.match(/^headless-smoke .*\bversion=(\S+)/)?.[1], version] as [string, string | undefined, string]] : []),
+    ...Object.entries(others).map(([name, value]): [string, string | undefined, string] => [name, value, version]),
+  ]
+  return found.filter(([, value, expected]) => value !== expected).map(([name, value, expected]) => `${name} says version ${value}, and the client is ${expected}`)
+}
+
 /** What a macOS candidate must contain. */
 export function missingContents(paths: ReadonlySet<string>): string[] {
   const engine = [...Object.values(ENGINE_FILES), RUNTIME_MANIFEST].map((file) => `${ENGINE_DIRECTORY}/${file}`)
-  return ["Contents/Info.plist", `Contents/MacOS/${EXECUTABLE}`, `Contents/Resources/${SBOM_FILE}`, ...engine]
-    .filter((path) => !paths.has(path))
-    .map((path) => `${path}: missing`)
+  const missing = ["Contents/Info.plist", `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns", ...engine].filter((path) => !paths.has(path))
+  if (![...paths].some((path) => PROGRAM.test(path))) missing.push("Contents/MacOS")
+  return missing.map((path) => `${path}: missing`)
 }

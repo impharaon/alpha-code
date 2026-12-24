@@ -59,7 +59,7 @@
 
 import { mkdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { writeFileAtomicSync } from "./ext-atomic-fs"
+import { writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
 
 export const CHAT_ARCHIVE_CURSOR_FILE = "chat-archive-cursor.json"
 

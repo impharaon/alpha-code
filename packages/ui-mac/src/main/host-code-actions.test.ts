@@ -120,7 +120,7 @@ test("native link management keeps the source binding and package state together
 // Integration: preview must use the same versioned project-trust row as admission.
 test("preview refuses stale project trust before resolving or preparing a source", async () => {
   const { packageScope } = await import("./packages-store/packages")
-  const { EXTENSIONS_CONSENT_VERSION } = await import("./codepuppy-ext-trust")
+  const { EXTENSIONS_CONSENT_VERSION } = await import("../../../ext/host/main/codepuppy-ext-trust")
   const root = mkdtempSync(join(tmpdir(), "host-code-preview-trust-"))
   const fixture = packageStoreFixture(root)
   const scope = packageScope({ project: root })

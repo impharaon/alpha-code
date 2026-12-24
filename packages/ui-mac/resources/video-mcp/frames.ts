@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, rm } from "node:fs/promises"
 import { cachePath, digest, publish, readPublished, withMediaLock } from "./cache"
-import { frame, type Frame, type FrameSelection } from "./contracts"
+import { frame, type Frame, type FrameSelection } from "../../../ext/host/video-mcp/contracts"
 import { readFrameText } from "./ocr"
 import { runComponent } from "./process"
 import { fail, type VideoRuntime } from "./runtime"

@@ -3,7 +3,7 @@ import { decodePlatformPayloadIndexV1, pluginRelativePath, pluginTreeDigest, sha
 import { manifestSha256Hex, packageFilesFromArchive, readPreinstallSeed, seedPackageFiles, seedPackageIds } from "../first-party-seed"
 import { resourcesRoot } from "../runtime-resources"
 import { RETIRED_OFFICE_MCP_REASON } from "../ext-mcp-policy"
-import { isRetiredOfficeMcp, retiredCommunityOfficeFor } from "../../shared/office-advisories"
+import { isRetiredOfficeMcp, retiredCommunityOfficeFor } from "../../../../ext/host/shared/office-advisories"
 import { isLocalPackageId, LOCAL_PACKAGE_ID_PREFIX } from "../../shared/local-package-namespace"
 import { PACKAGE_FETCH_TIMEOUT_MS, evaluatePackageForHost, packageHostPlatform, type PackageInstallabilityDeps } from "../package-installability"
 import type { DecodedCatalog } from "../catalog-channels"

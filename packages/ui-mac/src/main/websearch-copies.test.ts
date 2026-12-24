@@ -90,13 +90,13 @@ const DOCUMENTED_MENTIONS = [
 ]
 const EGRESS_PRIMITIVES = [/HttpClientRequest\./, /\bfetch\s*\(/, /\.callTool\s*\(/, /new\s+Request\s*\(/]
 
-/** 生产源码与静态资产:各包 `src/` 下 git 可见的 TS / TSX / JSON,去掉测试、cases 与类型声明。 */
+/** 生产源码与静态资产:各包 `src/` 与 ext 的 `host/`、`engine/` 下 git 可见的 TS / TSX / JSON,去掉测试、cases 与类型声明。 */
 function productionSources(): Array<{ path: string; text: string }> {
   const listed = Bun.spawnSync(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "packages"], { cwd: REPO_ROOT })
   return listed.stdout
     .toString()
     .split("\0")
-    .filter((path) => /^packages\/[^/]+\/src\/.*\.(?:tsx?|json)$/.test(path) && !/\.(test|spec|cases)\.tsx?$|\.d\.ts$/.test(path))
+    .filter((path) => /^packages\/[^/]+\/(?:src|host|engine)\/.*\.(?:tsx?|json)$/.test(path) && !/\.(test|spec|cases)\.tsx?$|\.d\.ts$/.test(path))
     .map((path) => ({ path, text: read(path) }))
 }
 const sources = productionSources()
@@ -170,7 +170,7 @@ describe("websearch 执行副本普查(#223 R3 · R4 起降为纵深)", () => {
     // 云腿与本地腿的判决函数都恰好返回 webSearch.killSwitch(此前是两个恒等于它的环境变量,可以漂成不相等)
     expect(extGate.match(/\n  return bootstrap\.webSearch\.killSwitch\n/g)?.length).toBe(2)
     // 退役的信道名一个都不在 sidecar 白名单里(没有读者由 bootstrap-env-readers.test.ts 判)
-    const allowlist = read("packages/ui-mac/src/main/sidecar-env.ts")
+    const allowlist = read("packages/ext/host/main/sidecar-env.ts")
     for (const name of ["CODEPUPPY_LOCAL_WEBSEARCH_DENY", "CODEPUPPY_CLOUD_WEBSEARCH_DENY", "CODEPUPPY_CLOUD_MCP_ARM", "CODEPUPPY_CLOUD_MCP_DEF", "CODEPUPPY_CLOUD_MCP_SERVER", "CODEPUPPY_CLOUD_MCP_URL", "CODEPUPPY_MCP_TOKEN"])
       expect(allowlist).not.toContain(`"${name}"`)
   })
@@ -192,7 +192,7 @@ describe("websearch 执行副本普查(#223 R3 · R4 起降为纵深)", () => {
   // 「kill-switch 分支写的是中和条目」(注入面不再写任何云 MCP 条目)。行为判据换成 codepuppy-config-injection.test.ts
   // 「kill-switch:…配置里没有任何云 MCP 条目」与「平台代付:…引擎配置里没有云 MCP server」;这里只留一道残留棘轮。
   test("`#1897` 注入面不再有云 MCP 的写法(定义工厂、中和条目、云 server 名都不在)", () => {
-    const injection = read("packages/ui-mac/src/main/codepuppy-config-injection.ts")
+    const injection = read("packages/ext/host/main/codepuppy-config-injection.ts")
     expect(injection).toContain("applyWebSearchDenies(") // 手段自证:读的是真注入面
     for (const token of ["materializeCloudMcpConfig", "WITHHELD_CLOUD_MCP", "cloudMcp.name", "cloudMcpWithheld"]) expect([token, injection.includes(token)]).toEqual([token, false])
     expect(injection).not.toMatch(/process\.env\[[A-Z_]*CLOUD_MCP/)

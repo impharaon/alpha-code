@@ -1,7 +1,7 @@
 // 设置 · 模型与服务商:平台模型目录、自带密钥与自定义节点测试。沿用既有 models / providers 通道(凭据仍归 main)。
-import type { CustomProviderSummary, EffectiveCatalog, ProviderInput, ProviderKeyStatus, ProviderResult, ProviderTestInput, ProviderTestResult } from "../../shared/codepuppy-model-types"
+import type { CustomProviderSummary, EffectiveCatalog, ProviderInput, ProviderKeyStatus, ProviderResult, ProviderTestInput, ProviderTestResult } from "../../../../ext/host/shared/codepuppy-model-types"
 
-export type { ByokProvider, CustomProviderSummary, EffectiveCatalog, PlatformModel, ProviderInput, ProviderKeyState, ProviderKeyStatus, ProviderTestInput } from "../../shared/codepuppy-model-types"
+export type { ByokProvider, CustomProviderSummary, EffectiveCatalog, PlatformModel, ProviderInput, ProviderKeyState, ProviderKeyStatus, ProviderTestInput } from "../../../../ext/host/shared/codepuppy-model-types"
 
 export const modelsService = {
   catalog: (): Promise<EffectiveCatalog> => window.api.models.catalog(),

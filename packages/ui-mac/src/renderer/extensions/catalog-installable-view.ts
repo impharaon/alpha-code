@@ -5,7 +5,7 @@ import {
   RETIRED_COMMUNITY_OFFICE_CONNECTORS,
   isRetiredOfficeMcp,
   retiredCommunityOfficeFor,
-} from "../../shared/office-advisories"
+} from "../../../../ext/host/shared/office-advisories"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { decodeEntryCuration } from "../../shared/catalog-curation"
 import type { CatalogEntry } from "./catalog-types"

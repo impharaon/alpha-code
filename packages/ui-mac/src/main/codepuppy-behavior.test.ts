@@ -1,6 +1,6 @@
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
-import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
+import { credentialLayout, readCredentialTable } from "../../../ext/host/main/codepuppy-secret-files"
 // `#1240`(REQ-154 T5)—— codepuppy-behavior 质量基线的**执行级**闸门。
 //
 // 本票只承诺一个**结构事实**:那段质量基线经生产注入链路落进 `instructions`,且落进去的字节
@@ -21,8 +21,8 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 
-import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
-import { injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { CODEPUPPY_BEHAVIOR_MD } from "../../../ext/host/main/codepuppy-behavior"
+import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { handOverCredentials } from "../../test-component/credential-table"
 

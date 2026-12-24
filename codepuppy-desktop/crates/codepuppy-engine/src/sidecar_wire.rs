@@ -8,7 +8,7 @@
 //!
 //! - Family 1 (`SidecarControlMessage`, host ⇄ sidecar lifecycle). The start, stop and
 //!   credential commands carry the TypeScript `SidecarControlMessage` body verbatim, `type`
-//!   included, so `parseSidecarCommand` (`packages/ui-mac/src/main/sidecar-protocol.ts`) accepts
+//!   included, so `parseSidecarCommand` (`packages/ext/host/main/sidecar-protocol.ts`) accepts
 //!   it; the envelope kind stays the native routing name. The other family-1 messages still
 //!   carry native bodies. The envelope `requestId` is the correlation id of requests such as the
 //!   write probe.

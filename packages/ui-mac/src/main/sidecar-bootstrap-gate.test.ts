@@ -2,7 +2,7 @@
 // codepuppy-sidecar-wiring.test.ts 的 ANCHOR 钉;真引擎入口那一半在 sidecar-engine-host.cases.ts(沙箱里 import engine-embed)。
 import { afterEach, describe, expect, test } from "bun:test"
 import { __resetCodePuppyBootstrapForTests, tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "./sidecar-bootstrap-gate"
+import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../ext/host/main/sidecar-bootstrap-gate"
 
 const document = {
   v: 3,

@@ -13,8 +13,8 @@ import { SessionEvent } from "../../schema/src/session-event.ts"
 import { Bus } from "../../core/src/bus.ts"
 import { Location } from "../../core/src/location.ts"
 import { Session } from "../../core/src/session.ts"
-import { buildReloadRequest, parseCodePuppySidecarInbound } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
-import { publishInProcessEngine } from "../../ui-mac/src/main/in-process-engine"
+import { buildReloadRequest, parseCodePuppySidecarInbound } from "../host/main/codepuppy-sidecar-messages"
+import { publishInProcessEngine } from "../host/main/in-process-engine"
 
 const sent: unknown[] = []
 const listeners: Array<(event: { data: unknown }) => void> = []

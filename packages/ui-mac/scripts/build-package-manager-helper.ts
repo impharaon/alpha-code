@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process"
 import { mkdirSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { FENCE_ADDON_ARCHS, FENCE_ADDON_BUILD_DIR } from "./build-fence-addon"
+import { FENCE_ADDON_ARCHS } from "../../ext/scripts/build-fence-addon"
 import { PACKAGE_MANAGER_HELPER } from "../src/main/package-manager-helper"
 
-export const PACKAGE_MANAGER_HELPER_SOURCE = join(import.meta.dirname, "../native/codepuppy-fence/package_manager_helper.m")
-export const PACKAGE_MANAGER_HELPER_OUT = join(FENCE_ADDON_BUILD_DIR, PACKAGE_MANAGER_HELPER)
+export const PACKAGE_MANAGER_HELPER_SOURCE = join(import.meta.dirname, "../../ext/native/codepuppy-fence/package_manager_helper.m")
+export const PACKAGE_MANAGER_HELPER_OUT = join(import.meta.dirname, "../native/codepuppy-fence/build", PACKAGE_MANAGER_HELPER)
 
 /** Local build uses a strict ad-hoc signature; production packaging replaces only its signing identity. */
 export function buildPackageManagerHelper(out = PACKAGE_MANAGER_HELPER_OUT) {

@@ -4,7 +4,7 @@
 // 与 codepuppy-contract-health 分工:那边只承载 `ContractIncompatibleError`;本模块承载「这次目录刷新的结局」(成功 `null`,
 // 失败即分类码)。contract-incompatible 两边都记,renderer 靠契约横幅在场时自抑制避免重叠(见 Banner.tsx)。
 import { ipcMain, type BrowserWindow } from "electron"
-import type { CatalogFailureMeta, CatalogRefreshHealth } from "../shared/codepuppy-model-types"
+import type { CatalogFailureMeta, CatalogRefreshHealth } from "../../../ext/host/shared/codepuppy-model-types"
 import { getLogger } from "./logging"
 
 // REQ-237 `#1556`(方案 §2.1 / I10):两份目录(平台、BYOK 预置目录)的结局**按文档**各存一格,一份成功只清它自己那一格。

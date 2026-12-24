@@ -3,7 +3,7 @@
 // 冻结稿 `2026-12-07-1994-ux-convergence/frames.html#hub-stage-status` 的状态矩阵:左栏一个词(已启用只有绿点),
 // 问题入口一句话 + 一个动作。只有这个包自己的操作在跑时才转圈。
 import type { Status } from "../design-system/contracts"
-import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { ExtensionStatusProjectionV1 } from "../../../../ext/host/shared/extension-status-projection"
 
 export type ExtensionProblemAction = "authorize" | "configure" | "reconnect" | "retry" | "view"
 

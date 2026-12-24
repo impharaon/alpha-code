@@ -15,7 +15,7 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 // 供数方全是生产的:main 的 `preferAppEnv` + `spawnLocalServer`(假 fork 记下交给 sidecar 的 env 与 start 消息;围栏计划与出网代理端口
 // 由测试给定,同 server.test.ts)→「sidecar 这一步」(sidecar.ts 顶层取 parentPort,结构上不能 import;这里照它 `start()` 的顺序做:
 // 没有冻结快照、只有 fork 给它的那份 env 与 start 消息)→ 生产 `injectCodePuppyConfig` → 生产 `buildEngineServerOptions` + 嵌入式引擎
-// (`engine/engine-embed.ts`,与 dist-engine 同一个入口)+ 真 ext(以本地目录插件装,入口 `server.js` 指向 `packages/ext/src/plugin.ts`)。
+// (`packages/ext/engine/engine-embed.ts`,与 dist-engine 同一个入口)+ 真 ext(以本地目录插件装,入口 `server.js` 指向 `packages/ext/src/plugin.ts`)。
 // 代表性启动:已登录(dev 平台令牌、合成凭据)、平台模型地址指本机桩、有账户分区、darwin 出网代理端口、围栏计划、
 // 已初始化的环境快照(prod ⇒ 通道 stable)、出厂技能目录。P-06 那五个开关不进记录(design §10 R6 让它们有意改变)。
 //
@@ -26,9 +26,9 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 //   ⑤ 平台模型桩收到的凭据头(经 ext 的请求钩子现读凭据文件)。
 //
 // 本文件由同名 `.test.ts` 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
-import type { EngineFetch } from "./in-process-engine"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
 import type { DocumentHostReplyMessage } from "@opencode/util/codepuppy-document"
 import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
@@ -77,14 +77,14 @@ mock.module("./codepuppy-keychain-backend", () => ({
 mock.module("./codepuppy-ext-plugin", () => ({ EXT_PLUGIN_ENTRY: "server.js", resolveExtPluginPath: () => ({ path: extDir }) }))
 const { preferAppEnv, spawnLocalServer, resolveShellProbeRoots } = await import("./server")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
-const { initCodePuppyEnvironment, resolveCodePuppyGlobalRoot, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
-const { acceptCodePuppyBootstrap } = await import("./sidecar-bootstrap-gate")
+const { initCodePuppyEnvironment, resolveCodePuppyGlobalRoot, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
+const { acceptCodePuppyBootstrap } = await import("../../../ext/host/main/sidecar-bootstrap-gate")
 const { __resetCodePuppyBootstrapForTests } = await import("@opencode/util/codepuppy-bootstrap")
 const { initializeArtifactQuotaEnvironment, ARTIFACT_QUOTA_MACHINE_ID_FILE } = await import("./artifact-service")
-const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
-const { buildEngineServerOptions } = await import("./engine-server-options")
-const { withEngineAuthorization } = await import("./engine-authorization")
-const { credentialLayout, readCredentialTable, secretFilePath } = await import("./codepuppy-secret-files")
+const { injectCodePuppyConfig } = await import("../../../ext/host/main/codepuppy-config-injection")
+const { buildEngineServerOptions } = await import("../../../ext/host/main/engine-server-options")
+const { withEngineAuthorization } = await import("../../../ext/host/main/engine-authorization")
+const { credentialLayout, readCredentialTable, secretFilePath } = await import("../../../ext/host/main/codepuppy-secret-files")
 const { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } = await import("@opencode/util/codepuppy-credentials")
 const { parseDocumentHostRequest } = await import("@opencode/util/codepuppy-document")
 const { engineNetFailurePath } = await import("@opencode/schema/codepuppy-net-failure")
@@ -231,7 +231,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
     }
   }
   fs.mkdirSync(inputs.initialDirectory, { recursive: true })
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   let fetch: EngineFetch | undefined
   const engine = await startEngine({ ...options, config: { ...options.config, content: JSON.stringify(runnable) } }, {
     onDispatch: (dispatch) => (fetch = withEngineAuthorization(dispatch, "cp-parity")),

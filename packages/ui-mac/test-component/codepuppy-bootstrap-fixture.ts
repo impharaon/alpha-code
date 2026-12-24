@@ -1,5 +1,5 @@
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
-import { configureUserDataPath } from "../src/main/user-data-path"
+import { configureUserDataPath } from "../../ext/host/main/user-data-path"
 import { mkdirSync } from "node:fs"
 import { configureEngineStoragePaths } from "../src/main/engine-paths"
 import type { NormalizeEngineConfigDocument, EngineDocumentCheck } from "@opencode/core/config/codepuppy-document-shape"
@@ -8,7 +8,7 @@ import type { NormalizeEngineConfigDocument, EngineDocumentCheck } from "@openco
 import os from "node:os"
 import path from "node:path"
 import { buildCodePuppyBootstrap } from "../src/main/codepuppy-bootstrap-build"
-import { codepuppyGlobalRoot } from "../src/main/engine-config-truth"
+import { codepuppyGlobalRoot } from "../../ext/host/main/engine-config-truth"
 import {
   engineGlobalConfigDirectory,
   resolveEngineStoragePaths,

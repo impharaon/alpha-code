@@ -14,7 +14,7 @@ import {
   attachmentRelPath,
   type AttachmentReader,
   type AttachmentStageResult,
-} from "../shared/attachment-path"
+} from "../../../ext/host/shared/attachment-path"
 import { ensureCodePuppyScaffold, safeResolveInCodePuppy, sanitizeArtifactName } from "./codepuppy-workdir"
 
 /** 净化后仍以读取工具要求的扩展名结尾(超长截断、dotfile 回退都不能把扩展名弄丢,否则读取工具拒收)。 */

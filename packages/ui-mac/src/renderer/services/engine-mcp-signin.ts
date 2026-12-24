@@ -3,7 +3,7 @@
 // 登录进行中经登记处让界面交回回调地址或取消;失败状态的 Code Puppy 登记码只用 schema 包的 `parseFailureCode` 读回。
 import type { FormInfo, McpServer } from "@opencode/client/promise"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
-import { connectorAuthFailureOf } from "../../shared/extension-status-projection"
+import { connectorAuthFailureOf } from "../../../../ext/host/shared/extension-status-projection"
 import type { ElicitationField, EngineApi, McpElicitationReply, McpElicitationRequest, McpSignInRequest, McpSignIns, McpStatus } from "../../shared/engine-types"
 
 const at = (directory?: string) => (directory ? { location: { directory } } : {})

@@ -4,7 +4,7 @@ import { CLOUD_VIDEO_TOOL, createCloudVideoTool } from "./video-understanding"
 import { createHubBridge } from "./hub-bridge"
 import { createUnattendedState } from "./policy/unattended"
 import type { ToolEditor, ToolContext } from "@opencode/plugin/promise/tool"
-import type { VideoBridgeRequest } from "../../ui-mac/src/shared/video-understanding"
+import type { VideoBridgeRequest } from "../host/shared/video-understanding"
 const producer = path.resolve(
   import.meta.dir,
   "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding",

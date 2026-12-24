@@ -12,10 +12,10 @@ import {
   type CapabilityRule,
   type CapabilityRuleEntry,
   type CapabilityRulesDocument,
-} from "../shared/tool-policy-wire"
-import { writeFileAtomicSync } from "./ext-atomic-fs"
-import { layoutPaths } from "./user-data-layout"
-import { addonCommandText } from "../shared/extension-runtime-snapshot"
+} from "../../../ext/host/shared/tool-policy-wire"
+import { writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { addonCommandText } from "../../../ext/host/shared/extension-runtime-snapshot"
 
 /**
  * 登录账户的策略分区值(REQ-236 `#1575`):「本安装随机标识 + 账户标记」的哈希,不是凭据。两者缺一 = 未登录 / 不给分区,

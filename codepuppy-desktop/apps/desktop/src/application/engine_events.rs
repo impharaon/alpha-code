@@ -608,7 +608,7 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
 }
 
 /// The folders `asked` wants to write in (`directoryAccess` of
-/// `packages/ui-mac/src/shared/directory-write-approval.ts`), when an approval opens each of them as a
+/// `packages/ext/host/shared/directory-write-approval.ts`), when an approval opens each of them as a
 /// whole: the folders its targets name are exactly those it asks to use. `None` for a request to read, one
 /// that names more or less than it asks for, and one for a new path, whose `directory` is only what the path
 /// will be made in: opening that would open more than was asked for.

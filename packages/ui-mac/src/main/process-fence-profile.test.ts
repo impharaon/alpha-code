@@ -40,7 +40,7 @@ import {
   type ProcessFenceProfileInput,
   type ProcessFenceWriteRule,
   type WorkspaceUnionInput,
-} from "./process-fence-profile"
+} from "../../../ext/host/main/process-fence-profile"
 
 const HOME = "/Users/alpha"
 /** `#1390`:应用状态根 = 三个 env 根与 CAS 的父目录(codepuppy-environment.ts defaultCodePuppyBaseRoot)。 */

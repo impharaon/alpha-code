@@ -544,8 +544,8 @@ mod tests {
         // The published reader accepts the file as is, and the published writer produces the same bytes.
         let script = r#"
 import { readFileSync } from "node:fs"
-import { readCustomProviderTruth } from "./src/main/custom-provider-truth.ts"
-import { writeCustomProviderTruth } from "./src/main/custom-provider-truth-write.ts"
+import { readCustomProviderTruth } from "./host/main/custom-provider-truth.ts"
+import { writeCustomProviderTruth } from "../ui-mac/src/main/custom-provider-truth-write.ts"
 const logs = []
 const read = readCustomProviderTruth(process.env.TRUTH, { readFileSync, log: line => logs.push(line) })
 let written = null

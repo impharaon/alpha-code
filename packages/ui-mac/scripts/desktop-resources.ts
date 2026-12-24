@@ -7,7 +7,7 @@
 // 复制用 APFS clone(COPYFILE_FICLONE,不支持时退回普通复制):不移动、不改写任何缓存或受控资源。
 import fs from "node:fs"
 import path from "node:path"
-import { VIDEO_DECLARATION_ID } from "../src/shared/video-service.ts"
+import { VIDEO_DECLARATION_ID } from "../../ext/host/shared/video-service.ts"
 import { GENERATED_RESOURCES_DIR, resolveDesktopResources, type DesktopResources } from "../src/shared/desktop-resources.ts"
 import {
   bundledRuntimes,

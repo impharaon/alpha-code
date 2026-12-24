@@ -1,5 +1,5 @@
 import { createLayerStore } from "./layer-store"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { SETTINGS_STORE, UPDATER_STORE, NEW_LAYOUT_SEEDED_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import {

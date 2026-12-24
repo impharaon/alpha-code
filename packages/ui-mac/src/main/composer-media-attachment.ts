@@ -2,7 +2,7 @@ import { open, realpath } from "node:fs/promises"
 import path from "node:path"
 import { runComponent } from "../../resources/video-mcp/process"
 import { probeInfo, sourceIdentity } from "../../resources/video-mcp/source"
-import { mediaKindOf, type MediaAttachmentResult } from "../shared/media-attachment"
+import { mediaKindOf, type MediaAttachmentResult } from "../../../ext/host/shared/media-attachment"
 
 /** Real paths each renderer registered from a File the user chose, with the file identity/version seen then. */
 const registered = new Map<string, { bytes: number; identity: string }>()

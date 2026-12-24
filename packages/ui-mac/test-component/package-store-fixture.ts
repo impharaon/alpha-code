@@ -1,14 +1,14 @@
 import cloudSamples from "../../codepuppy-kernel/test/official-cloud-samples.json"
-import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests, tryGetCodePuppyEnvironment } from "../src/main/codepuppy-environment"
+import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests, tryGetCodePuppyEnvironment } from "../../ext/host/main/codepuppy-environment"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { canonicalJsonBytes, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2, type TargetPlatform } from "@codepuppy/kernel"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { initializePackagesStore, packagesStore, closePackagesStore } from "../src/main/packages-store/service"
 import { installPackage, type PackageScope } from "../src/main/packages-store/packages"
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstrap } from "./codepuppy-bootstrap-fixture"
-import type { McpConfigLeafV1 } from "../src/shared/plugin-install"
+import type { McpConfigLeafV1 } from "../../ext/host/shared/plugin-install"
 
 /** Own canonical ledger fixtures. Foreign source conversion tests use the pinned plugin-helper corpus instead. */
 export function packageStoreFixture(userData: string, platform?: TargetPlatform) {

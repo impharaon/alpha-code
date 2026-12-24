@@ -3,20 +3,20 @@ import { join } from "node:path"
 import { sourceOf, sourceIdentity } from "./package-source"
 export { sourceOf, pluginContentDigest } from "./package-source"
 import { canonicalJson, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
-import type { ConnectorDeclarationV1, InstallConnectsV1, InstallOutcomeV1, InstallRequestV1 } from "../shared/plugin-install"
+import type { ConnectorDeclarationV1, InstallConnectsV1, InstallOutcomeV1, InstallRequestV1 } from "../../../ext/host/shared/plugin-install"
 import { createPluginSources, allPluginSourcesSucceeded, installPlanned, installRefKey, planConvertedInstall, pluginRuntimeIdentity, shownCovers, type InstallRefV1, type PlannedInstallV1, type ResolvedInstallSourceV1 } from "./plugin-sources"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import { convertCreatedPlugin } from "./created-plugin"
 import { installPackage, setPackageState, packageScope, type PackageScope } from "./packages-store/packages"
 import { installedPackages } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
-import { layoutPaths } from "./user-data-layout"
-import { isHubRequestId } from "./codepuppy-sidecar-messages"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { isHubRequestId } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import type { PackageAdmissionDeps } from "./package-admission"
 import { installDesktopPackageV1 } from "./package-admission"
 import { prepareHostCode, hostCodeSourceKey } from "./host-code-prepare"
-import { diagnosticNotRunning } from "../shared/plugin-install"
+import { diagnosticNotRunning } from "../../../ext/host/shared/plugin-install"
 
 type Dependencies = {
   userDataPath: string
@@ -216,7 +216,7 @@ export async function installCapturedPlugin(
   converted: import("@codepuppy/kernel").ConvertedPlugin & {
     capture: Capture
     runtimeIdentity?: string
-    commandSource?: Omit<import("../shared/installed-plugin-package").CommandSourceBinding, "identity">
+    commandSource?: Omit<import("../../../ext/host/shared/installed-plugin-package").CommandSourceBinding, "identity">
     publisher?: import("./plugin-sources").CandidateV1["publisher"]
   },
   scope: import("./packages-store/packages").PackageScope,

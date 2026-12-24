@@ -3,8 +3,8 @@
 // 重启引擎是显式动作,只在用户点击时执行。3C 的四节经 `registerSettingsSlot` 挂内容。
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
 import type { ExtensionStorageResult, ExtensionStorageSnapshot } from "../../../shared/settings-adapters"
-import type { NetworkEgressApi } from "../../../shared/network-egress-wire"
-import type { ToolPolicyApi } from "../../../shared/tool-policy-wire"
+import type { NetworkEgressApi } from "../../../../../ext/host/shared/network-egress-wire"
+import type { ToolPolicyApi } from "../../../../../ext/host/shared/tool-policy-wire"
 import { CodePuppySettingsTools, createToolsView, ToolsHeader, type ToolsView } from "../../codepuppy-ui/settings-tools"
 import { SettingsNetworkEgress } from "../../codepuppy-ui/settings-network-egress"
 import { takeProblemAction, unresolvedProblems } from "../../codepuppy-ui/problems"

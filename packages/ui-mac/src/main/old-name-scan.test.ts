@@ -267,6 +267,7 @@ describe("旧名扫描门 (#1570)", () => {
     expect(OWNED_PACKAGES).toContain("codepuppy-contracts-consumer")
     for (const prefix of [
       "packages/ext/src/",
+      "packages/ext/host/",
       "packages/ui-mac/src/main/",
       "packages/codepuppy-contracts-consumer/src/",
       "packages/ext/src/policy/",
@@ -285,7 +286,7 @@ describe("旧名扫描门 (#1570)", () => {
     expect(SELF_TEST).toEqual([])
     expect(HITS.length).toBeGreaterThan(0)
     // 两个独立来源各取一个锚:迁移源常量(代码),仓库名(CI 配置)
-    expect(HITS.some((h) => h.path === "packages/ui-mac/src/main/engine-config-truth.ts" && h.text.includes('"alpha-keychain"'))).toBe(true)
+    expect(HITS.some((h) => h.path === "packages/ext/host/main/engine-config-truth.ts" && h.text.includes('"alpha-keychain"'))).toBe(true)
     expect(HITS.some((h) => h.path.startsWith(".github/workflows/") && h.text.includes("alpha-code"))).toBe(true)
   })
 

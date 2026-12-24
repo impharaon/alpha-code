@@ -25,7 +25,7 @@ import {
   type ToolPolicyState,
   type ToolPolicySubject,
 } from "../../../schema/src/codepuppy-tool-policy"
-import { USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { USER_GLOBAL_WORKSPACE } from "../../host/shared/tool-policy-wire"
 import { managedCapDenies, readManagedPolicy, type ManagedPolicyResult } from "./managed"
 import {
   canonicalJsonDigest,

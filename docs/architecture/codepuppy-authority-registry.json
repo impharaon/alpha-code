@@ -430,7 +430,7 @@
         "packages/opencode/src/session/prompt.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
+        "file": "packages/ext/host/main/codepuppy-config-injection.ts",
         "ladder": "main (injected tier agents) + ext agent transform registered at the first prompt (packages/ext/src/external-directory-rule.ts: the R2 external_directory ask after the engine's base rules, before every config rule) + the re-taken packages/core/src/config/plugin/command.ts (codepuppy(#1573 E4): a command that runs as another agent takes the subagent permission path before switching)"
       },
       "tests": [
@@ -1117,7 +1117,7 @@
       },
       "mechanism": {
         "file": "packages/core/src/plugin/plan.ts",
-        "ladder": "L3 (re-taken file, one value: codepuppy(I-13 D13) at plan.ts:31 — the plan directory is path.join(global.data, \"plan\"); the persisted Plan-mode reminder, the plan agent's edit allowance and the refusal text all carry that value. A plugin hook can add an allow rule but cannot change the reminder that tells the model where to write. The upstream test plan.test.ts pins that directory and is re-taken with it, :27 only. The fence side — CF-9 for the whole ~/.opencode, W16 deleted, the planner never pre-creates ~/.opencode — lives in packages/ui-mac/src/main/process-fence-profile.ts / process-fence-plan.ts, L0 Code Puppy code.)"
+        "ladder": "L3 (re-taken file, one value: codepuppy(I-13 D13) at plan.ts:31 — the plan directory is path.join(global.data, \"plan\"); the persisted Plan-mode reminder, the plan agent's edit allowance and the refusal text all carry that value. A plugin hook can add an allow rule but cannot change the reminder that tells the model where to write. The upstream test plan.test.ts pins that directory and is re-taken with it, :27 only. The fence side — CF-9 for the whole ~/.opencode, W16 deleted, the planner never pre-creates ~/.opencode — lives in packages/ext/host/main/process-fence-profile.ts / process-fence-plan.ts, L0 Code Puppy code.)"
       },
       "tests": [
         {
@@ -1158,7 +1158,7 @@
       },
       "mechanism": {
         "file": "packages/util/src/codepuppy-credentials.ts",
-        "ladder": "L3 (re-taken files, annotated: codepuppy(I-20) in packages/core/src/config.ts — the explicit file and the inline content pull the table before their own load and substitute only at the closed list of positions, other documents untouched; codepuppy(#1562, I-20) in packages/core/src/mcp/client.ts — the governed cloud connector's per-request credential comes from readCodePuppyCredential) + Code Puppy-owned util table (globalThis slots, one reader per bundle) + main ↔ sidecar messages (packages/ui-mac/src/main/sidecar-credentials.ts; T1 in server.ts start, T2 after applyPlatformCredentialsHot, pulls answered synchronously) + the extension's five default readers switched to the table"
+        "ladder": "L3 (re-taken files, annotated: codepuppy(I-20) in packages/core/src/config.ts — the explicit file and the inline content pull the table before their own load and substitute only at the closed list of positions, other documents untouched; codepuppy(#1562, I-20) in packages/core/src/mcp/client.ts — the governed cloud connector's per-request credential comes from readCodePuppyCredential) + Code Puppy-owned util table (globalThis slots, one reader per bundle) + main ↔ sidecar messages (packages/ext/host/main/sidecar-credentials.ts; T1 in server.ts start, T2 after applyPlatformCredentialsHot, pulls answered synchronously) + the extension's five default readers switched to the table"
       },
       "tests": [
         {
@@ -1234,7 +1234,7 @@
         "packages/core/src/database/v1-migration.bun.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/engine/v1-migration-transform.ts",
+        "file": "packages/ext/engine/v1-migration-transform.ts",
         "ladder": "Build-time rewrite, takeover-equivalent (R14; ruling #1666 comment 6737732975 item 6, option (a)): the sidecar engine build rewrites upstream packages/core/src/database/v1-migration.bun.ts so the decoder keeps a v1 tool part's display and migrateTool writes it to state.metadata.codepuppyDisplay; never inferred, never overwritten; each rewritten source text must appear exactly once or the build fails"
       },
       "tests": [
@@ -1385,7 +1385,7 @@
       ],
       "mechanism": {
         "file": "packages/ext/src/output-budget.ts",
-        "ladder": "L0 (session.hook context / compaction / generate / title in the extension; the real limits are injected by packages/ui-mac/src/main/codepuppy-models.ts)"
+        "ladder": "L0 (session.hook context / compaction / generate / title in the extension; the real limits are injected by packages/ext/host/main/codepuppy-models.ts)"
       },
       "tests": [
         {
@@ -1506,7 +1506,7 @@
         "packages/opencode/src/session/llm.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/main/sidecar-env.ts",
+        "file": "packages/ext/host/main/sidecar-env.ts",
         "ladder": "main (the sidecar environment allow-list lets no OTEL_* through; OpenCode 2's only telemetry export is OTLP configured from those variables)"
       },
       "tests": [
@@ -1981,7 +1981,7 @@
       "lane": "L5 (#1667)",
       "takeovers": [],
       "mechanism": {
-        "file": "packages/ui-mac/src/main/sidecar-stop.ts",
+        "file": "packages/ext/host/main/sidecar-stop.ts",
         "ladder": "main → sidecar (the stop message closes the engine's start() scope once, OOR-2; a 6 s backstop kills an unresponsive sidecar)"
       },
       "tests": [
@@ -2127,7 +2127,7 @@
       "takeovers": [],
       "mechanism": {
         "file": "packages/ext/src/provider-allow.ts",
-        "ladder": "L0 plugin hooks. The injection (packages/ui-mac/src/main/codepuppy-config-injection.ts) writes the provider.use policies (deny * then allow each injected id) into the explicit file and the inline document, and publishes the same allow list in the sidecar process as a frozen in-process handoff (#1698 design R30: the in-process-engine.ts shape, not the environment, so engine-spawned children cannot read it and in-process code cannot rewrite it). The policies alone are outranked by the global folder: OpenCode 2 evaluates cross-document policies earliest-loaded first and loads the global folder before the explicit file (packages/core/src/config.ts). The extension therefore refuses a model request for any other provider in session.hook(\"model.request\"), and once plugin activation has settled (opencode.config.policy appears in the plugin list; config providers are added by that post-phase) registers a provider.transform that removes every other provider, re-placed last after each plugin re-activation. The managed-policy layer is not reachable from the embedding host: start() options carry no config.system (packages/server/src/options.ts, routes.ts)."
+        "ladder": "L0 plugin hooks. The injection (packages/ext/host/main/codepuppy-config-injection.ts) writes the provider.use policies (deny * then allow each injected id) into the explicit file and the inline document, and publishes the same allow list in the sidecar process as a frozen in-process handoff (#1698 design R30: the in-process-engine.ts shape, not the environment, so engine-spawned children cannot read it and in-process code cannot rewrite it). The policies alone are outranked by the global folder: OpenCode 2 evaluates cross-document policies earliest-loaded first and loads the global folder before the explicit file (packages/core/src/config.ts). The extension therefore refuses a model request for any other provider in session.hook(\"model.request\"), and once plugin activation has settled (opencode.config.policy appears in the plugin list; config providers are added by that post-phase) registers a provider.transform that removes every other provider, re-placed last after each plugin re-activation. The managed-policy layer is not reachable from the embedding host: start() options carry no config.system (packages/server/src/options.ts, routes.ts)."
       },
       "tests": [
         {
@@ -2153,8 +2153,8 @@
         "packages/core/src/plugin/internal.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
-        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ui-mac/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay. Approved minimal L3 for Console only when bootstrap is present; no-host retains Console and guarded is unchanged. Owner ui-mac runtime/config; upstream upgrade probe removes filter and dual-arm test turns red; rollback follows DESIGN §9."
+        "file": "packages/ext/host/main/codepuppy-config-injection.ts",
+        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ext/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay. Approved minimal L3 for Console only when bootstrap is present; no-host retains Console and guarded is unchanged. Owner ui-mac runtime/config; upstream upgrade probe removes filter and dual-arm test turns red; rollback follows DESIGN §9."
       },
       "tests": [
         {
@@ -3120,7 +3120,7 @@
         "packages/core/test/mcp.test.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/main/execution-host.ts",
+        "file": "packages/ext/host/main/execution-host.ts",
         "ladder": "L3 Environment dispatch + existing Tool/Shell/Promise seams carry authenticated call scope; L1 FSUtil replacement, process spawn floor, sandboxed file worker and main networkEgressActivity authorization own enforcement. Paired Tool/MCP unit fixtures bind the new Location dependency; they add no runtime interception."
       },
       "tests": [

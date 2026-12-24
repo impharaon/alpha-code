@@ -7,7 +7,7 @@
 // (右栏审查面板的文件卡,write/edit pill 与 diffsum 行同一通道)。
 import { createContext, useContext } from "solid-js"
 import type { TimelineMediaSource } from "../timeline-model"
-import type { StagedAttachmentMeta } from "../../../../shared/attachment-path"
+import type { StagedAttachmentMeta } from "../../../../../../ext/host/shared/attachment-path"
 import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpViewToolData } from "../../../../shared/mcp-app"
 import type { SafeIcon } from "../../../../shared/mcp-safe-icons"

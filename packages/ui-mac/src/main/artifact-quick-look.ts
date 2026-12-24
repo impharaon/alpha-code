@@ -23,7 +23,7 @@ import {
   detectOoxmlContainer,
   isPrivilegedOoxmlOpen,
   shouldGateOoxml,
-} from "../shared/ooxml"
+} from "../../../ext/host/shared/ooxml"
 
 export type RunArtifactIdentity = {
   directory: string

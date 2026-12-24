@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { writeFactoryConfig } from "./engine-explicit-config"
 // `#1392`(`#1383` 基线 §四 子票 2)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts models`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):
@@ -18,7 +18,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { providerAllowList, publishProviderAllowList } from "../../../ext/src/provider-allow"
 

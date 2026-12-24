@@ -25,7 +25,7 @@ import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { bundleFiles } from "./build-candidate"
-import { APP_BUNDLE, BUNDLE_IDS, EXECUTABLE, engineDirectory, executable } from "./candidate"
+import { APP_IDS, DATA_ROOTS, DESKTOP_CRATE, appBundle, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { expect, problems, watch } from "./verify-candidate"
@@ -38,7 +38,7 @@ const TRACE = "T09-TRACE "
 const SANDBOX_MARK = ".codepuppy-coexistence-sandbox"
 /** The Electron copy of a run has an identity of its own: macOS keeps preferences by it, whatever the home is. */
 const COPY_ID = "com.tide.codepuppy.coexistence-check"
-const OLDER_ID = BUNDLE_IDS.dev.replace(".native", "")
+const OLDER_ID = APP_IDS.dev
 /** What each client leaves in its data and the other must not have: the names it saves, its prompt, its account and its store. */
 const OLDER_MARK = "electron-side-"
 const OLDER_PROMPT = "旧端的晨报"
@@ -208,7 +208,7 @@ function stagedClient(packages: string) {
 /** The compiled desktop and the test program over the same library. */
 async function nativePrograms() {
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
-  const command = ["cargo", "test", "--no-run", "--locked", "--offline", "--manifest-path", join(repository, "codepuppy-desktop/Cargo.toml"), "-p", EXECUTABLE, "--test", NATIVE_TEST]
+  const command = ["cargo", "test", "--no-run", "--locked", "--offline", "--manifest-path", join(repository, "codepuppy-desktop/Cargo.toml"), "-p", DESKTOP_CRATE, "--test", NATIVE_TEST]
   const child = Bun.spawn([...gate, ...command, "--message-format=json"], { cwd: repository, stdout: "pipe", stderr: "ignore" })
   const [printed, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
   if (code !== 0) throw new Error(`cargo did not build the desktop:\n${command.join(" ")}`)
@@ -218,7 +218,7 @@ async function nativePrograms() {
     if (!made) throw new Error(`cargo built no ${name}`)
     return made.executable as string
   }
-  return { desktop: program(EXECUTABLE), worker: program(NATIVE_TEST) }
+  return { desktop: program(DESKTOP_CRATE), worker: program(NATIVE_TEST) }
 }
 
 /** What of the owner's a run could touch by mistake: the state of the installed client, and new names of ours in their library. */
@@ -291,7 +291,7 @@ async function main() {
   const [home, olderFolder, nativeFolder] = [at("home"), at("older"), at("native")]
   writeFileSync(join(home, SANDBOX_MARK), "")
   const support = at("home", "Library/Application Support")
-  const nativeRoot = join(support, BUNDLE_IDS.dev)
+  const nativeRoot = join(support, DATA_ROOTS.dev)
   const [log, due, stop, output] = ["changes.log", "due", "stop", "output.log"].map((name) => join(folder, name)) as [string, string, string, string]
   const copy = join(olderFolder, "Electron.app")
   const started: number[] = []
@@ -299,10 +299,10 @@ async function main() {
   const changes = () => lines<OlderChange>().filter((line) => line.change)
 
   try {
-    const app = join(nativeFolder, "Applications", APP_BUNDLE)
+    const app = join(nativeFolder, "Applications", appBundle("dev"))
     const [olderBuild, programs] = [await olderClientBuild(), await nativePrograms()]
     // After the older client, whose build uses the same folders.
-    const engine = await buildEngineRuntime({ out: engineDirectory(app), node: Bun.which("node")!, buildId: "coexistence" })
+    const engine = await buildEngineRuntime({ out: engineDirectory(app), buildId: "native267", marker: "coexistence" })
     const desktop = place(programs.desktop, executable(app))
     const worker = place(programs.worker, join(nativeFolder, "runner", NATIVE_TEST))
     const built = performance.now()

@@ -5,7 +5,7 @@
 import path from "node:path"
 import { installCodePuppyCredentialSource, publishCodePuppyCredentials, refreshCodePuppyCredentials, type CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { buildCredentialTable } from "../src/main/codepuppy-credential-table"
-import { createCredentialRequester, parseCredentialsMessage } from "../src/main/sidecar-credentials"
+import { createCredentialRequester, parseCredentialsMessage } from "../../ext/host/main/sidecar-credentials"
 
 const homes = new Set<string>()
 /** 自关围栏的用例:main 是围栏外的辅助进程(serveCredentialsFromOutside 之后,本进程不再读盘上的存放点)。 */

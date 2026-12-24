@@ -13,7 +13,7 @@ import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
 import { writeFactoryConfig, watchExplicitSources } from "./engine-explicit-config"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
@@ -74,7 +74,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
   publishTestBootstrap({ registryChannel: "dev", userData: join(sandbox.root, "created-userdata"), globalRoot: root, factoryDirs: [factory], extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "created-plugin-test", engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { file: explicit, content: JSON.stringify({ plugins: [ext, observer] }) }, models: { fetch: false }, filewatcher: true, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true })
   try {
     const client = engineClient({ url: engine.url, username: "opencode", password: "created-plugin-test" })

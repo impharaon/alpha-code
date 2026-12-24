@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { inputs, timeRange, videoToolDefinitions } from "../../resources/video-mcp/contracts"
+import { inputs, timeRange, videoToolDefinitions } from "../../../ext/host/video-mcp/contracts"
 
 test("media tool contracts reject unknown fields and invalid ranges without adding duration or frame-count limits", () => {
   expect(inputs.info.safeParse({ source: { kind: "path", path: "/a.mp4" }, extra: true }).success).toBe(false)

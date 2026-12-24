@@ -11,7 +11,7 @@ import { capabilitiesForCatalogEntry } from "../shared/ext-capability-authorizat
 import { decodeEntryCuration } from "../shared/catalog-curation"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installedPackages } from "./packages-store/queries"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { decodeCatalogInstallIntent, decodeUninstallIntent, decodeSetStateIntent, installCatalog, setInstallStateByKey, setPackageStateV1, uninstallByKey, type PlannerDeps } from "./ext-install-planner"
 
 let directory = ""

@@ -1,7 +1,7 @@
 //! The launch documents a start command carries next to its listen address: the bootstrap
 //! document (`CodePuppyBootstrap` v3 in `packages/util/src/codepuppy-bootstrap.ts`), the
 //! package-manager environment (`PackageManagerEnvironment`) and, under a Seatbelt fence, the
-//! fence runtime (`StartCommand.fence` in `packages/ui-mac/src/main/sidecar-protocol.ts`).
+//! fence runtime (`StartCommand.fence` in `packages/ext/host/main/sidecar-protocol.ts`).
 //!
 //! Every constructor applies the rules the TypeScript parsers apply (`parseCodePuppyBootstrap`,
 //! `parsePackageManagerEnvironment`, `parseFence`), so a document this module builds is never

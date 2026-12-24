@@ -1,5 +1,5 @@
 // `#1667`(#1662 L5,接口文档 I1、基线 §2.4 / §2.7,裁决书 R13、N1、F7):sidecar 里嵌的 OpenCode 2 引擎 —— 在测试进程里真起
-// (bun 直接跑 `engine/engine-embed.ts` 的源码,与打包时进 `dist-engine/engine.mjs` 的是同一个入口),HOME / XDG 全在临时沙箱里。
+// (bun 直接跑 `packages/ext/engine/engine-embed.ts` 的源码,与打包时进 `dist-engine/engine.mjs` 的是同一个入口),HOME / XDG 全在临时沙箱里。
 //
 //   ① 发布出去的进程内 fetch 和监听端口是**同一张应用图**:经它建一个会话,监听端口的 `/api/event` 收到 `session.created`。
 //      反向臂:用 `ServerFetch.make` 另建一张图(同一个库)建会话,监听端口收不到(判法同 L1a E2:事件总线每张图各一份)。
@@ -15,19 +15,19 @@ import type { Effect as EffectModule } from "effect"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { engineAuthorization, withEngineAuthorization } from "./engine-authorization"
-import { engineProjectTrust } from "./engine-project-trust"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { engineAuthorization, withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-engine-host"
-type Embed = typeof import("../../engine/engine-embed")
+type Embed = typeof import("../../../ext/engine/engine-embed")
 let embed: Embed
 const engines: Array<{ close: () => Promise<void> }> = []
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  embed = await import("../../engine/engine-embed")
+  embed = await import("../../../ext/engine/engine-embed")
 })
 
 afterAll(async () => {
@@ -199,7 +199,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
   // 关口(sidecar-bootstrap-gate.ts)要求有这个导出并让它通过,否则不起这台引擎。
   test("#1698 引擎入口导出 assertCodePuppyBootstrap:未发布 / 形状不符 ⇒ 抛,合格文档 ⇒ 通过;sidecar 关口照此放行或拒绝", async () => {
     const { __resetCodePuppyBootstrapForTests } = await import("@opencode/util/codepuppy-bootstrap")
-    const { assertEngineReadsBootstrap } = await import("./sidecar-bootstrap-gate")
+    const { assertEngineReadsBootstrap } = await import("../../../ext/host/main/sidecar-bootstrap-gate")
     const { publishTestBootstrap } = await import("../../test-component/codepuppy-bootstrap-fixture")
     __resetCodePuppyBootstrapForTests()
     try {

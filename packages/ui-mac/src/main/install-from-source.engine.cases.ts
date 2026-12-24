@@ -6,10 +6,10 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { publishInProcessEngine } from "./in-process-engine"
+import { publishInProcessEngine } from "../../../ext/host/main/in-process-engine"
 const repo = join(import.meta.dir, "../../../..")
 const reloadEndpoint = ClientApi.groups["server.location"].endpoints["location.reload"]
 const sandbox = engineSandbox()
@@ -29,7 +29,7 @@ import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { readMcpLeafStrict } from "./ext-config"
 import { setPackageStateV1 } from "./ext-install-planner"
 import { mkdtempSync, rmSync } from "node:fs"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 
 
 // The observer plugin's `tools` result (server.js below); the engine's RPC output is untyped.
@@ -63,7 +63,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
 } }
 `)
  const previous=process.cwd(); process.chdir(slot.projectDirectory)
- const {startEngine}=await import("../../engine/engine-embed")
+ const {startEngine}=await import("../../../ext/engine/engine-embed")
  let reloads=0
  registerRuntimePluginFixture(observer)
  publishTestBootstrap({ userData: sandbox.root, registryChannel: "dev", globalRoot, extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
@@ -170,7 +170,7 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  publishTestBootstrap({userData:sandbox.root,registryChannel:"dev",globalRoot:root})
  const previous=process.cwd()
  process.chdir(slot.projectDirectory)
- const {startEngine}=await import('../../engine/engine-embed')
+ const {startEngine}=await import('../../../ext/engine/engine-embed')
  const engine=await startEngine(buildEngineServerOptions({hostname:'127.0.0.1',port:0,password:'a2-failure',engineVersion:'test',databasePath:slot.databasePath,configDirectory:slot.configDirectory,config:{content:'{}'},models:{fetch:false},filewatcher:false,platform:process.platform}),{packageManagerEnvironment: {}, projectTrust:()=>true})
  try {
  const original=await captureFixture('external_plugins/playwright')

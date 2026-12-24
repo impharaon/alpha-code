@@ -14,11 +14,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
-import { fileWorkerLaunch, withLocalReach } from "./execution-spawn-floor"
-import { ProcessFenceError } from "./process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { fileWorkerLaunch, withLocalReach } from "../../../ext/host/main/execution-spawn-floor"
+import { ProcessFenceError } from "../../../ext/host/main/process-fence-apply"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 test.skipIf(process.platform !== "darwin")(
   "Electron spawn floor fences every primitive and PTY once while consuming interactive grants",
@@ -169,7 +169,7 @@ test.skipIf(process.platform !== "darwin")(
     const built = await Bun.build({
       entrypoints: [
         resolve(import.meta.dir, "../../test-fixtures/process-fence/execution-host-driver.ts"),
-        resolve(import.meta.dir, "execution-file-worker.ts"),
+        resolve(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts"),
       ],
       outdir: scratch,
       naming: "[name].js",
@@ -249,7 +249,7 @@ async function driveFloorOnBundledNode(input: { node: string; worker?: string })
   const built = await Bun.build({
     entrypoints: [
       resolve(import.meta.dir, "../../test-fixtures/process-fence/spawn-floor-driver.ts"),
-      ...(input.worker ? [] : [resolve(import.meta.dir, "execution-file-worker.ts")]),
+      ...(input.worker ? [] : [resolve(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")]),
     ],
     outdir: scratch,
     naming: "[name].js",

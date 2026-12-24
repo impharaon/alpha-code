@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // Real filesystem identities in an isolated tree. No owner files are read or written.
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { createRequire } from "node:module"
@@ -11,7 +11,7 @@ const cached = join(root, "cached"), newTab = join(root, "new-tab")
 const resolutions = new Map<string, number>()
 const require = createRequire(import.meta.url)
 const { bootFenceWorkspaceTruth, readWorkspaceTruthOrThrow, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./process-fence-profile")
+const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("../../../ext/host/main/process-fence-profile")
 const fs = { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }
 const logs: string[] = []
 const proof: Record<string, unknown>[] = []

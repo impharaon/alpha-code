@@ -12,7 +12,7 @@ import { createDocumentMainBridge } from "./document-host-bridge"
 import { officeDocsSkillsDirectory } from "./document-office-skills"
 import { documentResources } from "./document-resources"
 import { createDocumentRuntime } from "./document-runtime"
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 
 /**
  * #1761's production composition for one sidecar generation: runtime → host → main bridge on the existing sidecar lane. Its

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs"
 import { suggestPluginVersion } from "./plugin-sources"
-import { pluginOptionValue, storedPluginOption, readInstalledPluginSettings } from "../shared/installed-plugin-settings"
+import { pluginOptionValue, storedPluginOption, readInstalledPluginSettings } from "../../../ext/host/shared/installed-plugin-settings"
 import { entrySecretNeeds, optionSecretNeed, type TreeNode } from "@codepuppy/kernel"
 import type { PackageAuthorizationItemV1 } from "../shared/package-admission"
 import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"

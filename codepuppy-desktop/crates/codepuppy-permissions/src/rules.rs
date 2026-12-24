@@ -639,7 +639,7 @@ struct AccountGrants {
 }
 
 /// `<userData>/state/policy/capability-rules.json` in the V1 format
-/// (`packages/ui-mac/src/shared/tool-policy-wire.ts`): `{"version":1,"partitions":{<account>:
+/// (`packages/ext/host/shared/tool-policy-wire.ts`): `{"version":1,"partitions":{<account>:
 /// {<workspace>:[{"action","resource","effect":"allow","match"?:"exact","at"}]}}}`.
 ///
 /// The ext policy reads the same file, so the document holds exactly what V1 can state and

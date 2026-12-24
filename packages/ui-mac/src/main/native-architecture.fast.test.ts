@@ -25,6 +25,7 @@ import "../../../../scripts/native-architecture/g9.cases"
 import "../../../../scripts/native-architecture/g10.cases"
 import "../../../../scripts/native-architecture/t08-consumers.cases"
 import "../../../../scripts/native-package/benchmarks.cases"
+import "../../../../scripts/native-package/builds.cases"
 import {
   checkG11Native,
   collectG11Violations,
@@ -54,7 +55,7 @@ import {
   type UpstreamInventory,
   verifyUpstreamInventory,
 } from "../../../../scripts/native-architecture/upstream-inventory"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const rules = checkPolicy(architecture, catalog.contracts)
 const repoRoot = join(import.meta.dir, "../../../..")

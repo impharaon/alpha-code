@@ -15,7 +15,7 @@ use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, Engine
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::{
     DirectoryIdentity, HandedLaunch, HostTarget, InstanceClaim, RootOwnership, RunningInstance, claim_instance,
-    claim_root, directory_identity, host_target, prepare_channel_root,
+    claim_root, directory_identity, host_target, native_data_dir, prepare_channel_root,
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
@@ -65,14 +65,6 @@ const ENGINE_SMOKE_DRAIN_MS: u32 = 10_000;
 
 /// The scheme of the links the operating system hands the desktop.
 const DEEP_LINK_SCHEME: &str = "codepuppy:";
-
-/// The identifier of the application of this channel, as its package carries it
-/// (`scripts/native-package/candidate.ts`).
-const APPLICATION_ID: &str = match BUILD_CHANNEL {
-    BuildChannel::Dev => "com.tide.codepuppy.native.dev",
-    BuildChannel::Beta => "com.tide.codepuppy.native.beta",
-    BuildChannel::Prod => "com.tide.codepuppy.native",
-};
 
 /// How long a launch waits for the process that runs already before it says so: longer than that one takes
 /// to quit.
@@ -291,11 +283,12 @@ fn own_data_root(options: &LaunchOptions) -> Result<RootOwnership, LaunchError> 
     on_prepared_root(&layout, claim_root)?.ok_or(LaunchError::DataRootInUse)
 }
 
-/// The name under which the window toolkit finds the process of `root`.
+/// The name under which the window toolkit finds the process of `root`. It begins with the name of this
+/// channel's data and not with the identifier of its package, which the client it replaces has too.
 fn instance_id(root: &DirectoryIdentity) -> String {
     let named = format!("{}:{}", root.device, root.inode);
     let digest = codepuppy_platform::crypto::sha256(named.as_bytes()).to_hex();
-    format!("{APPLICATION_ID}.{}", digest.get(..12).unwrap_or_default())
+    format!("{}.{}", native_data_dir(BUILD_CHANNEL), digest.get(..12).unwrap_or_default())
 }
 
 /// Resolves the data root of this build and composes the adapters. Nothing is written.
@@ -398,13 +391,16 @@ pub struct HeadlessSummary {
 
 impl std::fmt::Display for HeadlessSummary {
     /// One line for the smoke run's stdout, e.g.
-    /// `headless-smoke surface=Settings section=Memory refused-links=0 elements=42`.
+    /// `headless-smoke surface=Settings section=Memory refused-links=0 version=0.4.0 elements=42`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let section = self.settings_section.map_or_else(|| "-".to_owned(), |section| format!("{section:?}"));
         write!(
             f,
-            "headless-smoke surface={:?} section={section} refused-links={} elements={}",
-            self.surface, self.refused_links, self.elements
+            "headless-smoke surface={:?} section={section} refused-links={} version={} elements={}",
+            self.surface,
+            self.refused_links,
+            env!("CARGO_PKG_VERSION"),
+            self.elements
         )
     }
 }
@@ -597,7 +593,7 @@ mod tests {
         let (one, other) = (instance_id(&root("/data/one", 1)), instance_id(&root("/data/other", 2)));
         assert_eq!(one, instance_id(&root("/data/moved", 1)), "a later launch finds the one that runs");
         assert_ne!(one, other);
-        assert!(one.starts_with(APPLICATION_ID) && one.len() < 48, "{one} names a socket");
+        assert!(one.starts_with(native_data_dir(BUILD_CHANNEL)) && one.len() < 48, "{one} names a socket");
     }
 
     #[test]

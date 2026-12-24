@@ -15,7 +15,7 @@ import { attachmentInstruction } from "../../../ext/src/attachment-reader-hooks"
 import { mcpEffectiveName } from "../../../ext/src/policy/identity"
 import { buildAttachmentParts } from "../renderer/codepuppy-ui/composer-attachments-core"
 import { projectTimelineRows } from "../renderer/codepuppy-ui/session-timeline/timeline-model"
-import { codepuppyOfficeInstallCommand, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, type CodePuppyOfficeFormat } from "../shared/office-advisories"
+import { codepuppyOfficeInstallCommand, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, type CodePuppyOfficeFormat } from "../../../ext/host/shared/office-advisories"
 import { stageComposerAttachment } from "./composer-attachment-stage"
 
 const darwin = process.platform === "darwin"

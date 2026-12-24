@@ -1,5 +1,5 @@
 import { createUnattendedState } from "./unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 // #1662 L4 — lane seams I3 (`registerPolicy` / `seal`), I7, I9 and baseline S1 / S4 in a real OpenCode 2 plugin host
 // (policy-host.cases.ts: production plugin service, promise adapter, tool registry, permission engine, agents,
 // sessions, session context). The #725 discipline carries over: production entries only (`SessionContext.select` is
@@ -56,15 +56,15 @@ import { registerUpstreamRehome } from "../upstream-rehome"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 import { canonicalJsonDigest, savePolicyDocument } from "./store"
 import { randomUUID } from "node:crypto"
-import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../../ui-mac/src/shared/tool-policy-wire"
+import { layoutPaths } from "../../host/main/user-data-layout"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, USER_GLOBAL_WORKSPACE } from "../../host/shared/tool-policy-wire"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
-import { runtimeSnapshotPath } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { runtimeSnapshotPath } from "../../host/shared/extension-runtime-snapshot-read"
 import type { ToolContext } from "@opencode/plugin/promise/tool"
 import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { createLLMEventPublisher } from "../../../core/src/session/runner/publish-llm-event"
 import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
-import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
+import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 
 const { Effect, Exit, Cause } = E
 isolate()

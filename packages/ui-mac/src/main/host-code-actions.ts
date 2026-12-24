@@ -1,10 +1,10 @@
-import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
+import { EXTENSIONS_CONSENT_VERSION } from "../../../ext/host/main/codepuppy-ext-trust"
 import { canonicalJson, KERNEL_REVISION, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
 import { Host } from "@opencode/plugin/host"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import type { HostCodePreviewRequest } from "../shared/host-code"
+import type { HostCodePreviewRequest } from "../../../ext/host/shared/host-code"
 import { createHostCodeConsent, type HostCodeCandidate } from "./host-code-consent"
 import { HostCodeFailure, prepareHostCode, hostCodeSourceKey } from "./host-code-prepare"
 import { capturedPluginIdentity, installCapturedPlugin } from "./install-from-source"
@@ -13,7 +13,7 @@ import { installPackage, packageScope } from "./packages-store/packages"
 import { packagesStore } from "./packages-store/service"
 import { installedPackages } from "./packages-store/queries"
 import { prepareCatalogPackage } from "./packages-store/catalog"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 export function createHostCodeActions(deps: {
   userDataPath: string

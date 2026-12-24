@@ -17,16 +17,16 @@ import { join } from "node:path"
 import { app, dialog } from "electron"
 
 import { getLogger } from "./logging"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { opencodeHomeDir } from "./codepuppy-bridge"
 import { clearByokKeys } from "./codepuppy-byok-keys"
-import { secretEnvVars } from "./codepuppy-secret-files"
+import { secretEnvVars } from "../../../ext/host/main/codepuppy-secret-files"
 import { logout } from "./codepuppy-auth"
 import * as DataClear from "./data-clear"
 import { safeStorageBackend } from "./platform"
-import { assertCodePuppyEnvironmentIdentity } from "./codepuppy-environment"
+import { assertCodePuppyEnvironmentIdentity } from "../../../ext/host/main/codepuppy-environment"
 import { sweepEngineConfigDanglingUnlocked, type DanglingSweepOutcome } from "./engine-config-dangling"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 // REQ-076 T2:safeStorage 残留说明按托管后端分叉(darwin=钥匙串可手动清;win32=DPAPI 绑用户
 // 账户,加密文件删除后无独立残留项可清)——文案如实,不给 Windows 用户指一条不存在的「钥匙串」路。

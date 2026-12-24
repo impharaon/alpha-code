@@ -3,7 +3,7 @@
 
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js"
 import type { AccountSummary, AuthState } from "../../preload/types"
-import type { EffectiveCatalog, ProviderKeyStatus } from "../../shared/codepuppy-model-types"
+import type { EffectiveCatalog, ProviderKeyStatus } from "../../../../ext/host/shared/codepuppy-model-types"
 import {
   composerModelProjection,
   composerModelSuspended,

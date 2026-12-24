@@ -1,4 +1,4 @@
-import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
+import { layoutPaths } from "../host/main/user-data-layout"
 import { addRuntimePackage, publishRuntimeMembership } from "../test/runtime-fixture"
 import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"

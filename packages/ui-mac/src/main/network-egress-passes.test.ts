@@ -9,7 +9,7 @@ import { createNetworkEgressActivity } from "./network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
 import { configureEgressGrantApproval, __resetEgressGrantsForTests } from "./network-egress-grants"
 import { startEgressPolicyProxy, type EgressLogRecord } from "./network-egress-proxy"
-import type { NetworkActivity, NetworkOutbound } from "../shared/network-egress-wire"
+import type { NetworkActivity, NetworkOutbound } from "../../../ext/host/shared/network-egress-wire"
 
 const cleanups: Array<() => unknown> = []
 afterEach(async () => { __resetEgressGrantsForTests(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })

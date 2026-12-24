@@ -16,9 +16,9 @@ import { setInstallStateByKey } from "../src/main/ext-install-planner"
 
 import { createManagedMcpConvergence } from "../src/main/package-mcp-activation"
 
-import { WORKSPACE_MARKER } from "../src/shared/office-advisories"
-import type { EngineConnection } from "../src/main/engine-authorization"
-import { credentialsPublished } from "../src/main/sidecar-credentials"
+import { WORKSPACE_MARKER } from "../../ext/host/shared/office-advisories"
+import type { EngineConnection } from "../../ext/host/main/engine-authorization"
+import { credentialsPublished } from "../../ext/host/main/sidecar-credentials"
 
 let closeProxy: (() => Promise<void>) | undefined
 const sandbox = engineSandbox()

@@ -1,20 +1,20 @@
 import { spawn } from "node:child_process"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs"
 import { join } from "node:path"
 import { createHostCodeFixture } from "../../test-component/host-code-fixture"
-import { engineAuthorization } from "./engine-authorization"
-import type { EnginePurpose, HostCodeBeginRequest, HostCodeSettle } from "../shared/host-code"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
+import type { EnginePurpose, HostCodeBeginRequest, HostCodeSettle } from "../../../ext/host/shared/host-code"
 
 const buildRoot = mkdtempSync(join(tmpdir(), "host-code-node-engines-"))
 let driverBundle = "",
   workerFile = "",
   electron = ""
 beforeAll(async () => {
-  const built = Bun.spawn([process.execPath, "scripts/build-engine.ts"], {
+  const built = Bun.spawn([process.execPath, "../ext/scripts/build-engine.ts", "--out", "dist-engine"], {
     cwd: join(import.meta.dir, "../.."),
     env: { ...process.env, NODE_ENV: "production" },
     stdout: "pipe",
@@ -40,7 +40,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
   cpSync(join(import.meta.dir, "../../dist-engine/assets"), join(buildRoot, "assets"), { recursive: true })
   const driver = join(import.meta.dir, "../../test-fixtures/runtime-plugins/engine-driver.ts")
   const bundled = await Bun.build({
-    entrypoints: [driver, join(import.meta.dir, "execution-file-worker.ts")],
+    entrypoints: [driver, join(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")],
     outdir: buildRoot,
     naming: "[name].mjs",
     target: "node",

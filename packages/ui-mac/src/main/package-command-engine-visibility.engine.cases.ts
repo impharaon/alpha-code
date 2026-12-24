@@ -1,7 +1,7 @@
-import { layoutPaths } from "./user-data-layout"
-import { initCodePuppyEnvironment } from "./codepuppy-environment"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { initCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // `#840` 的引擎读,在 OpenCode 2 上(`#1662`:v1 的 `packages/opencode/src/index.ts serve` + `GET /command` 随换代删除)。
 // 由 package-command-engine-visibility.test.ts 的第一条起独立 `bun test` 子进程跑:宿主用**生产事务**把命令包装进
 // `CP840_GLOBAL_DIR/codepuppy.jsonc`(或整包卸载掉),这里只做「引擎的读」——
@@ -14,13 +14,13 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import { injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const GLOBAL_DIR = process.env.CP840_GLOBAL_DIR
@@ -48,7 +48,7 @@ test(`#840 engine read on OpenCode 2: the package command is ${EXPECT}`, async (
   publishTestBootstrap({ userData, userConfig: layoutPaths(userData).config, globalRoot: GLOBAL_DIR!, runtimeSnapshot: path.join(GLOBAL_DIR!, "runtime-snapshot.json") }) // sidecar 在注入之前发布启动文档(`#1698`)
   writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument) // main 在 fork 前写显式文件(SPEC-engine-config-fence BR-03)
   const injection = injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, "req840")
   let fetch: EngineFetch | undefined
   engine = await startEngine(

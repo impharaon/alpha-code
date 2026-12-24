@@ -172,7 +172,7 @@ impl EngineProjects {
 }
 
 /// The system's temporary folders, which the engine, a shell and the tools they run write (rows W11
-/// and W12 of `packages/ui-mac/src/main/process-fence-profile.ts`).
+/// and W12 of `packages/ext/host/main/process-fence-profile.ts`).
 const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so

@@ -9,10 +9,12 @@ import lock from "../../../../scripts/native-architecture/baseline/source.lock.j
 import older from "../../../../scripts/native-architecture/records-before-native.json"
 import { checkG11Native, collectG11Violations, readDecisionRegistry, readG11Files } from "../../../../scripts/native-architecture/g11"
 import { hasCommit } from "../../../../scripts/native-architecture/upstream-inventory"
-// T24 compares with the history, T08 replays the engine's reader over a folder, and a candidate is unpacked and started.
+// T24 compares with the history, T08 replays the engine's reader over a folder, a candidate is unpacked and started, and a program that
+// is no Node is asked which one it is.
 import "../../../../scripts/native-architecture/t08-reader.cases"
 import "../../../../scripts/native-architecture/t24-parity.cases"
 import "../../../../scripts/native-package/detached.cases"
+import "../../../../scripts/native-package/node-runtime.cases"
 
 const repoRoot = join(import.meta.dir, "../../../..")
 const hasRealWorkspace = existsSync(join(repoRoot, "codepuppy-desktop/Cargo.toml"))

@@ -4,7 +4,7 @@ import { expect, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { runtimeSnapshotCache } from "../../packages/ui-mac/src/shared/extension-runtime-snapshot-read"
+import { runtimeSnapshotCache } from "../../packages/ext/host/shared/extension-runtime-snapshot-read"
 import { definitionOf, definitionsOf, readT08, readerCases } from "./t08-consumers"
 
 test("the reader of the engine extension takes in the 22, skips three of the six and reads the other three", () => {

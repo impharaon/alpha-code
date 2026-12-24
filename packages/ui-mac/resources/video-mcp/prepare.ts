@@ -1,7 +1,7 @@
 import path from "node:path"
 import { cachePath, digest, fileDigest, publish } from "./cache"
 import { clipMedia } from "./clip"
-import type { TimeRange } from "./contracts"
+import type { TimeRange } from "../../../ext/host/video-mcp/contracts"
 import { mediaInfo, requireRange, type Source } from "./source"
 import { fail, type VideoRuntime } from "./runtime"
 import { stat } from "node:fs/promises"

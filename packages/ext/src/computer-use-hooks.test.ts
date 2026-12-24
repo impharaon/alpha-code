@@ -1,7 +1,7 @@
 // SPEC-computer-use BR-06 / AC-03:纯文本模型默认不请求截图。
 import { describe, expect, test } from "bun:test"
 import { createComputerUseHooks } from "./computer-use-hooks"
-import { COMPUTER_USE_TOOLS } from "../../ui-mac/src/shared/computer-use-service"
+import { COMPUTER_USE_TOOLS } from "../host/shared/computer-use-service"
 
 const bundled = { kind: "codepuppy-bundled", bindingId: "computer-use", evidenceDigest: `sha256:${"b".repeat(64)}` }
 const screenshotTool = Object.entries(COMPUTER_USE_TOOLS).find(([, spec]) => spec.screenshot)![0]

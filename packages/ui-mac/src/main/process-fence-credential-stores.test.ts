@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { credentialLayout, credentialFileIdentities, readCredentialTable, readRegularFileNoFollow } from "./codepuppy-secret-files"
+import { credentialLayout, credentialFileIdentities, readCredentialTable, readRegularFileNoFollow } from "../../../ext/host/main/codepuppy-secret-files"
 import { credentialReferenceGuard, planCredentialStores } from "./process-fence-plan"
 
 const realpath = (p: string) => fs.realpathSync.native(p)

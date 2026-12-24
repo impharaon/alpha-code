@@ -5,10 +5,10 @@
 // `native` = realpathSync.native (the wiring before D21, ccc94c7f13).
 import { mkdirSync, realpathSync, statSync } from "node:fs"
 import { join } from "node:path"
-import { credentialLayout } from "../src/main/codepuppy-secret-files"
+import { credentialLayout } from "../../ext/host/main/codepuppy-secret-files"
 import { engineGlobalConfigDirectory, resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { planProcessFence } from "../src/main/process-fence-plan"
-import { fenceRealpath } from "../src/main/process-fence-profile"
+import { fenceRealpath } from "../../ext/host/main/process-fence-profile"
 
 const root = process.env.CODEPUPPY_FENCE_SPELLING_ROOT!
 const arm = process.env.CODEPUPPY_FENCE_SPELLING_ARM

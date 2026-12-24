@@ -76,7 +76,7 @@ const CONNECT_POLL: Duration = Duration::from_millis(200);
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// Where a connector with a sign-in points while its package is out of use. Nothing answers there, and the
 /// extension takes the address for a connector that is switched off (`NEUTRALIZED_MCP_SERVER` of
-/// `packages/ui-mac/src/main/mcp-default-deny.ts`). To disconnect it would sign the user out.
+/// `packages/ext/host/main/mcp-default-deny.ts`). To disconnect it would sign the user out.
 const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 
 /// The connectors of the user's engine. Every call waits, so never on the UI thread.
@@ -121,7 +121,7 @@ struct Held {
 
 /// Whether the engine runs nothing under the name of `listed`. That of a connector of an installed package it
 /// knows from its start on, but switched off and pointing nowhere until it is told what the connector is
-/// (`packages/ui-mac/src/main/codepuppy-config-injection.ts`).
+/// (`packages/ext/host/main/codepuppy-config-injection.ts`).
 fn is_free(listed: Option<&EngineConnector>) -> bool {
     listed.is_none_or(|listed| listed.state == ConnectorState::Disabled && !listed.signs_in())
 }

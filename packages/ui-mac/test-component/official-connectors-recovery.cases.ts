@@ -1,8 +1,8 @@
 import { catalogWithCurrentRecipes, producerArchive } from "../test-fixtures/catalog-v2/fixture"
 import { packageComponentId } from "../src/main/packages-store/names"
 import { configureMainEngineStorage, publishTestBootstrap, testLaunchers } from "./codepuppy-bootstrap-fixture"
-import { layoutPaths } from "../src/main/user-data-layout"
-import { writeLayerFile } from "../src/main/layer-file"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
@@ -43,7 +43,7 @@ mock.module("../src/main/codepuppy-keychain-backend", () => ({
   }),
 }))
 const { initCodePuppyEnvironment, getCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import(
-  "../src/main/codepuppy-environment"
+  "../../ext/host/main/codepuppy-environment"
 )
 const {
   officialRuntimeRoot,

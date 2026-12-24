@@ -10,15 +10,15 @@ import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import { lstatSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join, normalize, relative, resolve } from "node:path"
-import { AGENT_CONTROL_FIELDS, extensionsGranted } from "../../ui-mac/src/main/codepuppy-ext-trust"
-import { projectTrustIdentity, readProjectTrustEntry } from "../../ui-mac/src/main/project-trust-truth"
-import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
-import { parseProjectJsonc } from "../../ui-mac/src/shared/project-jsonc"
+import { AGENT_CONTROL_FIELDS, extensionsGranted } from "../host/main/codepuppy-ext-trust"
+import { projectTrustIdentity, readProjectTrustEntry } from "../host/main/project-trust-truth"
+import { PROJECT_HIDDEN_DIR } from "../host/shared/project-hidden-dir"
+import { parseProjectJsonc } from "../host/shared/project-jsonc"
 
 // #1569 AC7:旧项目隐藏目录。改名由 main 在解析项目时做;sidecar 这边只判不写 —— 旧目录还在就不认项目根,
 // 免得在 main 迁完之前往新目录里写东西,造成「新旧并存」。
-import { projectDirectoryIdentity, withProjectDirectoryIdentity, related, sameOrInside, type ProjectRoot } from "../../ui-mac/src/shared/project-directory-identity"
-export { projectDirectoryIdentity, withProjectDirectoryIdentity, type ProjectDirectoryIdentity, type ProjectRoot } from "../../ui-mac/src/shared/project-directory-identity"
+import { projectDirectoryIdentity, withProjectDirectoryIdentity, related, sameOrInside, type ProjectRoot } from "../host/shared/project-directory-identity"
+export { projectDirectoryIdentity, withProjectDirectoryIdentity, type ProjectDirectoryIdentity, type ProjectRoot } from "../host/shared/project-directory-identity"
 
 const GLOBAL_ROOT = "bootstrap paths.globalRoot"
 

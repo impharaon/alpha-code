@@ -4,9 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pluginText, type EntryV2 } from "@codepuppy/kernel"
 import { injectSkillGenerationPaths, skillGenerationLiveDirs } from "./gen-skill-paths"
-import { readRuntimeSnapshot, skillProjectionLeaf, watchRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
-import { writeFileAtomicSync } from "../../ui-mac/src/main/ext-atomic-fs"
-import type { ExtensionRuntimeSnapshotV1 } from "../../ui-mac/src/shared/extension-runtime-snapshot"
+import { readRuntimeSnapshot, skillProjectionLeaf, watchRuntimeSnapshot } from "../host/shared/extension-runtime-snapshot-read"
+import { writeFileAtomicSync } from "../host/main/ext-atomic-fs"
+import type { ExtensionRuntimeSnapshotV1 } from "../host/shared/extension-runtime-snapshot"
 
 let root: string
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), "snapshot-paths-")) })

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage } from "../../../test-component/codepuppy-bootstrap-fixture"
 import { installedPackages, readPackageLedgerStateV1 } from "./queries"
 import { collectInventory } from "../ext-inventory"

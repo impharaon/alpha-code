@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-identity"
+import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "../../../ext/host/main/codepuppy-identity"
 
 // `#1414`(CODE-2):入参从「env 派生的三个布尔」换成「两条腿各自的**工具表在场性**」——
 // 本函数不再自己判「能不能搜网」(那是勘破 §6 点名的第四处各算各的),只把在场性折成提示事实。

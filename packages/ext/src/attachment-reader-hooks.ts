@@ -18,10 +18,10 @@ import {
   attachmentAbsolutePath,
   attachmentReaderServer,
   type StagedAttachmentMeta,
-} from "../../ui-mac/src/shared/attachment-path"
-import { ATTACHMENT_METADATA_KEY, normalizePosixPath, stagedAttachmentOf } from "../../ui-mac/src/shared/attachment-path"
+} from "../host/shared/attachment-path"
+import { ATTACHMENT_METADATA_KEY, normalizePosixPath, stagedAttachmentOf } from "../host/shared/attachment-path"
 import { mcpEffectiveName } from "./policy/identity"
-import { MEDIA_METADATA_KEY, VIDEO_MCP_NAME, mediaAttachmentOf, type MediaAttachment } from "../../ui-mac/src/shared/media-attachment"
+import { MEDIA_METADATA_KEY, VIDEO_MCP_NAME, mediaAttachmentOf, type MediaAttachment } from "../host/shared/media-attachment"
 import { MEDIA_ATTACHMENT_PART_NAME, STAGED_ATTACHMENT_PART_NAME } from "./staged-attachment-part"
 import { MEDIA_READ_ID, MEDIA_UNAVAILABLE_ID, ATTACHMENT_READ_ID, attachmentUnavailableId, renderTemplate, renderWrapper } from "./context-injection"
 

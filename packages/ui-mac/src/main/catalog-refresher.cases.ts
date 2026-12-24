@@ -14,7 +14,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import bundledCatalog from "./codepuppy-models.json"
+import bundledCatalog from "../../../ext/host/main/codepuppy-models.json"
 
 const userData = mkdtempSync(join(tmpdir(), "catalog-refresher-"))
 let identity: string | undefined = "account-a"
@@ -84,7 +84,7 @@ const { configureCatalogBackoffForTest, onDownloadedCatalogChanged, requestCatal
 // `#2017` 启动短退避:除专门那组外都关掉(drain 用 503 落定 boot 那一轮,否则会排出补试)。
 configureCatalogBackoffForTest([])
 const { appliedCatalogPath, byokCatalogPath, liveAllowlistPath, pinAppliedCatalog, readAppliedByokCatalog } = await import(
-  "./codepuppy-live-allowlist"
+  "../../../ext/host/main/codepuppy-live-allowlist"
 )
 const { getCatalogFailure } = await import("./codepuppy-catalog-health")
 
@@ -522,7 +522,7 @@ test("BYOK requests v2 only; unsupported_schema_version preserves LKG and bundle
   await waitFor(() => getCatalogFailure().byok?.code === "unsupported_schema_version")
   expect(readFileSync(byokCatalogPath(userData)).equals(before)).toBe(true)
   expect(byokRequests).toHaveLength(2)
-  const { downloadedByokCatalog } = await import("./codepuppy-live-allowlist")
+  const { downloadedByokCatalog } = await import("../../../ext/host/main/codepuppy-live-allowlist")
   expect(downloadedByokCatalog(userData + "-fresh").source).toBe("bundled")
   expect(downloadedByokCatalog(userData + "-fresh").byok).toEqual(bundledCatalog.byokCatalog as import("@codepuppy/contracts-consumer").ByokCatalogV2)
 })

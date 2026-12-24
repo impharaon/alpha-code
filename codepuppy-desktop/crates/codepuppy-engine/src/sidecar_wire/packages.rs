@@ -1,6 +1,6 @@
 //! What an engine asks its host about packages, skills and videos, and what it is told of the files the
-//! user opens (`packages/ui-mac/src/main/codepuppy-sidecar-messages.ts`, `skill-consent-message.ts`,
-//! `packages/ui-mac/src/shared/video-understanding.ts`).
+//! user opens (`packages/ext/host/main/codepuppy-sidecar-messages.ts`, `skill-consent-message.ts`,
+//! `packages/ext/host/shared/video-understanding.ts`).
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
 use serde::{Deserialize, Serialize};

@@ -6,9 +6,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pluginText, sha256Hex, type EntryV2 } from "@codepuppy/kernel"
-import { readRuntimeSnapshot, runtimeSnapshotCache, skillProjectionLeaf, watchRuntimeSnapshot } from "./extension-runtime-snapshot-read"
-import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
-import { writeFileAtomicSync } from "../main/ext-atomic-fs"
+import { readRuntimeSnapshot, runtimeSnapshotCache, skillProjectionLeaf, watchRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
+import type { ExtensionRuntimeSnapshotV1 } from "../../../ext/host/shared/extension-runtime-snapshot"
+import { writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
 
 type RuntimePackage = ExtensionRuntimeSnapshotV1["packages"][number]
 let root: string
@@ -64,8 +64,8 @@ test("one file identity is read, parsed and validated once; every reader gets th
 
 test("two bundled copies of the module (one per Location) share one parse", async () => {
   publish(1, [pkg("a", ["one"])])
-  const specifier = "./extension-runtime-snapshot-read.ts?copy=1"
-  const copy = (await import(specifier)) as typeof import("./extension-runtime-snapshot-read")
+  const specifier = "../../../ext/host/shared/extension-runtime-snapshot-read.ts?copy=1"
+  const copy = (await import(specifier)) as typeof import("../../../ext/host/shared/extension-runtime-snapshot-read")
   // A real second evaluation (the bundle per Location), not the same module object.
   expect(copy.runtimeSnapshotCache).not.toBe(runtimeSnapshotCache)
   const first = copy.runtimeSnapshotCache().get(root)!

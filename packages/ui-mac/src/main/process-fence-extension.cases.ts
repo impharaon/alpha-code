@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 const run = process.env.CODEPUPPY_EXTENSION_TEST_ROOT!
 const A = join(run, "A"),
@@ -41,9 +41,9 @@ beforeAll(async () => {
       credentialStores: [],
     })
   const driver = join(import.meta.dir, "../../test-fixtures/process-fence/revision-driver.ts")
-  const { packageManagerScannerCode } = await import("../../scripts/package-manager-build")
+  const { packageManagerScannerCode } = await import("../../../ext/scripts/package-manager-build")
   const built = await Bun.build({
-    entrypoints: [driver, join(import.meta.dir, "execution-file-worker.ts")],
+    entrypoints: [driver, join(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")],
     outdir: run,
     naming: "[name].js",
     target: "node",

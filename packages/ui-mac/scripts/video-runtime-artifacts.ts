@@ -4,7 +4,7 @@ import { readFile, readdir, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { fileDigest } from "../resources/video-mcp/file-digest"
 import type { VideoRuntime } from "../resources/video-mcp/runtime"
-import { VIDEO_DECLARATION_ID } from "../src/shared/video-service"
+import { VIDEO_DECLARATION_ID } from "../../ext/host/shared/video-service"
 import licences from "../resources/video-runtime/licenses.json"
 
 type VideoTarget = VideoRuntime["platform"]

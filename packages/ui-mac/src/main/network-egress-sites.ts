@@ -1,7 +1,7 @@
 import { domainToASCII } from "node:url"
 import { isIP } from "node:net"
 import { getDomain } from "tldts"
-import type { SiteKey } from "../shared/network-egress-wire"
+import type { SiteKey } from "../../../ext/host/shared/network-egress-wire"
 
 export function siteForHost(host: string): SiteKey {
   const value = asciiHost(host)

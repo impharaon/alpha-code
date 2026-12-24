@@ -1,5 +1,5 @@
 //! `ExtensionRuntimeSnapshotV1`, the engine's only installation and trust input, field for field the
-//! published contract (`packages/ui-mac/src/shared/extension-runtime-snapshot.ts`) that the engine's
+//! published contract (`packages/ext/host/shared/extension-runtime-snapshot.ts`) that the engine's
 //! reader (`extension-runtime-snapshot-read.ts`) accepts.
 //!
 //! [`PackagesDb::runtime_snapshot`](crate::PackagesDb::runtime_snapshot) derives it from committed ledger
@@ -146,7 +146,7 @@ pub struct RuntimePackage {
 
 impl RuntimePackage {
     /// Where the package keeps its own data, which outlives its versions (`pluginDataDirectory` of
-    /// `packages/ui-mac/src/shared/installed-plugin-settings.ts`).
+    /// `packages/ext/host/shared/installed-plugin-settings.ts`).
     pub fn data_folder(&self) -> PathBuf {
         let of_package = Sha256Digest::hash_bytes(self.package_id.as_bytes()).to_hex();
         Path::new(&self.plugin_data).join("opencode").join("plugin-data").join(of_package)

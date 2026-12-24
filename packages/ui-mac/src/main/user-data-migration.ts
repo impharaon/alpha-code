@@ -2,11 +2,11 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { join, relative, resolve, sep } from "node:path"
 import { applyEdits, modify, parseTree, type Node, type ParseError } from "jsonc-parser"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
-import { LEGACY_USER_DATA } from "./legacy-data-names"
-import { writeFileAtomicSync } from "./ext-atomic-fs"
+import { USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
+import { LEGACY_USER_DATA } from "../../../ext/host/main/legacy-data-names"
+import { writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
 import { canonicalMigrationTarget, migrationDirectory, publishMigrationFiles, readMigrationRecord, stageMigrationTree, writeMigrationJson, writeMigrationRecord, type MigrationFile, type SovereigntyMigrationRecord } from "./sovereignty-migration"
-import type { AppEnvironment } from "./codepuppy-environment"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
 
 export const APP_IDS = { prod: "com.tide.codepuppy", beta: "com.tide.codepuppy.beta", dev: "com.tide.codepuppy.dev" } as const
 export const LEGACY_APP_IDS = { prod: "ai.opencode.desktop", beta: "ai.opencode.desktop.beta", dev: "ai.opencode.desktop.dev" } as const

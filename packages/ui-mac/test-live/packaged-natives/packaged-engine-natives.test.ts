@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { ISOLATED_KEYS, isInside, isolatedEnv, testRoot } from "../../../../scripts/test-isolation/env"
-import { engineAuthorization } from "../../src/main/engine-authorization"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { buildCodePuppyBootstrap } from "../../src/main/codepuppy-bootstrap-build"
 import { createEngineClient, type EngineClient } from "../../src/renderer/services/engine-client"
 import { createPtyClient, ptyConnectURL } from "../../src/renderer/services/pty-client"

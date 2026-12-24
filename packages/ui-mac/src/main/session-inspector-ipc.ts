@@ -7,11 +7,11 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { BrowserWindow, dialog, ipcMain } from "electron"
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { engineClient, type EngineClient } from "./engine-client"
-import { readMemoryContext } from "../shared/memory-context-file"
+import { readMemoryContext } from "../../../ext/host/shared/memory-context-file"
 import { estimateTokens } from "../shared/token-estimate"
-import { VIDEO_MCP_NAME } from "../shared/media-attachment"
+import { VIDEO_MCP_NAME } from "../../../ext/host/shared/media-attachment"
 import {
   type ContextBreakdownResult,
   type ContextMeterResult,

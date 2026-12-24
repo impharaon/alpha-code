@@ -4,7 +4,7 @@
 // 一个探针只有**先在可写工作区上答过「可写」**、再在集合外答「不可写」,它的「不可写」才算数。两个替身各错一边:
 //   · 恒答 denied —— 会把每个项目都标成只读;
 //   · 恒答 writable —— 永远报不出只读工作区;不套围栏的进程(main)里跑探针就是这一种。
-import type { WorkspaceWriteProbeOutcome } from "./workspace-write-probe"
+import type { WorkspaceWriteProbeOutcome } from "../../../ext/host/main/workspace-write-probe"
 
 export function judgeWriteProbeCalibration(arm: { inside: WorkspaceWriteProbeOutcome; outside: WorkspaceWriteProbeOutcome }) {
   if (arm.inside !== "writable")

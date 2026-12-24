@@ -4,7 +4,7 @@ import {
   initialLocationPrewarmRequest,
   initialModelPrewarmRequest,
   prewarmInitialLocation,
-} from "./sidecar-location-prewarm"
+} from "../../../ext/host/main/sidecar-location-prewarm"
 
 describe("sidecar initial location prewarm", () => {
   const pathOf = (input: string | URL | Request) => new URL(input instanceof Request ? input.url : String(input)).pathname

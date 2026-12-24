@@ -1,5 +1,5 @@
 import { cleanupLegacyLayout } from "./layout-cleanup"
-import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths, USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,8 +7,8 @@ import { dirname, join, resolve } from "node:path"
 import { APP_IDS, LEGACY_APP_IDS, credentialRefRemap, finishUserDataMigration, hasUserDataContent, prepareUserDataMigration } from "./user-data-migration"
 import { migrationDirectory, migrationMarker, readMigrationRecord, writeMigrationRecord } from "./sovereignty-migration"
 import { writeMcpSecretVersioned, gcMcpSecretVersionsLocked, newMcpSecretVersionId } from "./codepuppy-mcp-secrets"
-import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
-import { readInstalledPluginSettings, validInstalledPluginSettings } from "../shared/installed-plugin-settings"
+import { credentialLayout, readCredentialTable } from "../../../ext/host/main/codepuppy-secret-files"
+import { readInstalledPluginSettings, validInstalledPluginSettings } from "../../../ext/host/shared/installed-plugin-settings"
 
 const roots: string[] = []
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })))

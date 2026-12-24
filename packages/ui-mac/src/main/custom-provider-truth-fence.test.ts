@@ -1,6 +1,6 @@
-import { layoutPaths } from "./user-data-layout"
-import { configFenceLocations } from "./process-fence-profile"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { configFenceLocations } from "../../../ext/host/main/process-fence-profile"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1391` —— I2 的真裁判:生产渲染器渲染的 profile(受保护集 CF 按空渲染:本文件只判别的行)交给真 /usr/bin/sandbox-exec(与 sidecar 里 sandbox_init 同一个 libsandbox,
 // process-fence-compile.ts 文件头),围栏内往真源写 / 在真源目录建文件 / 在状态根建目录 / 从 W3 mv 进来 ⇒ Operation not permitted、
 // 盘上零落盘;控制臂:同一 profile 下往 W3(userData)写 ⇒ 落盘(围栏是活的,不是「什么都写不进」),env/<env> 不再可写(W2 已删);
@@ -14,11 +14,11 @@ import * as fs from "node:fs"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { environmentMutableRoot } from "./codepuppy-environment"
-import { customProviderTruthPath, readCustomProviderTruth } from "./custom-provider-truth"
+import { environmentMutableRoot } from "../../../ext/host/main/codepuppy-environment"
+import { customProviderTruthPath, readCustomProviderTruth } from "../../../ext/host/main/custom-provider-truth"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { SANDBOX_EXEC } from "./process-fence-compile"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 const describeSandbox = process.platform === "darwin" && existsSync(SANDBOX_EXEC) ? describe : describe.skip
 

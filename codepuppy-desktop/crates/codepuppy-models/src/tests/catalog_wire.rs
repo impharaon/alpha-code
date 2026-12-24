@@ -386,7 +386,7 @@ fn an_arriving_platform_catalog_replaces_the_platform_models_and_nothing_else() 
 /// The producer: the desktop that is shipped today declares the platform model of new chats in its bundle.
 #[test]
 fn a_new_chat_without_a_saved_default_runs_on_the_model_the_desktop_ships_as_the_default() {
-    const BUNDLE: &str = include_str!("../../../../../packages/ui-mac/src/main/codepuppy-models.json");
+    const BUNDLE: &str = include_str!("../../../../../packages/ext/host/main/codepuppy-models.json");
     let bundle: Value = serde_json::from_str(BUNDLE).unwrap();
     assert_eq!(bundle["defaultPlatformModel"], crate::DEFAULT_PLATFORM_MODEL);
 

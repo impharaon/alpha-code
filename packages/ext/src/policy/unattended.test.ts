@@ -3,7 +3,7 @@ import { createUnattendedState } from "./unattended"
 import { holdUnattendedDeny } from "./gate"
 import { attachUnattendedDenial } from "./display"
 import { Tool } from "../../../schema/src/tool"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 
 test("registered build lineage includes child subagents but excludes concurrent interactive sessions", async () => {
   const state = createUnattendedState()

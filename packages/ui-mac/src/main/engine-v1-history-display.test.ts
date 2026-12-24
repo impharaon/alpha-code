@@ -2,12 +2,12 @@
 // 之后,每张工具卡的来源快照还在。
 //
 // 宿主:真判据在 engine-v1-history-display.cases.ts(独立 `bun test` 子进程,沙箱 + 真引擎 + 夹具库),这里跑两遍 ——
-//   ① 套 engine/v1-migration-transform.ts(打进 sidecar 引擎包的同一份改写):快照原样搬过去、不推断、不覆盖;
+//   ① 套 packages/ext/engine/v1-migration-transform.ts(打进 sidecar 引擎包的同一份改写):快照原样搬过去、不推断、不覆盖;
 //   ② 反向臂 CODEPUPPY_TEST_V1_DISPLAY_TRANSFORM=off(上游转换器原样):快照全丢。
 // 另三条直接打改写函数:上游改了原文(找不到 / 出现两次)或又多出一个 `Bun.` 调用 ⇒ 抛错,构建失败,不静默产出丢快照的转换器。
 import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
-import { transformV1MigrationSource } from "../../engine/v1-migration-transform"
+import { transformV1MigrationSource } from "../../../ext/engine/v1-migration-transform"
 
 function runCases(mode: "on" | "off") {
   const result = Bun.spawnSync({

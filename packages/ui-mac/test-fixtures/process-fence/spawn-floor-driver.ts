@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { promisify } from "node:util"
 import { Effect } from "effect"
-import { createExecutionFileClient } from "../../src/main/execution-file-client"
-import { installExecutionSpawnFloor } from "../../src/main/execution-spawn-floor"
+import { createExecutionFileClient } from "../../../ext/host/main/execution-file-client"
+import { installExecutionSpawnFloor } from "../../../ext/host/main/execution-spawn-floor"
 
 // Own fixture program using the actual Node/Electron spawn APIs. The profile arrives over an anonymous stdin pipe.
 const input = JSON.parse(readFileSync(0, "utf8")) as {

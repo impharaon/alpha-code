@@ -58,14 +58,14 @@ pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-/// Runs `script` with Bun from `packages/ui-mac`, so it imports the published TypeScript sources, with
+/// Runs `script` with Bun from `packages/ext`, so it imports the published TypeScript sources, with
 /// `env` set, and returns the JSON it prints. Bun is found through `BUN`, else on the `PATH`; without it
 /// the check fails rather than passing unrun.
 #[allow(clippy::unwrap_used, clippy::panic)]
 pub fn published_script(script: &str, env: &[(&str, &Path)]) -> serde_json::Value {
     let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
     let mut command = std::process::Command::new(&bun);
-    command.args(["-e", script]).current_dir(repo().join("packages/ui-mac"));
+    command.args(["-e", script]).current_dir(repo().join("packages/ext"));
     for (name, value) in env {
         command.env(name, value);
     }

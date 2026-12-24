@@ -7,7 +7,7 @@
 // 本文件由 engine-session-turn.test.ts 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
 import {
   activateStagedInput,
@@ -18,7 +18,7 @@ import {
   stageAutomationInput,
 } from "./engine-session-turn"
 import { SessionMessage } from "@opencode/schema/session-message"
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-turn"
@@ -47,7 +47,7 @@ let projectDirectory = ""
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, "turn")
   projectDirectory = slot.projectDirectory
   const content = JSON.stringify({

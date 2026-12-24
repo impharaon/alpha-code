@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1394`(REQ-159 `#1390` 第二步)—— 围栏可写集的**工作区清单**:真源在围栏写不到的地方,只有 main 写。
 //
 // ── 为什么要搬 ────────────────────────────────────────────────────────────────────
@@ -38,12 +38,12 @@ import { writeLayerFile } from "./layer-file"
 // (process-fence-write-sites.test.ts 的集合自证会点名)。
 
 import { dirname, isAbsolute, resolve } from "node:path"
-import type { AppEnvironment } from "./codepuppy-environment"
-import { canonicalWorkspacePath, checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
+import { canonicalWorkspacePath, checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "../../../ext/host/main/process-fence-profile"
 import { codepuppyUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { fenceWritesAnyComponent, plannedWriteCovered, planWriteApproval, type WriteApprovalKind } from "./process-fence-plan"
 import type { SidecarListener } from "./server"
-import type { WorkspaceWritableChanged, WorkspaceWriteProbeFact, WorkspaceWriteProbeRequest, WorkspaceWriteProbeResult } from "./workspace-write-probe"
+import type { WorkspaceWritableChanged, WorkspaceWriteProbeFact, WorkspaceWriteProbeRequest, WorkspaceWriteProbeResult } from "../../../ext/host/main/workspace-write-probe"
 
 export const FENCE_WORKSPACES_DIRNAME = "fence-workspaces"
 export const FENCE_WORKSPACE_TRUTH_VERSION = 1

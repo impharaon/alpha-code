@@ -8,7 +8,7 @@ import { ENGINE_DIRECTORY, RUNTIME_MANIFEST, bundleDigest } from "./candidate"
 
 const measured = (population: Measured["population"], value: number): Measured => ({
   population,
-  engine: { source: "candidate", entry: "/tmp/0/app/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js" },
+  engine: { source: "candidate", entry: "/tmp/0/app/Code Puppy.app/Contents/Resources/runtimes/engine/sidecar.js" },
   found: { installed: { ...population }, connectorsKnownToTheEngine: population.connectors, connectorsStarted: 0 },
   milestones: { ProcessEntry: 0, FirstFrame: value },
   durationsMs: { frame: value, interactive: value, admission: value, permissionContext: value, shutdown: value },
@@ -189,7 +189,8 @@ test("a report under another digest, platform, program or input is not what its 
   expect(spoiled((one) => void (one.schemaVersion = 3))).toBe("the report has the version 3")
   // The engine that answered was the one inside the package.
   expect(last((run) => void (run.engine.source = "repository"))).toContain("and not a candidate's")
-  expect(last((run) => void (run.engine.entry = "/work/packages/ui-mac/out/sidecar.js"))).toContain("and not a candidate's")
+  for (const entry of ["/work/packages/ext/out/sidecar.js", "/tmp/0/app/Another.app/Contents/Resources/runtimes/engine/sidecar.js"])
+    expect(last((run) => void (run.engine.entry = entry)), entry).toContain("and not a candidate's")
 })
 
 test("the report of 2026-12-23 stays whole and is carried to no package, its own included", () => {
@@ -205,7 +206,7 @@ test("the report of 2026-12-23 stays whole and is carried to no package, its own
 
 test("a run is of the copy it was given, and its engine is the one that copy holds", () => {
   const manifest = (engine: object) => ({ path: `${ENGINE_DIRECTORY}/${RUNTIME_MANIFEST}`, bytes: Buffer.from(JSON.stringify({ schemaVersion: 2, ...engine, files: [] })) })
-  const program = { path: "Contents/MacOS/codepuppy-desktop", bytes: Buffer.from("one") }
+  const program = { path: "Contents/MacOS/Code Puppy", bytes: Buffer.from("one") }
   const files = [program, manifest(ENGINE)]
   expect(ranOf(files, PROGRAM)).toEqual({ bundleSha256: bundleDigest(files), testProgramSha256: PROGRAM, inputSha256: INPUT_SHA256, ...ENGINE })
   // One changed byte is another package, and another manifest another engine.

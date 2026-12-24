@@ -5,8 +5,8 @@ import {
   type HostCodePreview,
   type HostCodePreviewRequest,
   type HostCodeRuntimeView,
-} from "../../shared/host-code"
-import type { ExtensionStatusProjectionV1, PackageScopeKey } from "../../shared/extension-status-projection"
+} from "../../../../ext/host/shared/host-code"
+import type { ExtensionStatusProjectionV1, PackageScopeKey } from "../../../../ext/host/shared/extension-status-projection"
 import { Button } from "../codepuppy-ui/Button"
 import { Dialog } from "../codepuppy-ui/Dialog"
 import { extIpc } from "./ext-ipc"

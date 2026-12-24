@@ -519,7 +519,7 @@ test("the document runtime's failed preparation row appears under its own label 
 // #1994 §4.3.3(样张 #hub-in-chat):已装扩展包的问题只读 main 的状态投影;包里的连接器不再按 `mcp.list` 再列一遍,
 // 恢复(已启用)即离开入口。投影由 `extensions.status()` 给出,变化经 `onStatusChanged` 推来。
 describe("#1994 package problems come from the extension status projection", () => {
-  type Projection = import("../../shared/extension-status-projection").ExtensionStatusProjectionV1
+  type Projection = import("../../../../ext/host/shared/extension-status-projection").ExtensionStatusProjectionV1
   const projection = (packageId: string, displayName: string, display: Projection["display"], readiness: Projection["readiness"]): Projection => ({
     v: 1, packageId, scopeKey: "", revision: 1, observedAt: 0, installed: true, enabled: true, operation: { kind: "idle" },
     readiness, components: [{ ...readiness, componentId: `${packageId}#mcp`, kind: "mcp", name: packageId.replace(/^package:/, "") }], observation: "current", display, displayName,

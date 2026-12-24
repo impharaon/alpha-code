@@ -5,7 +5,7 @@ import { join } from "node:path"
 // Retired installer refusal copy has zero occurrences; current user-facing copy stays pinned.
 const copy = [
   ["packages/ui-mac/src/renderer/codepuppy-ui/Banner.tsx", "title=\"Code Puppy platform contract is incompatible\"", 1],
-  ["packages/ui-mac/src/main/codepuppy-models.json", "\"name\": \"Code Puppy\",", 1],
+  ["packages/ext/host/main/codepuppy-models.json", "\"name\": \"Code Puppy\",", 1],
   ["packages/ui-mac/src/main/data-clear-boot.ts", "\"Code Puppy 自有配置中指向已清除数据的悬空连接器/插件引用会一并清理。\\n\" +", 1],
   // #2000 退役了打开项目时弹出的导入对话框(导入只从 定制中心 → 添加 ▾ 进入),这句随之消失(0 次)。
   ["packages/ui-mac/src/main/ext-ipc.ts", "message: \"此项目自带 Claude Code / .agents 生态内容,导入为本项目的 Code Puppy 扩展?\",", 0],
@@ -29,7 +29,7 @@ const copy = [
   ["packages/ui-mac/src/main/ext-mcp-policy.ts", "return { ok: false, reason: `${connector.name} bundled server escaped Code Puppy resources (REQ-133)` }", 1],
   ["packages/ui-mac/src/main/package-admission.ts", "reason: `package admission: component \"${component.id}\" installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing the whole package`,", 0],
   ["packages/ui-mac/src/main/package-admission.ts", "reason: `component \"${component.accepted.component.id}\" installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 0],
-  ["packages/ui-mac/src/shared/office-advisories.ts", "return { ok: false, reason: `${connector.name} requires the workspace marker or absolute managed workspace plus an absolute Code Puppy resource root (REQ-134)` }", 1],
+  ["packages/ext/host/shared/office-advisories.ts", "return { ok: false, reason: `${connector.name} requires the workspace marker or absolute managed workspace plus an absolute Code Puppy resource root (REQ-134)` }", 1],
   // `#1665`:OpenCode 2 的 ext 工具住在 codepuppy-tools.ts,结果形状是 { content, metadata }(refused() 包装,metadata.ok=false)。
   // `#1895` 单元三退役了 codepuppy_register,这句拒绝随之消失(0 次 = 它不会再出现在用户面前)。
   ["packages/ext/src/codepuppy-tools.ts", "if (trusted === null) return refused(\"refused: project Code Puppy root identity drifted\")", 0],

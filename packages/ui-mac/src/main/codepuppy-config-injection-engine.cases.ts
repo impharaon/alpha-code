@@ -1,11 +1,11 @@
-import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
-import { layoutPaths } from "./user-data-layout"
+import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } from "../../../ext/host/main/codepuppy-environment"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { setPackageState } from "./packages-store/packages"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // `#1667`(#1662 L5,基线 §2.7 / §3 S6,裁决书 N3、R17、OOR-1,编排器 U1):注入产物交给真引擎之后,Code Puppy 握着的决定
 // 是否仍由 Code Puppy 决定 —— 每一条都带反向臂:去掉我们的注入或设置,OpenCode 的默认接管,断言随之变红。
 //
@@ -37,20 +37,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 
 import { watchExplicitSources, writeEngineConfigForFork, writeFactoryConfig } from "./engine-explicit-config"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
-import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
-import { createSidecarEnv } from "./sidecar-env"
-import type { EngineFetch } from "./in-process-engine"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
+import { PLATFORM_API_KEY_PLACEHOLDER } from "../../../ext/host/main/codepuppy-models"
+import { createSidecarEnv } from "../../../ext/host/main/sidecar-env"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
 import { CODEPUPPY_INIT_TEMPLATE, CODEPUPPY_REVIEW_TEMPLATE } from "../../../ext/src/codepuppy-prompts"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { homedir } from "node:os"
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 import { allowProject } from "../../test-component/codepuppy-engine"
 import { handOverCredentials } from "../../test-component/credential-table"
 
@@ -156,7 +156,7 @@ async function engineWith(
   modelsFile?: string,
   opts: { filewatcher?: boolean; globalConfig?: Record<string, unknown>; projectConfig?: Record<string, unknown>; allowProject?: boolean } = {},
 ) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, name)
   // The built-in discovery plugin reads its origin from provider settings; no shared 1234 listener.
   fs.writeFileSync(path.join(codepuppyBootstrap().paths.engineConfigDirectory, "opencode.json"), JSON.stringify({

@@ -3,8 +3,8 @@ import { normalizeEngineConfigDocument, publishTestBootstrap } from "../../test-
 import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { parse } from "jsonc-parser"
 import { existsSync } from "node:fs"
-import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { EXTENSIONS_CONSENT_VERSION } from "../../../ext/host/main/codepuppy-ext-trust"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { expect, test } from "bun:test"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -14,7 +14,7 @@ import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller, installCatalogFromSource } from "./install-from-source"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
 
@@ -28,11 +28,11 @@ import { packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
-import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
 import { resolveVerifiedPackageV1 } from "./package-installability"
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { writeFactoryConfig, writeUserEngineConfig, watchExplicitSources } from "./engine-explicit-config"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 
 const sandbox = engineSandbox()
 const repo = join(import.meta.dir, "../../../..")
@@ -124,7 +124,7 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   writeUserEngineConfig(file, user, normalizeEngineConfigDocument, root)
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password, engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { file, content: "{}" }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true })
   connection = { url: engine.url, username: "opencode", password }
   const client = engineClient(connection)

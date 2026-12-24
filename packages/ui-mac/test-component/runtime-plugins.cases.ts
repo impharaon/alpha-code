@@ -3,8 +3,8 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import presetSolid from "babel-preset-solid"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import { HOST_CODE_DISCLOSURE, type HostCodePreviewRequest, type HostCodeRuntimeView } from "../src/shared/host-code"
-import { hostCodeReadiness, projectExtensionDisplay, type ExtensionStatusProjectionV1, type PackageOperation } from "../src/shared/extension-status-projection"
+import { HOST_CODE_DISCLOSURE, type HostCodePreviewRequest, type HostCodeRuntimeView } from "../../ext/host/shared/host-code"
+import { hostCodeReadiness, projectExtensionDisplay, type ExtensionStatusProjectionV1, type PackageOperation } from "../../ext/host/shared/extension-status-projection"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")

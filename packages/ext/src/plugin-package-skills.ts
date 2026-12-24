@@ -1,5 +1,5 @@
-import { pluginDataDirectory, publicPluginOption, runtimePackageSettings } from "../../ui-mac/src/shared/installed-plugin-settings"
-import { runtimeSnapshotCache, type SnapshotIndex } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { pluginDataDirectory, publicPluginOption, runtimePackageSettings } from "../host/shared/installed-plugin-settings"
+import { runtimeSnapshotCache, type SnapshotIndex } from "../host/shared/extension-runtime-snapshot-read"
 
 export const PLUGIN_STORE_KEY = /^bundle--[a-f0-9]{32}$/
 

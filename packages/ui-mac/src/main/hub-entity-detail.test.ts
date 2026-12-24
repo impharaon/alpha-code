@@ -6,7 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import type { EntryV2 } from "@codepuppy/kernel"
 import { decodeHubEntityRef, nativeEntityDetail, packageEntityDetail } from "./hub-entity-detail"
-import type { NativeSourceRowV1 } from "../shared/native-source-view"
+import type { NativeSourceRowV1 } from "../../../ext/host/shared/native-source-view"
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })

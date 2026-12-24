@@ -5,7 +5,7 @@
 // 真 index.ts / windows.ts 在 bun 里链接不起来(index.ts 见 source-text-anchors.ts 抬头;windows.ts 顶层 import electron),
 // 所以投影与补头都住在可 import 的 engine-authorization.ts,这里真执行它们;末两条锚只保证生产真的接在上面。
 import { describe, expect, test } from "bun:test"
-import { engineAuthorization, engineConnectionFor, rendererEngineView, withEngineRequestAuthorization, type EngineConnection } from "./engine-authorization"
+import { engineAuthorization, engineConnectionFor, rendererEngineView, withEngineRequestAuthorization, type EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { createWslServersController } from "./wsl/servers"
 
 const connection: EngineConnection = { url: "http://127.0.0.1:4096", username: "opencode", password: "engine-secret" }

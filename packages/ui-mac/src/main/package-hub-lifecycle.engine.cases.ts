@@ -2,7 +2,7 @@ import { catalogFixture, producerArchive } from "../../test-fixtures/catalog-v2/
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { pluginSourceIdentity } from "./plugin-sources"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 import { ClientApi } from "../../../protocol/src/client"
 // Real desktop main IPC, ext scheduler and engine in an isolated HOME/XDG/database.
 // Package bytes: hub-package.fixture (unmodified alpha-web 0bb739ce). MCP transport:
@@ -14,9 +14,9 @@ import { mixedBundleFixture } from "../../test-component/package-mixed-bundle.fi
 import { engineSandbox, assertEngineSandboxed } from "../../test-component/engine-sandbox"
 import { hubPackageFixture } from "../../test-component/hub-package.fixture"
 import type { Running } from "../../test-component/codepuppy-engine"
-import type { ReloadRequestMessage, ReloadReportMessage } from "./codepuppy-sidecar-messages"
+import type { ReloadRequestMessage, ReloadReportMessage } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
-import type { InstallOutcomeV1 } from "../shared/plugin-install"
+import type { InstallOutcomeV1 } from "../../../ext/host/shared/plugin-install"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
 const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
@@ -185,7 +185,7 @@ beforeAll(async () => {
   process.chdir(host.projectDirectory)
   const { codepuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
   root = codepuppyBootstrap().paths.globalRoot
-  const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("./codepuppy-environment")
+  const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("../../../ext/host/main/codepuppy-environment")
   delete process.env.CODEPUPPY_GLOBAL_DIR
   initCodePuppyEnvironment({ userDataPath: host.userData,
     isPackaged: false,
@@ -199,8 +199,8 @@ beforeAll(async () => {
   // in that window fails (503 "Directory not found") with no later event to retry it.
   const { ensureUserWorkspaceDir } = await import("./codepuppy-user-workspace")
   expect(ensureUserWorkspaceDir()).not.toBeNull()
-  const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
-  const { publishInProcessEngine } = await import("./in-process-engine")
+  const { injectCodePuppyConfig } = await import("../../../ext/host/main/codepuppy-config-injection")
+  const { publishInProcessEngine } = await import("../../../ext/host/main/in-process-engine")
   publishInProcessEngine((request) => {
     if (request.method === reloadEndpoint.method && new URL(request.url).pathname === reloadEndpoint.path) locationReloads++
     return running!.fetch(request)
@@ -482,7 +482,7 @@ test("removing a package whose remote connector is in the engine launch config l
 // the store the Customization Center reads, and nothing in chat: the native cloud tools (#1897, ADR-055) stay in the engine's
 // tool list (before #1897 the same case held the governed cloud MCP connector and its tools).
 test("cloud-only package switch changes only the package state; the chat cloud tools stay in the engine", async () => {
-  const { syncSecretFiles } = await import("./codepuppy-secret-files")
+  const { syncSecretFiles } = await import("../../../ext/host/main/codepuppy-secret-files")
   const { probe } = await import("../../test-component/codepuppy-engine")
   const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const { CLOUD_NATIVE_TOOLS } = await import("../../../schema/src/codepuppy-cloud-tools")
@@ -706,14 +706,14 @@ test("plugin MCP missing environment dependency appears in the hub row detail", 
   try {
     publishPluginEnvironment({})
     expect(await invoke("ext-save-package-secrets", { packageId: plugin.packageId, options: { grafana_url: "https://changed.example.invalid", grafana_service_account_token: TOKEN } })).toMatchObject({ ok: true })
-    const view = await invoke("ext-hub-view", host.projectDirectory) as import("./codepuppy-sidecar-messages").HubView
+    const view = await invoke("ext-hub-view", host.projectDirectory) as import("../../../ext/host/main/codepuppy-sidecar-messages").HubView
     const row = view.rows.find(row => row.kind === "mcp" && row.name === plugin.name)
     expect(row?.installed).toBe(true)
     expect(row?.stateReason?.detail).toContain("R20_MISSING_RUNTIME")
     publishPluginEnvironment({ R20_MISSING_RUNTIME: "fixture-restored-value" })
     expect(await invoke("ext-save-package-secrets", { packageId: plugin.packageId, options: { grafana_url: "https://restored.example.invalid", grafana_service_account_token: TOKEN } })).toMatchObject({ ok: true })
     await until(async () => await mcpStatus(plugin.name) === "connected", "dependency restored")
-    const restored = await invoke("ext-hub-view", host.projectDirectory) as import("./codepuppy-sidecar-messages").HubView
+    const restored = await invoke("ext-hub-view", host.projectDirectory) as import("../../../ext/host/main/codepuppy-sidecar-messages").HubView
     expect(restored.rows.find(row => row.kind === "mcp" && row.name === plugin.name)?.stateReason?.detail).toBeUndefined()
   } finally {
     publishPluginEnvironment({})

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { HubRequestRecord, HubView, HubViewRow } from "../host/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
 import { confirmShownInstall, createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
@@ -499,7 +499,7 @@ test("#2000 a candidate that installs as a catalog listing keeps the listing's p
 
 // #2000 review: a refused declaration tells the assistant why in plain words it can act on; main's other details stay out.
 test("#2000 refused declarations say why: no single local connector, or a malformed port or setup", async () => {
-  const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../../ui-mac/src/shared/plugin-install")
+  const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../host/shared/plugin-install")
   const context = contextWith(async () => {})
   const refused = (detail: string) => bridgeWith({ views: [view([])], record: { requestId: "request_declared", stage: "failed", outcome: { ok: false, code: "invalid-draft", detail } } }).bridge
   const none = await tools(refused(ONE_LOCAL_CONNECTOR_NEEDED), context.context).codepuppy_hub_install!.execute({ id: "cand_skills", loopbackPorts: [9876] }, context.ctx)
@@ -548,7 +548,7 @@ test("a refused connector declaration names only the part that is wrong", async 
 // first-party authority, not to the server name a third party could also choose.
 test("computer use: read-only waivers name only the bundled service's observation tools and need its first-party authority", async () => {
   const { TIER_READ_ONLY_RESOURCES, isComputerUseSpoof, isTierReadOnlyTool } = await import("./hub-tools")
-  const { COMPUTER_USE_READ_ONLY_TOOLS } = await import("../../ui-mac/src/shared/computer-use-service")
+  const { COMPUTER_USE_READ_ONLY_TOOLS } = await import("../host/shared/computer-use-service")
   const bundled = { kind: "codepuppy-bundled" as const, bindingId: "computer-use", evidenceDigest: `sha256:${"b".repeat(64)}` }
   const mcp = (name: string) => ({ source: "mcp" as const, origin: "codepuppy-computer-use", name })
   for (const name of COMPUTER_USE_READ_ONLY_TOOLS) expect(TIER_READ_ONLY_RESOURCES).toContain(`mcp:codepuppy-computer-use:${name}`)

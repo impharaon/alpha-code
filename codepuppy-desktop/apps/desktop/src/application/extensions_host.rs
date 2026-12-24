@@ -872,7 +872,7 @@ impl PackageCredentials {
     }
 }
 
-/// `packageKey` of `packages/ui-mac/src/shared/package-key.ts`: the folder a package's own data is in.
+/// `packageKey` of `packages/ext/host/shared/package-key.ts`: the folder a package's own data is in.
 fn package_folder(key: &PackageKey) -> String {
     let scope = match key.scope {
         InstallScope::Global => "global",

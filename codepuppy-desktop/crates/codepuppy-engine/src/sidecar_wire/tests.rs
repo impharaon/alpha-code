@@ -267,13 +267,13 @@ fn a_launched_start_is_the_sidecar_protocol_start_command() {
     assert_eq!(sent, expected);
 }
 
-/// What a script of `packages/ui-mac` prints as JSON; it reads `input` as `input`.
+/// What a script of `packages/ext` prints as JSON; it reads `input` as `input`.
 fn in_typescript(script: &str, input: &Value) -> Vec<Value> {
     use std::io::Write;
     let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
     let mut child = std::process::Command::new(bun)
         .args(["-e", &format!("const input = await Bun.stdin.json()\n{script}")])
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ui-mac"))
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -284,7 +284,7 @@ fn in_typescript(script: &str, input: &Value) -> Vec<Value> {
 
 /// Each of `messages` as the sidecar's own parser reads it.
 fn parsed_by_the_sidecar(messages: &Value) -> Vec<Value> {
-    let script = "import { parseSidecarCommand } from './src/main/sidecar-protocol'\n\
+    let script = "import { parseSidecarCommand } from './host/main/sidecar-protocol'\n\
                   console.log(JSON.stringify(input.map(parseSidecarCommand)))";
     in_typescript(script, messages)
 }
@@ -292,8 +292,8 @@ fn parsed_by_the_sidecar(messages: &Value) -> Vec<Value> {
 /// Each message as the parser of that name reads it, `null` where it refuses. The parsers are those of
 /// the extension and the sidecar.
 fn parsed_by(messages: &[(&str, Value)]) -> Vec<Value> {
-    let script = "const modules = ['./src/main/codepuppy-sidecar-messages', './src/main/sidecar-credentials',\n\
-                    './src/shared/execution-wire', './src/shared/network-egress-wire']\n\
+    let script = "const modules = ['./host/main/codepuppy-sidecar-messages', './host/main/sidecar-credentials',\n\
+                    './host/shared/execution-wire', './host/shared/network-egress-wire']\n\
                   const parsers = Object.assign({}, ...(await Promise.all(modules.map((name) => import(name)))))\n\
                   console.log(JSON.stringify(input.map(([parser, message]) => parsers[parser](message) ?? null)))";
     in_typescript(script, &json!(messages))
@@ -500,7 +500,7 @@ fn an_untrusted_project_never_receives_executable_definitions() {
     assert!(trusted.allowed_sections().carries_executables());
 }
 
-/// Messages `createHostCodeRequester` (`packages/ui-mac/src/main/host-code-requester.ts`)
+/// Messages `createHostCodeRequester` (`packages/ext/host/main/host-code-requester.ts`)
 /// posted, captured verbatim from a run of the real requester.
 const TS_BEGIN: &str = r#"{"type":"host-code.begin","requestId":"577af473-8e98-46f1-b2c1-2324d5de9f4b","packageId":"package:demo","scopeKey":"global","entryId":"plugin:main","directory":"/work/repo","digest":{"kind":"pinned","runtimeDigest":"sha256:abababababababababababababababababababababababababababababababab"}}"#;
 const TS_SETTLE_FAILED: &str = r#"{"type":"host-code.settle","requestId":"e500e12f-b93f-4a62-919d-fbff63bbbb3c","attemptId":"att-1","phase":"load-failed","reason":"load-failed","detail":"boom"}"#;
@@ -1107,7 +1107,7 @@ fn hub_view_and_status_replies_use_the_typescript_shapes() {
     );
 }
 
-/// `buildPackageLocationReady` of `packages/ui-mac/src/main/codepuppy-sidecar-messages.ts`.
+/// `buildPackageLocationReady` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.
 #[test]
 fn a_folder_the_engine_opened_is_said_by_the_engines_name_for_it_and_waits_for_no_answer() {
     let kind = "codepuppy.package.location.ready";

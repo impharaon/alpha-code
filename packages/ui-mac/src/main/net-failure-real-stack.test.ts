@@ -6,7 +6,7 @@ import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 //     分类读的是这个运行时的原文:tls-silent 那一条是 undici 目标 TLS connector 的 10 s 计时器先于代理的 15 s 兜底到点
 //     (原文带 `attempted address`);代理拒绝 / 拨号失败的码在 undici 的 `Proxy response (NNN) !== 200 when HTTP Tunneling` 里。
 //     ext 也在这里装载 —— ext 包在 bun 里装得上、在 Electron node 里装不上的情况实测出现过(见 packages/ext/scripts/build.ts 的 jsonc-parser)。
-//   · 真引擎:生产 `scripts/build-engine.ts` 现打的 `dist-engine/engine.mjs`,再经生产 main 构建(electron.vite.config.ts 的 main 一段,
+//   · 真引擎:生产 `packages/ext/scripts/build-engine.ts` 现打的 `dist-engine/engine.mjs`,再经生产 main 构建(electron.vite.config.ts 的 main 一段,
 //     sidecar 的 virtual:opencode-server 解析到它)打成的 engine chunk —— 出货 out/main/chunks/engine-*.js 的同一份(`#1662`);
 //     由 test-fixtures/net-failure/engine-driver.ts 按 sidecar.ts `start()` 的顺序起:生产注入 → 代理变量 + setGlobalProxyFromEnv
 //     → import 引擎 → startEngine(生产选项)→ 生产 assertExtPluginActive。
@@ -38,14 +38,14 @@ import { createRequire } from "node:module"
 import * as net from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { planConfigFence, planCredentialStores } from "./process-fence-plan"
-import { packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
 import { realpathSync } from "node:fs"
 import { __resetEgressGrantsForTests } from "./network-egress-grants"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
-import { sidecarEgressProxyEnv } from "./sidecar-env"
-import { credentialLayout, readCredentialTable, secretFilePath } from "./codepuppy-secret-files"
+import { sidecarEgressProxyEnv } from "../../../ext/host/main/sidecar-env"
+import { credentialLayout, readCredentialTable, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { buildCodePuppyBootstrap } from "./codepuppy-bootstrap-build"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { ISOLATED_KEYS, isInside, isolatedEnv, testRoot } from "../../../../scripts/test-isolation/env"
@@ -106,7 +106,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
 
     // 真 ext 与真引擎:生产构建脚本原样跑(prebuild.ts 同两步),产物落在 dev 下 main / electron-vite 取它们的位置。
     build([process.execPath, "run", "build"], EXT, "ext bundle (packages/ext scripts/build.ts)")
-    build([process.execPath, join(UI_MAC, "scripts/build-engine.ts")], UI_MAC, "engine bundle (scripts/build-engine.ts)")
+    build([process.execPath, join(EXT, "scripts/build-engine.ts"), "--out", "dist-engine"], UI_MAC, "engine bundle (packages/ext scripts/build-engine.ts)")
     expect(readFileSync(join(UI_MAC, "dist-engine/engine.mjs"), "utf8")).toContain('const snapshotText = "{}";')
     const extDir = join(EXT, "dist")
     // 驱动放进 ui-mac 的 node_modules 底下:external 的 jsonc-parser(UMD 包,内联后找不到它自己的 ./impl/*)要像出货包那样从 ui-mac 的依赖里解析到。

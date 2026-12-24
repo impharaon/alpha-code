@@ -5,7 +5,7 @@
 // `packages/ui-mac/src/main/codepuppy-sidecar-messages.test.ts` runs those.
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
-import { parseUnattendedAck, type UnattendedLive } from "../../packages/ui-mac/src/main/codepuppy-sidecar-messages"
+import { parseUnattendedAck, type UnattendedLive } from "../../packages/ext/host/main/codepuppy-sidecar-messages"
 import { createUnattendedRuns } from "../../packages/ui-mac/src/main/codepuppy-unattended"
 import { checkSelectedModel, preflightBlockReason, preferredModelRef } from "../../packages/ui-mac/src/renderer/codepuppy-ui/model-default-core"
 import { createEngineClient } from "../../packages/ui-mac/src/renderer/services/engine-client"
@@ -162,7 +162,7 @@ test("G3: the Rust types, the vectors and the TypeScript decoders say the same",
 const RULES = "CapabilityRulesDocument"
 test.each<[string, () => Tree, string | RegExp]>([
   // The declaration and what was generated from it.
-  ["the contract gains a member the desktop does not have", () => contract('effect: "allow"; match?: "exact" }', 'effect: "allow"; match?: "exact"; note: string }'), `G3 ${WIRE_RUST}: is not what ${RULES} in packages/ui-mac/src/shared/tool-policy-wire.ts says`],
+  ["the contract gains a member the desktop does not have", () => contract('effect: "allow"; match?: "exact" }', 'effect: "allow"; match?: "exact"; note: string }'), `G3 ${WIRE_RUST}: is not what ${RULES} in packages/ext/host/shared/tool-policy-wire.ts says`],
   ["the contract loses a member", () => contract("& { at: string }", "& {}"), `G3 ${WIRE_RUST}: is not what ${RULES}`],
   ["the contract opens a closed value", () => contract('match?: "exact" }', "match?: string }"), `G3 ${WIRE_RUST}: is not what ${RULES}`],
   ["the contract gains a value nobody tried", () => contract('effect: "allow"; match', 'effect: "allow" | "deny"; match'), "a deny effect: the declared shape finds nothing wrong"],

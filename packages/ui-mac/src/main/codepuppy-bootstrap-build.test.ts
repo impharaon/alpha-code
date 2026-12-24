@@ -1,11 +1,11 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // `#1698`(DESIGN-upgrade-bootstrap-config §4.4,G1 / G2 / G3):main 的启动文档构建器 —— 字段来自给定的权威输入,逃生阀与 G2 各键按今天
 // 读方的判法,随包清单与 ext 目录同在同缺,形状不对在 main 这一侧就抛;对用户导出的地址从不抛,不合格就省略并记一行。
 import { describe, expect, test } from "bun:test"
 import { userInfo } from "node:os"
 import { buildCodePuppyBootstrap, usableExportedPaths, type CodePuppyBootstrapInput } from "./codepuppy-bootstrap-build"
 import { parseCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { secretFileRef } from "./codepuppy-secret-files"
+import { secretFileRef } from "../../../ext/host/main/codepuppy-secret-files"
 
 const input = (overrides: Partial<CodePuppyBootstrapInput> = {}): CodePuppyBootstrapInput => ({
   purpose: "interactive",
@@ -260,9 +260,9 @@ test("relay bootstrap carries selected same-environment direct addresses and the
   const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
   const { tmpdir } = await import("node:os")
   const { join } = await import("node:path")
-  const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+  const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
   const { initEndpoints, endpointRouteRef, setDiscoveredEndpoints } = await import("./codepuppy-endpoints")
-  const { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } = await import("../shared/codepuppy-config")
+  const { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } = await import("../../../ext/host/shared/codepuppy-config")
   const root = mkdtempSync(join(tmpdir(), "bootstrap-route-"))
   const originalFetch = globalThis.fetch
   const originalRoot = process.env.CODEPUPPY_GLOBAL_DIR

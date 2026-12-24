@@ -7,19 +7,19 @@
 //       layer on exactly this order (packages/ui-mac/src/main/engine-explicit-config.ts).
 //   P5  A relative `skills` entry resolves against the Location's directory and is watched (core/src/config/plugin/
 //       skill.ts `sources()`): each project sees only its own `.codepuppy/skills`, new skills without a restart
-//       (packages/ui-mac/src/main/codepuppy-config-injection.ts PROJECT_SKILLS_ENTRY).
+//       (packages/ext/host/main/codepuppy-config-injection.ts PROJECT_SKILLS_ENTRY).
 //   P10 Each remote MCP registers one OAuth integration: `metadata.source = "mcp"`, `name` = the server name, id
 //       `mcp_<sha1(name \0 url)[0:16]>` (core/src/mcp/index.ts register). The renderer service finds it by source + name
 //       (packages/ui-mac/src/renderer/services/engine-mcp-signin.ts authenticateMcp); stored MCP logins are keyed by the id, so a
 //       changed derivation orphans them on upgrade.
 //   P11 A higher document replaces a lower document's MCP server of the same name whole, no deep merge
 //       (core/src/config/plugin/mcp.ts `servers.set`) — why Code Puppy neutralizes a server with a complete entry
-//       (packages/ui-mac/src/main/mcp-default-deny.ts NEUTRALIZED_MCP_SERVER).
+//       (packages/ext/host/main/mcp-default-deny.ts NEUTRALIZED_MCP_SERVER).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
-import { NEUTRALIZED_MCP_SERVER } from "../../../ui-mac/src/main/mcp-default-deny"
+import { NEUTRALIZED_MCP_SERVER } from "../../host/main/mcp-default-deny"
 import { startProbeEngine, until, type ProbeEngine } from "./engine.cases"
 
 const command = (layer: string) => ({ template: `probe ${layer}`, description: layer })
@@ -137,14 +137,14 @@ describe("P3 config layer order", () => {
 
 // ── P5 ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 describe("P5 relative skills entries", () => {
-  test("[packages/ui-mac/src/main/codepuppy-config-injection.ts] `./.codepuppy/skills` resolves per project: A lists its skill, B (no such directory) does not", async () => {
+  test("[packages/ext/host/main/codepuppy-config-injection.ts] `./.codepuppy/skills` resolves per project: A lists its skill, B (no such directory) does not", async () => {
     const inA = (await settled("/api/skill", projectA, "name", "probe-a")).map((item) => item.name)
     expect(inA).toContain("probe-a")
     const inB = (await steady("/api/skill", projectB)).map((item) => item.name)
     expect(inB).not.toContain("probe-a")
   }, 30_000)
 
-  test("[packages/ui-mac/src/main/codepuppy-config-injection.ts] the resolved directory is watched: a skill written later appears without a restart", async () => {
+  test("[packages/ext/host/main/codepuppy-config-injection.ts] the resolved directory is watched: a skill written later appears without a restart", async () => {
     const before = ((await engine.call("GET", "/api/skill", undefined, projectA)).body?.data ?? []).map((item: any) => item.name)
     expect(before).not.toContain("probe-a-later")
     skill(path.join(projectA, ".codepuppy/skills"), "probe-a-later")
@@ -188,11 +188,11 @@ describe("P11 MCP server entries are replaced whole", () => {
     return identityProblems(found, "replaced", "http://127.0.0.1:1/upper")
   }
 
-  test("[packages/ui-mac/src/main/mcp-default-deny.ts] a key only the lower entry has (`oauth: false`) does not survive the upper entry of the same name", async () => {
+  test("[packages/ext/host/main/mcp-default-deny.ts] a key only the lower entry has (`oauth: false`) does not survive the upper entry of the same name", async () => {
     expect(replacementProblems(await mcpIntegrations())).toEqual([])
   })
 
-  test("[packages/ui-mac/src/main/mcp-default-deny.ts] Code Puppy's complete neutralized entry turns the server off", async () => {
+  test("[packages/ext/host/main/mcp-default-deny.ts] Code Puppy's complete neutralized entry turns the server off", async () => {
     const server = await until("the neutralized server in GET /api/mcp", async () => {
       const servers = ((await engine.call("GET", "/api/mcp", undefined, projectA)).body?.data ?? []) as Array<{ name: string; status: unknown }>
       return servers.find((item) => item.name === "neutralized")
@@ -201,7 +201,7 @@ describe("P11 MCP server entries are replaced whole", () => {
     expect((await mcpIntegrations()).some((item) => item.name === "neutralized")).toBe(false)
   })
 
-  test("[packages/ui-mac/src/main/mcp-default-deny.ts] known bad: the deep-merge outcome (no integration for the upper url) is rejected", async () => {
+  test("[packages/ext/host/main/mcp-default-deny.ts] known bad: the deep-merge outcome (no integration for the upper url) is rejected", async () => {
     const merged = (await mcpIntegrations()).filter((item) => item.name !== "replaced")
     expect(replacementProblems(merged)).toHaveLength(1)
   })

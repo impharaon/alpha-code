@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { createHash, randomUUID } from "node:crypto"
 import { cp, mkdir, mkdtemp, readFile, realpath, readdir, rm, rename, stat, writeFile } from "node:fs/promises"
 import { execFile } from "node:child_process"
@@ -12,7 +12,7 @@ import { isDocumentRuntimeVerifyReceipt, sameDocumentVerifyRef, type DocumentRun
 import { prepareDocumentFonts } from "./document-runtime-fonts"
 import { readDocumentAssets } from "./document-resources"
 import { createDocumentPythonProjections } from "./document-python"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const execute = promisify(execFile)
 // The mac bundle directory has no .app extension: executing a .app copy registers it and its QuickLook extensions with

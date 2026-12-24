@@ -5,13 +5,13 @@ import { join } from "node:path"
 import signedSnapshot from "../../resources/catalog-v2/snapshot.json"
 import { channelBaseUrl, type SignedCatalogSnapshot, type ChannelDoc } from "./catalog-channels"
 import { refreshRemoteCatalog, readCachedCatalog } from "./remote-catalog"
-import { registryChannelFor } from "./codepuppy-environment"
+import { registryChannelFor } from "../../../ext/host/main/codepuppy-environment"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { installDesktopPackageV1 } from "./package-admission"
 import { installedPackages } from "./packages-store/queries"
 import { makeAdvisoryGate } from "./ext-advisory-gate"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const NOW = Date.parse("2026-12-02T12:00:00.000Z")
 let directory: string

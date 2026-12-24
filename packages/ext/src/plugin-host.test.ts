@@ -1,5 +1,5 @@
 import { registerRuntimePluginFixture } from "../../plugin/test/runtime-plugin-fixture"
-import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
+import { layoutPaths } from "../host/main/user-data-layout"
 import { publishRuntimeTrust, clearRuntimeTrust, addRuntimePackage, publishRuntimeMembership, runtimeFixtureMembership, runtimeFixtureSettings, saveRuntimeFixtureSettings } from "../test/runtime-fixture"
 import { Provider } from "../../core/src/provider"
 import { Bus } from "../../core/src/bus"
@@ -46,10 +46,10 @@ import { SessionMessage } from "../../schema/src/session-message.ts"
 import type { Plugin } from "@opencode/plugin"
 import { subscribeDocumentChecks } from "./document-check"
 import type { DeferredDocumentCheck, DocumentHost } from "../../util/src/codepuppy-document"
-import { codepuppyOfficeInstallCommand } from "../../ui-mac/src/shared/office-advisories"
+import { codepuppyOfficeInstallCommand } from "../host/shared/office-advisories"
 import CodePuppyExt, { PROCESS_STATE_KEY, processState } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
-import { buildUnattendedLive, buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive, buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../host/main/codepuppy-sidecar-messages"
 import type { InstallSubjectV1 } from "../../ui-mac/src/main/plugin-sources"
 import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
 import { testEffect } from "../../core/test/lib/effect.ts"
@@ -67,7 +67,7 @@ import { receiveToolPolicyWrite } from "./policy/store"
 import { Rpc } from "../../core/src/rpc.ts"
 import { Message } from "../../ai/src/schema/messages.ts"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
-import { projectTrustIdentity } from "../../ui-mac/src/main/project-trust-truth"
+import { projectTrustIdentity } from "../host/main/project-trust-truth"
 import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import { estimateRequestTokens, windowRoom } from "./output-budget"
 import * as Media from "../../ai/src/media.ts"
@@ -86,7 +86,7 @@ import { ReadTool } from "../../core/src/tool/plugin/read"
 import { ShellTool } from "../../core/src/tool/plugin/shell"
 import { TestLLM } from "../../ai/src/testing"
 import { dirname } from "node:path"
-import { writeFileAtomicSync } from "../../ui-mac/src/main/ext-atomic-fs"
+import { writeFileAtomicSync } from "../host/main/ext-atomic-fs"
 import { definition } from "../../core/src/tool/runtime"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
 import { OpenCodeTools } from "../../core/src/tool/plugin/opencode"
@@ -2231,7 +2231,7 @@ packageIt.live("package agent Edit remains available when source Write is denied
 })))
 
 for (const mode of ["user", "local"] as const) packageIt.live("package agent reads its " + mode + " memory through the file tool", () => packageJourney(Effect.gen(function* () {
-  const { pluginDataDirectory } = yield* Effect.promise(() => import("../../ui-mac/src/shared/installed-plugin-settings"))
+  const { pluginDataDirectory } = yield* Effect.promise(() => import("../host/shared/installed-plugin-settings"))
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:plugin-dev"))
   const path = "agents/skill-reviewer.md"
   const source = new TextDecoder().decode(yield* Effect.promise(() => capture.readFile(path)))
@@ -2978,7 +2978,7 @@ packageIt.live("the real security expansion activates its skill hook only for th
   yield* sessions.wait(parent.id)
   expect(yield* Effect.promise(() => Bun.file(join(location.directory, "unrelated.ts")).exists())).toBe(false)
   expect(readFileSync(join(location.directory, ".claude-security/threat-model.md"), "utf8")).toBe("fixture threat model")
-  const { pluginDataDirectory } = yield* Effect.promise(() => import("../../ui-mac/src/shared/installed-plugin-settings"))
+  const { pluginDataDirectory } = yield* Effect.promise(() => import("../host/shared/installed-plugin-settings"))
   const settings = runtimeFixtureSettings(sample.root, sample.key)
   const calls = join(pluginDataDirectory(settings.dataHome, settings.packageId), "scope-calls")
   expect(readFileSync(calls, "utf8")).toBe("ss")
@@ -3918,7 +3918,7 @@ packageIt.live("an unattended real session keeps native elicitation cancellation
     const { Mcp } = yield* Effect.promise(() => import("../../core/src/mcp"))
     const { Form } = yield* Effect.promise(() => import("../../core/src/form"))
     const { ConfigMCP } = yield* Effect.promise(() => import("../../schema/src/config/mcp"))
-    const { buildUnattendedLive } = yield* Effect.promise(() => import("../../ui-mac/src/main/codepuppy-sidecar-messages"))
+    const { buildUnattendedLive } = yield* Effect.promise(() => import("../host/main/codepuppy-sidecar-messages"))
     const capture = yield* Effect.promise(() => captureStandardFixture("claude:dash0"))
     const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("claude/hooks.json"))))
     for (const event of ["Elicitation", "ElicitationResult"]) for (const group of hooks.hooks[event]) for (const hook of group.hooks) {
@@ -3952,7 +3952,7 @@ packageIt.live("an unattended real session keeps native elicitation cancellation
 packageIt.live("main forwards real permission and completion notifications to the package once per native occurrence", () => Effect.gen(function* () {
   const { processState } = yield* Effect.promise(() => import("./plugin"))
   const { createHubBridge } = yield* Effect.promise(() => import("./hub-bridge"))
-  const { createPluginSessionRequester, watchPluginSessionNotifications } = yield* Effect.promise(() => import("../../ui-mac/src/main/plugin-session-lifecycle"))
+  const { createPluginSessionRequester, watchPluginSessionNotifications } = yield* Effect.promise(() => import("../host/main/plugin-session-lifecycle"))
   const state = processState()
   const holder = globalThis as { [PROCESS_STATE_KEY]?: typeof state }
   const listeners: Array<(event: { data: unknown }) => void> = []
@@ -4001,7 +4001,7 @@ packageIt.live("main forwards real permission and completion notifications to th
 packageIt.live("native Session deletion clears the main notification occurrence ledger", () => {
   let producer!: Plugin.Context
   return packageJourney(Effect.gen(function* () {
-    const { createPluginSessionRequester, watchPluginSessionNotifications } = yield* Effect.promise(() => import("../../ui-mac/src/main/plugin-session-lifecycle"))
+    const { createPluginSessionRequester, watchPluginSessionNotifications } = yield* Effect.promise(() => import("../host/main/plugin-session-lifecycle"))
     const sent: Array<{ id: number }> = []
     const requester = createPluginSessionRequester(message => { sent.push(message); queueMicrotask(() => requester.receive({ id: message.id, ok: true })) })
     yield* Effect.addFinalizer(() => Effect.sync(() => requester.close()))

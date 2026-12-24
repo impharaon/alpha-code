@@ -5,12 +5,12 @@
 //   · 平台段 = projectPlatformModels(上游 V4 producer fixture 的行,`#1896`)—— display / pricing / limits 是上游字节,不是替身;
 //   · BYOK 段 = projectByokProviders(随包首启引导)—— 端点 / Key 名来自 App 内置适配器表;
 //   · 已下载 = 已应用(没有待生效的新清单)。
-import type { CatalogSnapshot } from "../src/main/codepuppy-live-allowlist"
-import { projectPlatformModels } from "../src/main/codepuppy-live-allowlist"
-import { projectByokProviders } from "../src/main/codepuppy-models"
-import bundled from "../src/main/codepuppy-models.json"
+import type { CatalogSnapshot } from "../../ext/host/main/codepuppy-live-allowlist"
+import { projectPlatformModels } from "../../ext/host/main/codepuppy-live-allowlist"
+import { projectByokProviders } from "../../ext/host/main/codepuppy-models"
+import bundled from "../../ext/host/main/codepuppy-models.json"
 import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
-import type { EffectiveCatalog } from "../src/shared/codepuppy-model-types"
+import type { EffectiveCatalog } from "../../ext/host/shared/codepuppy-model-types"
 
 export const V4_PRODUCER_CATALOG = producer.value
 

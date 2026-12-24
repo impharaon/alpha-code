@@ -17,7 +17,7 @@ import { Error, type Info as ToolInfo, type ToolContext } from "@opencode/plugin
 import { SessionMessage } from "@opencode/schema/session-message"
 import { cloudToolRequestSchema } from "@codepuppy/contracts-consumer"
 import type { CloudToolFailureV1 } from "../../schema/src/codepuppy-cloud-tools"
-import type { CloudCallTool, CloudRunAdmissionStatus } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudCallTool, CloudRunAdmissionStatus } from "../host/shared/cloud-native-bridge"
 import { CLOUD_RUN_RETURN_ID, renderWrapper, TOOL_TEXT } from "./context-injection"
 import type { HubBridge } from "./hub-bridge"
 

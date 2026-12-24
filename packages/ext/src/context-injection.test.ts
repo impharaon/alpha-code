@@ -69,11 +69,11 @@ import { namedDeny, type PolicyDenyReason } from "./policy/gate"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
 import { REBRAND_RULES } from "./prompt-rebrand"
 import { applyPromptTakeover } from "./codepuppy-prompts"
-import { CODEPUPPY_AGENT_TEXT } from "../../ui-mac/src/main/codepuppy-agents"
-import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
-import { buildCodePuppyIdentity } from "../../ui-mac/src/main/codepuppy-identity"
+import { CODEPUPPY_AGENT_TEXT } from "../host/main/codepuppy-agents"
+import { CODEPUPPY_BEHAVIOR_MD } from "../host/main/codepuppy-behavior"
+import { buildCodePuppyIdentity } from "../host/main/codepuppy-identity"
 import { createMemoryStore } from "../../ui-mac/src/main/codepuppy-memory"
-import { memoryProjectKey } from "../../ui-mac/src/shared/memory-context"
+import { memoryProjectKey } from "../host/shared/memory-context"
 import CodePuppyExt from "./plugin"
 import { Agent } from "../../schema/src/agent.ts"
 import { toLLMMessages } from "../../core/src/session/runner/to-llm-message.ts"
@@ -1044,12 +1044,12 @@ describe("③e instructions 通路:登记形状 + 判官 + 跨包前提", () => 
     expect(explainInstructionBody(buildCodePuppyIdentity(ready, identityCloudTools(ready).slice(1))).ok).toBe(false)
     expect(explainInstructionBody(buildCodePuppyIdentity(ready, [...identityCloudTools(ready), "codepuppy_await"])).ok).toBe(false)
   })
-  test("跨包前提:ui-mac 那三个内容模块保持零 import / require(否则 ext 自包含 bundle 会把 main 世界拖进引擎,ADR-006)", () => {
+  test("跨包前提:host/ 那三个内容模块保持零 import / require(否则 ext 自包含 bundle 会把 main 世界拖进引擎,ADR-006)", () => {
     // 先证明手段能测出已知的坏:三种依赖写法各抓一行,普通 export 不误抓
     expect(['import * as fs from "node:fs"', 'const x = require("electron")', 'export { a } from "./b"'].filter((l) => DEPENDENCY_LINE.test(l))).toHaveLength(3)
     expect(["export function f() {}", "export const X = 1", 'const s = "from here"'].filter((l) => DEPENDENCY_LINE.test(l))).toHaveLength(0)
     for (const f of ["codepuppy-behavior.ts", "codepuppy-identity.ts", "codepuppy-agents.ts"]) {
-      const src = readFileSync(join(REPO_ROOT, "packages", "ui-mac", "src", "main", f), "utf8")
+      const src = readFileSync(join(REPO_ROOT, "packages", "ext", "host", "main", f), "utf8")
       expect(src.length).toBeGreaterThan(100)
       expect(src.split("\n").filter((l) => DEPENDENCY_LINE.test(l)), `${f} 引入了依赖`).toEqual([])
     }

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { ShellScan } from "../../../core/src/shell/scan"
 import { declaredAddonResources, isSoftwareInstall } from "./software-install"
-import { staticWord } from "../../../ui-mac/src/shared/software-install-command"
+import { staticWord } from "../../host/shared/software-install-command"
 
 // The classifier reads the resources the engine's shell tool asserts: one per scanned command, as `ShellParse.scan` lists them.
 const resources = (command: string) => {

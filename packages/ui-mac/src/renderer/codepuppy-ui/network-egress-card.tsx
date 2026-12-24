@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
-import type { EgressApproval, EgressDecision, EgressDecisionReceipt, EgressViewer, NetworkEgressApi, SessionRef } from "../../shared/network-egress-wire"
+import type { EgressApproval, EgressDecision, EgressDecisionReceipt, EgressViewer, NetworkEgressApi, SessionRef } from "../../../../ext/host/shared/network-egress-wire"
 import { exemptGuardTabIndex, MODAL_EXEMPT_ATTR, returnFocusToDialog } from "./dialog-core"
 import { createNetworkEgressFeed, networkSessionRef } from "./network-egress"
 import { sandboxApplied, sandboxGeneration } from "./sandbox-state"

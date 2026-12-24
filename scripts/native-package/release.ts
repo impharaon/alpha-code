@@ -1,13 +1,14 @@
 // The release documents of a native candidate: the signed `ReleaseManifestV1` and the feed that `electron-updater` reads. Their
-// rules are the shipping desktop's own (`packages/ui-mac/src/main/release-manifest.ts`), so a consumer of today reads both.
+// rules are the shipping desktop's own (`scripts/native-package/release-manifest.ts`), so a consumer of today reads both.
 import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
-import { parse, serialize } from "../../packages/ui-mac/scripts/latest-yml"
-import { DEFAULT_RELEASE_REPO, MANIFEST_ASSET } from "../../packages/ui-mac/scripts/release-verify"
+import { parse, serialize } from "./latest-yml"
 import {
   APPLE_TEAM_ID,
+  DEFAULT_RELEASE_REPO,
   FEED_PREFIX,
+  MANIFEST_ASSET,
   RELEASE_TRUST_SCHEMA,
   WINDOWS_PUBLISHER_ALLOWLIST,
   buildReleaseManifest,
@@ -24,7 +25,7 @@ import {
   type MacSigningFacts,
   type ReleaseTrustDoc,
   type WindowsSigningFactsDoc,
-} from "../../packages/ui-mac/src/main/release-manifest"
+} from "./release-manifest"
 import { SBOM_FILE, type Channel } from "./candidate"
 
 export const MANIFEST_FILE = MANIFEST_ASSET

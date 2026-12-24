@@ -10,10 +10,10 @@ import {
   resolveUnder,
   sha256FileSync,
   writeFileAtomicSync,
-} from "./ext-atomic-fs"
+} from "../../../ext/host/main/ext-atomic-fs"
 
-import { writeLayerFile } from "./layer-file"
-import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 let root: string
 beforeEach(() => {

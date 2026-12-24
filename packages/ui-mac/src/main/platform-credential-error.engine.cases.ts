@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../test-component/codepuppy-engine"
-import { secretFilePath, syncSecretFiles } from "./codepuppy-secret-files"
+import { secretFilePath, syncSecretFiles } from "../../../ext/host/main/codepuppy-secret-files"
 import { handOverCredentials } from "../../test-component/credential-table"
 
 const sandbox = engineSandbox()

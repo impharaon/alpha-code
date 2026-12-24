@@ -22,8 +22,8 @@ import { testEffect } from "../../../core/test/lib/effect"
 import { PluginTestLayer } from "../../../core/test/plugin/fixture"
 import { define } from "@opencode/plugin/effect/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
-import { ECOSYSTEM_COMPATIBILITY_PLUGIN, UPSTREAM_ONLY_PLUGINS } from "./codepuppy-config-injection"
-import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, REHOMED_TOOL_NAMESPACES, UNCLASSIFIED_UPSTREAM_CAPABILITY, UPSTREAM_PERCEPTION_DISPOSITIONS, type UpstreamCapability } from "./upstream-perception-dispositions"
+import { ECOSYSTEM_COMPATIBILITY_PLUGIN, UPSTREAM_ONLY_PLUGINS } from "../../../ext/host/main/codepuppy-config-injection"
+import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, REHOMED_TOOL_NAMESPACES, UNCLASSIFIED_UPSTREAM_CAPABILITY, UPSTREAM_PERCEPTION_DISPOSITIONS, type UpstreamCapability } from "../../../ext/host/main/upstream-perception-dispositions"
 
 const it = testEffect(PluginTestLayer)
 

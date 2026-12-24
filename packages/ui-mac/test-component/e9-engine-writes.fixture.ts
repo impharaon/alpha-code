@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { EngineWrites } from "../src/main/document-chromium"
 import { fenceAllowsWriteAt } from "../src/main/process-fence-plan"
-import { fenceRealpath, processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile } from "../src/main/process-fence-profile"
+import { fenceRealpath, processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile } from "../../ext/host/main/process-fence-profile"
 
 export function e9EngineWrites(project: string): {
   writes: EngineWrites

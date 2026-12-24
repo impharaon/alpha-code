@@ -39,10 +39,10 @@ import {
   resolveMacTargetArch,
   type TargetArch,
 } from "../../scripts/target-arch"
-import { parse, serialize } from "../../scripts/latest-yml"
+import { parse, serialize } from "../../../../scripts/native-package/latest-yml"
 import { nodeTarget } from "../../../cli/src/node/target"
 
-import { keyIdOfSpkiDerB64, verifyReleaseManifestBytes } from "./release-manifest"
+import { keyIdOfSpkiDerB64, verifyReleaseManifestBytes } from "../../../../scripts/native-package/release-manifest"
 
 const packageDir = path.resolve(import.meta.dir, "../..")
 const host = process.arch

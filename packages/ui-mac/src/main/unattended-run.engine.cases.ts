@@ -1,5 +1,5 @@
 import { unattendedRuns } from "./codepuppy-unattended"
-import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
+import { parseUnattendedAck } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // #1699 AC-01/02/07 红回归:从生产自动化入口进入沙箱真引擎,审批事件一旦出现就由测试拒掉,
 // 以便立即报告缺失行为而不等 300 秒。模型/MCP 报文由既有真实宿主和 SDK 产生。
 import { canonicalJsonDigest } from "../../../ext/src/policy/store"
@@ -22,7 +22,7 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import type { FormInfo } from "@opencode/client"
 import type { AutomationTask } from "../shared/automation-types"
 import type { CodePuppySidecarHost } from "./hub-view"
-import { parseUnattendedLive } from "./codepuppy-sidecar-messages"
+import { parseUnattendedLive } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
 const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 

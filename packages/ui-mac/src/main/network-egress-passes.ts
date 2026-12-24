@@ -1,9 +1,9 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { resolve } from "node:path"
-import { hasEgressKeys, isEgressSequence, parseSessionRef, type EgressPass, type EgressPassSummary } from "../shared/network-egress-wire"
+import { hasEgressKeys, isEgressSequence, parseSessionRef, type EgressPass, type EgressPassSummary } from "../../../ext/host/shared/network-egress-wire"
 import { EGRESS_GRANTS_DIRNAME, isEgressTimestamp } from "./egress-grant-truth"
 import { admitUserEgressGrant, canonicalEgressHost } from "./network-egress-grants"
-import type { AppEnvironment } from "./codepuppy-environment"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
 
 export function egressPassPath(userDataPath: string): string {
   return layoutPaths(userDataPath).egressPasses

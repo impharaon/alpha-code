@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import sample from "../../test-fixtures/engine-samples/permission-asked.json"
 import { toPermissionRequest } from "../shared/engine-types"
@@ -11,8 +11,8 @@ import { EventEmitter } from "node:events"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
-import type { FenceRevisionCommand } from "../shared/execution-wire"
-import type { WorkspaceWriteProbeCommand } from "./workspace-write-probe"
+import type { FenceRevisionCommand } from "../../../ext/host/shared/execution-wire"
+import type { WorkspaceWriteProbeCommand } from "../../../ext/host/main/workspace-write-probe"
 
 mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 // The sampled JSON widens the source tag to string; it is the tool source.

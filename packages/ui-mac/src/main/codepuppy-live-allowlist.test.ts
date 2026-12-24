@@ -19,7 +19,7 @@ import {
   readCatalogSnapshot,
   writeCatalogSnapshot,
   type CatalogSnapshot,
-} from "./codepuppy-live-allowlist"
+} from "../../../ext/host/main/codepuppy-live-allowlist"
 
 let tmp = ""
 beforeEach(() => {

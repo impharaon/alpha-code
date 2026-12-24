@@ -21,7 +21,7 @@ import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
 import { createDocumentMainBridge } from "./document-host-bridge"
 import { createDocumentHostBridge } from "../../../ext/src/document-host-bridge"
 import { createHubBridge, type HubPort } from "../../../ext/src/hub-bridge"
-import { engineAuthorization } from "./engine-authorization"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
 
 const roots: string[] = []
 afterEach(() => {
@@ -477,7 +477,7 @@ test("restored pending checks start the real runtime on startup and Location sub
   const pin = { id: "libreoffice/darwin-arm64/fixture", family: "libreoffice", target: "darwin-arm64", version: "fixture", sha256: "a".repeat(64), bytes: 1, originUrl: "https://example.org/fixture.dmg", provenanceUrl: "https://example.org/source" } as const
   let acquired = 0
   const runtime = createDocumentRuntime({ manifest: { schemaVersion: 1, files: [pin] }, platform: "darwin-arm64", userData: f.root, assets: join(import.meta.dir, "fixtures/document-assets"), resources: join(import.meta.dir, "../../resources"), python: process.execPath, sidecarGeneration: 1, ensureFile: async () => { acquired++; return { result: { ok: true, path: "/controlled/fixture.dmg", via: "cache" } } }, classifyFailure: () => ({ kind: "unknown", detail: "fixture" }), extract: async ({ destination }) => { await fs.mkdir(join(destination, "LibreOffice/Contents/MacOS"), { recursive: true }); await fs.writeFile(join(destination, "LibreOffice/Contents/MacOS/soffice"), "fixture") } })
-  runtime.subscribeRuntimeVerify(f.caller.location, async (task) => { const pdfPath = join(task.jobRoot, "control.pdf"); const bytes = await fs.readFile(join(import.meta.dir, "fixtures/document-runtime/control.pdf")); await fs.writeFile(pdfPath, bytes); return { ...task, status: "completed", version: pin.version, pdfPath, pdfSha256: (await import("../shared/document-check-records")).documentSha256(bytes), pageCount: 1 } })
+  runtime.subscribeRuntimeVerify(f.caller.location, async (task) => { const pdfPath = join(task.jobRoot, "control.pdf"); const bytes = await fs.readFile(join(import.meta.dir, "fixtures/document-runtime/control.pdf")); await fs.writeFile(pdfPath, bytes); return { ...task, status: "completed", version: pin.version, pdfPath, pdfSha256: (await import("../../../ext/host/shared/document-check-records")).documentSha256(bytes), pageCount: 1 } })
   const query = spyOn(runtime, "query")
   const host = createDocumentHost({ ...f.options, runtime, documentRuntimeRoot: root })
   try {

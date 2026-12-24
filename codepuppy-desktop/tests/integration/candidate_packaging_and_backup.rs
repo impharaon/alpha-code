@@ -530,13 +530,13 @@ const files = ["sidecar.js", "engine.mjs", "node/bin/node"].map((path) => ({ pat
 const bill = (runtimeFiles) => ({
   name: "CodePuppyNative", version: "0.4.0", channel: "dev", timestamp: publishedAt,
   cargoLock: readFileSync(join(scripts, "../../codepuppy-desktop/Cargo.lock"), "utf8"),
-  runtime: { schemaVersion: 1, sourceCommit: "0".repeat(40), node: "22.22.3", engine: "2.2.5", files: runtimeFiles },
+  runtime: { schemaVersion: 2, version: "0.4.0", buildId: "native267", sdkMode: "ts", sourceCommit: "0".repeat(40), node: "24.24.0", engine: "2.6.7", files: runtimeFiles },
 })
 const [sbom, again] = [buildSbom(bill(files)), buildSbom(bill(files.toReversed()))]
 const artifacts = [
-  make("CodePuppyNative-0.4.0-mac-arm64.dmg", "darwin", "arm64", "installer"),
-  make("CodePuppyNative-0.4.0-mac-arm64.zip", "darwin", "arm64", "updater-archive"),
-  make("CodePuppyNative-0.4.0-win-x64.exe", "win32", "x64", "installer"),
+  make("codepuppy-mac-arm64.dmg", "darwin", "arm64", "installer"),
+  make("codepuppy-mac-arm64.zip", "darwin", "arm64", "updater-archive"),
+  make("codepuppy-win-x64.exe", "win32", "x64", "installer"),
 ]
 const unsigned = ({ filename, sha256 }) => ({ filename, sha256, status: "NotSigned", signed: false, publisher: null, thumbprint: null })
 const windowsFacts = { schema: "codepuppy.release.windows-signing-facts.v1", channel: "dev", collectedAt: publishedAt, artifacts: [unsigned(artifacts[2])] }
@@ -601,7 +601,7 @@ fn a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_
     };
     manifest.admit_update(&expected(BuildChannel::Dev)).unwrap();
     assert!(manifest.admit_update(&expected(BuildChannel::Prod)).is_err(), "an update of another channel");
-    let zip = "CodePuppyNative-0.4.0-mac-arm64.zip";
+    let zip = "codepuppy-mac-arm64.zip";
     let staged = observe_file(&folder.path.join(zip)).unwrap();
     manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &staged).unwrap();
     write(&folder.path.join(zip), b"the bytes of something else");
@@ -659,10 +659,10 @@ fn a_packaged_desktop_runs_the_engine_of_its_own_bundle_on_a_clean_root() {
     let folder = TempRoot::new("g10-bundle", BuildChannel::Dev);
     // A macOS application folder, and the flat one of the other systems.
     let (programs, runtimes) = if cfg!(target_os = "macos") {
-        let contents = folder.path.join("Applications/CodePuppyNative.app/Contents");
+        let contents = folder.path.join("Applications/Code Puppy.app/Contents");
         (contents.join("MacOS"), contents.join("Resources/runtimes"))
     } else {
-        let flat = folder.path.join("CodePuppyNative");
+        let flat = folder.path.join("Code Puppy");
         (flat.clone(), flat.join("runtimes"))
     };
     let built = Path::new(env!("CARGO_BIN_EXE_codepuppy-desktop"));

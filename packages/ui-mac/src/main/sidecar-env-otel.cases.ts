@@ -24,7 +24,7 @@ if (MUTATE)
       })
     },
   })
-const { createSidecarEnv } = await import("./sidecar-env")
+const { createSidecarEnv } = await import("../../../ext/host/main/sidecar-env")
 
 const LAUNCH_SHELL = {
   PATH: "/usr/bin",

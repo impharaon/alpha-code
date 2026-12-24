@@ -1,6 +1,6 @@
 import { Error, type Info as ToolInfo } from "@opencode/plugin/promise/tool"
 import { VIDEO_FRAME_KEY, type VideoFrameReference } from "../../schema/src/codepuppy-video-progress"
-import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
+import { outputs } from "../host/video-mcp/contracts"
 // cloud-vision-hooks — 看不了图的模型:贴图与 Read 读到的图自动送云端识图,模型可按编号 / 路径追问
 // (`#1419`,REQ-228 基线 §2-B;`#1447` R1 修订)。`#1665` 起接在 OpenCode 2 的两个钩子上(清点表 P2 / P4 / P7)。
 //
@@ -29,7 +29,7 @@ import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 import { createHash } from "node:crypto"
 import path from "node:path"
 import { readExecutionFile } from "./execution"
-import type { CloudCallContext, CloudCallTool } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudCallContext, CloudCallTool } from "../host/shared/cloud-native-bridge"
 import {
   CLOUD_VISION_FALLBACK_ON_REFUSAL,
   CLOUD_VISION_MODEL,

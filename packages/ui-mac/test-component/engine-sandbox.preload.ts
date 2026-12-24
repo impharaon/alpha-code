@@ -14,7 +14,7 @@ Bun.plugin({
   setup(build) {
     // Bun resolves tsconfig aliases before runtime onResolve; load the same L1 module at the Config consumers.
     build.onLoad({ filter: /\/packages\/core\/src\/config(?:\/.*)?\.ts$/ }, args => ({
-      contents: readFileSync(args.path, "utf8").replaceAll('from "@opencode/util/fs-util"', `from ${JSON.stringify(resolve(import.meta.dir, "../engine/fenced-fs-util.ts"))}`),
+      contents: readFileSync(args.path, "utf8").replaceAll('from "@opencode/util/fs-util"', `from ${JSON.stringify(resolve(import.meta.dir, "../../ext/engine/fenced-fs-util.ts"))}`),
       loader: "ts",
     }))
 

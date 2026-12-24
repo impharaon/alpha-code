@@ -12,10 +12,11 @@ import {
   attachmentRelPath,
   normalizePosixPath,
   stagedAttachmentOf,
-} from "./attachment-path"
-import { PROJECT_HIDDEN_DIR } from "./project-hidden-dir"
+} from "../../../ext/host/shared/attachment-path"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const SRC = resolve(import.meta.dir, "..")
+const HOST_SHARED = resolve(SRC, "../../ext/host/shared")
 const REPO = resolve(SRC, "../../..")
 const UUID = "0b8c7f9e-1d2a-4c3b-9e8f-7a6b5c4d3e2f"
 const temps: string[] = []
@@ -40,13 +41,13 @@ describe("attachmentAbsolutePath", () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-attpath-")))
     temps.push(dir)
     // Keep the real advisories owner and its transitive runtime imports; only the hidden-dir constant is replaced.
-    writeFileSync(join(dir, "attachment-path.ts"), readFileSync(join(import.meta.dir, "attachment-path.ts"), "utf8")
-      .replace('"./office-advisories"', JSON.stringify(join(import.meta.dir, "office-advisories.ts")))
+    writeFileSync(join(dir, "attachment-path.ts"), readFileSync(join(HOST_SHARED, "attachment-path.ts"), "utf8")
+      .replace('"./office-advisories"', JSON.stringify(join(HOST_SHARED, "office-advisories.ts")))
       .replace('"@codepuppy/contracts-consumer"', JSON.stringify(import.meta.resolve("@codepuppy/contracts-consumer"))))
-    const constant = readFileSync(join(import.meta.dir, "project-hidden-dir.ts"), "utf8")
+    const constant = readFileSync(join(HOST_SHARED, "project-hidden-dir.ts"), "utf8")
     expect(constant).toContain(`export const PROJECT_HIDDEN_DIR = "${PROJECT_HIDDEN_DIR}"`)
     writeFileSync(join(dir, "project-hidden-dir.ts"), constant.replace(`"${PROJECT_HIDDEN_DIR}"`, '".probe-hidden"'))
-    const renamed = (await import(join(dir, "attachment-path.ts"))) as typeof import("./attachment-path")
+    const renamed = (await import(join(dir, "attachment-path.ts"))) as typeof import("../../../ext/host/shared/attachment-path")
     expect(renamed.attachmentAbsolutePath("/p", `attachments/${UUID}/a.pdf`)).toBe(`/p/.probe-hidden/attachments/${UUID}/a.pdf`)
     expect(attachmentAbsolutePath("/p", `attachments/${UUID}/a.pdf`)).toBe(`/p/${PROJECT_HIDDEN_DIR}/attachments/${UUID}/a.pdf`)
   })
@@ -102,7 +103,7 @@ describe("AC8 附件代码里没有隐藏目录名 / 附件目录的字面量", 
 describe("#1569 AC7 第一方源码里没有项目隐藏目录名的字面量", () => {
   const ANY_HIDDEN = /(^|[^A-Za-z0-9.-])\.code-?puppy(?![A-Za-z0-9_.-])/
   const ALLOWED = new Set([
-    "packages/ui-mac/src/shared/project-hidden-dir.ts",
+    "packages/ext/host/shared/project-hidden-dir.ts",
     "packages/ext/src/project-config.ts",
   ])
   const listed = Bun.spawnSync(["git", "ls-files", "packages/ui-mac/src", "packages/ext/src", "packages/codepuppy-contracts-consumer/src"], { cwd: REPO })

@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import contract from "../native-architecture/baseline/runtime-benchmarks.json"
-import { APP_BUNDLE, ENGINE_DIRECTORY, ENGINE_FILES, RUNTIME_MANIFEST, bundleDigest, type BundleFile } from "./candidate"
+import { CHANNELS, ENGINE_DIRECTORY, ENGINE_FILES, RUNTIME_MANIFEST, appBundle, bundleDigest, type BundleFile } from "./candidate"
 
 export { contract }
 
@@ -188,7 +188,8 @@ export interface Report {
 const total = (parts: object) => Object.values(parts).reduce((sum: number, part) => sum + (typeof part === "number" ? part : NaN), 0)
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value ?? null)) as unknown
 
-const PACKAGED_ENTRY = `/${APP_BUNDLE}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
+/** Where the engine of a package lies. The report of 2026-12-23 was measured before a candidate took the name of the released client. */
+const PACKAGED_ENTRIES = [...CHANNELS.map(appBundle), "CodePuppyNative.app"].map((bundle) => `/${bundle}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`)
 const SHA256 = /^[0-9a-f]{64}$/
 const short = (digest: unknown) => (typeof digest === "string" && SHA256.test(digest) ? `${digest.slice(0, 8)}…` : String(digest))
 
@@ -240,7 +241,7 @@ function runProblems(population: Population, { failure, timedOut, measured }: Ru
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   if (failure || timedOut || !measured) return [`it failed: ${failure ?? "nothing was measured"}`]
   const { engine: started, found, connections, counters, zeroPerRun, zeroPerRunParts } = measured
-  expect(started?.source === "candidate" && started.entry?.endsWith(PACKAGED_ENTRY), `the engine that answered is ${JSON.stringify(started)}, and not a candidate's`)
+  expect(started?.source === "candidate" && PACKAGED_ENTRIES.some((entry) => started.entry?.endsWith(entry)), `the engine that answered is ${JSON.stringify(started)}, and not a candidate's`)
   expect(isDeepStrictEqual(measured.population, population), `it was told to have ${JSON.stringify(measured.population)}`)
   expect(isDeepStrictEqual(found?.installed, population), `it had ${JSON.stringify(found?.installed)}`)
   expect(found?.connectorsKnownToTheEngine === population.connectors, `the engine knew ${found?.connectorsKnownToTheEngine} connectors of ${population.connectors}`)

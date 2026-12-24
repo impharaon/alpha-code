@@ -15,12 +15,12 @@ import { join, resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { decodeContract, type ContractName } from "../../packages/codepuppy-contracts-consumer/src/decode"
 import { POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS } from "../../packages/codepuppy-contracts-consumer/src/contract-tiers"
-import { parseCapabilityRulesDocument } from "../../packages/ui-mac/src/shared/tool-policy-wire"
+import { parseCapabilityRulesDocument } from "../../packages/ext/host/shared/tool-policy-wire"
 import { readGateTests, readModuleTests } from "./gate-tests"
 import { collectProofViolations } from "./wire-proof"
 
 export const WIRE_CONTRACT = "CapabilityRulesDocument"
-export const WIRE_SOURCE = "packages/ui-mac/src/shared/tool-policy-wire.ts"
+export const WIRE_SOURCE = "packages/ext/host/shared/tool-policy-wire.ts"
 export const WIRE_VECTORS = "scripts/native-architecture/wire/golden-vectors.json"
 /** Paths in `codepuppy-desktop`. */
 export const WIRE_TARGET = { name: "t00_baseline", file: "tests/contracts/t00_baseline.rs" }

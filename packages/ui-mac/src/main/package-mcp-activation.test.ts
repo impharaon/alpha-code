@@ -9,8 +9,8 @@ import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { canonicalJsonBytes, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, sha256Hex, type CopiedPluginPackage, type PluginPackageV2 } from "@codepuppy/kernel"
 import { connectorAttemptsOf, createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
-import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { createConnectorLaunchSidecarHost } from "../../../ext/host/main/connector-launch-sidecar"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 
 const scratch: string[] = []

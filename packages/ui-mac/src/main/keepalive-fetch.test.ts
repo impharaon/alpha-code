@@ -13,8 +13,8 @@ import { fetchLayer, httpFetch } from "@opencode/util/effect/app-node-platform"
 import { requestExecutor } from "@opencode/core/effect/app-node-platform"
 import { AI } from "../../../ai/src/index.ts"
 import { model as openAICompatibleModel } from "../../../ai/src/providers/openai-compatible.ts"
-import { keepAliveFetch, STREAM_DRAIN_BOUND_MS, type DrainBound, type OutboundFetch } from "./keepalive-fetch"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { keepAliveFetch, STREAM_DRAIN_BOUND_MS, type DrainBound, type OutboundFetch } from "../../../ext/host/main/keepalive-fetch"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 
 type Outcome = "eof" | "cancel" | "error"
 type Body = { settled: Promise<Outcome>; outcome: () => Outcome | "reading" }

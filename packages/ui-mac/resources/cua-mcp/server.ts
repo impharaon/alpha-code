@@ -15,7 +15,7 @@ import {
   type ComputerUseToolDefinition,
   type CuaHostCallRequestV1,
   type CuaHostCallResponseV1,
-} from "../../src/shared/computer-use-service"
+} from "../../../ext/host/shared/computer-use-service"
 
 /** 引擎在每次 MCP 请求的 `_meta` 里带会话(core mcp/client.ts);缺省归入 "default"。 */
 const SESSION_META = "ai.opencode/sessionID"

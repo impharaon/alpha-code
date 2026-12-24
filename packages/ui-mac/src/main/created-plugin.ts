@@ -1,6 +1,6 @@
 import { convertPluginTree } from "@codepuppy/kernel"
 import type { Capture } from "@codepuppy/kernel"
-import type { CreatedPluginDraftV1 } from "../shared/plugin-install"
+import type { CreatedPluginDraftV1 } from "../../../ext/host/shared/plugin-install"
 import { sha256Hex } from "./ext-manifest-v2"
 import { pluginRuntimeIdentity, pluginSourceIdentity } from "./plugin-sources"
 

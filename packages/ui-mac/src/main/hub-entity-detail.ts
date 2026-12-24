@@ -8,7 +8,7 @@ import { pluginInstructionDefinition, pluginToolRules, renderPluginText, type En
 import { parseMarkdown } from "@codepuppy/kernel/markdown"
 import { parseJsonc } from "@codepuppy/kernel/parsers"
 import type { HubEntityDetailResultV1, HubEntityDetailV1, HubEntityRefV1, HubEntityToolRuleV1 } from "../shared/hub-entity-detail"
-import type { NativeSourceRowV1 } from "../shared/native-source-view"
+import type { NativeSourceRowV1 } from "../../../ext/host/shared/native-source-view"
 
 /** 只给列表卡片读文件头那一段用;详情读整份文件、列全部附带文件,不截断。 */
 const MAX_HEADER_BYTES = 16 * 1024

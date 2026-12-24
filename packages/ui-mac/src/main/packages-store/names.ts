@@ -1,6 +1,6 @@
 import { sha256Hex } from "@codepuppy/kernel"
 
-export { packageKey } from "../../shared/package-key"
+export { packageKey } from "../../../../ext/host/shared/package-key"
 
 /** Same managed component names as the installer, shared by projection and credential placement. */
 export function pluginHostName(

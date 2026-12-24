@@ -16,7 +16,7 @@ import { TEST_ROOT_KEY, testRoot } from "../../../../scripts/test-isolation/env"
 import { expectChildIsolatedAndRealEnvOutside, expectIsolatedProcess } from "../../../../scripts/test-isolation/guard"
 import { engineDataDirectory } from "./engine-legacy-credentials"
 import { engineDatabasePath, engineGlobalConfigDirectory } from "./engine-paths"
-import { createSidecarEnv } from "./sidecar-env"
+import { createSidecarEnv } from "../../../ext/host/main/sidecar-env"
 
 const UI_MAC = path.resolve(import.meta.dir, "../..")
 const CHILD = path.join(UI_MAC, "test-component", "test-isolation-child.cases.ts")

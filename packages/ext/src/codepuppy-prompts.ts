@@ -28,12 +28,12 @@
 //     写一个 permission 键就是借文档之名放宽 `bash`/`write` 审批。
 //   · **不承诺输出变长/变好**(基线 §6.1:该行为结果零 A/B 实测)。本 agent 交付的是
 //     「文档任务不再跑基座提示词」这一**结构事实**。
-// 质量基线的分工:与模型无关的那一份住在 `packages/ui-mac/src/main/codepuppy-behavior.ts`
+// 质量基线的分工:与模型无关的那一份住在 `packages/ext/host/main/codepuppy-behavior.ts`
 // (经 `instructions` 注入,`session/prompt.ts:1303` 是 `instruction.system()` 的**唯一**调用点、
 // 与 agent 无关 ⇒ 跑 docs agent 的会话照样吃得到)。本 prompt 只承载那一层结构上承载不了的东西:
 // 顶掉基座后必须自带的作业纪律、被明确解除的长度压制、以及**产出物级**(文件/格式)的要求。
 
-import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../host/shared/project-hidden-dir"
 
 /** T3:/init 同名覆盖模板(config command 无 ${path} 替换,写「repository root」;$ARGUMENTS 保留)。 */
 export const CODEPUPPY_INIT_TEMPLATE = `Create or update \`AGENTS.md\` at the repository root.

@@ -18,7 +18,7 @@ import { codepuppyEngine, scriptedModel, type Running } from "../../test-compone
 import { installCustomMcp } from "./packages-store/custom"
 import { packageStoreFixture, seedInstalledPackage, fixturePluginMcpProxy } from "../../test-component/package-store-fixture"
 import { createManagedMcpConvergence } from "./package-mcp-activation"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 import { findRecordV2 } from "./packages-store/queries"
 import { setInstallStateByKey } from "./ext-install-planner"
 import { createEngineClient } from "../renderer/services/engine-client"

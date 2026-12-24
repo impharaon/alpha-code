@@ -5,10 +5,10 @@
 // through the main process only — no IPC channel ever returns a key value (REQ-226 AC3).
 
 import { ipcMain, type IpcMainInvokeEvent } from "electron"
-import type { ProviderInput, ProviderTestInput } from "../shared/codepuppy-model-types"
+import type { ProviderInput, ProviderTestInput } from "../../../ext/host/shared/codepuppy-model-types"
 import { getProviderKeyStatus } from "./codepuppy-provider-status"
 import { getByokKey, removeByokKey } from "./codepuppy-byok-keys"
-import { byokAdapter } from "./byok-adapters"
+import { byokAdapter } from "../../../ext/host/main/byok-adapters"
 import { readCustomProviderRecords } from "./custom-provider-records"
 import { persistProviderAndRefresh, removeProviderAndRefresh, setProviderKeyAndRetireLegacyKey } from "./provider-lifecycle"
 import { testProvider, testSavedProvider } from "./provider-test"

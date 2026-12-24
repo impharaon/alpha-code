@@ -46,6 +46,8 @@ const RUNTIME = "docs/verification/2026-12-22-t09-t23-candidate-g10/release/runt
 /** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
 const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
 const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
+/** What runs in the engine or in the sidecar that hosts it. The older client is a package of its own and no part of either. */
+const IN_THE_ENGINE = /^packages\/(ext\/(engine|host)|(?!ui-mac\/)[^/]+\/src)\//
 const LEVELS = ["②", "③", "④", "⑤", "⑥", "⑦"] as const
 const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as const
 /** What a test that drives an engine started from this checkout names (`tests/support/candidate.rs`). */
@@ -1250,7 +1252,7 @@ function checkAuthorities(rows: Authority[], corrected: Set<string>, errors: str
       if (row.nativeSourceFiles || row.requiredSymbols || row.verificationTests || row.provenBy)
         report("cites native proofs and is not on the native side")
       checkReasons(row, binding?.says ?? { gap: ENGINE_SIDE }, report)
-      if (row.gap?.includes(ENGINE_SIDE) && !/^packages\/[^/]+\/src\//.test(entry.mechanism.file))
+      if (row.gap?.includes(ENGINE_SIDE) && !IN_THE_ENGINE.test(entry.mechanism.file))
         report(`says that ${entry.mechanism.file} runs in the engine, which is no source of a package`)
     }
     if (row.class === "previously-gapped") {
@@ -1917,9 +1919,9 @@ export const T24_MUTATIONS: Mutation[] = [
   },
   // A file of that name in the package says neither that the host is installed nor where the file comes from.
   ...[
-    ["await installExecutionHost(", "packages/ui-mac/src/main/sidecar.ts"],
-    ["export async function installExecutionHost", "packages/ui-mac/src/main/execution-host.ts"],
-    ['"src/main/sidecar.ts"', "scripts/native-package/engine-runtime.ts"],
+    ["await installExecutionHost(", "packages/ext/host/main/sidecar.ts"],
+    ["export async function installExecutionHost", "packages/ext/host/main/execution-host.ts"],
+    ['"host/main/sidecar.ts"', "scripts/native-package/engine-runtime.ts"],
   ].map(([source, file]) => ({
     name: `the execution host is said to be bundled without ${source}`,
     change: (manifest: T24Manifest) => {

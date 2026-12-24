@@ -2,7 +2,7 @@
 //! with each message as the engine agent the message names, so the engine freezes it per step and a
 //! chat's tier is read back from its last user message: there is no file of tiers.
 //!
-//! The names and the table are those of `packages/ui-mac/src/shared/permission-tier.ts`, which the
+//! The names and the table are those of `packages/ext/host/shared/permission-tier.ts`, which the
 //! packaged engine's policy gate reads.
 
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     /// The producer of the agent names, read from the source the packaged engine is built from.
-    const BASELINE: &str = include_str!("../../../../packages/ui-mac/src/shared/permission-tier.ts");
+    const BASELINE: &str = include_str!("../../../../packages/ext/host/shared/permission-tier.ts");
 
     #[test]
     fn a_chat_gets_its_tier_back_from_the_agent_of_its_last_message() {

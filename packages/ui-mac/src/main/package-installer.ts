@@ -17,8 +17,8 @@
 import { accessSync, closeSync, constants, lstatSync, openSync, readSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { readHomebrewInstallations, type HomebrewInstallation } from "./homebrew-installation"
-import { PACKAGE_MANAGERS } from "./process-fence-profile"
-import { globalInstallManager } from "../shared/software-install-command"
+import { PACKAGE_MANAGERS } from "../../../ext/host/main/process-fence-profile"
+import { globalInstallManager } from "../../../ext/host/shared/software-install-command"
 
 const FENCE_SERVED: ReadonlySet<string> = new Set(PACKAGE_MANAGERS)
 /** Each delegated manager's own Homebrew formula (gem is Ruby's; MacPorts' port is a system install). */

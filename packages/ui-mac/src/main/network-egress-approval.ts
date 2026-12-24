@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { activitySession, sessionRefKey, networkActivityKey, networkOperationKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type NetworkLease, type NetworkOperationRef, type RememberedSite, type SessionRef } from "../shared/network-egress-wire"
+import { activitySession, sessionRefKey, networkActivityKey, networkOperationKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type NetworkLease, type NetworkOperationRef, type RememberedSite, type SessionRef } from "../../../ext/host/shared/network-egress-wire"
 import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { isConnectorAttemptLive } from "./connector-egress-attribution"
 import { admitUserEgressGrant, EGRESS_GRANT_PROMPT_TIMEOUT_MS, type EgressGrantOutcome, type EgressPassBasis } from "./network-egress-grants"

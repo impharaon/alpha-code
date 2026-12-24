@@ -4,7 +4,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { KERNEL_REVISION, canonicalJsonBytes, decodePluginPackageV2, installedPackageTree, pluginTreeDigest, sha256Hex, type PluginPackageV2, type TargetPlatform } from "@codepuppy/kernel"
-import { readPluginPackageArchive } from "../shared/ooxml"
+import { readPluginPackageArchive } from "../../../ext/host/shared/ooxml"
 import { hostTargetPlatform } from "./platform"
 
 export const PREINSTALL_SEED_SCHEMA = "codepuppy.preinstall-seed.v1"

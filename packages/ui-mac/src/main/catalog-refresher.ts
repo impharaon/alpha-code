@@ -15,13 +15,13 @@ import { decodeJsonContract, type ByokCatalogV2 } from "@codepuppy/contracts-con
 import { getAuthIdentityTag, isStoredTokenExpired } from "./codepuppy-auth"
 import { isTransientCatalogFailure, reportCatalogRefresh } from "./codepuppy-catalog-health"
 import { resolveEndpoints } from "./codepuppy-endpoints"
-import { downloadedByokCatalog, readCatalogSnapshot, writeByokCatalogLkg } from "./codepuppy-live-allowlist"
+import { downloadedByokCatalog, readCatalogSnapshot, writeByokCatalogLkg } from "../../../ext/host/main/codepuppy-live-allowlist"
 import { syncLiveAllowlist } from "./codepuppy-platform-models"
-import { BYOK_ADAPTERS, type ByokAdapter } from "./byok-adapters"
+import { BYOK_ADAPTERS, type ByokAdapter } from "../../../ext/host/main/byok-adapters"
 import { getLogger } from "./logging"
 import { httpErrorCode } from "./platform-error-code"
 import { mainCloudHttp } from "./main-cloud-http"
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 
 export type CatalogRefreshReason = "boot" | "identity-change" | "interval" | "manual"
 export type DownloadedCatalogChange = { platformChanged: boolean; byokChanged: boolean }

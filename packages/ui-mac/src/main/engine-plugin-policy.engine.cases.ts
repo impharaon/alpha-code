@@ -1,9 +1,9 @@
 import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { admitRuntimePlugin } from "@opencode/plugin/codepuppy-runtime-plugins"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // #1994 BR-01(ADR-049 2026-12-07 修订):桌面宿主不读项目 opencode.json(c) / .opencode/ 与 HOME 的 ~/.opencode/,
 // 项目允许与否都不装载它们的插件;Code Puppy 自己的引擎全局目录(userData 下的 engine-global)照常装载,用户 codepuppy.jsonc 的
 // plugin.use deny 照常生效。样本沿用 #1708 / #1713 真引擎探针的目录、包缓存、同名别名与通配路径写法,留作反面探针;
@@ -14,14 +14,14 @@ import fs from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
 import { allowProject } from "../../test-component/codepuppy-engine"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import { injectCodePuppyConfig, type CodePuppyConfigInjectionResult } from "./codepuppy-config-injection"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { injectCodePuppyConfig, type CodePuppyConfigInjectionResult } from "../../../ext/host/main/codepuppy-config-injection"
 import { writeEngineConfigForFork, writeUserEngineConfig } from "./engine-explicit-config"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
-import { assertExtPluginActive } from "./sidecar-ext-ready"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
+import { assertExtPluginActive } from "../../../ext/host/main/sidecar-ext-ready"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { handOverCredentials } from "../../test-component/credential-table"
@@ -133,7 +133,7 @@ async function engineWith(name: string, config: CodePuppyConfigInjectionResult["
   const markers = path.join(root, "markers", name)
   fs.mkdirSync(markers, { recursive: true })
   process.env.CP_1713_MARKERS = markers
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, name)
   let fetch: EngineFetch | undefined
   const engine = await startEngine(buildEngineServerOptions({

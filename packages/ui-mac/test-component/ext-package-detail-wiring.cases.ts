@@ -4,7 +4,7 @@ import { ReadableStream, WritableStream, TransformStream } from "node:stream/web
 // 只证明生产 renderer 路径可达，不声称线上已经有 package 流量。
 
 
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 
 import { afterAll, afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { transformAsync } from "@babel/core"

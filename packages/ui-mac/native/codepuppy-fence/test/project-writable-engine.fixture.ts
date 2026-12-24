@@ -6,9 +6,9 @@ import { join } from "node:path"
 import { engineSandbox, assertEngineSandboxed } from "../../../test-component/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../../test-component/codepuppy-engine"
 import { installEngineExecutionFence } from "../../../test-component/engine-execution-fence"
-import { buildWriteProbeReply, parseWriteProbeCommand } from "../../../src/main/workspace-write-probe"
+import { buildWriteProbeReply, parseWriteProbeCommand } from "../../../../ext/host/main/workspace-write-probe"
 import { initializePackagesStore } from "../../../src/main/packages-store/service"
-import { parseFenceRevision } from "../../../src/shared/execution-wire"
+import { parseFenceRevision } from "../../../../ext/host/shared/execution-wire"
 
 const root = process.env.CODEPUPPY_WRITABLE_ENGINE_ROOT!
 const A = process.env.CODEPUPPY_WRITABLE_A!

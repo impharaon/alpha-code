@@ -51,7 +51,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "codepuppy-account"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-automation"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-cloud"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-contracts"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-desktop"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-account",
  "codepuppy-automation",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-engine"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-account",
  "codepuppy-automation",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-extensions"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-models"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-permissions"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-platform"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-account",
  "codepuppy-automation",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-preview"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-session"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-settings"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-storage"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-account",
  "codepuppy-automation",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-ui"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "rune",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "codepuppy-workspace"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "serde",
@@ -266,7 +266,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "feature-account"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "feature-automation"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "feature-conversation"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "feature-customization"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "feature-models"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "feature-settings"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "feature-workspace"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
  "codepuppy-ui",

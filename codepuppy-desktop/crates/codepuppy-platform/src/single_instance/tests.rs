@@ -528,6 +528,12 @@ fn one_of_many_that_start_at_once_has_a_root_without_locks() {
         let door = door_of(&root).unwrap().1;
         door.ready().unwrap();
         drop(std::os::unix::net::UnixListener::bind(door.socket()).unwrap());
+        // A program that another case is just starting has a copy of the listener until it runs, and the door
+        // answers for that long. That of a process that died refuses, so the eight start once this one does.
+        let deadline = Instant::now() + LONG;
+        while door.knock().is_ok() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let at_once = std::sync::Barrier::new(8);
         let places: Vec<_> = std::thread::scope(|scope| {
             let start = || {

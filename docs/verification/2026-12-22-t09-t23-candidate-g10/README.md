@@ -56,11 +56,11 @@ cargo test --manifest-path codepuppy-desktop/Cargo.toml -p codepuppy-desktop --t
 | 应用 | 240.9 MB，56 个文件 | 245.5 MB，57 个文件 |
 | 其中桌面程序 | 49.4 MB | 49.4 MB |
 | zip / dmg | 81.6 MB / 81.1 MB | 83.6 MB / 83.1 MB |
-| `build` | 1/1 通过，31 秒 | 1/1 通过，23 秒 |
-| `verify` | 1/1 通过，42 秒 | 1/1 通过，28 秒 |
-| `upgrade` | 1/1 通过，107 秒 | 1/1 通过，113 秒 |
-| `benchmarks` | 1/1 通过，407 秒 | — |
-| `journey` | 4/4 通过，35–42 秒 | 4/4 通过，36–41 秒 |
+| `build` | 1/1 通过，33 秒 | 1/1 通过，33 秒 |
+| `verify` | 1/1 通过，28 秒 | 1/1 通过，28 秒 |
+| `upgrade` | 1/1 通过，90 秒 | 1/1 通过，101 秒 |
+| `benchmarks` | 1/1 通过，399 秒 | — |
+| `journey` | 10/10 通过，43–56 秒 | 10/10 通过，46–52 秒 |
 
 <!-- /candidates -->
 

@@ -343,7 +343,7 @@ test("a receipt without the results of a turn, or with those of another one, is 
   refused([...tool, "hooks"], 3, "turns.platform: tool and next step.native267RustAi.hooks is 3, not 4")
   refused(["turns", "byok: a tool that has to be approved", "native267", "asked"], [], `turns.byok: a tool that has to be approved.native267.asked is [], not ["shell"]`)
   refused(["turns", "custom: 401", "native267RustAi", "error"], "provider.unknown", `turns.custom: 401.native267RustAi.error is "provider.unknown", not "provider.auth"`)
-  refused(["turns", "custom: cancelled in the answer", "native267RustAi", "outcome"], "succeeded", `is "succeeded", not "interrupted"`)
+  refused(["turns", "custom: cancelled in the answer", "native267RustAi", "outcome"], "succeeded", `turns.custom: cancelled in the answer.native267RustAi.outcome is "succeeded", not "interrupted"`)
 })
 
 test("AC-03 stays pending until production is switched", () => {

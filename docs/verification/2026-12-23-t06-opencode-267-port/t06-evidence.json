@@ -1997,7 +1997,7 @@
         326,
         1
       ],
-      "note": "the one red of core, \"refreshes preparation after overflow compaction\", is red at 9c80efe228 too: Code Puppy resolves the model once more to size the skill index (#1885), and 2.2.5 has the same line and the same expectation"
+      "note": "the one red of core, \"refreshes preparation after overflow compaction\", is red at 51a1d49303 too (244 of 245). Fixed afterwards: the skill index is sized by the selected model and nothing resolves it a second time; session-runner 293 of 293"
     },
     "note": "the wallet case of production_composition_g6 looked for the folder before the word that it is gone: red in 2 of 4 runs of the file; asked in the right order, green in 6 of 6"
   },

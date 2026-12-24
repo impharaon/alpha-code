@@ -18,7 +18,7 @@
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { ENGINE_SPANS, POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
 import { buildReleaseTest, bundleFiles } from "./build-candidate"
 import { executable } from "./candidate"
 import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
@@ -151,6 +151,8 @@ async function main() {
     timingGate: contract.timingGate,
     /** What each duration of the contract was measured by, and what is in it besides. */
     spans: SPANS,
+    /** What the engine measured by itself. */
+    engineSpans: ENGINE_SPANS,
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */

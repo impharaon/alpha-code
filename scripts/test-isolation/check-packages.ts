@@ -10,8 +10,8 @@ const root = resolve(process.argv[2] ?? join(import.meta.dir, "../.."))
 const TARGETS = ["packages/util/src/global.ts", "packages/util/src/global-roots.ts"].map((file) => join(root, file))
 /** Each moves HOME and the XDG folders before any test module loads; the second is upstream's own. */
 const PRELOADS = ["scripts/test-isolation/preload.ts", "packages/core/test/preload.ts"].map((file) => join(root, file))
-/** 上游自带 bunfig 的包:加那一行就是多接管一个上游文件,要 owner 同意(ADR-047)。没有一道门跑它们的测试;拿到同意就删掉这一项。 */
-const WAITING = ["packages/cli", "packages/tui"]
+/** 上游自带 bunfig 的包,我们不发布,也不跑它们的测试(docs/runbooks/upstream-update.md),所以不为此多接管两个文件。要跑哪个,先从这里删掉哪个。 */
+const TESTS_NOT_RUN = ["packages/cli", "packages/tui"]
 
 const listed = Bun.spawnSync(["git", "ls-files", "-co", "--exclude-standard", "--", "packages"], { cwd: root }).stdout.toString().split("\n")
 const manifests = new Set(listed.filter((file) => file.endsWith("/package.json")).map(dirname))
@@ -59,10 +59,10 @@ for (const test of listed.filter((file) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(f
   const directory = packageOf(test)
   if (!reaching.has(directory) && reaches(join(root, test))) reaching.set(directory, test)
 }
-const missing = [...reaching].filter(([directory]) => !isolated(directory) && !WAITING.includes(directory))
-const settled = WAITING.filter((directory) => !reaching.has(directory) || isolated(directory))
+const missing = [...reaching].filter(([directory]) => !isolated(directory) && !TESTS_NOT_RUN.includes(directory))
+const settled = TESTS_NOT_RUN.filter((directory) => !reaching.has(directory) || isolated(directory))
 for (const [directory, test] of missing) console.error(`✗ ${directory}: ${test} loads the engine's data folder, and ${directory}/bunfig.toml does not preload scripts/test-isolation/preload.ts first — bun test there writes into the real ~/.local/share/opencode`)
-for (const directory of settled) console.error(`✗ ${directory} no longer waits: remove it from WAITING in ${relative(root, import.meta.path)}`)
+for (const directory of settled) console.error(`✗ ${directory} no longer needs this: remove it from TESTS_NOT_RUN in ${relative(root, import.meta.path)}`)
 if (reaching.size === 0) console.error("✗ no test reaches the engine's data folder: this check no longer sees what it is for")
 if (missing.length || settled.length || reaching.size === 0) process.exit(1)
-console.log(`test isolation: ${reaching.size - WAITING.length} packages load the engine's data folder in their tests, all behind the preload; waiting for the owner: ${WAITING.join(", ")}`)
+console.log(`test isolation: ${reaching.size - TESTS_NOT_RUN.length} packages load the engine's data folder in their tests, all behind the preload; not shipped, tests not run: ${TESTS_NOT_RUN.join(", ")}`)

@@ -1107,6 +1107,46 @@ fn hub_view_and_status_replies_use_the_typescript_shapes() {
     );
 }
 
+/// `EnginePermission` of `packages/util/src/codepuppy-permission-timing.ts`.
+#[test]
+fn a_model_step_the_engine_measured_is_taken_by_its_bare_name_and_nothing_beside_it() {
+    let kind = "engine.permission.v1";
+    let whole = json!({
+        "type": kind, "id": 7, "stepId": "msg_1", "durationUs": 0, "cacheResult": "hit", "outcome": "ok",
+    });
+    let said = |member: &str, value: Value| {
+        let mut message = whole.clone();
+        message[member] = value;
+        decode_permission_step(&inbound(1, 7, kind, message))
+    };
+    let step =
+        |cache, outcome| PermissionStep { request_id: 7, step_id: "msg_1".into(), duration_us: 0, cache, outcome };
+    // A member nobody asked for is not kept.
+    assert_eq!(said("path", json!("/work/site")), Ok(step(PermissionCache::Hit, PermissionOutcome::Ok)));
+    assert_eq!(said("cacheResult", json!("miss")), Ok(step(PermissionCache::Miss, PermissionOutcome::Ok)));
+    assert_eq!(said("cacheResult", json!("bypass")), Ok(step(PermissionCache::Bypass, PermissionOutcome::Ok)));
+    assert_eq!(said("outcome", json!("cancelled")), Ok(step(PermissionCache::Hit, PermissionOutcome::Cancelled)));
+    assert_eq!(said("outcome", json!("failed")), Ok(step(PermissionCache::Hit, PermissionOutcome::Failed)));
+    for (member, value) in [
+        ("stepId", json!("")),
+        ("stepId", json!("/work/site")),
+        ("stepId", json!("read the letter")),
+        ("stepId", json!("m".repeat(129))),
+        ("durationUs", json!(-1)),
+        ("durationUs", json!(1.5)),
+        ("durationUs", json!(null)),
+        ("cacheResult", json!("warm")),
+        ("outcome", json!("denied")),
+        ("id", json!(8)),
+        ("type", json!("engine.heartbeat")),
+    ] {
+        assert!(said(member, value.clone()).is_err(), "{member} {value}");
+    }
+    // It is a message of none of the three families.
+    let unknown = Err(WireError::UnknownKind(kind.into()));
+    assert_eq!(decode_inbound(&inbound(1, 7, kind, whole)), unknown);
+}
+
 /// `buildPackageLocationReady` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.
 #[test]
 fn a_folder_the_engine_opened_is_said_by_the_engines_name_for_it_and_waits_for_no_answer() {

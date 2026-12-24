@@ -73,10 +73,25 @@ export interface Measured {
   }
   resources: Record<string, Record<string, number>>
   counters: Record<string, number>
+  /** What the engine measured of its model steps by its own clock. Not there when it told of none: that is no zero. */
+  enginePermission?: { modelSteps: number; contested: number; stepsMs: number[]; cacheResults: PermissionCache[] }
   zeroPerRun: Record<string, number | null>
   zeroPerRunParts: Record<string, Record<string, number>>
   [other: string]: unknown
 }
+
+const PERMISSION_CACHE = ["hit", "miss", "bypass"] as const
+type PermissionCache = (typeof PERMISSION_CACHE)[number]
+/**
+ * What the engine says of itself (native upgrade design §4.3 ⑥), apart from the durations the desktop takes: `permissionContext` is the
+ * desktop's own lookup, and neither stands for the other.
+ */
+export const ENGINE_SPANS = {
+  enginePermission: {
+    source: "engine.permission.v1",
+    includes: "one sample for each model step: the rules and the tools the engine puts together, and what the policy leaves of them; without waiting for a person, the network, starting tools and running them",
+  },
+} as const
 
 /** The cells of the matrix, the combined one included. */
 export const POPULATIONS: Population[] = [
@@ -136,6 +151,12 @@ const over = (runs: readonly Measured[], value: (run: Measured) => number | unde
   const samples = runs.map(value).filter((sample): sample is number => typeof sample === "number")
   return samples.length === 0 ? NOT_APPLICABLE : summary(samples)
 }
+/** Every step of every run, and the same apart by what the engine still had of an earlier one. */
+const enginePermission = (runs: readonly Measured[]) => {
+  const steps = runs.flatMap(({ enginePermission: of }) => (of?.stepsMs ?? []).map((ms, index) => ({ ms, cache: of!.cacheResults[index] })))
+  const summed = (of: typeof steps) => (of.length === 0 ? NOT_APPLICABLE : summary(of.map(({ ms }) => ms)))
+  return { all: summed(steps), ...Object.fromEntries(PERMISSION_CACHE.map((cache) => [cache, summed(steps.filter((step) => step.cache === cache))])) }
+}
 const keysOf = (runs: readonly Measured[], part: (run: Measured) => object) => [...new Set(runs.flatMap((run) => Object.keys(part(run))))]
 
 /** One cell: every run of `population` that began `start`. */
@@ -157,6 +178,8 @@ export function cell(population: Population, start: Start, runs: readonly Run[])
     timeouts: runs.filter((run) => run.timedOut).length,
     /** Taken at the milestones of the contract. */
     durationsMs: Object.fromEntries(durations) as Record<string, Summary | string>,
+    /** Said by the engine: `engineSpans` says what it is. */
+    ...(measured.some((run) => run.enginePermission) ? { engineMs: { enginePermission: enginePermission(measured) } } : {}),
     /** Seen from outside the engine: `spans` says what each stands for. */
     loopbackObservedMs: Object.fromEntries(OBSERVED.map((name) => [name, over(measured, (run) => run.loopbackObservedMs[name])])),
     /** Measured beside the contract's durations. */
@@ -180,6 +203,8 @@ export interface Report {
   minimumRuns: number
   runsPerCell: number
   spans: typeof SPANS
+  /** Not there in a report of a candidate whose engine could not say it. */
+  engineSpans?: typeof ENGINE_SPANS
   candidate: Subject & { build: string; testProgramSha256?: string }
   cells: Cell[]
   raw: Array<Run & { population: Population; start: Start }>
@@ -236,7 +261,7 @@ export function standing(report: Report, candidate: Subject): Standing {
 }
 
 /** Why one run is no proof of its cell. Everything here is read from what the run itself saw, not from what it was summed up to. */
-function runProblems(population: Population, { failure, timedOut, measured }: Run) {
+function runProblems(population: Population, { failure, timedOut, measured }: Run, engineSpans: boolean) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   if (failure || timedOut || !measured) return [`it failed: ${failure ?? "nothing was measured"}`]
@@ -261,6 +286,14 @@ function runProblems(population: Population, { failure, timedOut, measured }: Ru
   }
   for (const [what, names, times] of [["durationsMs", ["frame", ...INTERNAL.filter((name) => !name.endsWith("Frame"))], measured.durationsMs], ["loopbackObservedMs", OBSERVED, measured.loopbackObservedMs]] as const)
     for (const name of names) expect(Number.isFinite(times?.[name]) && times[name]! >= 0, `${what}.${name} is ${times?.[name]}`)
+  const said = measured.enginePermission
+  expect(!said === !engineSpans, `the engine ${said ? "measured its steps, and the report does not say so" : "told of no model step"}`)
+  if (said) {
+    const { modelSteps, contested, stepsMs, cacheResults } = said
+    expect(contested === 0, `the engine told of ${contested} steps in two ways`)
+    expect(modelSteps > 0 && stepsMs?.length === modelSteps && cacheResults?.length === modelSteps, `the engine measured ${stepsMs?.length} of ${modelSteps} model steps`)
+    expect(stepsMs?.every((ms) => Number.isFinite(ms) && ms >= 0) && cacheResults?.every((cache) => PERMISSION_CACHE.includes(cache)), `the engine said ${JSON.stringify({ stepsMs, cacheResults })}`)
+  }
   return problems
 }
 
@@ -277,6 +310,7 @@ export function reportProblems(report: Report) {
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   expect(report.timingGate === contract.timingGate, `the timing gate is ${report.timingGate}, and nothing calibrated it`)
   expect(isDeepStrictEqual(plain(report.spans), plain(SPANS)), "the report does not say where its durations were measured")
+  expect(!report.engineSpans || isDeepStrictEqual(plain(report.engineSpans), plain(ENGINE_SPANS)), "the report does not say what its engine measured")
   const cells = report.cells ?? []
   const raw = report.raw ?? []
   let judged = 0
@@ -294,7 +328,7 @@ export function reportProblems(report: Report) {
       const numbers = new Set(runs.map((run) => run.run))
       expect(runs.length >= contract.minimumRuns && numbers.size === runs.length, `${name}: ${numbers.size} runs, and it takes ${contract.minimumRuns}`)
       expect(runs.length === report.runsPerCell, `${name}: ${runs.length} runs, and the report says ${report.runsPerCell}`)
-      for (const run of runs) problems.push(...runProblems(population, run).map((problem) => `${name}, run ${run.run}: ${problem}`))
+      for (const run of runs) problems.push(...runProblems(population, run, report.engineSpans !== undefined).map((problem) => `${name}, run ${run.run}: ${problem}`))
       expect(isDeepStrictEqual(plain(cell(population, start, runs)), plain(one)), `${name}: the cell is not what its raw runs come to`)
     }
   expect(cells.length === POPULATIONS.length * contract.startup.length, `${cells.length} cells`)

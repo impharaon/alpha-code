@@ -158,6 +158,8 @@ async function beat() {
 
 const port = new EventEmitter()
 port.setMaxListeners(0)
+/** The diagnostics the host reads. An engine is told by nothing else, and tells no host of what it does not name here. */
+port.diagnostics = Object.freeze(["engine.permission.v1"])
 /** Messages that arrived before the entry listened. */
 let early = []
 

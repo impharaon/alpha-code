@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { INPUT_SHA256, POPULATIONS, SPANS, carriedProblems, cell, contract, percentile, ranOf, reportProblems, standing, subjectOf, summary, type Measured, type Report, type Start } from "./benchmarks"
+import { ENGINE_SPANS, INPUT_SHA256, POPULATIONS, SPANS, carriedProblems, cell, contract, percentile, ranOf, reportProblems, standing, subjectOf, summary, type Measured, type Report, type Start } from "./benchmarks"
 import { ENGINE_DIRECTORY, RUNTIME_MANIFEST, bundleDigest } from "./candidate"
 
 const measured = (population: Measured["population"], value: number): Measured => ({
@@ -22,6 +22,9 @@ const measured = (population: Measured["population"], value: number): Measured =
   zeroPerRun: Object.fromEntries(contract.zeroPerRun.map((name) => [name, 0])),
   zeroPerRunParts: Object.fromEntries(contract.zeroPerRun.map((name) => [name, { settled: 0, working: 0 }])),
 })
+
+/** The same of a candidate whose engine tells of its model steps. */
+const told = (one: Measured): Measured => ({ ...one, enginePermission: { modelSteps: 3, contested: 0, stepsMs: [4, 1, 2], cacheResults: ["miss", "hit", "hit"] } })
 
 const starts = contract.startup as Start[]
 const cellsOf = (raw: Report["raw"]) =>
@@ -87,6 +90,31 @@ test("what was seen on loopback never stands under a name of the contract", () =
   }
   expect(spoiled((all) => void (all.spans.localBeforeModel.source = "contractMilestones"))).toContain("does not say where its durations were measured")
   expect(spoiled((all) => void delete (all as Partial<Report>).spans)).toContain("does not say where its durations were measured")
+})
+
+test("what the engine measured stands apart from the desktop's lookup, and is no zero where it said nothing", () => {
+  expect(report().cells.some((one) => "engineMs" in one)).toBe(false)
+  const engine = (change: (runs: Measured[], of: Report) => void) => {
+    const one = report()
+    for (const run of one.raw) run.measured = told(run.measured!)
+    one.engineSpans = structuredClone(ENGINE_SPANS)
+    change(one.raw.map((run) => run.measured!), one)
+    one.cells = cellsOf(one.raw)
+    return { one, said: reportProblems(one).join("\n") }
+  }
+  const { one, said } = engine(() => {})
+  expect(said).toBe("")
+  expect(one.cells[0]!.engineMs!.enginePermission).toMatchObject({ all: { n: 9, p50: 2 }, hit: { n: 6, p50: 1 }, miss: { n: 3, p50: 4 }, bypass: "notApplicable" })
+  expect(one.cells[0]!.durationsMs).toEqual(report().cells[0]!.durationsMs)
+  expect("enginePermission" in one.cells[0]!.durationsMs).toBe(false)
+
+  expect(engine((runs) => void delete runs.at(-1)!.enginePermission).said).toContain("100+30+20 warm, run 2: the engine told of no model step")
+  expect(engine((_, all) => void delete all.engineSpans).said).toContain("the report does not say so")
+  expect(engine((_, all) => void Object.assign(all, { engineSpans: { enginePermission: { source: "permissionContext" } } })).said).toContain("does not say what its engine measured")
+  expect(engine((runs) => void (runs[0]!.enginePermission!.modelSteps = 4)).said).toContain("the engine measured 3 of 4 model steps")
+  expect(engine((runs) => void Object.assign(runs[0]!.enginePermission!, { modelSteps: 0, stepsMs: [], cacheResults: [] })).said).toContain("the engine measured 0 of 0 model steps")
+  expect(engine((runs) => void (runs[0]!.enginePermission!.contested = 1)).said).toContain("told of 1 steps in two ways")
+  expect(engine((runs) => void (runs[0]!.enginePermission!.stepsMs[1] = NaN)).said).toContain("the engine said")
 })
 
 test("a complete report holds, and a cell that is not its runs is named", () => {

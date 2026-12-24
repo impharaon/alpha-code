@@ -1,7 +1,9 @@
-// What the runs of the T25 matrix come to, and what is wrong with a report of them. The matrix itself, its invariants and how many
-// samples a percentile needs are the frozen contract's (`scripts/native-architecture/baseline/runtime-benchmarks.json`).
+// What the runs of the T25 matrix come to, what is wrong with a report of them, and which package it speaks of. The matrix itself, its
+// invariants and how many samples a percentile needs are the frozen contract's (`scripts/native-architecture/baseline/runtime-benchmarks.json`).
+import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import contract from "../native-architecture/baseline/runtime-benchmarks.json"
+import { APP_BUNDLE, ENGINE_DIRECTORY, ENGINE_FILES } from "./candidate"
 
 export { contract }
 
@@ -11,9 +13,26 @@ export interface Population {
   connectors: number
   providers: number
 }
+/** What is measured: one package. Another one is another subject, however equal the source of both is. */
+export interface Subject {
+  platform?: string
+  /** Which native build it is, where it says so. */
+  buildId?: string
+  sourceCommit: string
+  /** The trees of the product at that commit, by folder. A squashed commit is gone, its trees are not. */
+  productTrees?: Record<string, string>
+  bundleSha256: string
+}
+/** The digests of what one run was given, taken from its own copies before it began. */
+export interface Ran {
+  bundleSha256: string
+  testProgramSha256: string
+  inputSha256: string
+}
 /** One process: what the test program measured, or why there is nothing. */
 export interface Run {
   run: number
+  ran?: Ran
   failure?: string
   timedOut?: boolean
   measured?: Measured
@@ -21,6 +40,8 @@ export interface Run {
 export interface Measured {
   /** What the run was told to have. `found` is what was there. */
   population: Population
+  /** The engine that answered, as the test program started it. */
+  engine: { source: string; entry: string }
   found: { installed: Population; connectorsKnownToTheEngine: number; connectorsStarted: number }
   milestones: Record<string, number>
   durationsMs: Record<string, number>
@@ -43,6 +64,11 @@ export const POPULATIONS: Population[] = [
 ]
 export const cellName = ({ plugins, connectors, providers }: Population) =>
   connectors + providers === 0 ? `${plugins}` : `${plugins}+${connectors}+${providers}`
+
+/** What every report of this contract was measured with: the matrix, and what is sent. */
+export const INPUT_SHA256 = createHash("sha256")
+  .update(JSON.stringify([contract.startup, POPULATIONS, contract.combined.message]))
+  .digest("hex")
 
 type Duration = keyof typeof contract.durationsMs
 
@@ -126,11 +152,14 @@ export function cell(population: Population, start: Start, runs: readonly Run[])
 export type Cell = ReturnType<typeof cell>
 
 export interface Report {
+  /** Since 2 every run says what it ran. The report of 2026-12-23 is a 1: its numbers are read as they are and carried nowhere. */
+  schemaVersion: number
+  machine: { platform: string }
   timingGate: string
   minimumRuns: number
   runsPerCell: number
   spans: typeof SPANS
-  candidate: { sourceCommit: string }
+  candidate: Subject & { build: string; testProgramSha256?: string }
   cells: Cell[]
   raw: Array<Run & { population: Population; start: Start }>
 }
@@ -138,12 +167,57 @@ export interface Report {
 const total = (parts: object) => Object.values(parts).reduce((sum: number, part) => sum + (typeof part === "number" ? part : NaN), 0)
 const plain = (value: unknown) => JSON.parse(JSON.stringify(value ?? null)) as unknown
 
+const PACKAGED_ENTRY = `/${APP_BUNDLE}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`
+const SHA256 = /^[0-9a-f]{64}$/
+const short = (digest: unknown) => (typeof digest === "string" && SHA256.test(digest) ? `${digest.slice(0, 8)}…` : String(digest))
+
+/** Why the runs of `report` are not all of the package, the test program and the input it names. */
+function ranProblems({ schemaVersion, machine, candidate, raw = [] }: Report) {
+  const problems: string[] = []
+  const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
+  const { bundleSha256, testProgramSha256 } = candidate ?? {}
+  expect(schemaVersion === 1 || schemaVersion === 2, `the report has the version ${schemaVersion}`)
+  expect(candidate?.platform && machine?.platform === candidate.platform, `a package for ${candidate?.platform} was measured on ${machine?.platform}`)
+  expect(candidate?.build === "release", `it was measured on a ${candidate?.build} build`)
+  for (const [what, digest] of Object.entries({ package: bundleSha256, "test program": testProgramSha256 })) expect(SHA256.test(digest ?? ""), `the digest of the ${what} is ${digest}`)
+  if (schemaVersion === 1) return problems
+  for (const [what, name, wanted] of [
+    ["the package", "bundleSha256", bundleSha256],
+    ["the test program", "testProgramSha256", testProgramSha256],
+    ["the input", "inputSha256", INPUT_SHA256],
+  ] as const)
+    for (const [ran, runs] of Map.groupBy(raw, (run) => run.ran?.[name]))
+      expect(ran !== undefined && ran === wanted, `${runs.length} runs were of ${what} ${short(ran)}, and the report is of ${short(wanted)}`)
+  return problems
+}
+
+/** What a kept report still says of `candidate`, and why it is not more. */
+export interface Standing {
+  /** None is left exactly when the numbers are this package's. */
+  problems: string[]
+  /** What the source of both shows. That needs equal trees and no equal package, and is said so. */
+  code: "of this package" | "reused: the product trees are equal" | "none: the product trees differ"
+}
+export function standing(report: Report, candidate: Subject): Standing {
+  const measured = report.candidate
+  const trees = [measured.productTrees, candidate.productTrees]
+  const equal = trees.every((tree) => Object.keys(tree ?? {}).length > 0) && isDeepStrictEqual(trees[0], trees[1])
+  const code = measured.bundleSha256 === candidate.bundleSha256 ? "of this package" : equal ? "reused: the product trees are equal" : "none: the product trees differ"
+  const problems = (["platform", "buildId", "sourceCommit", "bundleSha256"] as const)
+    .filter((name) => measured[name] !== candidate[name])
+    .map((name) => `was measured on ${name} ${measured[name]}, and this is ${candidate[name]}`)
+  if (!equal) problems.push(`was measured on the trees ${JSON.stringify(trees[0])}, and these are ${JSON.stringify(trees[1])}`)
+  if (report.schemaVersion === 1) problems.push("does not say of its runs which package they ran, so its numbers cannot be carried to one")
+  return { problems, code }
+}
+
 /** Why one run is no proof of its cell. Everything here is read from what the run itself saw, not from what it was summed up to. */
 function runProblems(population: Population, { failure, timedOut, measured }: Run) {
   const problems: string[] = []
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   if (failure || timedOut || !measured) return [`it failed: ${failure ?? "nothing was measured"}`]
-  const { found, connections, counters, zeroPerRun, zeroPerRunParts } = measured
+  const { engine: started, found, connections, counters, zeroPerRun, zeroPerRunParts } = measured
+  expect(started?.source === "candidate" && started.entry?.endsWith(PACKAGED_ENTRY), `the engine that answered is ${JSON.stringify(started)}, and not a candidate's`)
   expect(isDeepStrictEqual(measured.population, population), `it was told to have ${JSON.stringify(measured.population)}`)
   expect(isDeepStrictEqual(found?.installed, population), `it had ${JSON.stringify(found?.installed)}`)
   expect(found?.connectorsKnownToTheEngine === population.connectors, `the engine knew ${found?.connectorsKnownToTheEngine} connectors of ${population.connectors}`)
@@ -175,7 +249,7 @@ function summaries(value: unknown, place: string): Array<[string, Summary]> {
 
 /** Why `report` is no complete, honest record of the matrix. How long something took is no reason. */
 export function reportProblems(report: Report) {
-  const problems: string[] = []
+  const problems = ranProblems(report)
   const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
   expect(report.timingGate === contract.timingGate, `the timing gate is ${report.timingGate}, and nothing calibrated it`)
   expect(isDeepStrictEqual(plain(report.spans), plain(SPANS)), "the report does not say where its durations were measured")

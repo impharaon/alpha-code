@@ -2,6 +2,8 @@
 // when one thing is taken from it (AC-17, AC-18). The mutations are the verifier's own, so the command and this
 // suite prove the same ones.
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import {
   IPC_FAMILIES,
   SYSTEM_CALLBACKS,
@@ -16,6 +18,7 @@ import {
   missedMutations,
   missingHistory,
   nativeCommands,
+  packageErrors,
   says,
   shownOnCandidate,
   verifyT24Parity,
@@ -131,7 +134,9 @@ describe("what stands in a row belongs to it", () => {
               (field === "id" && fields.every((key) => key === "id" || same(one[key], other[key])))
             )
               return false
-            ;[one[field], other[field]] = [other[field], one[field]] as never
+            const held = one[field]
+            one[field] = other[field]
+            other[field] = held
             for (const row of [one, other]) if (row[field] === undefined) delete row[field]
             return true
           })
@@ -216,16 +221,21 @@ describe("the negative checks", () => {
     const scenarios = "codepuppy-desktop/tests/scenarios"
     const journey = `${scenarios}/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`
     const program = "scripts/native-package/verify-candidate.ts::codepuppy-identity.md"
+    const one = { sourceCommit: "a", bundleSha256: "b0078087" }
+    const rebuilt = { ...one, bundleSha256: "3086249b" }
     const ran = (status: string) => () => ({
       status,
-      candidate: { sourceCommit: "a" },
-      platforms: { "macOS-arm64": { status, candidate: { sourceCommit: "a" } } },
+      candidate: one,
+      platforms: { "macOS-arm64": { status, candidate: one } },
     })
-    expect(shownOnCandidate(journey, "a", ran("passed"))).toBe("⑥")
-    expect(shownOnCandidate(journey, "a", ran("failed"))).toBeNull()
-    expect(shownOnCandidate(journey, "b", ran("passed"))).toBeNull()
-    expect(shownOnCandidate(program, "a", ran("verified-detached-candidate"))).toBe("⑦")
-    expect(shownOnCandidate(program, "a", ran("unverified"))).toBeNull()
+    expect(shownOnCandidate(journey, one, ran("passed"))).toBe("⑥")
+    expect(shownOnCandidate(journey, one, ran("failed"))).toBeNull()
+    expect(shownOnCandidate(journey, { ...one, sourceCommit: "b" }, ran("passed"))).toBeNull()
+    expect(shownOnCandidate(program, one, ran("verified-detached-candidate"))).toBe("⑦")
+    expect(shownOnCandidate(program, one, ran("unverified"))).toBeNull()
+    // The same source, built again, is another package.
+    expect(shownOnCandidate(journey, rebuilt, ran("passed"))).toBeNull()
+    expect(shownOnCandidate(program, rebuilt, ran("verified-detached-candidate"))).toBeNull()
     // Nor does it count for what stands beside it in the same file.
     for (const other of [
       `${scenarios}/candidate_core_journey.rs`,
@@ -234,7 +244,7 @@ describe("the negative checks", () => {
       `${scenarios}/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run`,
       "scripts/native-package/verify-candidate.ts::another",
     ])
-      expect(shownOnCandidate(other, "a", () => ({ ...ran("passed")(), raw: [{}] }))).toBeNull()
+      expect(shownOnCandidate(other, one, () => ({ ...ran("passed")(), raw: [{}] }))).toBeNull()
   })
 
   test("a full clone without a commit the comparison needs is an error, and a shallow one is held to the files", () => {
@@ -251,9 +261,9 @@ describe("the negative checks", () => {
   })
 
   test("a candidate without its commit or its trees is an error, and so are trees that are not those of the commit", () => {
-    const { sourceCommit, productTrees } = readiness.candidate
+    const { sourceCommit, productTrees, bundleSha256 } = readiness.candidate
     const errors = (said: unknown) => verifyT24Parity(undefined, said).errors
-    expect(errors({ sourceCommit, productTrees })).toEqual([])
+    expect(errors({ sourceCommit, productTrees, bundleSha256 })).toEqual([])
     for (const bad of [
       undefined,
       null,
@@ -264,14 +274,17 @@ describe("the negative checks", () => {
       sourceCommit.toUpperCase(),
       `${sourceCommit}\n`,
     ]) {
-      expect(errors({ sourceCommit: bad, productTrees })).toEqual([expect.stringContaining("candidate.sourceCommit")])
+      expect(errors({ sourceCommit: bad, productTrees, bundleSha256 })).toEqual([
+        expect.stringContaining("candidate.sourceCommit"),
+      ])
       for (const path of ["codepuppy-desktop", "packages"])
-        expect(errors({ sourceCommit, productTrees: { ...productTrees, [path]: bad } })).toEqual([
+        expect(errors({ sourceCommit, bundleSha256, productTrees: { ...productTrees, [path]: bad } })).toEqual([
           expect.stringContaining(`candidate.productTrees["${path}"]`),
         ])
     }
-    expect(errors({ sourceCommit })).toHaveLength(2)
-    expect(errors(null)).toHaveLength(3)
+    expect(errors({ sourceCommit, productTrees })).toEqual([expect.stringContaining("candidate.bundleSha256")])
+    expect(errors({ sourceCommit })).toHaveLength(3)
+    expect(errors(null)).toHaveLength(4)
 
     // Any commit of this checkout has trees to compare; the candidate's own is not in every clone.
     const git = (object: string) =>
@@ -280,15 +293,53 @@ describe("the negative checks", () => {
         .trim()
     const here = { "codepuppy-desktop": git("HEAD:codepuppy-desktop"), packages: git("HEAD:packages") }
     const head = git("HEAD")
-    expect(errors({ sourceCommit: head, productTrees: here })).toEqual([])
+    // No candidate was built from it, which is said as well.
+    const ofTrees = (said: object) =>
+      errors({ bundleSha256, ...said }).filter((error) => error.includes("productTrees"))
+    expect(ofTrees({ sourceCommit: head, productTrees: here })).toEqual([])
     for (const path of ["codepuppy-desktop", "packages"])
-      expect(errors({ sourceCommit: head, productTrees: { ...here, [path]: "0".repeat(40) } })).toEqual([
+      expect(ofTrees({ sourceCommit: head, productTrees: { ...here, [path]: "0".repeat(40) } })).toEqual([
         expect.stringMatching(
           new RegExp(`productTrees\\["${path}"\\] is 0{40}, and that of ${head} is ${here[path as keyof typeof here]}`),
         ),
       ])
     // Without the commit only the shape can be judged, and nobody has to fetch it.
-    expect(errors({ sourceCommit: "0".repeat(40), productTrees })).toEqual([])
+    expect(ofTrees({ sourceCommit: "0".repeat(40), productTrees })).toEqual([])
+  })
+
+  test("a package built again from the same source keeps nothing that ran on the first one", () => {
+    const rebuilt = "3086249b".padEnd(64, "0")
+    const { errors } = verifyT24Parity(undefined, { ...readiness.candidate, bundleSha256: rebuilt })
+    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json"])
+      expect(errors).toContainEqual(
+        expect.stringMatching(new RegExp(`${file} is of the bundleSha256 b0078087\\w+, and .* speaks of ${rebuilt}`)),
+      )
+  })
+
+  test("evidence of another package, platform or number under the name of the candidate is named", () => {
+    const folder = "docs/verification/2026-12-22-c6-t24-t25-t26-readiness"
+    const errors = (file: string, change: (facts: any) => void) =>
+      packageErrors(readiness.candidate, (path) => {
+        const facts = JSON.parse(readFileSync(join(import.meta.dir, "../..", path), "utf8"))
+        if (path.endsWith(file)) change(facts)
+        return facts
+      })
+    expect(errors("", () => {})).toEqual([])
+    // One of the three is replaced, and the report about them is not.
+    expect(errors("t25-benchmarks.json", ({ candidate }) => (candidate.bundleSha256 = "3".repeat(64)))).toEqual([
+      expect.stringContaining(`${folder}/t25-benchmarks.json is of the bundleSha256 3333`),
+    ])
+    expect(errors("t22-evidence.json", ({ candidate }) => (candidate.sourceCommit = "3".repeat(40)))).toEqual([
+      expect.stringContaining(`${folder}/t22-evidence.json is of the sourceCommit 3333`),
+    ])
+    expect(errors("t22-evidence.json", ({ candidate }) => (candidate.platform = "windows-x64"))).toEqual([
+      "the runs of the candidate are of windows-x64 and macOS-arm64",
+    ])
+    // The report repeats numbers; they are the measured ones or none.
+    expect(errors("readiness-report.json", ({ benchmarks }) => (benchmarks.cells[1].p50Ms.warmFrame = 5))).toEqual([
+      `benchmarks.cells/1 of ${folder}/readiness-report.json is not what t25-benchmarks.json measured`,
+    ])
+    expect(errors("readiness-report.json", ({ benchmarks }) => benchmarks.cells.pop())).toHaveLength(2)
   })
 
   test("a mutation the verifier lets through is reported", () => {

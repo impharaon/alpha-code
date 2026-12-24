@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { isDeepStrictEqual } from "node:util"
 import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/keybinds"
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
@@ -43,26 +44,28 @@ const LEVELS = ["②", "③", "④", "⑤", "⑥", "⑦"] as const
 const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as const
 /** What a test that drives an engine started from this checkout names (`tests/support/candidate.rs`). */
 const REPOSITORY_ENGINE = "Machine::new"
+/** One built package. Two of the same source are two: what one showed or measured says nothing of the other. */
+type Package = { sourceCommit?: unknown; bundleSha256?: unknown; platform?: unknown }
 /**
  * What runs against a built candidate, by the very test (`file::name`): the level that shows (`evidenceLevels` of the report), and the
  * evidence it leaves. A claim of ⑥ or ⑦ has to cite one of them. Another test beside it runs on no candidate.
  */
 const CANDIDATE_RUNS: Record<
   string,
-  { level: Level; evidence: string; of: (facts: any) => { passed: boolean; commit: unknown } }
+  { level: Level; evidence: string; of: (facts: any) => { passed: boolean; on: Package | undefined } }
 > = {
   [`${NATIVE}/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`]:
     {
       level: "⑥",
       evidence: `${READINESS_FOLDER}/t22-evidence.json`,
-      of: (facts) => ({ passed: facts.status === "passed", commit: facts.candidate?.sourceCommit }),
+      of: (facts) => ({ passed: facts.status === "passed", on: facts.candidate }),
     },
   // G10 judges every run of the report.
   [`${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero`]:
     {
       level: "⑥",
       evidence: `${READINESS_FOLDER}/t25-benchmarks.json`,
-      of: (facts) => ({ passed: facts.raw?.length > 0, commit: facts.candidate?.sourceCommit }),
+      of: (facts) => ({ passed: facts.raw?.length > 0, on: facts.candidate }),
     },
   // The program asks the detached candidate for this file and is one run as a whole.
   "scripts/native-package/verify-candidate.ts::codepuppy-identity.md": {
@@ -70,7 +73,7 @@ const CANDIDATE_RUNS: Record<
     evidence: "docs/verification/2026-12-22-t09-t23-candidate-g10/g10-evidence.json",
     of: ({ platforms }) => ({
       passed: /^verified-/.test(platforms?.["macOS-arm64"]?.status ?? ""),
-      commit: platforms?.["macOS-arm64"]?.candidate?.sourceCommit,
+      on: platforms?.["macOS-arm64"]?.candidate,
     }),
   },
 }
@@ -550,25 +553,79 @@ const measured = once((_: "report"): any => json(READINESS).candidate)
  * product goes on after a candidate, which is no error: the claims stay those of that candidate, and whoever reads the summary sees
  * that it is not the product of today.
  */
-const candidate = once((_: "report") => ({
-  sourceCommit: String(measured("report")?.sourceCommit),
-  current: PRODUCT.every((path) => measured("report")?.productTrees?.[path] === treeOf(`HEAD:${path}`)),
-}))
+const candidate = once((_: "report") => {
+  const current = PRODUCT.every((path) => measured("report")?.productTrees?.[path] === treeOf(`HEAD:${path}`))
+  return {
+    sourceCommit: String(measured("report")?.sourceCommit),
+    bundleSha256: String(measured("report")?.bundleSha256),
+    current,
+    /** What the runs of the package say of the code of this checkout. Of a package built from it they say nothing. */
+    codeEvidence: current ? "reused: the product trees are equal" : "none: the product trees differ",
+  }
+})
 
 /** What is wrong with the candidate the report names. Where its commit is at hand, the trees are held to it. */
 function candidateErrors(said: any): string[] {
-  const { sourceCommit, productTrees } = said ?? {}
+  const { sourceCommit, productTrees, bundleSha256 } = said ?? {}
   const malformed = [
     ["sourceCommit", sourceCommit],
     ...PRODUCT.map((path) => [`productTrees["${path}"]`, productTrees?.[path]]),
   ].filter(([, id]) => typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id))
-  if (malformed.length)
-    return malformed.map(([name, id]) => `candidate.${name} of ${READINESS} is ${id}, which is no git id`)
-  if (!hasCommit(sourceCommit)) return []
-  return PRODUCT.filter((path) => productTrees[path] !== treeOf(`${sourceCommit}:${path}`)).map(
-    (path) =>
-      `candidate.productTrees["${path}"] is ${productTrees[path]}, and that of ${sourceCommit} is ${treeOf(`${sourceCommit}:${path}`)}`,
-  )
+  const errors = malformed.map(([name, id]) => `candidate.${name} of ${READINESS} is ${id}, which is no git id`)
+  if (typeof bundleSha256 !== "string" || !/^[0-9a-f]{64}$/.test(bundleSha256))
+    errors.push(`candidate.bundleSha256 of ${READINESS} is ${bundleSha256}, which is no digest of a package`)
+  if (errors.length) return errors
+  return [
+    ...packageErrors(said),
+    ...(hasCommit(sourceCommit) ? PRODUCT : [])
+      .filter((path) => productTrees[path] !== treeOf(`${sourceCommit}:${path}`))
+      .map(
+        (path) =>
+          `candidate.productTrees["${path}"] is ${productTrees[path]}, and that of ${sourceCommit} is ${treeOf(`${sourceCommit}:${path}`)}`,
+      ),
+  ]
+}
+
+/** That everything run on a candidate was run on the package `said`, and that the report repeats its numbers as they were measured. */
+export function packageErrors(said: Package, read: (file: string) => any = json): string[] {
+  const errors: string[] = []
+  const platforms = new Set<unknown>()
+  for (const { evidence, of } of Object.values(CANDIDATE_RUNS)) {
+    const { on } = of(read(evidence))
+    platforms.add(on?.platform)
+    for (const name of ["sourceCommit", "bundleSha256"] as const)
+      if (on?.[name] !== said[name])
+        errors.push(`${evidence} is of the ${name} ${on?.[name]}, and ${READINESS} speaks of ${said[name]}`)
+  }
+  if (platforms.size !== 1) errors.push(`the runs of the candidate are of ${[...platforms].join(" and ")}`)
+
+  const { benchmarks } = read(READINESS)
+  const matrix = read(`${READINESS_FOLDER}/${benchmarks.file}`)
+  const p50 = (times: Record<string, any>) =>
+    Object.fromEntries(
+      Object.entries(times).map(([name, time]) => [
+        name,
+        typeof time === "string" ? time : Math.round(time.p50 * 10) / 10,
+      ]),
+    )
+  const repeated: unknown[] = matrix.cells.map((cell: any) => ({
+    population: cell.population,
+    start: cell.start,
+    runs: cell.runs,
+    failures: cell.failures,
+    timeouts: cell.timeouts,
+    p50Ms: p50(cell.durationsMs),
+    loopbackObservedP50Ms: p50(cell.loopbackObservedMs),
+    invariantsAllZero: Object.values(cell.zeroPerRun)
+      .flat()
+      .every((count) => count === 0),
+  }))
+  if (benchmarks.cells.length !== repeated.length || benchmarks.runs !== matrix.raw.length)
+    errors.push(`${READINESS} has other cells or runs than ${benchmarks.file}`)
+  for (const [at, cell] of repeated.entries())
+    if (!isDeepStrictEqual(cell, benchmarks.cells[at]))
+      errors.push(`benchmarks.cells/${at} of ${READINESS} is not what ${benchmarks.file} measured`)
+  return errors
 }
 
 type History = { shallow: boolean; has: (commit: string) => boolean; landed: (change: string) => boolean }
@@ -592,12 +649,13 @@ export function missingHistory(
   ]
 }
 
-/** The level `test` showed on the candidate built from `commit`, or null: it runs on none, it failed, or it ran on another one. */
-export function shownOnCandidate(test: string, commit: string, read: (file: string) => any = json): Level | null {
+/** The level `test` showed on the package `said`, or null: it runs on none, it failed, or it ran on another one. */
+export function shownOnCandidate(test: string, said: Package, read: (file: string) => any = json): Level | null {
   const run = CANDIDATE_RUNS[test]
   if (!run || !isFile(run.evidence)) return null
-  const ran = run.of(read(run.evidence))
-  return ran.passed && ran.commit === commit ? run.level : null
+  const { passed, on } = run.of(read(run.evidence))
+  const same = on?.sourceCommit === said.sourceCommit && on?.bundleSha256 === said.bundleSha256
+  return passed && same ? run.level : null
 }
 
 const jsonAt = once((object: string): any => JSON.parse(git("show", object)))
@@ -781,7 +839,7 @@ function checkNative(proof: Partial<Proof> & { evidenceLevel: string }, report: 
     const result = testProof(test)
     if ("error" in result) report(`has a broken test reference: ${result.error}`)
     else {
-      const shown = shownOnCandidate(test, candidate("report").sourceCommit)
+      const shown = shownOnCandidate(test, candidate("report"))
       ceiling = Math.max(ceiling, rank(result.ceiling), shown ? rank(shown) : -1)
     }
   }

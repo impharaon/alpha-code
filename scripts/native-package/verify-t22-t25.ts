@@ -6,14 +6,15 @@
 // The journey is `codepuppy-desktop/tests/scenarios/candidate_core_journey.rs`, built here as the candidate's desktop was and run from
 // a folder of its own. It starts the desktop twice, each time as a new process of the operating system over the same data root. The
 // engine is the one inside the unpacked application, as its own processes in their own sandbox. The desktop is the same library linked
-// into the test program, because the application itself would use this computer's key store, browser and network. With `--benchmarks` a kept T25 report is checked again: that it is whole, that its numbers are what its runs come to, that
-// every invariant is zero in every run, and that it was measured on the code of this candidate.
+// into the test program, because the application itself would use this computer's key store, browser and network. With `--benchmarks` a kept T25 report is checked
+// again: that it is whole, that its numbers are what its runs come to, that every invariant is zero in every run, and that every run
+// was of this very package. Another package of the same source has to be measured itself: nothing but what the source shows is carried over.
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { reportProblems, type Report } from "./benchmarks"
+import { reportProblems, standing, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
-import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, openCandidate, place, productTrees, sourceProblems, unpack } from "./detached"
 import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
@@ -93,6 +94,7 @@ async function main() {
   const { bundle, candidate } = openCandidate(values.bundle)
   const foreignSource = sourceProblems(candidate)
   if (foreignSource.length > 0) throw new Error(foreignSource.join("\n"))
+  const subject = { ...candidate, productTrees: productTrees(candidate.sourceCommit) }
   const built = await buildReleaseTest(JOURNEY, candidate.channel)
 
   const folder = detachedFolder("native-journey")
@@ -123,7 +125,7 @@ async function main() {
       status: problems.length === 0 ? "passed" : "failed",
       checkedAt: new Date().toISOString(),
       machine: machineFacts(),
-      candidate,
+      candidate: subject,
       journey: {
         test: `codepuppy-desktop/tests/scenarios/${JOURNEY}.rs`,
         testProgramSha256: program.sha256,
@@ -151,8 +153,9 @@ async function main() {
     console.log(JSON.stringify(facts, null, 2))
     if (values.benchmarks) {
       const report = JSON.parse(readFileSync(resolve(values.benchmarks), "utf8")) as Report
-      problems.push(...reportProblems(report).map((problem) => `T25 ${problem}`))
-      expect(report.candidate.sourceCommit === candidate.sourceCommit, `T25 was measured on ${report.candidate.sourceCommit}, and this is ${candidate.sourceCommit}`)
+      const { problems: foreignNumbers, code } = standing(report, subject)
+      problems.push(...reportProblems(report).map((problem) => `T25: ${problem}`), ...foreignNumbers.map((problem) => `T25 ${problem}`))
+      if (foreignNumbers.length > 0) problems.push(`T25 has to be measured on this package. Evidence of its code is ${code}`)
     }
     if (problems.length > 0) throw new Error(`the journey does not hold:\n${problems.join("\n")}`)
     if (values.evidence) {

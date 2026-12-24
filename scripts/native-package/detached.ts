@@ -90,6 +90,10 @@ export function sourceProblems(candidate: Candidate) {
   ]
 }
 
+/** The trees of the product at `commit`, by folder. They stay what they are when the commit is squashed. */
+export const productTrees = (commit: string) =>
+  Object.fromEntries(PRODUCT.filter((path) => !path.startsWith(":")).map((path) => [path, run("git", ["rev-parse", `${commit}:${path}`], repository).trim()]))
+
 /** The folders of whoever built this, as the file system names them. */
 export const developerFolders = () =>
   [...new Set([repository, homedir(), ...machineFolders()].map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)))]

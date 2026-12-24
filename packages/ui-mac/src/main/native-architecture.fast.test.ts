@@ -657,7 +657,7 @@ const foundation: FoundationInputs = {
 test("§6.8: all 12 architecture and runtime inputs are locked to one merged documentation commit", () => {
   expect(snapshotNames.length).toBe(12)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("ff38dc1fc6522ce55f7b7ca92970d294ba9e7921")
+  expect(lock.commit).toBe("cb036c48a75db969a017a51c353b31810cf81d1a")
   expect(verifySnapshot()).toBe(lock.commit)
   for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
@@ -1675,7 +1675,7 @@ test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it i
 
 /** Production on another activator, and what that activator is made of. */
 const activatedBy = (activator: string, ...items: string[]) =>
-  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
+  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots, process_variable, ownership)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
 const byCommand = (launcher: string) => "crate::composition::engine::CommandEngineActivator::command(Arc::new(" + launcher + "))"
 const launcher = (type: string, connects: string) => `impl crate::composition::engine::EngineLauncher for ${type} {
     fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {
@@ -1803,35 +1803,35 @@ test.if(hasRealWorkspace)("G6: a stand-in or a missing port in Production fails 
 }, 20_000)
 
 test.if(hasRealWorkspace)("G6: the window of the application runs Production and nothing else", () => {
-  const production = "CompositionProfile::Production => production::compose_production(layout, engine_roots, seams)"
+  const production = "CompositionProfile::Production => production::compose_production(layout, engine_roots, seams, instance)"
   for (const apply of [
     edit(BOOTSTRAP, "compose_for_profile(CompositionProfile::Production,", "compose_for_profile(CompositionProfile::Development,"),
-    edit(PROFILES, production, "CompositionProfile::Production => compose_development(layout, engine_roots, seams)"),
-    edit(PROFILES, production, "CompositionProfile::Production => compose_test(layout, engine_roots, seams)"),
+    edit(PROFILES, production, "CompositionProfile::Production => compose_development(layout, engine_roots, seams, instance)"),
+    edit(PROFILES, production, "CompositionProfile::Production => compose_test(layout, engine_roots, seams, instance)"),
   ]) {
     expect(g6Of(apply(realSources())).map(item => item.message)).toContainEqual(expect.stringContaining("production_host composes a profile other than Production"))
   }
-  const headless = edit(BOOTSTRAP, "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;", "let host = desktop_host(&run()?, None)?;")
+  const headless = edit(BOOTSTRAP, "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;", "let host = desktop_host(&run()?, None)?;")
   expect(g6Of(headless(realSources())).map(item => item.message)).toEqual([expect.stringContaining("the window of the application is not opened on production_host")])
 }, 20_000)
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
-  const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;"
-  const shown = "host.open_window(Surface::Models).app(WINDOW_TITLE).run();"
+  const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;"
+  const shown = "Ok(host.open_window(Surface::Models).app(WINDOW_TITLE))"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
-    ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n            let host = ${other};`)],
-    ["built under another name", edit(BOOTSTRAP, built, `${built.replace("host", "_production")}\n            let host = ${other};`)],
-    ["shadowed by a second host", edit(BOOTSTRAP, built, `${built}\n            let host = ${other};`)],
-    ["replaced after it was built", edit(BOOTSTRAP, built, `${built.replace("let host", "let mut host")}\n            host = ${other};`)],
+    ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n    let host = ${other};`)],
+    ["built under another name", edit(BOOTSTRAP, built, `${built.replace("host", "_production")}\n    let host = ${other};`)],
+    ["shadowed by a second host", edit(BOOTSTRAP, built, `${built}\n    let host = ${other};`)],
+    ["replaced after it was built", edit(BOOTSTRAP, built, `${built.replace("let host", "let mut host")}\n    host = ${other};`)],
     ["only one of two answers", edit(BOOTSTRAP, built, `let host = if options.deep_links.is_empty() { ${built.slice("let host = ".length, -1)} } else { ${other} };`)],
-    ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n            ${shown}`)],
-    ["another host beside it", edit(BOOTSTRAP, shown, `${shown}\n            let _second = ${other};`)],
-    ["a host of the composition beside it", edit(BOOTSTRAP, shown, `${shown}\n            let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());`)],
-    ["opened and never run", edit(BOOTSTRAP, shown, "host.open_window(Surface::Models).app(WINDOW_TITLE);")],
-    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n            ${other}.open_window(Surface::Models).app(WINDOW_TITLE).run();`)],
+    ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n    ${shown}`)],
+    ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
+    ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
+    ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
+    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    Ok(${other}.open_window(Surface::Models).app(WINDOW_TITLE))`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
-    ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `${shown}\n            choose_host!(options).open_window(Surface::Models);`)],
+    ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],
     ["no window at all", edit(BOOTSTRAP, "        LaunchMode::Window => {", "        LaunchMode::Window => headless_smoke(options).map(|_| ()),\n        _ if false => {")],
   ]
   for (const [name, apply] of cases) {
@@ -1840,8 +1840,8 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     expect(found[0]!.message, name).toMatch(/^G6 apps\/desktop\/src\/bootstrap\.rs:\d+: the window of the application is not opened on production_host/)
   }
   const renamed = chain(
-    edit(BOOTSTRAP, built, `use self::production_host as build;\n            let app = build(options.data_root.as_deref(), options.workspace.as_deref())?;\n            let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n            " + shown, "hand_over_links(&kept, &options.deep_links);\n            let window = kept.open_window(Surface::Models);\n            window.app(WINDOW_TITLE).run();"))
+    edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;\n    let kept = app;`),
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let window = kept.open_window(Surface::Models);\n    Ok(window.app(WINDOW_TITLE))"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)
 

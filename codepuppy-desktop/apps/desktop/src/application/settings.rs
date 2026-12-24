@@ -67,6 +67,8 @@ impl SettingsWindow {
 pub struct WindowMemory {
     /// The projection the window's draft is based on; `None` while it cannot be read.
     pub base: Option<MemoryProjection>,
+    /// Why it cannot be.
+    pub unread: Option<HostError>,
     /// The window's unsaved text; `None` shows the base text.
     pub draft: Option<String>,
     /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
@@ -74,13 +76,13 @@ pub struct WindowMemory {
     /// The window's own writes still with the memory worker.
     pub writing: usize,
     /// The last write of this window refused for a reason other than a conflict.
-    pub refused: LastRefusal<MemoryError>,
+    pub refused: LastRefusal<HostError>,
 }
 
 impl WindowMemory {
     /// Adopts a fresh read: a window without a draft simply shows it; a window with a draft keeps
     /// its text and is told the memory changed underneath it.
-    pub fn observe(&mut self, current: Result<MemoryProjection, MemoryError>) {
+    pub fn observe(&mut self, current: Result<MemoryProjection, HostError>) {
         match current {
             Ok(projection) => {
                 let moved = self.base.as_ref().is_some_and(|base| base.revision != projection.revision);
@@ -91,30 +93,34 @@ impl WindowMemory {
                     self.conflict = false;
                 }
             }
-            Err(MemoryError::RevisionConflict { current }) => {
+            Err(HostError::Memory(MemoryError::RevisionConflict { current })) => {
                 self.conflict = true;
                 if self.draft.is_none() {
                     self.base = Some(*current);
                 }
             }
-            Err(_) => {
+            Err(unread) => {
                 if self.draft.is_none() {
                     self.base = None;
+                    self.unread = Some(unread);
                 }
             }
         }
     }
 
     /// Throws the draft away and shows `current`.
-    pub fn reload(&mut self, current: Result<MemoryProjection, MemoryError>) {
+    pub fn reload(&mut self, current: Result<MemoryProjection, HostError>) {
         self.draft = None;
         self.conflict = false;
         self.refused.clear();
-        self.base = current.ok();
+        (self.base, self.unread) = match current {
+            Ok(projection) => (Some(projection), None),
+            Err(unread) => (None, Some(unread)),
+        };
     }
 
     /// The result of this window's own write `seq`. A text typed while the write was in flight stays.
-    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
+    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, HostError>) {
         self.writing = self.writing.saturating_sub(1);
         match result {
             Ok(projection) => {
@@ -125,7 +131,7 @@ impl WindowMemory {
                 self.conflict = false;
                 self.refused.committed(seq);
             }
-            Err(conflict @ MemoryError::RevisionConflict { .. }) => self.observe(Err(conflict)),
+            Err(conflict @ HostError::Memory(MemoryError::RevisionConflict { .. })) => self.observe(Err(conflict)),
             Err(error) => self.refused.refused(seq, error),
         }
     }
@@ -323,7 +329,7 @@ impl HostCore {
                     // Every other window adopts what the write left, whatever the outcome.
                     let stored = match &result {
                         Ok(projection) => Some(projection.clone()),
-                        Err(MemoryError::RevisionConflict { current }) => Some((**current).clone()),
+                        Err(HostError::Memory(MemoryError::RevisionConflict { current })) => Some((**current).clone()),
                         Err(_) => None,
                     };
                     for other in own.windows() {
@@ -606,12 +612,6 @@ impl DesktopHost {
         core.submit_memory(MemoryPurpose::Write(window), request);
         core.kernel.redraw();
         Ok(())
-    }
-
-    /// The last memory write of `window` refused for a reason other than a conflict.
-    pub fn memory_refusal(&self, window: WindowId) -> Option<MemoryError> {
-        let core = self.core.borrow();
-        core.windows.get(&window).and_then(|state| state.parts.settings().memory.refused.error().cloned())
     }
 
     /// The app-shell state as stored.
@@ -1312,11 +1312,12 @@ mod tests {
         let Ok(found) = codepuppy_platform::directory_identity(&folder) else { return BTreeMap::new() };
         let real = CanonicalDirectory::new(found.canonical.to_string_lossy()).unwrap();
         let files = codepuppy_platform::filesystem::list_tree(&real, &BTreeSet::new()).unwrap();
+        // What is gone since it was listed was the temporary file of a write.
         let text = |name: &str| match codepuppy_storage::read_raw(&folder.join(name)).unwrap() {
-            RawReadOutcome::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
-            RawReadOutcome::Missing => panic!("{name} was just listed"),
+            RawReadOutcome::Bytes(bytes) => Some(String::from_utf8(bytes).unwrap()),
+            RawReadOutcome::Missing => None,
         };
-        files.into_iter().map(|file| (file.name.clone(), text(&file.name))).collect()
+        files.into_iter().filter_map(|file| Some((file.name.clone(), text(&file.name)?))).collect()
     }
 
     #[test]
@@ -1508,7 +1509,9 @@ mod tests {
         assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
         assert_eq!(choose(SettingsAction::SetFontSize(19)), None, "another setting has nothing to do with it");
         choose(SettingsAction::SaveMemory(String::from("- of the user\n")));
-        assert_eq!(host.memory_refusal(window), Some(codepuppy_workspace::MemoryError::WriteFailed));
+        let said = node(&host, window, "settings/memory-status");
+        let blocked = codepuppy_ui::Message::AppDataBlocked.key();
+        assert!(matches!(said, Some(Node::Alert { message, .. }) if message == blocked), "{said:?}");
         // The same choice is not taken for one that was made already.
         assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
         root.empty();

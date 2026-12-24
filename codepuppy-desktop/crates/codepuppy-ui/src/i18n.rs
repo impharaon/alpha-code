@@ -355,6 +355,10 @@ messages! {
         en: "Memory changed elsewhere. Reload it before saving."
     }
     SettingsMemoryUnavailable = "settings.memory.unavailable" { zh: "暂时读不到记忆", en: "Memory can’t be read right now" }
+    SettingsMemoryNoText = "settings.memory.no-text" {
+        zh: "记忆文件不是文本，没有改动它，请用其他应用修正",
+        en: "The memory file isn’t text and was left as it is. Correct it in another app."
+    }
     SettingsMemorySave = "settings.memory.save" { zh: "保存记忆", en: "Save memory" }
     SettingsMemoryReload = "settings.memory.reload" { zh: "重新载入记忆", en: "Reload memory" }
     SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }

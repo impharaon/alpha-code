@@ -398,6 +398,32 @@ fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unre
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"permission":"ask"}"#);
 }
 
+// ── the memory ──────────────────────────────────────────────────────────────────────────────
+
+/// A memory that was not saved is not up to date: the page says why, and keeps what was typed for the press
+/// that works.
+#[test]
+fn a_memory_the_disk_did_not_take_says_why_and_stays_typed() {
+    let world = World::new("reasons-memory");
+    let host = world.start();
+    let file = world.root.compose().memory.path(&codepuppy_workspace::MemoryScope::UserPrivate);
+    let folder = file.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    let mut rt = window(&host, Surface::Settings);
+    press(&mut rt, "settings/tab-memory");
+    fill(&mut rt, "settings/memory-text", "small commits");
+    allow(folder, 0o500);
+    press(&mut rt, "settings/memory-save");
+    let status = |rt: &Runtime<WindowShell>| says(rt, "settings/memory-status");
+    until(&mut rt, "its end", |rt| status(rt) != Some(Message::SettingsMemoryPending.key()));
+    allow(folder, 0o700);
+    assert_eq!(status(&rt), Some(Message::AppDataNoPermission.key()));
+    assert_eq!(value(&rt, "settings/memory-text"), "small commits");
+    press(&mut rt, "settings/memory-save");
+    until(&mut rt, "the save", |rt| status(rt) == Some(Message::SettingsMemorySynced.key()));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("small commits"));
+}
+
 // ── what was allowed for good ───────────────────────────────────────────────────────────────
 
 fn allowed_command(command: &str) -> CapabilityRule {

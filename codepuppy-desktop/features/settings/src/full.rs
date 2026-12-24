@@ -585,8 +585,10 @@ pub enum MemoryProjectionStatus {
     Pending,
     /// The memory changed elsewhere since it was shown; saving would overwrite that change.
     Conflict,
-    /// It cannot be read.
-    Unavailable,
+    /// The last edit was not written, for this reason. The text is still the window's.
+    NotSaved(Message),
+    /// It cannot be read, for this reason.
+    Unavailable(Message),
 }
 
 /// An agent-proposed memory waiting for the user (never part of the editable text).
@@ -613,12 +615,12 @@ impl MemoryProjectionView {
             MemoryProjectionStatus::Synced => Message::SettingsMemorySynced,
             MemoryProjectionStatus::Pending => Message::SettingsMemoryPending,
             MemoryProjectionStatus::Conflict => Message::SettingsMemoryConflict,
-            MemoryProjectionStatus::Unavailable => Message::SettingsMemoryUnavailable,
+            MemoryProjectionStatus::NotSaved(reason) | MemoryProjectionStatus::Unavailable(reason) => reason,
         }
     }
 
     const fn can_save(&self) -> bool {
-        matches!(self.status, MemoryProjectionStatus::Synced)
+        matches!(self.status, MemoryProjectionStatus::Synced | MemoryProjectionStatus::NotSaved(_))
     }
 }
 
@@ -751,7 +753,7 @@ impl ViewProps {
     /// Whether `field` takes typing now.
     pub fn editable(&self, field: SettingsTextField) -> bool {
         match field {
-            SettingsTextField::Memory => self.memory.status != MemoryProjectionStatus::Unavailable,
+            SettingsTextField::Memory => !matches!(self.memory.status, MemoryProjectionStatus::Unavailable(_)),
             // What is being written is what the window shows until the write lands.
             SettingsTextField::Capability => self.capability.as_ref().is_some_and(|document| {
                 matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
@@ -1292,9 +1294,9 @@ fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &Memory
         MemoryProjectionStatus::Synced | MemoryProjectionStatus::Pending => {
             Node::Notice { key: "settings/memory-status", message: status }
         }
-        MemoryProjectionStatus::Conflict | MemoryProjectionStatus::Unavailable => {
-            Node::Alert { key: "settings/memory-status", message: status }
-        }
+        MemoryProjectionStatus::Conflict
+        | MemoryProjectionStatus::NotSaved(_)
+        | MemoryProjectionStatus::Unavailable(_) => Node::Alert { key: "settings/memory-status", message: status },
     });
     nodes.push(text_field(
         props,

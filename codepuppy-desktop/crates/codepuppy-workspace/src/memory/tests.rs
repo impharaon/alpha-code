@@ -13,6 +13,8 @@ struct Files {
     commits: Mutex<usize>,
     unreadable: Mutex<Vec<MemoryScope>>,
     lose_bytes: Mutex<bool>,
+    /// What the disk says of every commit.
+    refuses: Mutex<Option<StorageFailure>>,
     /// An editor that saves this text into the scope's file just before the next commit lands.
     edit_before_commit: Mutex<Option<String>>,
 }
@@ -53,6 +55,9 @@ impl MemoryPorts for Files {
         let stored = files.get(scope).cloned().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes);
         if expected.is_some_and(|expected| *expected != memory_revision(&stored)) {
             return Err(MutationFailure::definite(MemoryCommitError::RevisionConflict));
+        }
+        if let Some(failure) = *self.refuses.lock().unwrap() {
+            return Err(MutationFailure::definite(MemoryCommitError::Storage(failure)));
         }
         if !*self.lose_bytes.lock().unwrap() {
             files.insert(scope.clone(), bytes.to_vec());
@@ -288,7 +293,8 @@ fn an_unreadable_scope_is_skipped_without_blocking_the_conversation() {
     let injection = memory.injection(Some(&project_id), &settings(true, 5));
     assert_eq!(injection.items.len(), 1);
     assert_eq!(injection.unavailable, [MemoryScope::UserPrivate]);
-    assert_eq!(memory.read(&MemoryScope::UserPrivate), Err(MemoryError::ReadFailed));
+    let closed = MemoryError::ReadFailed(StorageFailure::PermissionDenied);
+    assert_eq!(memory.read(&MemoryScope::UserPrivate), Err(closed));
 }
 
 #[test]
@@ -312,7 +318,10 @@ fn oversized_edits_and_lost_writes_are_refused() {
     assert_eq!(memory.edit(&scope, &base.revision, &too_long), Err(MemoryError::InvalidInput));
     assert_eq!(memory.ports.commits(), 0);
     *memory.ports.lose_bytes.lock().unwrap() = true;
-    assert_eq!(memory.edit(&scope, &base.revision, "- kept?\n"), Err(MemoryError::WriteFailed));
+    assert_eq!(memory.edit(&scope, &base.revision, "- kept?\n"), Err(MemoryError::WriteFailed(None)));
+    let full = MutationFailure::definite(StorageFailure::StorageFull);
+    *memory.ports.refuses.lock().unwrap() = Some(StorageFailure::StorageFull);
+    assert_eq!(memory.edit(&scope, &base.revision, "- kept?\n"), Err(MemoryError::WriteFailed(Some(full))));
     assert_eq!(memory.ports.text(&scope), None);
 }
 

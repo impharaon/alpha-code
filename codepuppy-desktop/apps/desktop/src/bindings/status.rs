@@ -21,7 +21,7 @@ use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::{Message, Node};
-use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError};
+use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
 use crate::application::approval_desk::ApprovalError;
@@ -80,6 +80,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
         HostError::NoChatSession => Message::ConversationNoChat,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
         HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
+        HostError::Memory(error) => memory_error(error),
         HostError::Preview(error) => preview_error(error),
         HostError::Account(error) => account_error(error),
         HostError::Gateway(error) => gateway_error(*error),
@@ -121,6 +122,20 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
+    }
+}
+
+const fn memory_error(error: &MemoryError) -> Message {
+    match error {
+        MemoryError::ReadFailed(StorageFailure::PermissionDenied) => Message::WorkspaceFileNoPermission,
+        MemoryError::ReadFailed(StorageFailure::NotAFile | StorageFailure::OutsideDataRoot) => Message::AppDataBlocked,
+        MemoryError::ReadFailed(_) => Message::SettingsMemoryUnavailable,
+        MemoryError::Unreadable { .. } => Message::SettingsMemoryNoText,
+        MemoryError::RevisionConflict { .. } => Message::SettingsMemoryConflict,
+        MemoryError::InvalidInput => Message::SettingsErrorInvalidInput,
+        MemoryError::NotFound | MemoryError::NotACandidate => Message::AppItemChanged,
+        MemoryError::WriteFailed(Some(failure)) => write_error(failure),
+        MemoryError::WriteFailed(None) => Message::SettingsErrorWriteFailed,
     }
 }
 

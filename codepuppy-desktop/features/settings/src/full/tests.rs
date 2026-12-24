@@ -562,7 +562,14 @@ fn memory_projection_states_gate_save_and_reload() {
     assert_eq!(reload(&props), Some(FeatureAction::ReloadMemory));
     props.memory.status = MemoryProjectionStatus::Pending;
     assert_eq!((save(&props), reload(&props)), (None, None));
-    props.memory.status = MemoryProjectionStatus::Unavailable;
+    // One that was not saved says why instead of being up to date, and the same press saves it.
+    props.memory.status = MemoryProjectionStatus::NotSaved(Message::WorkspaceDiskFull);
+    assert!(matches!(
+        view(&props).find("settings/memory-status"),
+        Some(Node::Alert { message: "workspace.disk.full", .. })
+    ));
+    assert_eq!(save(&props), Some(FeatureAction::SaveMemory(String::from("偏好简洁的中文回答"))));
+    props.memory.status = MemoryProjectionStatus::Unavailable(Message::SettingsMemoryUnavailable);
     let tree = view(&props);
     assert!(matches!(tree.find("settings/memory-text"), Some(Node::TextInput { editable: false, .. })));
     assert!(matches!(

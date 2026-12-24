@@ -218,6 +218,8 @@ pub enum HostError {
     #[error("no memory is available")]
     MemoryUnavailable,
     #[error(transparent)]
+    Memory(#[from] codepuppy_workspace::MemoryError),
+    #[error(transparent)]
     Clear(#[from] ClearError),
     #[error("the window has no chat workspace")]
     NoWorkspace,

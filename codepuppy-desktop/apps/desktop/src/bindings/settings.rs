@@ -266,8 +266,9 @@ fn committed(
 /// The memory section of the settings page, as one window shows it.
 pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
     let Some(base) = &memory.base else {
+        let reason = memory.unread.as_ref().map_or(Message::SettingsMemoryUnavailable, status::window_error);
         return MemoryProjectionView {
-            status: MemoryProjectionStatus::Unavailable,
+            status: MemoryProjectionStatus::Unavailable(reason),
             text: String::new(),
             candidates: Vec::new(),
         };
@@ -276,6 +277,8 @@ pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
         MemoryProjectionStatus::Conflict
     } else if memory.writing > 0 {
         MemoryProjectionStatus::Pending
+    } else if let Some(refused) = memory.refused.error() {
+        MemoryProjectionStatus::NotSaved(status::window_error(refused))
     } else {
         MemoryProjectionStatus::Synced
     };

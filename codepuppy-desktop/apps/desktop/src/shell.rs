@@ -25,8 +25,8 @@ use codepuppy_ui::host::{
 };
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
-    ModeButton, NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, name_menus,
-    press_scope, render_node, render_node_in, window_frame,
+    ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
+    name_menus, press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -176,6 +176,8 @@ pub(crate) struct TextEditing {
     /// The text as the last edit left it.
     text: String,
     selected: bool,
+    /// The key of the field that was written in last, whatever has the focus since.
+    written: Option<String>,
     /// The text before each step, oldest first.
     steps: Vec<String>,
     last: Option<LastEdit>,
@@ -205,7 +207,7 @@ impl TextEditing {
         let (field, text) = now.map(|(key, field, text)| ((key, field), text)).unzip();
         let text = text.unwrap_or_default();
         if self.field != field || self.text != text {
-            *self = Self { field, text, ..Self::default() };
+            *self = Self { field, text, written: self.written.take(), ..Self::default() };
         }
     }
 
@@ -247,13 +249,14 @@ impl TextEditing {
     /// next space, and so are characters erased. Several characters an input method writes at once
     /// start a step, and what was pasted is a step of its own, a single character too.
     pub(crate) fn edited(&mut self, now: Option<FocusedText>, origin: EditOrigin) {
-        let text = match now {
-            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => text,
+        let (key, text) = match now {
+            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => (key, text),
             other => return self.follow(other),
         };
         if text == self.text {
             return;
         }
+        self.written = Some(key);
         let edit = match text.strip_prefix(self.text.as_str()) {
             Some(added) => {
                 let mut typed = added.chars();
@@ -424,6 +427,13 @@ impl WindowShell {
                 finished.finish();
             })
             .args(Vec::new())
+    }
+
+    /// The field the next letter belongs in once what has the focus is gone with `place`: the one that was
+    /// written in last, and in a chat the message.
+    fn writes_beside(&self, place: Place, places: &BTreeMap<Place, Node>) -> Option<&str> {
+        let is_beside = |key: &&str| places.iter().any(|(other, node)| *other != place && node.find(key).is_some());
+        self.editing.written.as_deref().into_iter().chain([feature_conversation::COMPOSER]).find(is_beside)
     }
 
     /// The menu entries of this window, in its language and with the user's shortcuts.
@@ -650,7 +660,14 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 let body = drawn.remove(&place).filter(|_| columns.shows(column, in_chat))?;
                 let (label, edge_label) = (catalog.text(label), catalog.text(edge_label));
                 let (width, most) = (columns.width(column, in_chat), columns.most(column, in_chat));
-                Some(ColumnSlot { body, width, most, label, edge_label })
+                Some(ColumnSlot {
+                    body,
+                    width,
+                    most,
+                    label,
+                    edge_label,
+                    focus_return: shell.writes_beside(place, &places),
+                })
             };
             let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
             let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);
@@ -669,7 +686,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     is_subtle: surface.mode() == SurfaceMode::Settings,
                 },
                 rail,
-                notice: drawn.remove(&Place::Notices).map(|notice| (notice, catalog.text(Message::FrameNoticeClose))),
+                notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
+                    body,
+                    close_label: catalog.text(Message::FrameNoticeClose),
+                    focus_return: shell.writes_beside(Place::Notices, &places),
+                }),
                 dialog: drawn.remove(&Place::Dialog),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
@@ -735,7 +756,8 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
 
 /// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
+    // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
+    // it closes the notice.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {
             Some(ApprovalEscapeOutcome::ReturnFocusToComposer) => {
@@ -747,6 +769,7 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
                 shell.host.record_intent_result(shell.window, taken);
                 return true;
             }
+            None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
     }

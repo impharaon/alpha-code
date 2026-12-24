@@ -30,6 +30,7 @@ use codepuppy_ui::{Locale, list_item_key};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_settings::SettingsSectionTab;
+use feature_workspace::FOLDER_INPUT_KEY;
 use support::*;
 
 /// A window `width` points wide on `surface`.
@@ -227,6 +228,66 @@ fn widen(rt: &mut Runtime<WindowShell>, width: f32) {
     rt.frame(1.0 / 60.0);
     rt.settle_all();
     rt.frame(0.0);
+}
+
+/// How what has the focus goes away.
+type Leave = fn(&mut Runtime<WindowShell>);
+
+/// What has the focus can go away: a notice is closed, a column too, a window made narrower has no room
+/// for one. The next letter lands where the user was writing.
+#[test]
+fn the_next_letter_lands_in_the_message_when_what_had_the_focus_is_gone() {
+    let world = World::new("shell-focus");
+    let host = world.start();
+    let close_rail: Leave = |rt| key(rt, Key::Command('b'), Mods::CMD | Mods::SHIFT);
+    let cases: [(&str, &str, Leave); 10] = [
+        ("the notice closed with the mouse", COMPOSER, |rt| press(rt, NOTICE_CLOSE_KEY)),
+        ("Return on the button of the notice", NOTICE_CLOSE_KEY, |rt| key(rt, Key::Enter, Mods::NONE)),
+        ("the space bar on it", NOTICE_CLOSE_KEY, |rt| type_text(rt, " ")),
+        ("Escape on it", NOTICE_CLOSE_KEY, |rt| key(rt, Key::Escape, Mods::NONE)),
+        ("Escape in the message", COMPOSER, |rt| key(rt, Key::Escape, Mods::NONE)),
+        ("the rail closed from a field in it", FOLDER_INPUT_KEY, close_rail),
+        ("the rail closed from its edge", RAIL_EDGE_KEY, close_rail),
+        ("no room for the rail", FOLDER_INPUT_KEY, |rt| widen(rt, 900.0)),
+        ("the sidebar closed from its edge", SIDEBAR_EDGE_KEY, |rt| key(rt, Key::Command('b'), Mods::CMD)),
+        ("no room for the sidebar", SIDEBAR_EDGE_KEY, |rt| widen(rt, 700.0)),
+    ];
+    let mut lost = Vec::new();
+    for (how, held, leave) in cases {
+        let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+        if how.contains("notice") || how.starts_with("Escape") || how.contains("space bar") {
+            a_press_fails(&world, &mut rt);
+        } else {
+            press(&mut rt, Surface::Workspace.tab_key());
+            press(&mut rt, "workspace/switch");
+        }
+        fill(&mut rt, COMPOSER, "a");
+        tab_to(&mut rt, held);
+        leave(&mut rt);
+        type_text(&mut rt, "b");
+        let gone = held == COMPOSER || element(&rt, held).is_none();
+        if !gone || element(&rt, NOTICES_KEY).is_some() || value(&rt, COMPOSER) != "ab" {
+            lost.push((how, value(&rt, COMPOSER), focused(&rt)));
+        }
+        host.close_window(id_of(&rt));
+    }
+    assert_eq!(lost, []);
+}
+
+/// Whoever writes in a field of the rail goes on there when a notice is closed.
+#[test]
+fn a_closed_notice_gives_the_focus_back_to_the_field_that_was_written_in() {
+    let world = World::new("shell-focus-rail");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    press(&mut rt, Surface::Workspace.tab_key());
+    press(&mut rt, "workspace/switch");
+    a_press_fails(&world, &mut rt);
+    fill(&mut rt, FOLDER_INPUT_KEY, "/a");
+    tab_to(&mut rt, NOTICE_CLOSE_KEY);
+    key(&mut rt, Key::Enter, Mods::NONE);
+    type_text(&mut rt, "b");
+    assert!(value(&rt, FOLDER_INPUT_KEY).ends_with("/ab"), "{}", value(&rt, FOLDER_INPUT_KEY));
 }
 
 /// The released client's own table: the left and the right column open and close, three modes, no fourth or

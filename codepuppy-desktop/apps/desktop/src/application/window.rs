@@ -178,10 +178,15 @@ impl DesktopHost {
                 }
             }
             FrameIntent::NoticeClosed => {
-                self.core.borrow_mut().close_notice(window);
+                self.close_notice(window);
             }
             FrameIntent::DialogLeft => {}
         }
+    }
+
+    /// Closes the notice `window` shows. Whether there was one.
+    pub(crate) fn close_notice(&self, window: WindowId) -> bool {
+        self.core.borrow_mut().close_notice(window)
     }
 
     /// Opens or closes `column` of `window`.

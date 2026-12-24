@@ -152,6 +152,17 @@ pub struct ColumnSlot<'a> {
     /// How the column is read, and how the line that sizes it.
     pub label: &'a str,
     pub edge_label: &'a str,
+    /// Key of what has the focus once the column is gone with it.
+    pub focus_return: Option<&'a str>,
+}
+
+/// What became of something, above the page until it is closed.
+pub struct NoticeSlot<'a> {
+    pub body: El,
+    /// How the button that closes it is read.
+    pub close_label: &'a str,
+    /// Key of what has the focus once the notice is gone with it.
+    pub focus_return: Option<&'a str>,
 }
 
 /// What a window draws, by its places. A place without anything takes no room.
@@ -170,8 +181,7 @@ pub struct WindowFrame<'a> {
     pub sidebar: Option<ColumnSlot<'a>>,
     pub page: PageSlot<'a>,
     pub rail: Option<ColumnSlot<'a>>,
-    /// What became of something, and how the button that closes it is read.
-    pub notice: Option<(El, &'a str)>,
+    pub notice: Option<NoticeSlot<'a>>,
     pub dialog: Option<El>,
 }
 
@@ -201,40 +211,38 @@ where
         .clip_rounded(SURFACE_RADIUS);
     if let Some(sidebar) = frame.sidebar {
         let edge = edge(SIDEBAR_EDGE_KEY, Column::Sidebar, &sidebar, &on_intent);
-        surface = surface.child(
-            col()
-                .key(SIDEBAR_KEY)
-                .role(Role::Group.aria())
-                .label(sidebar.label)
-                .w(sidebar.width)
-                .h_full()
-                .border_sides([0.0, 1.0, 0.0, 0.0], colours.divider.color())
-                .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(sidebar.body))
-                .child(edge),
-        );
+        let column = col()
+            .key(SIDEBAR_KEY)
+            .role(Role::Group.aria())
+            .label(sidebar.label)
+            .w(sidebar.width)
+            .h_full()
+            .border_sides([0.0, 1.0, 0.0, 0.0], colours.divider.color())
+            .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(sidebar.body))
+            .child(edge);
+        surface = surface.child(handing_on(column, sidebar.focus_return));
     }
     surface = surface.child(page(frame.page, theme));
     if let Some(rail) = frame.rail {
         let edge = edge(RAIL_EDGE_KEY, Column::Rail, &rail, &on_intent);
-        surface = surface.child(
-            col()
-                .key(RAIL_KEY)
-                .role(Role::Group.aria())
-                .label(rail.label)
-                .w(rail.width)
-                .h_full()
-                .border_sides([0.0, 0.0, 0.0, 1.0], colours.divider.color())
-                .child(
-                    col()
-                        .key(viewport_key(RAIL_KEY, ""))
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(ScrollSpec::default())
-                        .child(col().w_full().padding(theme.space(3)).child(rail.body)),
-                )
-                .child(edge),
-        );
+        let column = col()
+            .key(RAIL_KEY)
+            .role(Role::Group.aria())
+            .label(rail.label)
+            .w(rail.width)
+            .h_full()
+            .border_sides([0.0, 0.0, 0.0, 1.0], colours.divider.color())
+            .child(
+                col()
+                    .key(viewport_key(RAIL_KEY, ""))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(col().w_full().padding(theme.space(3)).child(rail.body)),
+            )
+            .child(edge);
+        surface = surface.child(handing_on(column, rail.focus_return));
     }
 
     let below = row()
@@ -246,30 +254,37 @@ where
         .child(row().grow(1.0).min_w(0.0).h_full().pr(GAP).pb(GAP).child(surface));
     let mut window =
         col().key(FRAME_KEY).w_full().h_full().fill(theme.palette.window_background.color()).child(bar).child(below);
-    if let Some((notice, close)) = frame.notice {
+    if let Some(notice) = frame.notice {
         let closed = Rc::clone(&on_intent);
-        let close = icon_button(NOTICE_CLOSE_KEY, IconName::X, close, theme, move |state: &mut S| {
+        let close = icon_button(NOTICE_CLOSE_KEY, IconName::X, notice.close_label, theme, move |state: &mut S| {
             closed(state, FrameIntent::NoticeClosed);
         });
-        window = window.child(
-            row()
-                .key(NOTICES_KEY)
-                .pin(None, None, Some(24.0), Some(24.0))
-                .w(340.0)
-                .items_center()
-                .gap(theme.space(1))
-                .padding(theme.space(1))
-                .radius(SURFACE_RADIUS)
-                .fill(colours.raised.color())
-                .border(1.0, colours.divider.color())
-                .box_shadow(shadow())
-                .child(col().grow(1.0).min_w(0.0).child(notice))
-                .child(close),
-        );
+        let corner = row()
+            .key(NOTICES_KEY)
+            .pin(None, None, Some(24.0), Some(24.0))
+            .w(340.0)
+            .items_center()
+            .gap(theme.space(1))
+            .padding(theme.space(1))
+            .radius(SURFACE_RADIUS)
+            .fill(colours.raised.color())
+            .border(1.0, colours.divider.color())
+            .box_shadow(shadow())
+            .child(col().grow(1.0).min_w(0.0).child(notice.body))
+            .child(close);
+        window = window.child(handing_on(corner, notice.focus_return));
     }
     match frame.dialog {
         Some(dialog) => window.child(dialog_layer(dialog, colours, theme, &on_intent)),
         None => window,
+    }
+}
+
+/// `place`, which leaves the focus it has to the control keyed `key` when it goes away.
+fn handing_on(place: El, key: Option<&str>) -> El {
+    match key {
+        Some(key) => place.focus_return(key),
+        None => place,
     }
 }
 

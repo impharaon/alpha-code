@@ -78,6 +78,8 @@ pub(super) struct WorkspaceScope {
     /// The terminals each window has.
     leases: LeaseBook,
     terminals: BTreeMap<LeaseId, terminals::Terminal>,
+    /// The one that had its turn on the lane last.
+    last_turn: Option<LeaseId>,
     /// Runs the terminals; `None` when nothing can. The registry ends a session with its lease.
     pty: Option<Arc<dyn PtySupervisor>>,
     /// Keeps the folder opened last for the next run.
@@ -321,6 +323,7 @@ impl WorkspaceScope {
             facts: BTreeMap::new(),
             leases: LeaseBook::default(),
             terminals: BTreeMap::new(),
+            last_turn: None,
             pty,
             app_state,
             folders: user_files::UserFolders::new(user_files),

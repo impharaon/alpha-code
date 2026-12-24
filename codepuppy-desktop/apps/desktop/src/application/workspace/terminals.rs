@@ -470,7 +470,8 @@ impl HostCore {
     }
 
     /// Tells the terminal every window shows how much room it has there, and has the lane draw what the
-    /// programs wrote since. One that still draws what came before is asked again when that is done.
+    /// programs wrote since. One that still draws what came before is asked again when that is done. The lane
+    /// may have no room for them all, so each time it goes on after the one that had its turn last.
     pub(super) fn poll_terminals(&mut self) {
         for window in self.windows.ids() {
             let room = self.windows.get(&window).and_then(|state| state.parts.workspace().room);
@@ -482,7 +483,15 @@ impl HostCore {
                 terminal.waiting.push(ScreenAct::Size(room));
             }
         }
-        for lease in self.workspace.terminals.keys().copied().collect::<Vec<_>>() {
+        let mut leases: Vec<LeaseId> = self.workspace.terminals.keys().copied().collect();
+        let last = self.workspace.last_turn;
+        let before = leases.partition_point(|lease| Some(*lease) <= last);
+        leases.rotate_left(before);
+        for lease in leases {
+            if self.kernel.lanes.terminal.has_room().is_err() {
+                return;
+            }
+            self.workspace.last_turn = Some(lease);
             self.draw_terminal(lease);
         }
     }
@@ -624,3 +633,6 @@ impl DesktopHost {
         self.workspace_intent(window, intent).ok();
     }
 }
+
+#[cfg(test)]
+mod tests;

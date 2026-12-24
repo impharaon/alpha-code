@@ -15,6 +15,7 @@ pub mod io;
 pub mod layout;
 pub mod memory_store;
 pub mod packages_db;
+pub mod policy_repository;
 pub mod runtime_snapshot;
 pub mod settings_store;
 #[cfg(test)]

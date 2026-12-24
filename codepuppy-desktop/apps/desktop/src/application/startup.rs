@@ -207,7 +207,8 @@ impl HostCore {
             | LaneName::Cloud
             | LaneName::Folder
             | LaneName::Engine
-            | LaneName::ConnectorSignIn => Ok(()),
+            | LaneName::ConnectorSignIn
+            | LaneName::ExtensionIo => Ok(()),
         }
     }
 

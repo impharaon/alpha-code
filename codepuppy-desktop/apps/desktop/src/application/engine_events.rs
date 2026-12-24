@@ -8,15 +8,17 @@
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, ToolOrigin};
 use codepuppy_contracts::session::{ElicitationPrompt, ElicitationResolution};
 use codepuppy_engine::{AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError};
+use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
+use codepuppy_platform::restat_directory;
 use codepuppy_session::timeline::PartContent;
 use codepuppy_session::{ListedChat, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::*;
-use crate::composition::local::{identify_directories, protected_for_user};
+use crate::composition::local::{EngineProjects, protected_for_user};
 
 /// Reports applied by one poll. The rest waits for the next one, so a burst never holds up a frame.
 const REPORTS_PER_POLL: usize = 512;
@@ -536,16 +538,18 @@ impl HostCore {
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
         let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         let policy = self.approvals.policy.clone();
+        let projects = EngineProjects::new(self.server.engine.clone());
         let protected = Arc::clone(&self.approvals.protected);
         let writes_in = folders_to_write(asked);
         Some(Box::new(move |desk| {
             // As they really are now, for the card to be decided about. It reads the disk.
-            let target_identity =
-                writes_in.and_then(|folders| identify_directories(&folders, &protected_for_user(protected())));
+            let target_identity = writes_in.and_then(|folders| {
+                DirectoryTargets::identify(&folders, &protected_for_user(protected()), restat_directory)
+            });
             let facts = ApprovalFacts { target_identity, ..facts };
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
-            desk.look_up_rule(&request, account.as_ref(), &policy);
+            desk.look_up_rule(&request, account.as_ref(), &policy, &projects);
             Ok(())
         }))
     }

@@ -1325,7 +1325,6 @@ mod launch_inputs {
         EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineReadiness, EngineRuntimePorts,
         EngineSite, EngineStart, LazyEngine,
     };
-    use codepuppy_desktop::composition::local::partition_of;
     use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
     use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
     use codepuppy_desktop::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
@@ -1334,6 +1333,7 @@ mod launch_inputs {
     use codepuppy_engine::{
         EngineApproval, EngineLiveNotification, EngineReadError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
     };
+    use codepuppy_permissions::partitions::partition_of;
     use codepuppy_platform::SystemClock;
     use codepuppy_session::timeline::HistorySnapshot;
     use serde_json::{Value, json};
@@ -2028,9 +2028,8 @@ mod launch_inputs {
     #[test]
     fn a_rule_of_a_project_is_kept_where_the_engine_looks_for_it() {
         use codepuppy_contracts::entities::CanonicalDirectory;
-        use codepuppy_desktop::composition::local::{
-            LocalDirectoryApprovals, ProjectDirectoryApprovals, engine_project,
-        };
+        use codepuppy_desktop::composition::local::{LocalDirectoryApprovals, ProjectDirectoryApprovals};
+        use codepuppy_engine::project_of;
         use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
         use codepuppy_permissions::rules::{
             CapabilityGrant, CapabilityRule, CapabilityRulesDocument, PolicySelector, RuleEffect, SavedAt,
@@ -2053,7 +2052,7 @@ mod launch_inputs {
             String::from_utf8(ran.stdout).unwrap().trim().to_owned()
         };
         let named =
-            |directory: &CanonicalDirectory| engine_project(directory).map(|project| project.as_str().to_owned());
+            |directory: &CanonicalDirectory| project_of(directory, None).map(|project| project.as_str().to_owned());
 
         let plain = folder("plain");
         let sha1 = "console.log(crypto.createHash('sha1').update(process.argv[1]).digest('hex'))";
@@ -2124,9 +2123,7 @@ mod launch_inputs {
         use codepuppy_desktop::composition::engine::{
             ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
         };
-        use codepuppy_desktop::composition::local::{
-            LocalDirectoryApprovals, ProjectDirectoryApprovals, identify_directory,
-        };
+        use codepuppy_desktop::composition::local::{LocalDirectoryApprovals, ProjectDirectoryApprovals};
         use codepuppy_engine::managed::RevisionDelivery;
         use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse, PackageLanguageOpen};
         use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, FenceGrantFailure};
@@ -2725,7 +2722,7 @@ mod launch_inputs {
                 normalized_resources: vec![format!("{}/*", opened.as_str())],
                 binding_evidence_digest: None,
                 workspace_directory: Some(directory),
-                target_identity: Some(identify_directory(opened.as_str()).unwrap()),
+                target_identity: identified(opened.as_str()),
             };
             host.approval_asked(ApprovalRequestId::new("per_1").unwrap(), session, facts, "write").unwrap();
             refresh(&mut rt);

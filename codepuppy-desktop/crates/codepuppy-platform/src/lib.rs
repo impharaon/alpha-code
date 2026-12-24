@@ -21,6 +21,7 @@ pub mod process;
 pub mod proxy;
 pub mod pty;
 pub mod release_manifest;
+pub mod repository;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
@@ -71,6 +72,7 @@ pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySiz
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
+pub use repository::VersionControl;
 pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
 pub use single_instance::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};

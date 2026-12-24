@@ -206,6 +206,33 @@ describe("#2000 item 21: a call during a learned server's stop waits for it and 
   )
 })
 
+// alpha-work#366 (T19): a turn that begins while a learned server is being stopped is prepared from the lists of that moment.
+// The server reads connected throughout, so everything it serves stays offered until its waiting replacement stands in.
+// Red on 51a1d49303: the stopped connection had no lists and the replacement was not registered before the process had ended.
+describe("#2000 item 21: what a learned server serves stays offered while it is being stopped", () => {
+  const state = path.join(ROOT, "engine-state-retire-lists")
+  const lingering = file("linger-lists")
+  const learner = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--learner-lists"], environment: { CODEPUPPY_MCP_TOOLS_FILE: toolsFile, CODEPUPPY_MCP_LINGER_FILE: lingering, CODEPUPPY_MCP_SERVES_EXTRAS: "1" } } as never)
+
+  testEffect(mcpLayer({ learner }, state)).live("its tools and resources are listed in the exit grace of its process", () =>
+    Effect.gen(function* () {
+      yield* until(Effect.sync(() => (fs.existsSync(lingering) ? true : undefined)), "the learned server was not stopped")
+      const ends = Number(fs.readFileSync(lingering, "utf8"))
+      const runs = () => {
+        try {
+          return process.kill(ends, 0)
+        } catch {
+          return false
+        }
+      }
+      const seen = { tools: yield* toolNames, status: (yield* statusOf("learner"))?.status, runs: runs() }
+      expect(seen).toEqual({ tools: ["learner/read_docx"], status: "connected", runs: true })
+      const catalog: any = yield* (yield* Mcp.Service).resourceCatalog()
+      expect(catalog.resources.map((item: any) => item.uri)).toEqual(["docs://guide"])
+    }),
+  )
+})
+
 describe("#2000 F9: a third-party local server starts once to learn its tools, then waits for its first use", () => {
   const pid = file("third.pid")
   const witnessPid = file("witness-2.pid")

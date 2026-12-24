@@ -45,6 +45,28 @@ impl DirectoryTargets {
         (!targets.is_empty()).then_some(Self(targets))
     }
 
+    /// The targets of a card about every one of `requested_paths`, as `restat` finds them now and with what
+    /// `protected` says of each. `None` when any of them cannot be identified: the card then stands for no
+    /// folder rather than for some.
+    pub fn identify(
+        requested_paths: &[String],
+        protected: &ProtectedRoots,
+        restat: impl Fn(&str) -> Result<DirectoryStat, DirectoryStatFailure>,
+    ) -> Option<Self> {
+        let identified = |requested_path: &String| {
+            let found = restat(requested_path).ok()?;
+            let target = DirectoryTargetIdentity {
+                requested_path: requested_path.clone(),
+                canonical_dir: found.canonical_dir,
+                device_id: found.device_id,
+                inode_id: found.inode_id,
+                is_protected_subpath: false,
+            };
+            Some(DirectoryTargetIdentity { is_protected_subpath: protected.protects(&target), ..target })
+        };
+        Self::new(requested_paths.iter().map(identified).collect::<Option<_>>()?)
+    }
+
     pub fn as_slice(&self) -> &[DirectoryTargetIdentity] {
         &self.0
     }
@@ -86,6 +108,15 @@ pub struct DirectoryStat {
     pub canonical_dir: CanonicalDirectory,
     pub device_id: u64,
     pub inode_id: u64,
+}
+
+impl DirectoryStat {
+    /// The folder the user opened as `path` before, only while that still is the real directory it was then
+    /// and is not `protected` itself.
+    pub fn still_opened(self, path: &str, protected: &ProtectedRoots) -> Option<CanonicalDirectory> {
+        let found = self.canonical_dir;
+        (found.as_str() == path && !protected.closes(&found)).then_some(found)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

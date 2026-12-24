@@ -3319,11 +3319,12 @@
       "closedBy": ["#2060", "#2062"],
       "closure": "引擎启动时拿到 `acct:<sha256>` 账户分区，换账号会换引擎。项目规则保存在引擎查找的项目分区。",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/composition/local.rs",
         "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs",
+        "codepuppy-desktop/crates/codepuppy-engine/src/project.rs",
+        "codepuppy-desktop/crates/codepuppy-permissions/src/partitions.rs",
         "codepuppy-desktop/crates/codepuppy-permissions/src/rules.rs"
       ],
-      "requiredSymbols": ["policy_account", "partition_of", "PolicyPartition"],
+      "requiredSymbols": ["policy_account", "partition_of", "PolicyPartition", "project_of"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_rule_of_a_project_is_kept_where_the_engine_looks_for_it"
@@ -4268,8 +4269,12 @@
       "correction": "`policy_account` 已经接通：值是 `acct:<sha256>`，启动时交给引擎，换账号会换引擎。项目分区与引擎查找的名称一致。",
       "requires": [
         {
-          "file": "codepuppy-desktop/apps/desktop/src/composition/local.rs",
-          "contains": ["pub fn policy_account", "acct:{}", "pub fn partitions_of", "pub fn engine_project"]
+          "file": "codepuppy-desktop/crates/codepuppy-permissions/src/partitions.rs",
+          "contains": ["pub fn policy_account", "acct:{}", "pub fn partitions_of"]
+        },
+        {
+          "file": "codepuppy-desktop/crates/codepuppy-engine/src/project.rs",
+          "contains": ["pub fn project_of"]
         },
         {
           "file": "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs",

@@ -363,12 +363,15 @@ pub(super) enum LaneName {
     /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
     /// may wait with it.
     ConnectorSignIn,
+    /// Packages are fetched, checked and unpacked here, however long that takes. Their commit is the host
+    /// lane's.
+    ExtensionIo,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work.
-    const ALL: [LaneName; 8] = [
+    const ALL: [LaneName; 9] = [
         Self::Host,
         Self::Prompt,
         Self::Control,
@@ -377,6 +380,7 @@ impl LaneName {
         Self::Folder,
         Self::Engine,
         Self::ConnectorSignIn,
+        Self::ExtensionIo,
     ];
 }
 
@@ -682,6 +686,8 @@ struct HostCore {
     engine_reads: SerialLane<HostOutcome, JobTicket>,
     /// The sign-ins with the services of connectors.
     connector_sign_ins: SerialLane<HostOutcome, JobTicket>,
+    /// The files of the packages that are being installed.
+    package_files: SerialLane<HostOutcome, JobTicket>,
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     submitted: u64,
@@ -938,6 +944,7 @@ impl DesktopHost {
             folders: SerialLane::start("codepuppy-folder-worker", crate::runtime::DEFAULT_CAPACITY),
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
             connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
+            package_files: SerialLane::start("codepuppy-package-files", crate::runtime::DEFAULT_CAPACITY),
             submitted: 0,
             ticker: None,
             instance: None,

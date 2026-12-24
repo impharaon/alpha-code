@@ -125,7 +125,7 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
         normalized_resources: vec![format!("{target}/notes.md")],
         binding_evidence_digest: None,
         workspace_directory: Some(workspace),
-        target_identity: Some(codepuppy_desktop::composition::local::identify_directory(target).unwrap()),
+        target_identity: identified(target),
     }
 }
 

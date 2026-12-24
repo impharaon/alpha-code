@@ -1288,7 +1288,11 @@ export const layer = (options?: Options) =>
           Effect.gen(function* () {
             if (entries.get(name) !== entry || entry.demanded || entry.firstUse || entry.status.status !== "connected") return
             yield* Effect.logInfo("mcp.first-use.learned", { server: name })
-            yield* replaceServer(name, entry.config)
+            // codepuppy(alpha-work#366 T19): the waiting server stands in before the process is stopped, not after: a turn prepared
+            // while the process ends is offered the same lists. A use of it waits for this lock, so it starts after that end.
+            entries.set(name, makeEntry(name, entry.config, yield* Clock.currentTimeMillis))
+            yield* disposeServer(entry)
+            yield* announceWaiting(name)
           }).pipe(locks.withLock(name)),
         )
       // codepuppy(#1963): DESIGN-v033 §4.9.3 —— which server changed and whether its start was forked; names only.

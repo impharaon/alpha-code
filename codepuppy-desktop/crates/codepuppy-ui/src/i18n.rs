@@ -380,6 +380,10 @@ messages! {
         zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
         en: "Something is still running, so nothing was cleared. Try again shortly."
     }
+    SettingsClearKeepsKey = "settings.clear.keeps-key" {
+        zh: "macOS 钥匙串里的 com.tide.codepuppy.desktop 会留下。加密的文件删掉后它什么也打不开；不想留的话，可以在“钥匙串访问”里删掉",
+        en: "The com.tide.codepuppy.desktop entry in the macOS keychain stays. It opens nothing once the encrypted files are gone, and you can delete it in Keychain Access."
+    }
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."

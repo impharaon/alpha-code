@@ -269,6 +269,7 @@ impl HostCore {
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
+            keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             clearing: self.data_clear.is_running(),
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),

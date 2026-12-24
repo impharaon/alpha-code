@@ -85,6 +85,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         }),
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
+        keychain: false,
         clearing: false,
         needs_credit: true,
         revision: Some(String::from("rev 1a2b3c4d")),
@@ -826,7 +827,13 @@ fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
         assert!(matches!(view(&props).find(key), Some(Node::Button { enabled: false, .. })), "{key}");
         assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{key}");
     }
-    let mut rt = runtime(view(&ViewProps { clearing: false, ..props }), Locale::ZhCn);
+    assert!(view(&props).find("settings/clear-keeps-key").is_none(), "there is no such entry on this system");
+    let page = view(&ViewProps { clearing: false, keychain: true, ..props });
+    assert!(matches!(
+        page.find("settings/clear-keeps-key"),
+        Some(Node::Notice { message, .. }) if *message == Message::SettingsClearKeepsKey.key()
+    ));
+    let mut rt = runtime(page, Locale::ZhCn);
     let named = |key| element(&rt, key).label;
     assert_eq!(named("settings/clear-credentials").as_deref(), Some("清除登录凭据"));
     assert_eq!(named("settings/clear-data").as_deref(), Some("重置本地应用数据"));

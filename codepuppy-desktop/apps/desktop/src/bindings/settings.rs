@@ -116,6 +116,8 @@ pub struct WindowSettings {
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
+    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
+    pub keychain: bool,
     pub clearing: bool,
     /// What the window typed into text fields and has not applied.
     pub text_drafts: BTreeMap<SettingsTextField, String>,
@@ -161,6 +163,7 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         capability: window.capability,
         saved_rules: window.saved_rules,
         os_sandbox: window.os_sandbox,
+        keychain: window.keychain,
         clearing: window.clearing,
         needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
@@ -296,6 +299,7 @@ mod tests {
                 capability: None,
                 saved_rules: Vec::new(),
                 os_sandbox: true,
+                keychain: true,
                 clearing: false,
                 text_drafts: BTreeMap::new(),
                 composing: None,

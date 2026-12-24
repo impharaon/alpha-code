@@ -2758,7 +2758,11 @@
         },
         {
           "file": "packages/ui-mac/src/main/execution-file-worker.ts",
-          "contains": ["makeFiles"]
+          "contains": ["localFiles"]
+        },
+        {
+          "file": "packages/ui-mac/engine/execution-local-files.js",
+          "contains": ["localFiles"]
         },
         {
           "file": "packages/ui-mac/src/main/execution-host.ts",

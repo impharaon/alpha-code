@@ -33,10 +33,14 @@ const require = createRequire(join(mac, "package.json"))
 const PASSWORD = "t06-probe"
 const EXPECTED = "2.6.7"
 const electronPackage = dirname(require.resolve("electron/package.json"))
+const electronPath = join(electronPackage, "path.txt")
 const RUNTIMES = {
+  // The standalone Node 24 the native package ships, or any other named by its path.
+  ...(process.env.T06_NODE24 ? { node24: { bin: process.env.T06_NODE24, env: {} } } : {}),
   node22: { bin: join(homedir(), ".local/bin/node"), env: {} },
-  electron24: { bin: join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim()), env: { ELECTRON_RUN_AS_NODE: "1" } },
-} as const
+  // Electron downloads its program after the install, which a checkout for the native package may not have done.
+  ...(existsSync(electronPath) ? { electron24: { bin: join(electronPackage, "dist", readFileSync(electronPath, "utf8").trim()), env: { ELECTRON_RUN_AS_NODE: "1" } } } : {}),
+} as Record<string, { bin: string; env: Record<string, string> }>
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 const scratch = join(mac, "node_modules/.cache")
@@ -97,12 +101,12 @@ const addon = buildFenceAddon({ out: join(iso, "resources/codepuppy-fence/codepu
 
 type Check = { name: string; ok: boolean; detail: unknown }
 
-async function probe(runtime: keyof typeof RUNTIMES) {
+async function probe(runtime: string) {
   const checks: Check[] = []
   const check = (name: string, ok: boolean, detail: unknown = null) => void checks.push({ name, ok, detail })
   const root = join(iso, runtime)
   // Which provider packages work depends on this adapter alone, so it is asked directly, without an engine.
-  const adapter = spawnSync(RUNTIMES[runtime].bin, [join(iso, "aisdk-turn.js")], { encoding: "utf8", env: { PATH: process.env.PATH!, ...RUNTIMES[runtime].env } })
+  const adapter = spawnSync(RUNTIMES[runtime]!.bin, [join(iso, "aisdk-turn.js")], { encoding: "utf8", env: { PATH: process.env.PATH!, ...RUNTIMES[runtime]!.env } })
   const adapterTurn = JSON.parse(adapter.stdout.trim().split("\n").at(-1) || JSON.stringify({ ok: false, error: adapter.stderr.slice(-600) }))
   check("a model turn through the AI SDK adapter streams its reply", adapterTurn.ok === true && adapterTurn.events.includes("text-delta"), adapterTurn)
   const [home, trusted, untrusted, userData] = ["home", "trusted", "untrusted", "userData"].map((name) => join(root, name)) as [string, string, string, string]
@@ -174,9 +178,9 @@ async function probe(runtime: keyof typeof RUNTIMES) {
     const log: string[] = []
     const asked: string[] = []
     const marks = new Map<string, any>()
-    const proc = spawn(RUNTIMES[runtime].bin, ["--import", join(mac, "test-fixtures/process-fence/engine-parent-port-preload.ts"), join(iso, "driver/driver.js")], {
+    const proc = spawn(RUNTIMES[runtime]!.bin, ["--import", join(mac, "test-fixtures/process-fence/engine-parent-port-preload.ts"), join(iso, "driver/driver.js")], {
       cwd: join(userData, "engine-scratch-cwd"),
-      env: { PATH: process.env.PATH!, ...env, TMPDIR: process.env.TMPDIR ?? "/tmp", ...sidecarEgressProxyEnv(egress.port), NO_COLOR: "1", OPENCODE_NODE_PTY_PATH: require.resolve("@lydell/node-pty"), T06_INPUT: inputFile, ...RUNTIMES[runtime].env },
+      env: { PATH: process.env.PATH!, ...env, TMPDIR: process.env.TMPDIR ?? "/tmp", ...sidecarEgressProxyEnv(egress.port), NO_COLOR: "1", OPENCODE_NODE_PTY_PATH: require.resolve("@lydell/node-pty"), T06_INPUT: inputFile, ...RUNTIMES[runtime]!.env },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     }) as ChildProcess
     // Main's half of the IPC: this generation runs without the package-manager handover; directory facts as main answers them.
@@ -382,7 +386,7 @@ async function probe(runtime: keyof typeof RUNTIMES) {
 const results = []
 try {
   // One after the other: both use the same model endpoint, whose request log the checks read.
-  for (const runtime of (Object.keys(RUNTIMES) as Array<keyof typeof RUNTIMES>).filter((name) => !process.env.T06_ONLY || name === process.env.T06_ONLY)) {
+  for (const runtime of Object.keys(RUNTIMES).filter((name) => !process.env.T06_ONLY || name === process.env.T06_ONLY)) {
     try { results.push(await probe(runtime)) } catch (error) { results.push({ runtime, failed: String((error as Error)?.stack ?? error).replaceAll(iso, "<iso>").slice(0, 4000), checks: [] as Check[] }) }
   }
 } finally {

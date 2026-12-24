@@ -6,6 +6,8 @@ use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::ports::ManualClock;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart, TextPart,
     TimelineEvent,
@@ -15,16 +17,27 @@ use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
 use feature_settings::{FontSlot, GeneralToggle};
 
 use super::*;
+use crate::composition::HostEnvironment;
 
 const GENERATION: EngineGeneration = EngineGeneration::new(1);
 
-/// A host without an engine, on a data root of its own.
+/// The first moment of a minute.
+const NOW: i64 = 1_800_000_000_000;
+
+/// A host without an engine, on a data root of its own. Its clock stands still: every window is drawn again
+/// with each minute, for the ages of the chats.
 fn host(name: &str) -> DesktopHost {
+    host_at(name, &Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))))
+}
+
+fn host_at(name: &str, clock: &Arc<ManualClock>) -> DesktopHost {
     let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
     let root = std::env::temp_dir().join(format!("cp-frame-{name}-{started}"));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
     let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-    crate::desktop_host(&composition, None).unwrap()
+    let mut environment = HostEnvironment::system(|_| None);
+    environment.clock = Arc::<ManualClock>::clone(clock);
+    composition.desktop_host(crate::bootstrap::launch_config(None).unwrap(), environment)
 }
 
 fn session(id: &str) -> SessionId {
@@ -45,12 +58,17 @@ fn draw(host: &DesktopHost, window: WindowId) -> Node {
     frame.places[&Place::Page].clone()
 }
 
-/// Draws `windows` until none of them has anything new to show.
+/// Draws `windows` until none of them has anything new to show. What is read once the first frame was drawn, as
+/// how the user left the sidebar, is asked for by the poll after it and is news to every window: that is the
+/// second round.
 fn settle(host: &DesktopHost, windows: &[WindowId]) {
-    host.flush_background();
-    host.run_due_work();
-    for window in windows {
-        draw(host, *window);
+    for _ in 0..2 {
+        host.run_due_work();
+        host.flush_background();
+        host.run_due_work();
+        for window in windows {
+            draw(host, *window);
+        }
     }
     assert_eq!(stale(host, windows), vec![false; windows.len()], "nothing is left to draw");
 }
@@ -211,6 +229,22 @@ fn what_one_window_alone_shows_is_drawn_in_no_other() {
         draw(&host, mine);
         assert_eq!(stale(&host, &[mine, other]), [false, false], "{what}");
     }
+}
+
+/// The sidebar says how long ago each chat was: a poll in the next minute draws every window again, and none
+/// before that does.
+#[test]
+fn the_next_minute_is_drawn_in_every_window_and_no_moment_before_it() {
+    let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW)));
+    let host = host_at("minute", &clock);
+    let all = [window_on(&host, "ses_1"), window_on(&host, "ses_2")];
+    settle(&host, &all);
+    clock.advance_millis(59_999);
+    host.run_due_work();
+    assert_eq!(stale(&host, &all), [false, false]);
+    clock.advance_millis(1);
+    host.run_due_work();
+    assert_eq!(stale(&host, &all), [true, true]);
 }
 
 /// The settings are every window's, and a chat is that of the windows that show it, whatever page they are on.

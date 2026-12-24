@@ -835,8 +835,13 @@ mod macos {
         let host = Host::new(desk, name, Some(site));
         host.sign_in(FIRST, "anna");
         let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
         host.heard.is_loaded(wallet, 1);
+        let writer = host.container.writer();
         host.carrier.close(wallet).unwrap();
+        // The process of the network goes with a run. This program goes on, and its process would write the
+        // cache where another program has removed the storage meanwhile.
+        until(|| !is_running(writer)).expect("the process ends when it has written");
         host.partitions.clone()
     }
 

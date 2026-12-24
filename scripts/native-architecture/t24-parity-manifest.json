@@ -2222,7 +2222,7 @@
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/settings/src/full.rs",
-        "codepuppy-desktop/apps/desktop/src/application/settings.rs"
+        "codepuppy-desktop/apps/desktop/src/application/data_clear/host.rs"
       ],
       "requiredSymbols": ["CLEAR_DATA", "press_clear"],
       "verificationTests": [
@@ -2420,6 +2420,7 @@
       "verificationTests": [
         "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::a_second_launch_reaches_the_first_however_the_data_root_is_spelled",
         "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::a_second_launch_inside_an_application_folder_reaches_the_first",
+        "codepuppy-desktop/tests/integration/data_root_ownership.rs::launches_beside_a_process_that_stands_still_reach_it_once_it_goes_on",
         "codepuppy-desktop/apps/desktop/src/bootstrap.rs::a_later_launch_asks_for_its_folder_and_links_and_an_unusable_folder_for_nothing",
         "codepuppy-desktop/crates/codepuppy-platform/src/single_instance/tests.rs::a_socket_brings_a_launch_to_the_process_that_acts_on_it"
       ],

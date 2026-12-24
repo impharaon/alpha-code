@@ -149,7 +149,7 @@ export const SURFACES: Record<string, Binding> = {
       says: [
         'press(&mut run.rt, "models/picker");',
         'choose(&mut run.rt, "models/picker-option-platform", FLASH);',
-        "assert_eq!(run.host.models_snapshot().send_block, None);",
+        "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
       ],
     },
     seen: ["models/picker", "models/badge", "view_picker"],
@@ -295,7 +295,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         'run.wait("the platform\'s models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());',
         'choose(&mut run.rt, "models/picker-option-platform", FLASH);',
-        "assert_eq!(run.host.models_snapshot().send_block, None);",
+        "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
       ],
     },
     seen: ["catalog_bytes", "platform_catalog", "check_send"],
@@ -398,7 +398,7 @@ export const IPC: Record<string, Binding> = {
         'run.follow("third prompt, allowed by the rule", None, "call_ruled");',
       ],
     },
-    seen: ["persist_rules_in", "conversation/approval"],
+    seen: ["save_rules", "conversation/approval"],
     absent: ["tool_inventory", "SessionGrantView"],
     says: { gap: "收回规则" },
     published: /^(tool-policy-.+|ext-session-grant.*)$/,
@@ -1030,12 +1030,12 @@ export const CALLBACKS: Record<string, Binding> = {
     action: "claim_instance",
     proof: {
       says: [
-        'open_application(program, &spelled, &format!("codepuppy://settings?section={section}"));',
+        'open_application(program, &spelled, &[&format!("codepuppy://settings?section={section}")]);',
         "assert_eq!(host.settings_section(window), Some(shown),",
         "assert_eq!(host.open_windows().len(), 1);",
       ],
     },
-    seen: ["HandedLaunch", "answer_launches", "claim_data_root"],
+    seen: ["HandedLaunch", "claim_data_root"],
     published: /^app:(requestSingleInstanceLock|second-instance|activate)$/,
   },
   "cli-installer": {
@@ -1489,9 +1489,8 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'document["partitions"].as_object().unwrap().keys().collect::<Vec<_>>(), [&told]',
       ],
     },
-    seen: ["engine_project"],
+    seen: ["project_of"],
     says: { closure: "账户分区" },
-    crate: "codepuppy-desktop",
   },
   "tool-policy-tier-default": {
     action: "PermissionTier",
@@ -1576,7 +1575,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'run.follow("third prompt, allowed by the rule", None, "call_ruled");',
       ],
     },
-    seen: ["persistable_rules_for_call", "persist_rules_in", "PolicyInputs", "conversation/approval"],
+    seen: ["persistable_rules_for_call", "save_rules", "PolicyInputs", "conversation/approval"],
     says: { closure: "始终允许" },
   },
   "engine-db-records-not-honoured": {
@@ -1899,7 +1898,10 @@ export const CORRECTIONS: Record<string, { says: string; corrects: string[]; req
     says: "policy_account",
     corrects: ["/authorities/[id=tool-policy-partitions]/gaps"],
     requires: [
-      { file: "codepuppy-desktop/apps/desktop/src/composition/local.rs", contains: ["pub fn policy_account"] },
+      {
+        file: "codepuppy-desktop/crates/codepuppy-permissions/src/partitions.rs",
+        contains: ["pub fn policy_account"],
+      },
       { file: "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs", contains: ["policy_account"] },
       { file: "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/launch.rs", contains: ["policy_account"] },
     ],

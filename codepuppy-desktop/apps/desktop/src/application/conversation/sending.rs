@@ -7,12 +7,13 @@
 //! says why, and its text is in the draft.
 //!
 //! What was sent is settled by its message id, under the account it was sent for, whichever engine runs by
-//! then. A prompt nobody heard of is looked for and never sent again.
+//! then. A prompt nobody heard of is looked for and never sent again by itself. Sent again by the user it is the
+//! same message to the engine; a command, which is none, is looked for first.
 
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::session::PromptSubmissionSnapshot;
 use codepuppy_models::{ChatChoice, SessionBinding};
-use codepuppy_session::{PreparedPrompt, StartedChat};
+use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
 
 use super::*;
 use crate::application::models::DISCOVERY;
@@ -67,8 +68,14 @@ impl Own<'_, ConversationScope> {
         standing: Standing,
         effects: &mut Effects,
     ) {
+        if let Some(why) = receipt.held_back {
+            self.session.prompt_not_sent(message_id);
+            self.say_unsent(window, Some(held_back_notice(why)));
+            return;
+        }
         let taken = standing.is_current() || receipt.definitely_refused();
-        let receipt = if taken { receipt } else { PromptReceipt::unanswered() };
+        let command = receipt.command.clone();
+        let receipt = if taken { receipt } else { PromptReceipt { command, ..PromptReceipt::unanswered() } };
         // A submission the session domain no longer holds went with a data clear.
         let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
         match outcome {
@@ -226,12 +233,12 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let Some(prompts) = self.server.prompts().cloned() else { return Ok(()) };
         let Some(record) = self.conversation.snapshot().latest_submission(&key) else { return Ok(()) };
-        let submission = record.submission.clone();
+        let (submission, command) = (record.submission.clone(), record.command.clone());
         let message_id = submission.message_id.clone();
         // A check whose worker ended first leaves the prompt as unconfirmed as before; it can be
         // checked again.
         let check = move || -> Settle<ConversationScope> {
-            let outcome = codepuppy_session::probe_submission(prompts.as_ref(), &submission);
+            let outcome = codepuppy_session::probe_submission(prompts.as_ref(), &submission, command.as_ref());
             Box::new(move |own, standing, effects| {
                 // What another account finds there says nothing about it.
                 if standing.is_current()
@@ -318,15 +325,16 @@ impl HostCore {
             let is_blocked = send.asked.is_some();
             if let (Some(hold), false) = (hold.take(), is_blocked) {
                 self.take_over_engine();
-                return self.hand_over(send, move |submission| hold.send(submission));
+                return self.hand_over(send, move |submission, earlier| hold.send(submission, earlier));
             }
             let Some(engine) = &engine else {
                 let Some(prompts) = self.server.prompts().cloned() else {
                     self.come_back(send, SendNotice::EngineOffline);
                     return Ok(());
                 };
-                return self
-                    .hand_over(send, move |submission| codepuppy_session::send_prepared(prompts.as_ref(), submission));
+                return self.hand_over(send, move |submission, earlier| {
+                    codepuppy_session::send_prepared(prompts.as_ref(), submission, earlier)
+                });
             };
             self.retire_outdated_engine();
             let demand = EngineDemand::user("conversation.send");
@@ -357,13 +365,13 @@ impl HostCore {
     fn hand_over(
         &mut self,
         send: WaitingSend,
-        call: impl FnOnce(&PromptSubmissionSnapshot) -> PromptReceipt + Send + 'static,
+        call: impl FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt + Send + 'static,
     ) -> Result<(), HostError> {
         let WaitingSend { window, prepared, .. } = send;
         self.kernel.redraw();
         self.capabilities_for_send(window);
-        let submission = prepared.submission().clone();
-        let job = send_job(window, submission.message_id.clone(), move || call(&submission));
+        let (submission, earlier) = (prepared.submission().clone(), prepared.command().cloned());
+        let job = send_job(window, submission.message_id.clone(), move || call(&submission, earlier.as_ref()));
         let queued = self.submit(job);
         match queued {
             Ok(()) => self.conversation.session.begin_prompt_submission(prepared),
@@ -453,6 +461,12 @@ fn engine_notice(error: &AcquireError) -> SendNotice {
     }
 }
 
+const fn held_back_notice(why: HeldBack) -> SendNotice {
+    match why {
+        HeldBack::CommandUnread => SendNotice::CommandUnread,
+    }
+}
+
 /// What tests make of a send without an engine.
 #[cfg(test)]
 impl HostCore {
@@ -470,7 +484,7 @@ impl HostCore {
             let message = sent.submission().message_id.clone();
             own.session.begin_prompt_submission(sent);
             let admission = codepuppy_contracts::session::PromptAdmission::Admitted;
-            let receipt = PromptReceipt { admission, probed: None };
+            let receipt = PromptReceipt::from(admission);
             own.prompt_ended(window, &message, receipt, Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));

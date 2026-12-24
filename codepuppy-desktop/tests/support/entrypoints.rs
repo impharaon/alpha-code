@@ -528,6 +528,12 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
+    /// The next command that is run falls silent about it: its answer is lost, and it is [`Self::mute`] from then on.
+    pub falls_silent: bool,
+    /// It does not say which commands there are.
+    pub hides_commands: bool,
+    /// The next command is lost on its way: nothing is run.
+    pub lose_next_command: bool,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -642,6 +648,7 @@ impl Engine {
                 data(state.models.iter().map(row).collect())
             }
             ("GET", ["experimental", "job"]) => data(json!([])),
+            ("GET", ["command"]) if state.hides_commands => refused(500, "UnknownError"),
             ("GET", ["command" | "skill" | "agent"] | ["mcp", "resource"] | ["vcs", "status"]) => {
                 data(state.has.get(path.join("/").as_str()).cloned().unwrap_or_else(|| json!([])))
             }
@@ -796,6 +803,7 @@ impl Engine {
                 chat.agent = asked.body["agent"].clone();
                 done()
             }
+            ("POST", ["command"]) if std::mem::take(&mut state.lose_next_command) => Reply::Lost,
             ("POST", ["command"]) => {
                 state.commanded.push(asked.body.clone());
                 let known = state.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -813,7 +821,9 @@ impl Engine {
                 state.chats.get_mut(id).unwrap().inbox.push(item.clone());
                 state.publish("session.inbox.enqueued", &queued, id);
                 state.deliver(id, &item);
-                done()
+                state.mute |= state.falls_silent;
+                let is_lost = std::mem::take(&mut state.lose_next_answer) | std::mem::take(&mut state.falls_silent);
+                if is_lost { Reply::Lost } else { done() }
             }
             (_, ["revert", ..]) if chat.running => refused(409, "SessionBusyError"),
             ("POST", ["revert", "stage"]) => {

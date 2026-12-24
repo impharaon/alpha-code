@@ -65,7 +65,9 @@ use codepuppy_platform::{
     prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
+use codepuppy_session::{
+    CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+};
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -1536,7 +1538,7 @@ impl PromptTransportPort for WatchedPrompts {
         self.connection.submit(submission)
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
         self.connection.called(directory, name)
     }
 
@@ -1549,6 +1551,14 @@ impl PromptTransportPort for WatchedPrompts {
 impl PromptReconcilePort for WatchedPrompts {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.connection.probe_admitted(session, message)
+    }
+
+    fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        self.connection.before_command(submission, name)
+    }
+
+    fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
+        self.connection.probe_command(submission, sent)
     }
 }
 

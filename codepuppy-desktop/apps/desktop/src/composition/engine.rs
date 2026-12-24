@@ -45,8 +45,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
-    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall, send_prepared,
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
+    PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_workspace::{ToolWrite, TurnPatch};
 
@@ -601,9 +601,9 @@ impl EngineHold {
     }
 
     /// Sends `submission` once. See [`LazyEngine::send`].
-    pub fn send(mut self, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
+    pub fn send(mut self, submission: &PromptSubmissionSnapshot, earlier: Option<&SentCommand>) -> PromptReceipt {
         // The hold is full until it is sent on or dropped.
-        self.held.take().map_or_else(PromptReceipt::unanswered, |held| self.engine.send(held, submission))
+        self.held.take().map_or_else(PromptReceipt::unanswered, |held| self.engine.send(held, submission, earlier))
     }
 }
 
@@ -1143,10 +1143,16 @@ impl LazyEngine {
         self.live_of(generation)?.connection().map(call)
     }
 
-    /// Sends `submission` once on the engine `held` holds. The prompt keeps the engine for its turn,
+    /// Sends `submission` once on the engine `held` holds, after a look for the command it went out as `earlier`,
+    /// if that has no known outcome. The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
     /// the current one, and the receipt then says that no answer came.
-    pub fn send(&self, held: HeldEngine, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
+    pub fn send(
+        &self,
+        held: HeldEngine,
+        submission: &PromptSubmissionSnapshot,
+        earlier: Option<&SentCommand>,
+    ) -> PromptReceipt {
         self.try_using(held, |engine| {
             // Held before the prompt is sent: an engine may report the end of a short turn before it
             // answers the prompt that started it.
@@ -1154,7 +1160,7 @@ impl LazyEngine {
             if let Some(session) = &submission.session_id {
                 self.hold_turn(session, engine.generation, Some(message));
             }
-            let receipt = send_prepared(engine.prompts.as_ref(), submission);
+            let receipt = send_prepared(engine.prompts.as_ref(), submission, earlier);
             let known = match (&receipt.admission, receipt.probed) {
                 (PromptAdmission::Admitted, _) => ReconcileOutcome::Accepted,
                 _ if receipt.definitely_refused() => ReconcileOutcome::Absent,
@@ -1630,9 +1636,9 @@ impl PromptTransportPort for LazyEngine {
             .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
         let demand = EngineDemand::user("conversation.send");
-        self.with_engine(demand, |engine| engine.prompts.called(directory, name)).ok().flatten()
+        self.with_engine(demand, |engine| engine.prompts.called(directory, name)).unwrap_or(Err(CallsUnread))
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -1649,6 +1655,22 @@ impl PromptReconcilePort for LazyEngine {
             .with_engine_at_work(demand, |engine| engine.prompts.probe_admitted(session, message))
             .unwrap_or(ReconcileOutcome::StillUnknown);
         self.prompt_found(session, message, found);
+        found
+    }
+
+    fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine(demand, |engine| engine.prompts.before_command(submission, name)).ok().flatten()
+    }
+
+    fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
+        let demand = EngineDemand::user("conversation.send");
+        let found = self
+            .with_engine_at_work(demand, |engine| engine.prompts.probe_command(submission, sent))
+            .unwrap_or(ReconcileOutcome::StillUnknown);
+        if let Some(session) = &submission.session_id {
+            self.prompt_found(session, &submission.message_id, found);
+        }
         found
     }
 }

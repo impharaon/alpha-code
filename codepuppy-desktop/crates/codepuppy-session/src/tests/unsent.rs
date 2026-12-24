@@ -80,10 +80,10 @@ fn what_is_typed_before_the_texts_are_read_goes_first() {
 fn only_what_is_not_on_its_way_is_kept() {
     let ids = SequentialIdMint::default();
     let chat = key(1, Some("ses_1"));
-    let refused = PromptReceipt { admission: definite(DefiniteSendError::Conflict), probed: None };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
     let unknown =
-        PromptReceipt { admission: ambiguous(AmbiguousCause::Transport), probed: Some(ReconcileOutcome::StillUnknown) };
-    let admitted = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+        PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..ambiguous(AmbiguousCause::Transport).into() };
+    let admitted = PromptReceipt::from(PromptAdmission::Admitted);
     for (receipt, then) in [(refused, Some("said")), (unknown, Some("said")), (admitted, None)] {
         let mut sessions = run_with(UnsentTexts::default());
         write(&mut sessions, &chat, "said");
@@ -109,7 +109,7 @@ fn only_what_is_not_on_its_way_is_kept() {
     let message = sent.submission().message_id.clone();
     sessions.begin_prompt_submission(sent);
     write(&mut sessions, &chat, "said and more");
-    let admitted = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+    let admitted = PromptReceipt::from(PromptAdmission::Admitted);
     sessions.settle_prompt_submission(&message, admitted).unwrap();
     assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("said and more"));
 }
@@ -132,7 +132,7 @@ fn a_new_chat_that_starts_takes_its_text_along() {
     sessions.begin_prompt_submission(sent);
     write(&mut sessions, &slot, "and one more thing");
     assert_eq!(kept(&sessions).of(None), Some("and one more thing"));
-    let admitted = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+    let admitted = PromptReceipt::from(PromptAdmission::Admitted);
     sessions.settle_prompt_submission(&message, admitted).unwrap();
     let next = kept(&sessions);
     assert_eq!((next.of(None), next.of(started.as_ref())), (None, Some("and one more thing")));

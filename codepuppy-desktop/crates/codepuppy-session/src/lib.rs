@@ -35,7 +35,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use composer::{CallKind, SlashCall};
+pub use composer::{CallKind, SentCommand, SlashCall};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -46,7 +46,9 @@ pub use media_prefetch::{
 pub use projects::{ChatAge, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
-pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};
+pub use service::{
+    HeldBack, PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared,
+};
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
@@ -116,6 +118,10 @@ pub struct SubmissionRecord {
     /// The draft at send time; only this exact draft is cleared once admitted.
     pub confirmed: Draft,
     pub state: SubmissionState,
+    /// How sending this very message ended before, when nobody knows that yet.
+    pub unconfirmed: Option<AmbiguousSendCause>,
+    /// The command that may have run, to be looked for.
+    pub command: Option<SentCommand>,
 }
 
 impl SubmissionRecord {
@@ -464,15 +470,20 @@ pub enum ReconcileOutcome {
     StillUnknown,
 }
 
+/// The engine did not say what there is to call, which is not that there is nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the engine did not say what there is to call")]
+pub struct CallsUnread;
+
 /// Sends one submission to the engine and reports its admission.
 pub trait PromptTransportPort: Send + Sync {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission;
-    /// What a message in `directory` calls by `name`. `None` when nothing there is called so, or when the
-    /// engine does not say: it is sent as it was written then.
-    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Option<CallKind> {
-        None
+    /// What a message in `directory` calls by `name`. `None` when nothing there is called so: it is sent as it
+    /// was written then.
+    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Result<Option<CallKind>, CallsUnread> {
+        Ok(None)
     }
-    /// Sends `submission` as `call`. What became of a command cannot be looked up, so its answer is definite.
+    /// Sends `submission` as `call`.
     fn call(&self, submission: &PromptSubmissionSnapshot, _call: &SlashCall<'_>) -> PromptAdmission {
         self.submit(submission)
     }
@@ -482,6 +493,14 @@ pub trait PromptTransportPort: Send + Sync {
 /// events). Reading nothing is not proof of absence.
 pub trait PromptReconcilePort: Send + Sync {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome;
+    /// The chat of `submission` before the command `name` goes to it. `None` when the engine does not say.
+    fn before_command(&self, _submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        Some(SentCommand { name: name.to_owned(), ..SentCommand::default() })
+    }
+    /// Whether `sent`, the command of `submission`, left something in its chat.
+    fn probe_command(&self, _submission: &PromptSubmissionSnapshot, _sent: &SentCommand) -> ReconcileOutcome {
+        ReconcileOutcome::StillUnknown
+    }
 }
 
 /// Engine operations the session domain needs.

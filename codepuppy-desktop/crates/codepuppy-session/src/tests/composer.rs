@@ -5,13 +5,16 @@ use std::sync::Mutex;
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
-use codepuppy_contracts::session::{PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot};
+use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::session::{
+    DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+};
 
-use super::{ScriptedEngine, dir, key};
+use super::{ScriptedEngine, ambiguous, dir, key};
 use crate::composer::*;
 use crate::prompt::PromptOrigin;
-use crate::service::SessionService;
-use crate::{Command, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use crate::service::{SessionService, SubmitOutcome};
+use crate::{CallsUnread, Command, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SubmissionState};
 
 fn named(names: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
     let some = |text: &str| Some(text.to_owned()).filter(|text| !text.is_empty());
@@ -200,13 +203,13 @@ impl PromptTransportPort for Naming {
         PromptAdmission::Admitted
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
         assert_eq!(directory, &dir());
-        match name {
+        Ok(match name {
             "pdf" => Some(CallKind::Skill),
             "deploy" => Some(CallKind::Command),
             _ => None,
-        }
+        })
     }
 
     fn call(&self, _: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -233,6 +236,117 @@ fn a_name_the_folder_has_is_called_and_any_other_text_is_sent_as_it_is() {
     let heard = engine.heard.lock().unwrap().clone();
     let expected = ["Command deploy(to staging  now)", "Skill pdf()", "/etc/hosts is empty", "/ deploy", "say /deploy"];
     assert_eq!(heard, expected);
+}
+
+/// An engine that runs a command, loses every answer about it and says of its chat what it is told to say.
+struct Losing {
+    /// How often it ran, and with which look at its chat it was looked for.
+    ran: Mutex<usize>,
+    looked: Mutex<Vec<SentCommand>>,
+    found: Mutex<ReconcileOutcome>,
+}
+
+impl PromptTransportPort for Losing {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        panic!("{:?} is a command", submission.text)
+    }
+
+    fn called(&self, _: &CanonicalDirectory, _: &str) -> Result<Option<CallKind>, CallsUnread> {
+        Ok(Some(CallKind::Command))
+    }
+
+    fn call(&self, _: &PromptSubmissionSnapshot, _: &SlashCall<'_>) -> PromptAdmission {
+        *self.ran.lock().unwrap() += 1;
+        ambiguous(AmbiguousCause::Transport)
+    }
+}
+
+impl PromptReconcilePort for Losing {
+    fn probe_admitted(&self, _: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        panic!("the engine never heard of {message}")
+    }
+
+    fn before_command(&self, _: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        let messages = [format!("msg_before_run_{}", *self.ran.lock().unwrap() + 1)].into();
+        Some(SentCommand { name: name.to_owned(), messages, ..SentCommand::default() })
+    }
+
+    fn probe_command(&self, _: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
+        self.looked.lock().unwrap().push(sent.clone());
+        *self.found.lock().unwrap()
+    }
+}
+
+/// The engine would run a command as often as it is asked to. One nobody knows the outcome of is looked for by
+/// what its chat had before it first ran, and it runs again only when the user sends it again and it left nothing.
+#[test]
+fn a_command_nobody_heard_of_is_looked_for_before_it_runs_again() {
+    let ids = SequentialIdMint::default();
+    let engine =
+        Losing { ran: Mutex::default(), looked: Mutex::default(), found: ReconcileOutcome::StillUnknown.into() };
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/deploy now") }).unwrap();
+    let mut send = |found: ReconcileOutcome| {
+        *engine.found.lock().unwrap() = found;
+        let outcome = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        let draft = sessions.snapshot().drafts.get(&chat).map(|draft| draft.text.clone());
+        (matches!(outcome, SubmitOutcome::Unconfirmed { .. }), *engine.ran.lock().unwrap(), draft)
+    };
+    let kept = Some(String::from("/deploy now"));
+    assert_eq!(send(ReconcileOutcome::StillUnknown), (true, 1, kept.clone()));
+    assert_eq!(send(ReconcileOutcome::StillUnknown), (true, 1, kept.clone()), "it may have run");
+    assert_eq!(send(ReconcileOutcome::Absent), (true, 2, kept), "it left nothing");
+    assert_eq!(send(ReconcileOutcome::Accepted), (false, 2, None));
+    let looked = engine.looked.lock().unwrap();
+    assert!(looked.iter().all(|sent| sent.messages.contains("msg_before_run_1")), "{looked:?}");
+}
+
+/// The check the user asks for is as good: a command that left nothing was not sent, and one that did was.
+#[test]
+fn the_check_of_a_command_ends_what_nobody_knew() {
+    let ids = SequentialIdMint::default();
+    for (found, state) in [
+        (ReconcileOutcome::StillUnknown, Some(SubmissionState::Unconfirmed { cause: AmbiguousCause::Transport })),
+        (ReconcileOutcome::Absent, Some(SubmissionState::Rejected { error: DefiniteSendError::Conflict })),
+        (ReconcileOutcome::Accepted, None),
+    ] {
+        let engine =
+            Losing { ran: Mutex::default(), looked: Mutex::default(), found: ReconcileOutcome::StillUnknown.into() };
+        let mut sessions = SessionService::new();
+        let chat = key(1, Some("ses_1"));
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/deploy now") }).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        let message = sessions.snapshot().latest_submission(&chat).unwrap().submission.message_id.clone();
+        *engine.found.lock().unwrap() = found;
+        assert_eq!(sessions.reconcile(&message, &engine), Ok(found));
+        assert_eq!(sessions.snapshot().latest_submission(&chat).map(|record| record.state), state);
+        assert_eq!(sessions.snapshot().drafts.contains_key(&chat), found != ReconcileOutcome::Accepted);
+    }
+}
+
+/// A prompt that is held back before the engine is no submission, unless it went out before: that it may have
+/// arrived is not forgotten.
+#[test]
+fn holding_a_prompt_back_forgets_nothing_of_it() {
+    let (engine, ids) = (
+        ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown),
+        SequentialIdMint::default(),
+    );
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    let hold_back = |sessions: &mut SessionService| {
+        let sent = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+        let message = sent.submission().message_id.clone();
+        sessions.begin_prompt_submission(sent);
+        sessions.prompt_not_sent(&message);
+        sessions.snapshot().submissions.get(&message).map(|record| record.state)
+    };
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("/etc/hosts is empty") }).unwrap();
+    assert_eq!(hold_back(&mut sessions), None);
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let unknown = Some(SubmissionState::Unconfirmed { cause: AmbiguousCause::Timeout });
+    assert_eq!((hold_back(&mut sessions), hold_back(&mut sessions)), (unknown, unknown));
 }
 
 /// What was picked goes along with the message while its text still says it, once, and with the next message

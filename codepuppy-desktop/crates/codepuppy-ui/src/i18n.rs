@@ -827,6 +827,10 @@ messages! {
         zh: "应用缺少引擎文件，没有发送，草稿已保留，请重新安装",
         en: "The app is missing engine files, so nothing was sent. Your draft is kept. Install the app again."
     }
+    ConversationCommandUnread = "conversation.command-unread" {
+        zh: "没有读到命令列表，这条消息没有发送，草稿已保留，请再发一次",
+        en: "The command list couldn’t be read, so this message wasn’t sent. Your draft is kept; send it again."
+    }
     ConversationRejectedConflict = "conversation.rejected.conflict" {
         zh: "会话状态已变化，这条消息没有发送，草稿已保留",
         en: "The session changed, so this message wasn’t sent. Your draft is kept."

@@ -26,7 +26,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot, SendFailure,
 };
 
-use crate::composer::{ENGINE_AGENT, Picked, SlashCall, Then, mention_parts, slash_call};
+use crate::composer::{CallKind, ENGINE_AGENT, Picked, SentCommand, SlashCall, Then, mention_parts, slash_call};
 use crate::dock::{CancelQueuedRequest, request_stop};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
@@ -39,8 +39,8 @@ use crate::timeline::{
 use crate::tool_display::TrustedBindingSet;
 use crate::unsent::ShownChats;
 use crate::{
-    AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports, PromptReconcilePort,
-    ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
+    AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
+    PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
 };
 
 /// Result of one submission attempt as the page shows it.
@@ -73,6 +73,8 @@ pub struct PreparedPrompt {
     confirmed: Draft,
     /// It is the first of a new chat.
     starts_chat: bool,
+    /// It went out as this command before, and nobody knows what became of that.
+    command: Option<SentCommand>,
 }
 
 impl PreparedPrompt {
@@ -85,6 +87,10 @@ impl PreparedPrompt {
         &self.submission
     }
 
+    pub const fn command(&self) -> Option<&SentCommand> {
+        self.command.as_ref()
+    }
+
     /// The new chat it was written in is a session now, started by a prompt before it.
     pub fn follow(&mut self, started: &StartedChat) {
         if self.key == started.slot && self.submission.session_id.as_ref() == Some(&started.session) {
@@ -93,12 +99,29 @@ impl PreparedPrompt {
     }
 }
 
+/// Why a submission was not handed to the engine after all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldBack {
+    /// The engine did not say whether it calls something, or what its chat has.
+    CommandUnread,
+}
+
 /// What sending one submission came back with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptReceipt {
     pub admission: PromptAdmission,
     /// What the read-only check found; made only after an ambiguous admission.
     pub probed: Option<ReconcileOutcome>,
+    /// The command it went out as.
+    pub command: Option<SentCommand>,
+    /// Nothing was sent, and why.
+    pub held_back: Option<HeldBack>,
+}
+
+impl From<PromptAdmission> for PromptReceipt {
+    fn from(admission: PromptAdmission) -> Self {
+        Self { admission, probed: None, command: None, held_back: None }
+    }
 }
 
 impl PromptReceipt {
@@ -106,7 +129,13 @@ impl PromptReceipt {
     pub const fn unanswered() -> Self {
         let failure =
             SendFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousSendCause::DurabilityUnconfirmed };
-        Self { admission: PromptAdmission::Rejected { failure }, probed: None }
+        Self { admission: PromptAdmission::Rejected { failure }, probed: None, command: None, held_back: None }
+    }
+
+    /// Nothing was sent, because of `why`.
+    pub const fn held_back(why: HeldBack) -> Self {
+        let failure = SendFailure::Definite { error: DefiniteSendError::Conflict };
+        Self { admission: PromptAdmission::Rejected { failure }, probed: None, command: None, held_back: Some(why) }
     }
 
     /// Whether the engine definitely refused it: certain, whoever asks and whenever.
@@ -115,27 +144,70 @@ impl PromptReceipt {
     }
 }
 
-/// Sends `submission` once and, only when the outcome is ambiguous, checks it read-only by its
-/// message id. Never resends and touches no session state, so it can run on any thread.
-pub fn send_prepared(ports: &dyn Ports, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
-    let call = slash_call(&submission.text);
-    let call = call
-        .and_then(|(name, said)| ports.called(&submission.directory, name).map(|kind| SlashCall { kind, name, said }));
-    let admission = match call {
-        Some(call) => ports.call(submission, &call),
-        None => ports.submit(submission),
+/// Sends `submission` once and, only when the outcome is ambiguous, checks it read-only by its message id, or
+/// by what it left in its chat when it is a command. Never resends and touches no session state, so it can run
+/// on any thread.
+///
+/// The engine takes a message it has already for the same one, but runs a command every time. So one that went
+/// out as `earlier`, and nobody knows what became of that, goes out again only once it is known that it left
+/// nothing.
+pub fn send_prepared(
+    ports: &dyn Ports,
+    submission: &PromptSubmissionSnapshot,
+    earlier: Option<&SentCommand>,
+) -> PromptReceipt {
+    let Some((name, said)) = slash_call(&submission.text) else {
+        return looked_up(ports, submission, None, ports.submit(submission));
     };
-    let ambiguous = matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } });
-    let probed = ambiguous.then(|| probe_submission(ports, submission));
-    PromptReceipt { admission, probed }
+    if let Some(earlier) = earlier {
+        let found = probe_submission(ports, submission, Some(earlier));
+        if found != ReconcileOutcome::Absent {
+            let command = Some(earlier.clone());
+            return PromptReceipt { probed: Some(found), command, ..PromptReceipt::unanswered() };
+        }
+    }
+    let kind = match earlier {
+        Some(_) => Some(CallKind::Command),
+        None => match ports.called(&submission.directory, name) {
+            Ok(kind) => kind,
+            Err(CallsUnread) => return PromptReceipt::held_back(HeldBack::CommandUnread),
+        },
+    };
+    let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission)) };
+    let command = match kind {
+        CallKind::Skill => None,
+        CallKind::Command => match earlier.cloned().or_else(|| ports.before_command(submission, name)) {
+            None => return PromptReceipt::held_back(HeldBack::CommandUnread),
+            command => command,
+        },
+    };
+    let admission = ports.call(submission, &SlashCall { kind, name, said });
+    looked_up(ports, submission, command, admission)
 }
 
-/// Read-only check of a sent submission. One without a session id cannot be located, so its
-/// outcome stays unknown.
-pub fn probe_submission(ports: &dyn PromptReconcilePort, submission: &PromptSubmissionSnapshot) -> ReconcileOutcome {
-    match &submission.session_id {
-        Some(session) => ports.probe_admitted(session, &submission.message_id),
-        None => ReconcileOutcome::StillUnknown,
+/// The receipt of `submission`, which went out as `command` and came back with `admission`.
+fn looked_up(
+    ports: &dyn Ports,
+    submission: &PromptSubmissionSnapshot,
+    command: Option<SentCommand>,
+    admission: PromptAdmission,
+) -> PromptReceipt {
+    let ambiguous = matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } });
+    let probed = ambiguous.then(|| probe_submission(ports, submission, command.as_ref()));
+    PromptReceipt { probed, command, ..PromptReceipt::from(admission) }
+}
+
+/// Read-only check of a sent submission, which went out as `command` if it is one. One without a session id
+/// cannot be located, so its outcome stays unknown.
+pub fn probe_submission(
+    ports: &dyn PromptReconcilePort,
+    submission: &PromptSubmissionSnapshot,
+    command: Option<&SentCommand>,
+) -> ReconcileOutcome {
+    match (&submission.session_id, command) {
+        (None, _) => ReconcileOutcome::StillUnknown,
+        (Some(_), Some(command)) => ports.probe_command(submission, command),
+        (Some(session), None) => ports.probe_admitted(session, &submission.message_id),
     }
 }
 
@@ -331,9 +403,9 @@ impl SessionService {
         ids: &dyn IdMintPort,
     ) -> Result<SubmitOutcome, DomainError> {
         let prepared = self.prepare_prompt_submission(key, directory, origin, ids)?;
-        let submission = prepared.submission.clone();
+        let (submission, earlier) = (prepared.submission.clone(), prepared.command.clone());
         self.begin_prompt_submission(prepared);
-        self.settle_prompt_submission(&submission.message_id, send_prepared(ports, &submission))
+        self.settle_prompt_submission(&submission.message_id, send_prepared(ports, &submission, earlier.as_ref()))
     }
 
     /// The submission the draft of `key` goes out as. Changes nothing: it counts as sent only from
@@ -380,7 +452,9 @@ impl SessionService {
         if in_flight || waiting.is_some_and(|waiting| is_same(&waiting.submission)) {
             return Err(DomainError::SubmissionInFlight);
         }
-        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat: key.session.is_none() })
+        let command = latest.filter(|record| is_same(&record.submission)).and_then(|record| record.command.clone());
+        let starts_chat = key.session.is_none();
+        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft, starts_chat, command })
     }
 
     /// `prepared` runs on `model`, which was not known yet as it was prepared. The draft it is of says so too
@@ -427,7 +501,7 @@ impl SessionService {
 
     /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.
     pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, submission, confirmed, starts_chat } = prepared;
+        let PreparedPrompt { key, submission, confirmed, starts_chat, command } = prepared;
         let message_id = submission.message_id.clone();
         self.supersede_latest(&key, &message_id);
         self.snapshot.forget_timed_out(&ElicitationOwner::Global);
@@ -444,20 +518,31 @@ impl SessionService {
                 self.snapshot.last_models.entry(session.clone()).or_insert(started);
             }
         }
-        let record = SubmissionRecord { key: key.clone(), submission, confirmed, state: SubmissionState::Sending };
+        let unconfirmed = self.snapshot.submissions.get(&message_id).and_then(|before| match before.state {
+            SubmissionState::Unconfirmed { cause } => Some(cause),
+            SubmissionState::Sending => before.unconfirmed,
+            SubmissionState::Rejected { .. } => None,
+        });
+        let state = SubmissionState::Sending;
+        let record = SubmissionRecord { key: key.clone(), submission, confirmed, state, unconfirmed, command };
         self.snapshot.submissions.insert(message_id, record);
         self.snapshot.keep_unsent(&key);
     }
 
-    /// The prompt `message_id` was never handed to the engine and never will be: it is no submission, and
-    /// its draft is as it was. Anything already known of it stays.
+    /// The prompt `message_id` was not handed to the engine this time and will not be: it is no submission, and
+    /// its draft is as it was. Anything already known of it stays, and so does that nobody knows what became of
+    /// it before.
     pub fn prompt_not_sent(&mut self, message_id: &MessageId) {
-        let is_sending = |record: &SubmissionRecord| record.state == SubmissionState::Sending;
-        if self.snapshot.submissions.get(message_id).is_some_and(is_sending)
-            && let Some(record) = self.snapshot.submissions.remove(message_id)
-        {
-            self.snapshot.keep_unsent(&record.key);
+        let Some(record) = self.snapshot.submissions.get_mut(message_id) else { return };
+        if record.state != SubmissionState::Sending {
+            return;
         }
+        let key = record.key.clone();
+        match record.unconfirmed {
+            Some(cause) => record.state = SubmissionState::Unconfirmed { cause },
+            None => drop(self.snapshot.submissions.remove(message_id)),
+        }
+        self.snapshot.keep_unsent(&key);
     }
 
     /// Applies what a send came back with to the submission it was for. The event stream may have
@@ -470,8 +555,9 @@ impl SessionService {
         if self.snapshot.is_admitted(message_id) {
             return self.settle_admitted(message_id);
         }
+        let command = receipt.command.clone();
         let failure = match receipt {
-            PromptReceipt { admission: PromptAdmission::Rejected { failure }, probed }
+            PromptReceipt { admission: PromptAdmission::Rejected { failure }, probed, .. }
                 if probed != Some(ReconcileOutcome::Accepted) =>
             {
                 failure
@@ -484,6 +570,7 @@ impl SessionService {
             (SendFailure::Definite { error }, _) | (_, SubmissionState::Rejected { error }) => error,
             (SendFailure::Ambiguous { cause, .. }, _) => {
                 record.state = SubmissionState::Unconfirmed { cause };
+                record.command = command.or(record.command.take());
                 // The files may have reached the engine.
                 let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
                 self.snapshot.keep_unsent(&key);
@@ -492,6 +579,7 @@ impl SessionService {
             }
         };
         record.state = SubmissionState::Rejected { error };
+        record.command = None;
         let key = record.key.clone();
         // One the user already replaced has nothing left to correct or reconcile and is dropped; the
         // caller still learns of the refusal.
@@ -512,11 +600,12 @@ impl SessionService {
             return Ok(ReconcileOutcome::Accepted);
         }
         let record = self.snapshot.submissions.get(message_id).ok_or(DomainError::UnknownSubmission)?;
-        let outcome = probe_submission(ports, &record.submission);
+        let outcome = probe_submission(ports, &record.submission, record.command.as_ref());
         self.settle_reconcile_probe(message_id, outcome)
     }
 
-    /// Applies what a read-only check found: only an accepted submission changes anything.
+    /// Applies what a read-only check found. A message that is not found may still come, and sent again it is the
+    /// same one. A command that left nothing by now never will: it was not sent.
     pub fn settle_reconcile_probe(
         &mut self,
         message_id: &MessageId,
@@ -524,6 +613,13 @@ impl SessionService {
     ) -> Result<ReconcileOutcome, DomainError> {
         if outcome == ReconcileOutcome::Accepted {
             self.settle_admitted(message_id)?;
+        }
+        let record = self.snapshot.submissions.get_mut(message_id);
+        if let Some(record) = record.filter(|record| {
+            matches!(record.state, SubmissionState::Unconfirmed { .. }) && outcome == ReconcileOutcome::Absent
+        }) && record.command.take().is_some()
+        {
+            record.state = SubmissionState::Rejected { error: DefiniteSendError::Conflict };
         }
         Ok(outcome)
     }

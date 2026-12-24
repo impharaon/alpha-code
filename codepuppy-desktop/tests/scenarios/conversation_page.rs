@@ -25,7 +25,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::{
@@ -467,8 +467,74 @@ fn a_command_that_does_not_run_gives_its_text_back() {
     press(&mut rt, "conversation/send");
     until(&mut rt, "the failure", |rt| says(rt, "conversation/rejected").is_some());
     assert_eq!(value(&rt, COMPOSER), "/deploy to staging");
+
+    // While nobody says which commands there are, it is no message either.
+    world.engine.state().hides_commands = true;
+    press(&mut rt, "conversation/send");
+    let unread = I18nCatalog::new(Locale::EnUs).text(Message::ConversationCommandUnread);
+    until(&mut rt, "that it was not sent", |rt| label_of(rt, WINDOW_ERROR_KEY).as_deref() == Some(unread));
+    assert_eq!(value(&rt, COMPOSER), "/deploy to staging");
+    assert_eq!(world.engine.prompts_of("/deploy to staging"), 0);
+    world.engine.state().hides_commands = false;
     press(&mut rt, "conversation/send");
     until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
+    quit(host, vec![rt]);
+}
+
+/// A command has no id the engine could be asked for. Whether one ran whose answer was lost is seen by what came
+/// to its chat since. While nobody can say, it is not confirmed: it was not refused, and it runs once however
+/// often it is sent. One that made nothing goes out when it is sent again.
+#[test]
+fn a_command_whose_answer_is_lost_runs_once() {
+    let world = World::new("chat-commands-lost");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = sent(&world, &mut rt, "hello");
+    let runs = |said: &str| world.engine.state().commanded.iter().filter(|run| run["text"] == said).count();
+    let give = |rt: &mut Runtime<WindowShell>, said: &str| {
+        fill(rt, COMPOSER, &format!("/deploy {said}"));
+        press(rt, "conversation/send");
+    };
+
+    world.engine.state().lose_next_answer = true;
+    give(&mut rt, "to staging");
+    until(&mut rt, "the outcome", |rt| value(rt, COMPOSER).is_empty() || says(rt, "conversation/rejected").is_some());
+    assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER)), (None, String::new()));
+    assert!(shows(&rt, "Deploy the site: to staging"));
+    assert_eq!(runs("to staging"), 1);
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    world.engine.state().falls_silent = true;
+    give(&mut rt, "to production");
+    until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
+    assert_eq!(
+        (says(&rt, "conversation/rejected"), value(&rt, COMPOSER)),
+        (None, String::from("/deploy to production"))
+    );
+    let looks = || world.engine.asked(&format!("GET /api/session/{session}/message"));
+    let before = looks();
+    fill(&mut rt, COMPOSER, "");
+    hit(&mut rt, Key::Enter);
+    until(&mut rt, "another look", |rt| looks() > before && node(rt, "conversation/reconcile").is_some());
+    world.engine.state().mute = false;
+    press(&mut rt, "conversation/reconcile");
+    until(&mut rt, "that it ran", |rt| value(rt, COMPOSER).is_empty());
+    assert_eq!(runs("to production"), 1);
+    world.engine.end_turn(&session);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    world.engine.state().lose_next_command = true;
+    give(&mut rt, "nowhere");
+    until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
+    assert_eq!(runs("nowhere"), 0);
+    press(&mut rt, "conversation/reconcile");
+    until(&mut rt, "that it was not sent", |rt| says(rt, "conversation/rejected").is_some());
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: nowhere"));
+    assert_eq!((runs("nowhere"), value(&rt, COMPOSER)), (1, String::new()));
     quit(host, vec![rt]);
 }
 

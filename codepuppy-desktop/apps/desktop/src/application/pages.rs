@@ -141,6 +141,7 @@ fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
         SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
         SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
         SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+        SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
         SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }

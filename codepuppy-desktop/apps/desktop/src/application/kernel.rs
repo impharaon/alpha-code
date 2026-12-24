@@ -151,6 +151,10 @@ pub(super) struct Kernel {
     pub(super) timeline: StartupTimeline,
     /// Bumped whenever something any window shows changed.
     pub(super) generation: u64,
+    /// How often the data root was emptied.
+    root: u64,
+    /// The number of the last request of each kind a window made.
+    asked: BTreeMap<(Option<WindowId>, &'static str), u64>,
 }
 
 impl Kernel {
@@ -172,6 +176,43 @@ impl Kernel {
             locale,
             timeline,
             generation: 0,
+            root: 0,
+            asked: BTreeMap::new(),
         }
+    }
+
+    /// Something was handed to a lane, whichever kind of lane it is.
+    pub(super) const fn count_work(&mut self) {
+        self.submitted += 1;
+    }
+
+    /// Something a window shows changed.
+    pub(super) const fn redraw(&mut self) {
+        self.generation += 1;
+    }
+
+    pub(super) const fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Whatever was asked before is of the data root that is gone.
+    pub(super) const fn root_emptied(&mut self) {
+        self.root += 1;
+    }
+
+    /// Counts one more request `what` of `window`.
+    pub(super) fn asked(&mut self, window: Option<WindowId>, what: &'static str) -> u64 {
+        let number = self.asked.entry((window, what)).or_default();
+        *number += 1;
+        *number
+    }
+
+    pub(super) fn last_asked(&self, window: Option<WindowId>, what: &'static str) -> u64 {
+        self.asked.get(&(window, what)).copied().unwrap_or_default()
+    }
+
+    /// `window` closed.
+    pub(super) fn window_gone(&mut self, window: WindowId) {
+        self.asked.retain(|(of, _), _| *of != Some(window));
     }
 }

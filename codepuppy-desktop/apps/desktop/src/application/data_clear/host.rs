@@ -97,11 +97,8 @@ impl HostCore {
 
     /// Whether anything of this host still runs that could write to the data root.
     fn is_writing(&mut self) -> bool {
-        let ready = self.settings.writer.drain();
-        self.absorb(ready);
-        let ready = self.settings.memory.drain();
-        self.absorb_memory(ready);
-        self.settings.writer.pending() + self.settings.memory.pending() > 0
+        self.absorb_settings();
+        self.settings.pending() > 0
             || !self.conversation.starting.is_empty()
             || LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
             || self.server.engine.as_ref().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
@@ -164,7 +161,7 @@ impl HostCore {
     fn cleared_root(&self) -> ClearedRoot {
         ClearedRoot {
             wiper: self.data_clear.wiper.clone(),
-            settings: Arc::clone(&self.settings.store),
+            settings: self.settings.store(),
             registration: Arc::clone(&self.models.registration),
             custom: self.models.custom.store.clone(),
             fence: self.fence(),
@@ -225,11 +222,7 @@ impl HostCore {
         for state in self.windows.values_mut() {
             state.reset_after_data_clear();
         }
-        self.observe_memory(None);
-        self.settings.writer.capability.reset();
-        if self.windows.values().any(|state| state.section == SettingsSectionTab::Permissions) {
-            self.observe_capability();
-        }
+        self.settings_cleared();
         self.kernel.generation += 1;
     }
 }
@@ -261,10 +254,7 @@ impl DesktopHost {
         // Every queued settings, memory, policy, approval, automation, extensions and endpoint
         // write lands before the writers count as drained, and every accepted prompt has been
         // handed to the engine, which reports for itself.
-        let ready = core.settings.writer.finish();
-        core.absorb(ready);
-        let ready = core.settings.memory.finish();
-        core.absorb_memory(ready);
+        core.finish_settings();
         core.finish_all();
         let now = core.kernel.clock.monotonic();
         let reported = core
@@ -318,10 +308,7 @@ impl DesktopHost {
         };
         if authorization.level() == ClearLevel::Data {
             // Nothing the windows queued since the clear began may land after the wipe.
-            let ready = core.settings.writer.finish();
-            core.absorb(ready);
-            let ready = core.settings.memory.finish();
-            core.absorb_memory(ready);
+            core.finish_settings();
             core.finish_all();
             if let Some(shut) = &core.data_clear.clear.answers_shut {
                 shut.data_root_emptied();

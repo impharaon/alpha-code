@@ -206,11 +206,7 @@ impl DesktopHost {
             self.set_memory_draft(window, &text).ok();
             return;
         }
-        let mut core = self.core.borrow_mut();
-        if let Some(state) = core.windows.get_mut(&window) {
-            state.text_drafts.insert(field, text);
-        }
-        core.kernel.generation += 1;
+        self.core.borrow_mut().type_setting(window, field, text);
     }
 
     /// Text arriving in a settings field: a single-line field takes no line breaks.
@@ -306,13 +302,7 @@ impl DesktopHost {
                 _ => None,
             };
             let Some(composing) = composing else { return false };
-            {
-                let mut core = self.core.borrow_mut();
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.composing = composing;
-                }
-                core.kernel.generation += 1;
-            }
+            self.core.borrow_mut().compose_setting(window, composing);
             if let Ime::Commit(text) = event {
                 self.edit_settings_field(window, field, Self::typed_into(field, &current, text));
             }

@@ -63,7 +63,7 @@ use crate::bindings::automation as automation_binding;
 use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
 use crate::bindings::models::{self as models_binding, SendCheck};
-use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
+use crate::bindings::settings::{self as settings_binding, DesktopSettings, WindowSettings};
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
 use crate::commands::{CommandRoute, route as command_route};
@@ -104,12 +104,12 @@ use self::engine_events::{EngineNews, ServerScope};
 use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
-use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::models::{CustomEndpoints, ModelsScope};
-use self::settings::SettingsScope;
-use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
+use self::receipts::{Job, Settle};
+use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
 use self::startup::{ExtensionsRestore, HeldSend, StagedStart};
+use self::use_cases::{Own, WindowPart};
 use self::workspace::{PreviewScope, WorkspaceScope};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
@@ -134,10 +134,12 @@ mod links;
 mod local_import;
 pub(crate) mod memory_worker;
 mod models;
+mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
 mod sidecar_answers;
 pub mod startup;
+mod use_cases;
 mod window;
 mod workspace;
 
@@ -145,6 +147,7 @@ pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
+pub(crate) use use_cases::WindowParts;
 pub use workspace::{PreviewViewsPort, WorkspaceFacts};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -257,7 +260,9 @@ pub enum HostError {
 /// first still settles.
 enum HostJob {
     /// The custom endpoint document save `seq`.
-    CustomProviders { seq: u64 },
+    CustomProviders {
+        seq: u64,
+    },
     /// A window's approval decision.
     Approval,
     /// The approval desk moves on to the fence the job is tagged with.
@@ -267,9 +272,15 @@ enum HostJob {
     /// A window's change to the extensions ledger.
     Extensions,
     /// The read of an authorised workspace file.
-    PreviewRead { window: WindowId, request: codepuppy_preview::PreviewRequestId },
+    PreviewRead {
+        window: WindowId,
+        request: codepuppy_preview::PreviewRequestId,
+    },
     /// The prompt `message_id`, sent from the draft of `key`.
-    Prompt { key: DraftKey, message_id: MessageId },
+    Prompt {
+        key: DraftKey,
+        message_id: MessageId,
+    },
     /// Work a session handed the engine: stop, steer, a queued follow-up or a transcript.
     Control(EngineControl),
     /// A sign-in, a sign-out or the restore of the stored sign-in.
@@ -281,12 +292,18 @@ enum HostJob {
     /// The lookup of the folder the job's window opens next.
     Folder,
     /// The read that catches up with a session after events of it were missed.
-    SessionRead { session: SessionId },
+    SessionRead {
+        session: SessionId,
+    },
     /// A step of the clear a window pressed for ([`data_clear`]).
     DataClear(ClearTicket),
     /// Work a use case settles itself ([`HostCore::submit_lane_work`]). `on_abort` puts back what the
     /// use case marked as on its way.
-    Work { lane: LaneName, on_abort: Option<HostAbort> },
+    Work {
+        lane: LaneName,
+        on_abort: Option<HostAbort>,
+    },
+    Settled(LaneName, Box<receipts::Ticket>),
 }
 
 impl HostJob {
@@ -308,7 +325,7 @@ impl HostJob {
             Self::Cloud => LaneName::Cloud,
             Self::Folder => LaneName::Folder,
             Self::SessionRead { .. } | Self::DataClear(_) => LaneName::Engine,
-            Self::Work { lane, .. } => *lane,
+            Self::Work { lane, .. } | Self::Settled(lane, _) => *lane,
             Self::Approval | Self::FenceAdvance => LaneName::Decision,
             Self::Automation => LaneName::Automation,
             Self::PreviewRead { .. } => LaneName::Files,
@@ -326,14 +343,23 @@ impl HostJob {
 /// How a background job of the host ended.
 enum HostOutcome {
     /// A custom endpoint document save, with the list it wrote.
-    CustomProviders { seq: u64, written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>> },
+    CustomProviders {
+        seq: u64,
+        written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>>,
+    },
     /// An approval decision (policy rule, fence grant, journal and engine reply).
-    Approval { result: Result<Option<ApprovalReceipt>, ApprovalError>, view: Box<ApprovalsView> },
+    Approval {
+        result: Result<Option<ApprovalReceipt>, ApprovalError>,
+        view: Box<ApprovalsView>,
+    },
     /// The approval desk is under the current fence. Every decision queued before it has landed, so the
     /// view it read holds what receipts of the earlier fence were not allowed to publish.
     FenceAdvanced(Box<ApprovalsView>),
     /// An automation change written to its ledger.
-    Automation { result: Result<(), AutomationError>, view: AutomationView },
+    Automation {
+        result: Result<(), AutomationError>,
+        view: AutomationView,
+    },
     /// A change written to the extensions ledger, its runtime snapshot published; `removed` is the
     /// entry it took off the page.
     Extensions {
@@ -348,9 +374,16 @@ enum HostOutcome {
         read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
     },
     /// What sending a prompt came back with.
-    Prompt { key: DraftKey, message_id: MessageId, receipt: PromptReceipt },
+    Prompt {
+        key: DraftKey,
+        message_id: MessageId,
+        receipt: PromptReceipt,
+    },
     /// What the engine answered to a control.
-    Control { control: EngineControl, result: Result<(), ControlFailure> },
+    Control {
+        control: EngineControl,
+        result: Result<(), ControlFailure>,
+    },
     /// How a change of the sign-in ended.
     Account(Result<AccountDone, HostError>),
     /// The pending cloud runs as they were read and reconciled under `epoch`.
@@ -360,15 +393,22 @@ enum HostOutcome {
         epoch: AccountEpoch,
     },
     /// What the last engine run registered and what the custom endpoint document holds.
-    Models { engine: Result<EngineModelsSnapshot, CatalogError>, custom: StoredCustomProviders },
+    Models {
+        engine: Result<EngineModelsSnapshot, CatalogError>,
+        custom: StoredCustomProviders,
+    },
     /// The workspace the job's window is attached to now.
     Folder(Result<(WorkspaceId, CanonicalDirectory), HostError>),
     /// What the engine holds of a session; `None` when that engine was gone.
-    SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
+    SessionRead {
+        session: SessionId,
+        read: Option<Box<SessionRead>>,
+    },
     /// How the step of [`HostJob::DataClear`] ended.
     DataClear(ClearReceipt),
     /// What the work of [`HostJob::Work`] found, as the change it makes to the host.
     Apply(HostApply),
+    Settled(use_cases::HostReceipt),
     /// The worker ended before this job did: what it changed is read back, never assumed.
     Aborted(HostJob),
 }
@@ -526,12 +566,9 @@ impl DesktopHost {
             // A catalog failure leaves the facts unknown, which the snapshot already says.
             models.refresh().ok();
         }
-        let settings_writer = SettingsWriter::start(Arc::clone(&settings));
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
-        let memory = MemoryWorker::start(memory);
-        diagnostics.watch_lane("settings", settings_writer.gauge());
-        diagnostics.watch_lane("memory", memory.gauge());
+        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics);
         let account_scope = AccountScope {
             host: account_host,
             published_epoch: start_epoch,
@@ -597,13 +634,7 @@ impl DesktopHost {
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
             windows: WindowManager::default(),
-            settings: SettingsScope {
-                store: settings,
-                writer: settings_writer,
-                app_state: app_state.clone(),
-                memory,
-                memory_scope: MemoryScope::UserPrivate,
-            },
+            settings,
             account: account_scope,
             server,
             models: ModelsScope {
@@ -743,7 +774,7 @@ impl HostCore {
 impl DesktopHost {
     /// The settings queue, for background requesters (updater, desktop server/WSL/window).
     pub fn settings_service(&self) -> Arc<DesktopSettings> {
-        Arc::clone(&self.core.borrow().settings.store)
+        self.core.borrow().settings.store()
     }
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {

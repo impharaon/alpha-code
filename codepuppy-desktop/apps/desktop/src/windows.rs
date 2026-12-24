@@ -13,16 +13,16 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{LeaseOwner, Redacted, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::ModelPick;
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_models::{CustomProviderField, CustomProviderForm, SendNotice};
-use feature_settings::{SavedRuleView, SettingsSectionTab, SettingsTextField};
+use feature_settings::SavedRuleView;
 
-use crate::application::HostError;
 use crate::application::approval_desk::{ApprovalError, PresentedApproval};
+use crate::application::{HostError, WindowParts};
 use crate::navigation::Surface;
 use crate::runtime::{HeldLease, LastRefusal, LeaseBook};
 
@@ -249,18 +249,10 @@ impl PageTextField {
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
-    pub(crate) section: SettingsSectionTab,
     /// The saved rules its settings page lists; `None` until it asked for them.
     pub(crate) saved_rules: Option<SavedRules>,
-    pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The settings edit that picks a scheme in this window and ends its switch once saved: its number and
-    /// the scheme.
-    pub(crate) scheme_edit: Option<(u64, ThemeChoice)>,
-    /// The scheme picked in this window while the settings could not be read. It holds, for this window
-    /// only, as long as they cannot.
-    pub(crate) unsaved_scheme: Option<ThemeChoice>,
     /// The model picked while the window had no chat yet: the first new chat it gets takes it over.
     pub(crate) early_pick: Option<ModelPick>,
     /// What the window typed into the open model picker's search field.
@@ -279,10 +271,6 @@ pub(crate) struct WindowState {
     pub(crate) automation: Option<AutomationId>,
     /// The workspace page's tab and selections.
     pub(crate) workspace_view: WorkspaceWindow,
-    /// What the window typed into settings text fields and has not applied.
-    pub(crate) text_drafts: BTreeMap<SettingsTextField, String>,
-    /// The input method's open composition in a settings text field.
-    pub(crate) composing: Option<(SettingsTextField, String)>,
     /// The input method's open composition in a page text field or the picker's search, as it shows,
     /// and the key of the field it is in.
     pub(crate) page_composing: Option<(&'static str, String)>,
@@ -296,8 +284,6 @@ pub(crate) struct WindowState {
     pub(crate) looking_up: bool,
     /// A send that never reached the session domain (blocked, or no engine).
     pub(crate) transient: Option<SendNotice>,
-    /// Why the window's last settings edit was refused, until a later edit commits.
-    pub(crate) settings_error: LastRefusal<SettingsWriteError>,
     pub(crate) presented: Option<Presented>,
     /// The workspace page on the screen when the window's frame began. What the frame's poll brings
     /// is drawn, and so presented, before the frame hands on the press that waits: the press was
@@ -317,6 +303,8 @@ pub(crate) struct WindowState {
     /// Why the window's last press, or the background work it queued, failed; until a later press
     /// is accepted.
     pub(crate) job_error: Option<HostError>,
+    /// What the use cases keep in this window.
+    pub(crate) parts: WindowParts,
     /// Where the layout last had the region of the native preview view.
     pub(crate) preview_region: Option<codepuppy_preview::NativeBounds>,
 }
@@ -325,12 +313,8 @@ impl WindowState {
     pub(crate) fn new(summary: WindowSummary, chat: Option<ChatSlot>) -> WindowState {
         WindowState {
             summary,
-            section: SettingsSectionTab::default(),
             saved_rules: None,
-            memory: WindowMemory::default(),
             chat,
-            scheme_edit: None,
-            unsaved_scheme: None,
             early_pick: None,
             picker_query: String::new(),
             custom_provider_form: None,
@@ -340,15 +324,12 @@ impl WindowState {
             customization: CustomizationWindow::default(),
             automation: None,
             workspace_view: WorkspaceWindow::default(),
-            text_drafts: BTreeMap::new(),
-            composing: None,
             page_composing: None,
             preedit: None,
             links_ready: false,
             opening: VecDeque::new(),
             looking_up: false,
             transient: None,
-            settings_error: LastRefusal::default(),
             presented: None,
             workspace_on_screen: None,
             rendered_generation: 0,
@@ -358,6 +339,7 @@ impl WindowState {
             turned_cards: BTreeSet::new(),
             approval_outcome: None,
             job_error: None,
+            parts: WindowParts::default(),
             preview_region: None,
         }
     }
@@ -409,41 +391,21 @@ impl WindowState {
 
     /// The scheme this window is drawn in; `saved` is the one of the settings, if they can be read.
     pub(crate) fn scheme(&self, saved: Option<ThemeChoice>) -> ThemeChoice {
-        self.summary.theme.or(saved).or(self.unsaved_scheme).unwrap_or_default()
+        self.summary.theme.or(saved).or(self.parts.settings().unsaved_scheme()).unwrap_or_default()
     }
 
     /// Switches this window to the other of light and dark for now; `saved` as in [`Self::scheme`].
-    /// A scheme picked here before and still on its way to the disk does not end this later switch.
     pub(crate) fn switch_scheme(&mut self, saved: Option<ThemeChoice>) {
         let system_dark = self.presented.as_ref().is_some_and(|presented| presented.system_dark);
         self.summary.theme = Some(self.scheme(saved).toggled(system_dark));
-        self.scheme_edit = None;
-    }
-
-    /// The settings edit `seq` of this window was saved. If it picked the scheme, the window follows the
-    /// settings from now on.
-    pub(crate) fn scheme_saved(&mut self, seq: u64) {
-        if self.scheme_edit.take_if(|(edit, _)| *edit == seq).is_some() {
-            self.summary.theme = None;
-        }
-    }
-
-    /// The settings edit `seq` of this window was refused because the settings cannot be read. If it picked
-    /// the scheme, this window has it until they can. Returns whether it did.
-    pub(crate) fn scheme_unsaved(&mut self, seq: u64) -> bool {
-        let Some((_, picked)) = self.scheme_edit.take_if(|(edit, _)| *edit == seq) else { return false };
-        self.summary.theme = None;
-        self.unsaved_scheme = Some(picked);
-        true
     }
 
     /// Forgets everything the window typed, selected or was told after the data root was emptied;
     /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
     pub(crate) fn reset_after_data_clear(&mut self) {
-        self.memory = WindowMemory::default();
+        self.parts.forget();
         self.saved_rules = None;
         self.early_pick = None;
-        self.unsaved_scheme = None;
         self.picker_query.clear();
         self.custom_provider_form = None;
         self.workspace_folder_input.clear();
@@ -452,12 +414,9 @@ impl WindowState {
         self.customization = CustomizationWindow::default();
         self.automation = None;
         self.workspace_view = WorkspaceWindow::default();
-        self.text_drafts.clear();
-        self.composing = None;
         self.page_composing = None;
         self.preedit = None;
         self.transient = None;
-        self.settings_error.clear();
         self.presented = None;
         self.workspace_on_screen = None;
         self.collapsed_approvals.clear();
@@ -515,6 +474,33 @@ impl WindowManager {
         self.windows.values()
     }
 
+    /// `window` says why something failed, until a later press of it is accepted.
+    pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.job_error = Some(error);
+        }
+    }
+
+    /// `window` shows the settings `shown`: its next edit is based on them.
+    pub(crate) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
+        if let Some(presented) = self.windows.get_mut(&window).and_then(|state| state.presented.as_mut()) {
+            presented.settings.clone_from(shown);
+        }
+    }
+
+    /// `window` is not switched to a scheme of its own any more.
+    pub(crate) fn follow_scheme(&mut self, window: WindowId) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.summary.theme = None;
+        }
+    }
+
+    /// The open windows on the page `surface`.
+    pub(crate) fn on_page(&self, surface: Surface) -> Vec<WindowId> {
+        let shown = self.windows.iter().filter(|(_, state)| state.summary.surface == surface);
+        shown.map(|(window, _)| *window).collect()
+    }
+
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
         self.windows.values_mut()
     }
@@ -538,26 +524,6 @@ impl WindowManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_saved_scheme_ends_the_switch_it_was_picked_over_and_not_a_later_one() {
-        let summary =
-            WindowSummary { surface: Surface::Settings, theme: None, locale: Locale::ZhCn, picker_open: false };
-        let mut state = WindowState::new(summary, None);
-        state.switch_scheme(Some(ThemeChoice::Dark));
-        assert_eq!(state.summary.theme, Some(ThemeChoice::Light));
-        state.scheme_edit = Some((7, ThemeChoice::Dark));
-        state.scheme_saved(6);
-        assert_eq!(state.summary.theme, Some(ThemeChoice::Light), "an earlier edit was not the pick");
-        state.scheme_saved(7);
-        assert_eq!(state.summary.theme, None);
-
-        // Switched again while the next pick was on its way to the disk: the last thing done holds.
-        state.scheme_edit = Some((8, ThemeChoice::Light));
-        state.switch_scheme(None);
-        state.scheme_saved(8);
-        assert_eq!(state.summary.theme, Some(ThemeChoice::Dark));
-    }
 
     #[test]
     fn a_data_clear_forgets_every_page_draft_and_selection_of_the_window() {

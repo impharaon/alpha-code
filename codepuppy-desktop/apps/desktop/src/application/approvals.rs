@@ -202,7 +202,8 @@ impl HostCore {
     /// account or project than it is of now.
     fn follow_saved_rules(&mut self, changed: bool) {
         let lists = |state: &WindowState| {
-            state.summary.surface == Surface::Settings && state.section == SettingsSectionTab::Permissions
+            state.summary.surface == Surface::Settings
+                && state.parts.settings().section() == SettingsSectionTab::Permissions
         };
         let due = |core: &HostCore, state: &WindowState| {
             let read = state.saved_rules.as_ref().map(|saved| (saved.account_epoch, saved.workspace.clone()));

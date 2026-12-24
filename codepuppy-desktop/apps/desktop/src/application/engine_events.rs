@@ -2200,7 +2200,7 @@ mod tests {
     /// Settings of an earlier version, with permissions approved automatically.
     fn approve_automatically(host: &DesktopHost) {
         let current = host.settings_snapshot().ui;
-        let service = Arc::clone(&host.core.borrow().settings.store);
+        let service = host.settings_service();
         let on = |ui: &mut codepuppy_contracts::settings::CodePuppySettings| {
             ui.permissions.auto_approve = true;
             true

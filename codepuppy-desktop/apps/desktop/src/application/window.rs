@@ -164,11 +164,7 @@ impl DesktopHost {
                 return self.automation_action(window, AutomationAction::RunNow(id));
             }
             CommandRoute::ToggleTheme => {
-                let mut core = self.core.borrow_mut();
-                let saved = core.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
-                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-                state.switch_scheme(saved);
-                core.kernel.generation += 1;
+                self.core.borrow_mut().switch_scheme(window)?;
             }
             CommandRoute::SignIn => {
                 let edition = self.core.borrow().account.host.as_ref().map(|account| account.edition);
@@ -191,11 +187,7 @@ impl DesktopHost {
             CommandRoute::NewWindow => {
                 let WindowSummary { locale, theme, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
                 let opened = self.open_window_with(Surface::Models, locale, theme).window();
-                let mut core = self.core.borrow_mut();
-                let unsaved_scheme = core.windows.get(&window).and_then(|state| state.unsaved_scheme);
-                if let Some(state) = core.windows.get_mut(&opened) {
-                    state.unsaved_scheme = unsaved_scheme;
-                }
+                self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
         }
         Ok(())
@@ -203,7 +195,7 @@ impl DesktopHost {
 
     /// The settings section `window` shows.
     pub fn settings_section(&self, window: WindowId) -> Option<SettingsSectionTab> {
-        self.core.borrow().windows.get(&window).map(|state| state.section)
+        self.core.borrow().windows.get(&window).map(|state| state.parts.settings().section())
     }
 
     /// The Customization Center channel `window` shows, with the entry selected in it.

@@ -90,10 +90,8 @@ impl HostCore {
             DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
         }
         self.switch_surface(window, surface);
-        if let Some(state) = self.windows.get_mut(&window)
-            && let Some(section) = section
-        {
-            state.section = section;
+        if let Some(section) = section {
+            self.go_to_section(window, section);
         }
         // A link to the memory section shows the memory as it is now, like a press on its tab.
         if section == Some(SettingsSectionTab::Memory) {

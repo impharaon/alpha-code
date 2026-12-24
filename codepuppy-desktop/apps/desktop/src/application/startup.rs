@@ -340,11 +340,7 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`. Returns how much of their work is not
     /// confirmed then.
     fn finish_lanes(&mut self, deadline: Instant) -> usize {
-        let settings = self.settings.writer.finish_until(deadline);
-        self.absorb(settings.ended);
-        let memory = self.settings.memory.finish_until(deadline);
-        self.absorb_memory(memory.ended);
-        let mut unconfirmed = settings.unconfirmed + memory.unconfirmed;
+        let mut unconfirmed = self.finish_settings_until(deadline);
         for lane in LaneName::ALL {
             let jobs = self.lane(lane).finish_until(deadline);
             self.absorb_jobs(jobs.ended);
@@ -357,13 +353,11 @@ impl HostCore {
     /// behind.
     fn stop_lanes(&mut self, deadline: Instant) {
         // None accepts anything more before the first is waited for, so they end side by side.
-        self.settings.writer.close();
-        self.settings.memory.close();
+        self.settings.close();
         for lane in LaneName::ALL {
             self.lane(lane).close();
         }
-        self.settings.writer.stop_until(deadline);
-        self.settings.memory.stop_until(deadline);
+        self.settings.stop_until(deadline);
         for lane in LaneName::ALL {
             self.lane(lane).stop_until(deadline);
         }

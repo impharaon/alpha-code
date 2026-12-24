@@ -61,93 +61,6 @@ pub(super) type HostApply = Box<dyn FnOnce(&mut HostCore, &ReceiptTag, bool) -> 
 pub(super) type HostAbort = Box<dyn FnOnce(&mut HostCore, &ReceiptTag) + Send>;
 
 impl HostCore {
-    /// Queues a memory job of this host's scope.
-    pub(super) fn submit_memory(&mut self, purpose: MemoryPurpose, request: MemoryRequest) {
-        let job = MemoryJob { purpose, scope: self.settings.memory_scope.clone(), request };
-        self.kernel.submitted += 1;
-        self.settings.memory.submit(job);
-    }
-
-    /// Applies finished memory jobs to the windows they are for. Results of another scope are not
-    /// this host's and are dropped.
-    pub(super) fn absorb_memory(&mut self, ready: Vec<MemoryDone>) -> bool {
-        if ready.is_empty() {
-            return false;
-        }
-        for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
-            if scope != self.settings.memory_scope {
-                continue;
-            }
-            match purpose {
-                MemoryPurpose::Observe(only) => {
-                    for (window, state) in self.windows.iter_mut() {
-                        if only.is_none_or(|only| only == *window) {
-                            state.memory.observe(result.clone());
-                        }
-                    }
-                }
-                MemoryPurpose::Reload(window) => {
-                    if let Some(state) = self.windows.get_mut(&window) {
-                        state.memory.reload(result);
-                    }
-                }
-                MemoryPurpose::Write(window) => {
-                    // Every other window adopts what the write left, whatever the outcome.
-                    let stored = match &result {
-                        Ok(projection) => Some(projection.clone()),
-                        Err(codepuppy_workspace::MemoryError::RevisionConflict { current }) => {
-                            Some((**current).clone())
-                        }
-                        Err(_) => None,
-                    };
-                    for (other, state) in self.windows.iter_mut() {
-                        if *other == window {
-                            state.memory.written(seq, saved_text.as_deref(), result.clone());
-                        } else if let Some(stored) = &stored {
-                            state.memory.observe(Ok(stored.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        self.kernel.generation += 1;
-        true
-    }
-
-    /// Applies finished settings writes to the windows that asked for them.
-    pub(super) fn absorb(&mut self, ready: Vec<WriteDone>) -> bool {
-        if ready.is_empty() {
-            return false;
-        }
-        let published = self.settings.shared_snapshot();
-        for WriteDone { window, seq, effect } in ready {
-            let Some(state) = self.windows.get_mut(&window) else { continue };
-            match effect {
-                SettingsEffect::Committed { .. } => {
-                    // An older edit landing after a newer one was refused does not answer for it.
-                    state.settings_error.committed(seq);
-                    state.scheme_saved(seq);
-                    // The window now shows its own commit; its next edit is based on it.
-                    if let Some(presented) = state.presented.as_mut() {
-                        presented.settings.clone_from(&published.ui);
-                    }
-                    // A typed value that is now the committed one is no longer a draft.
-                    let ui = published.ui.as_ref().map(|authority| &authority.value);
-                    let endpoints = published.endpoints.as_ref();
-                    state.text_drafts.retain(|field, draft| {
-                        field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
-                    });
-                }
-                // The page says it beside the control, once: the scheme holds for this window, unsaved.
-                SettingsEffect::Refused(_) if published.ui.is_none() && state.scheme_unsaved(seq) => {}
-                SettingsEffect::Refused(code) => state.settings_error.refused(seq, code),
-            }
-        }
-        self.sync_preference(&published);
-        self.kernel.generation += 1;
-        true
-    }
-
     /// Hands `work` to the lane of `job`, tagged with `window` and the current fence, after whatever
     /// the start still has to restore on that lane. A full or stopped lane refuses at once; the work
     /// never runs on this thread.
@@ -226,6 +139,20 @@ impl HostCore {
             return false;
         }
         for outcome in ended {
+            let outcome = match outcome {
+                LaneOutcome::Completed {
+                    meta: (_, HostJob::Settled(_, ticket)),
+                    result: HostOutcome::Settled(receipt),
+                } => {
+                    self.settle_receipt(&ticket, receipt);
+                    continue;
+                }
+                LaneOutcome::Aborted { meta: (_, HostJob::Settled(_, ticket)) } => {
+                    self.lost(*ticket, HostError::Interrupted);
+                    continue;
+                }
+                other => other,
+            };
             let receipt = match outcome {
                 LaneOutcome::Completed { meta: (tag, _), result } => Receipt { tag, outcome: result },
                 LaneOutcome::Aborted { meta: (tag, job) } => Receipt { tag, outcome: HostOutcome::Aborted(job) },
@@ -333,6 +260,7 @@ impl HostCore {
                 None
             }
             HostOutcome::Apply(apply) => apply(self, &tag, current),
+            HostOutcome::Settled(_) => None,
             HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
         };
         // A failure is shown until a later press of the window is accepted: older work finishing
@@ -411,6 +339,7 @@ impl HostCore {
                 self.clear_step_ended(ticket.lost());
                 return None;
             }
+            HostJob::Settled(..) => {}
             HostJob::Work { on_abort, .. } => {
                 if let Some(put_back) = on_abort {
                     put_back(self, tag);
@@ -517,35 +446,9 @@ impl HostCore {
             self.approvals.view = view;
         }
     }
-
-    /// Asks for a fresh read of the memory for every window (or only `only`); the windows take it
-    /// when it arrives.
-    pub(super) fn observe_memory(&mut self, only: Option<WindowId>) {
-        self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
-    }
 }
 
 impl DesktopHost {
-    /// Absorbs settings writes that have finished, without waiting. Returns whether any did.
-    pub fn poll_settings(&self) -> bool {
-        let mut core = self.core.borrow_mut();
-        let ready = core.settings.writer.drain();
-        core.absorb(ready)
-    }
-
-    /// Waits for every queued settings write and absorbs the results. Never called from a frame:
-    /// tests, the headless smoke run and shutdown use it.
-    pub fn flush_settings(&self) {
-        let mut core = self.core.borrow_mut();
-        let ready = core.settings.writer.finish();
-        core.absorb(ready);
-    }
-
-    /// Settings writes queued and not yet absorbed.
-    pub fn pending_settings_writes(&self) -> usize {
-        self.core.borrow().settings.writer.pending()
-    }
-
     /// Absorbs finished settings writes and memory jobs, without waiting. Returns whether any
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
@@ -559,11 +462,7 @@ impl DesktopHost {
                 core.open_waiting(window);
             }
         }
-        let ready = core.settings.writer.drain();
-        let settings = core.absorb(ready);
-        let ready = core.settings.memory.drain();
-        let memory = core.absorb_memory(ready);
-        let mut changed = settings | memory;
+        let mut changed = core.absorb_settings();
         for lane in LaneName::ALL {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
@@ -609,24 +508,12 @@ impl DesktopHost {
         self.poll_automation_schedule() | self.poll_background()
     }
 
-    /// Waits for every queued memory job and absorbs the results. Never called from a frame.
-    pub fn flush_memory(&self) {
-        let mut core = self.core.borrow_mut();
-        let ready = core.settings.memory.finish();
-        core.absorb_memory(ready);
-    }
-
     /// Waits for every queued settings write, memory job, host job and prompt. Never called from a
     /// frame: tests, the headless smoke run and shutdown use it.
     pub fn flush_background(&self) {
         self.flush_settings();
         self.flush_memory();
         self.core.borrow_mut().finish_all();
-    }
-
-    /// Memory jobs queued and not yet absorbed.
-    pub fn pending_memory_jobs(&self) -> usize {
-        self.core.borrow().settings.memory.pending()
     }
 
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and

@@ -95,7 +95,7 @@ impl Part for Tabs {
             });
             let line = el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(2.0).radius(1.0);
             let tab = row()
-                .key(item_key(self.key.as_str(), index))
+                .key(item.key_in(self.key.as_str(), index))
                 .role(Role::Tab.aria())
                 .label(name.clone())
                 .focusable(true)

@@ -229,12 +229,12 @@ fn switch_toggles_from_a_pointer_press_and_paints_its_state() {
     let elements = rt.elements();
     let index = elements.iter().position(|info| info.key.as_deref() == Some("settings/auto-save")).unwrap();
     let track = elements.iter().find(|info| info.parent == Some(index) && info.role != "text").unwrap();
-    assert_eq!(track.fill, palette.accent_solid.color());
+    assert_eq!(track.fill, palette.primary.color());
     press_at(&mut rt, "settings/auto-save");
     assert!(!rt.state.auto_save);
     let elements = rt.elements();
     let track = elements.iter().find(|info| info.parent == Some(index) && info.role != "text").unwrap();
-    assert_eq!(track.fill, palette.border_strong.color());
+    assert_eq!(track.fill, palette.inset_background.color());
 }
 
 #[test]
@@ -277,8 +277,8 @@ fn choice_pills_form_a_radio_group_and_disabled_buttons_ignore_presses() {
     assert_eq!((steer.role, steer.label.as_deref()), ("radio", Some("插入")));
     press_at(&mut rt, "settings/followup-steer");
     assert_eq!(rt.state.followup, PromptDelivery::Steer);
-    assert_eq!(element(&rt, "settings/followup-steer").fill, Palette::LIGHT.accent_subtle.color());
-    assert_eq!(element(&rt, "settings/followup-queue").fill, Palette::LIGHT.muted_background.color());
+    assert_eq!(element(&rt, "settings/followup-steer").fill, Palette::LIGHT.primary.color());
+    assert_eq!(element(&rt, "settings/followup-queue").fill, Color::TRANSPARENT);
     let send = element(&rt, "conversation/send");
     assert_eq!((send.role, send.disabled), ("button", true));
     press_at(&mut rt, "conversation/send");

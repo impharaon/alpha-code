@@ -11,11 +11,12 @@ use rune::{
     text_input,
 };
 
-use crate::components::{TextSize, field_frame, overlay_layer};
-use crate::render::UiIntent;
+use crate::components::{Badge, Button, FilterChip, InlineNotice, Switch, TextSize, field_frame, overlay_layer};
+use crate::i18n::{I18nCatalog, Locale};
+use crate::render::{RenderContext, UiIntent, render_node};
 use crate::theme::{DesktopTheme, Palette, Swatch, Tone};
 use crate::tokens::leading;
-use crate::{Choice, Role, TabsIntent, tabs_key};
+use crate::{Choice, Node, Role, TabsIntent, tabs_key};
 
 /// Key of the outer window frame built by [`app_frame`].
 pub const FRAME_KEY: &str = "app/frame";
@@ -173,7 +174,17 @@ where
         .on_press(move |state: &mut S| on_select(state, key))
 }
 
-/// An on/off switch (`role="switch"`): label text beside a track whose thumb sits right when on.
+/// A control that is drawn outside a page: its words are given as they are, and a press on it runs
+/// `on_press`. In a page the same control is a node.
+fn drawn<S: 'static>(control: impl Into<Node>, theme: &DesktopTheme, on_press: impl Fn(&mut S) + 'static) -> El {
+    let catalog = I18nCatalog::new(Locale::default());
+    render_node(&control.into(), RenderContext { catalog: &catalog, theme }, move |state: &mut S, _| on_press(state))
+}
+
+/// What the only control of a [`drawn`] tree sends. Whoever drew it knows what the press means.
+const PRESSED: UiIntent = UiIntent::Command("pressed");
+
+/// An on/off switch (`role="switch"`): a [`Switch`].
 pub fn switch_control<S: 'static>(
     key: &str,
     label: &str,
@@ -181,28 +192,10 @@ pub fn switch_control<S: 'static>(
     theme: &DesktopTheme,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let track_fill = if checked { palette.accent_solid } else { palette.border_strong };
-    let thumb = el().size(16.0, 16.0).radius(8.0).fill(paint(palette.text_on_accent));
-    let gap = el().grow(1.0);
-    let track = row().size(36.0, 20.0).radius(10.0).padding(2.0).items_center().fill(paint(track_fill));
-    let track = if checked { track.child(gap).child(thumb) } else { track.child(thumb).child(gap) };
-    row()
-        .key(key)
-        .role(Role::Switch.aria())
-        .label(label)
-        .focusable(true)
-        .checked(checked)
-        .items_center()
-        .gap(theme.space(3))
-        .padding(theme.space(1))
-        .child(control_label(label, type_scale.regular(type_scale.body), palette.text_primary))
-        .child(track)
-        .on_press(on_press)
+    drawn(Switch::new(key.to_owned(), label.to_owned(), checked).press(PRESSED), theme, on_press)
 }
 
-/// One choice of a single-selection group (`role="radio"`), drawn as a pill.
+/// One choice of a single-selection group (`role="radio"`), drawn as a [`FilterChip`].
 pub fn choice_pill<S: 'static>(
     key: &str,
     label: &str,
@@ -210,29 +203,11 @@ pub fn choice_pill<S: 'static>(
     theme: &DesktopTheme,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let (fill, stroke, ink) = if selected {
-        (palette.accent_subtle, palette.accent, palette.accent)
-    } else {
-        (palette.muted_background, palette.border, palette.text_secondary)
-    };
-    el().key(key)
-        .role(Role::Radio.aria())
-        .label(label)
-        .focusable(true)
-        .checked(selected)
-        .px(theme.space(3))
-        .py(theme.space(1) + 2.0)
-        .radius(999.0)
-        .fill(paint(fill))
-        .border(1.0, paint(stroke))
-        .max_w_full()
-        .child(control_label(label, type_scale.regular(type_scale.label), ink))
-        .on_press(on_press)
+    let chip = FilterChip::new(key.to_owned(), label.to_owned(), selected).press(PRESSED);
+    drawn(chip, theme, on_press).role(Role::Radio.aria())
 }
 
-/// A push button (`role="button"`). A disabled button stays reachable by keyboard and screen
+/// A push button (`role="button"`): a [`Button`]. A disabled one stays reachable by keyboard and screen
 /// reader, reads as dimmed, and never runs `on_press`.
 pub fn action_button<S: 'static>(
     key: &str,
@@ -242,75 +217,28 @@ pub fn action_button<S: 'static>(
     theme: &DesktopTheme,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let (fill, stroke, ink) = match (enabled, primary) {
-        (false, _) => (palette.muted_background, palette.border, palette.text_disabled),
-        (true, true) => (palette.accent_solid, palette.accent_solid, palette.text_on_accent),
-        (true, false) => (palette.panel_background, palette.border_strong, palette.text_primary),
-    };
-    let button = el()
-        .key(key)
-        .role(Role::Button.aria())
-        .label(label)
-        .focusable(true)
-        .disabled(!enabled)
-        .px(theme.space(4))
-        .py(theme.space(2))
-        .radius(theme.radius())
-        .fill(paint(fill))
-        .border(1.0, paint(stroke))
-        .max_w_full()
-        .child(control_label(label, type_scale.strong(type_scale.label), ink));
-    if enabled { button.on_press(on_press) } else { button }
-}
-
-/// A banner announcing state (`role="status"` or `role="alert"`) in a status tone. Its accessible
-/// name is the title, so the drawn title is not read a second time; the detail is its content.
-pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone: Tone, theme: &DesktopTheme) -> El {
-    let colors = theme.palette.tone(tone);
-    let type_scale = &theme.typography;
-    let banner = col()
-        .key(key)
-        .role(role.role().aria())
-        .label(title)
-        .live_region(role.live())
-        .w_full()
-        .gap(theme.space(1))
-        .padding(theme.space(3))
-        .radius(theme.radius())
-        .fill(paint(colors.surface))
-        .border(1.0, paint(colors.foreground))
-        .child(
-            text(title.to_owned())
-                .font(type_scale.strong(type_scale.body))
-                .color(paint(colors.on_surface))
-                .wrap()
-                .a11y_hidden(),
-        );
-    if detail.is_empty() {
-        banner
+    let button = if primary {
+        Button::primary(key.to_owned(), label.to_owned())
     } else {
-        banner.child(
-            text(detail.to_owned()).font(type_scale.regular(type_scale.label)).color(paint(colors.on_surface)).wrap(),
-        )
-    }
+        Button::new(key.to_owned(), label.to_owned())
+    };
+    drawn(button.enabled(enabled).press(PRESSED), theme, on_press)
 }
 
-/// A short status label in a tone (`role="status"`), drawn as a pill: risk, provenance or state.
+/// A banner announcing state (`role="status"` or `role="alert"`) in a status tone: an [`InlineNotice`]. Its
+/// accessible name is the title, so the drawn title is not read a second time; the detail is its content.
+pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone: Tone, theme: &DesktopTheme) -> El {
+    let notice = if detail.is_empty() {
+        InlineNotice::new(key.to_owned(), tone, title.to_owned())
+    } else {
+        InlineNotice::new(key.to_owned(), tone, detail.to_owned()).title(title.to_owned())
+    };
+    drawn(notice, theme, |_: &mut ()| {}).role(role.role().aria()).live_region(role.live())
+}
+
+/// A short status label in a tone (`role="status"`), drawn as a [`Badge`]: risk, provenance or state.
 pub fn status_badge(key: &str, label: &str, tone: Tone, theme: &DesktopTheme) -> El {
-    let colors = theme.palette.tone(tone);
-    let type_scale = &theme.typography;
-    el().key(key)
-        .role(Role::Status.aria())
-        .label(label)
-        .px(theme.space(2))
-        .py(theme.space(1) / 2.0)
-        .radius(999.0)
-        .fill(paint(colors.surface))
-        .border(1.0, paint(colors.foreground))
-        .max_w_full()
-        .child(control_label(label, type_scale.strong(type_scale.label), colors.on_surface))
+    drawn(Badge::new(key.to_owned(), label.to_owned()).tone(tone), theme, |_: &mut ()| {}).role(Role::Status.aria())
 }
 
 /// Key of the text element inside a [`text_preview_box`] or [`composer_box`] keyed `key`.

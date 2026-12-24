@@ -7,7 +7,7 @@ use super::field::Around;
 use super::item::{Chosen, Item, ListKey, item_key};
 use super::layout::{TextSize, Weight};
 use super::popup::{Hung, Place, popup_body};
-use super::{ChoiceLabel, Fact, Gate, OptionalLabel, Part, Role, Width};
+use super::{ChoiceLabel, Fact, Gate, OptionalLabel, Part, Role, UiIntent, Width};
 use crate::i18n::Message;
 use crate::icons::{IconName, icon};
 
@@ -85,19 +85,38 @@ impl Select {
 
 /// One line of a popup that can be chosen, with the highlight the keys and the pointer share.
 pub(crate) fn popup_line(draw: &Draw<'_>, key: String, role: Role, name: String) -> El {
+    line(draw, key, role, name).no_focus_ring().focus_highlight(draw.palette().overlay_hover.color())
+}
+
+fn line(draw: &Draw<'_>, key: String, role: Role, name: String) -> El {
     row()
         .key(key)
         .role(role.aria())
         .label(name)
         .focusable(true)
-        .no_focus_ring()
-        .focus_highlight(draw.palette().overlay_hover.color())
         .w_full()
         .items_center()
         .gap(8.0)
         .px(8.0)
         .py(draw.inset(30.0, TextSize::Label))
         .radius(radius::SM)
+}
+
+/// One choice of a [`Node::Listbox`], which looks like the options of a select; a press sends `choose`.
+pub(crate) fn listbox_option(draw: &Draw<'_>, key: String, choice: &crate::Choice, choose: UiIntent) -> El {
+    let palette = draw.palette();
+    let ink = if choice.enabled { palette.text_primary } else { palette.text_disabled };
+    let label = draw.say(&choice.label);
+    let option = ringed(line(draw, key, Role::Option, label.clone()), palette)
+        .a11y_selected(choice.selected)
+        .child(draw.label(label, TextSize::Label, Weight::Regular, ink))
+        .child(rest(8.0))
+        .children(choice.selected.then(|| icon(IconName::Check, 14.0, palette.text_primary)));
+    if choice.enabled {
+        soft(option).hover_fill(palette.overlay_hover.color()).press_on_return().on_press(draw.press(choose))
+    } else {
+        option.disabled(true)
+    }
 }
 
 impl Part for Select {

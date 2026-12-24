@@ -429,7 +429,7 @@ fn approval_banner_is_non_modal_and_carries_the_risk_badge() {
     let bar = a11y(&rt, BAR);
     assert_eq!((bar.role(), bar.label()), (A11yRole::Group, Some("等待你批准的工具请求")));
     let risk = a11y(&rt, &approval_part_key(BAR, "risk"));
-    assert_eq!((risk.role(), risk.label()), (A11yRole::Status, Some("高风险")));
+    assert_eq!((risk.role(), risk.label()), (A11yRole::Label, Some("高风险")));
     assert_eq!(element(&rt, &approval_part_key(BAR, "risk")).fill, Palette::LIGHT.tone(Tone::Danger).surface.color());
     assert_eq!(element(&rt, &approval_part_key(BAR, "title")).text.as_deref(), Some("运行命令：cargo test"));
     assert_eq!(element(&rt, &approval_part_key(BAR, "detail")).text.as_deref(), Some("在当前工作区内执行"));
@@ -649,6 +649,26 @@ fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
             );
         }
     }
+}
+
+/// Another row under the pointer, because it moves or because the list scrolls, takes the focus nowhere: what
+/// the keys reached stays reached, and Return picks that. Only a menu and an open select follow the pointer.
+#[test]
+fn a_row_that_comes_under_the_pointer_leaves_the_focus_to_the_keys() {
+    let choices = (0..6).map(|index| Choice::text("page/option", format!("第 {index} 项"), index == 2, true)).collect();
+    let mut rt =
+        runtime(Page::new(Node::Listbox { key: "page/list", message: Message::ModelsListLabel.key(), choices }));
+    press_at(&mut rt, "page/option#4");
+    key(&mut rt, Key::Home);
+    assert_eq!(focused(&rt).as_deref(), Some("page/option#0"));
+    let (x, y) = rt.find("page/option#3").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("page/option#0"), "nobody pressed anything");
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: "page/list", index: 0 }));
 }
 
 /// A page whose tab `selected` is chosen, with that tab's own button and an open or closed list

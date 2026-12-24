@@ -23,6 +23,8 @@ pub struct Item {
     pub is_running: bool,
     /// What the button that closes a tab sends.
     pub close: Option<UiIntent>,
+    /// The key a [`Node::Tabs`](crate::Node::Tabs) gives its tab, in place of `list#index`.
+    pub(crate) key: Option<String>,
     pub(crate) gate: Gate,
 }
 
@@ -35,6 +37,7 @@ impl Item {
             count: None,
             is_running: false,
             close: None,
+            key: None,
             gate: Gate::default(),
         }
     }
@@ -53,6 +56,11 @@ impl Item {
         fn closes(intent: impl Into<UiIntent>) => close = Some(intent.into());
     }
     gated!();
+
+    /// Its key, at `index` of the list `list`.
+    pub(crate) fn key_in(&self, list: &str, index: usize) -> String {
+        self.key.clone().unwrap_or_else(|| item_key(list, index))
+    }
 
     pub(crate) fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(Some(&self.label)));
@@ -135,6 +143,6 @@ pub(crate) fn item_key(key: &str, index: usize) -> String {
 
 /// The item Tab enters the list `key` at: the chosen one, if it can be reached.
 pub(crate) fn entry_key(key: &str, items: &[Item], chosen: Option<usize>) -> Option<String> {
-    let index = chosen.filter(|index| items.get(*index).is_some_and(|item| item.gate.is_enabled))?;
-    Some(item_key(key, index))
+    let index = chosen?;
+    items.get(index).filter(|item| item.gate.is_enabled).map(|item| item.key_in(key, index))
 }

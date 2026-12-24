@@ -33,10 +33,10 @@ impl Tone {
     pub const ALL: [Tone; 5] = [Tone::Neutral, Tone::Info, Tone::Success, Tone::Warning, Tone::Danger];
 }
 
-/// The tone a risk badge (#1314) is drawn in: low is neutral, mid warns, high is dangerous.
+/// The tone a risk badge (#1314) is drawn in: low is green, mid warns, high is dangerous.
 pub const fn risk_tone(risk: RiskClassification) -> Tone {
     match risk {
-        RiskClassification::Low => Tone::Neutral,
+        RiskClassification::Low => Tone::Success,
         RiskClassification::Mid => Tone::Warning,
         RiskClassification::High => Tone::Danger,
     }

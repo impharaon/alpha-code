@@ -129,6 +129,7 @@ pub use toggle::{Checkbox, Checked, RadioGroup, RadioLook, Switch};
 pub(crate) use draw::{Draw, Host};
 pub(crate) use field::field_frame;
 pub(crate) use memory::Memory;
+pub(crate) use select::listbox_option;
 
 /// The key of a component: written in the page, or put together for one of many.
 pub type NodeKey = Cow<'static, str>;

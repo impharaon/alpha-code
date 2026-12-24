@@ -472,7 +472,7 @@ function checkEvidence({ policy, evidence }: G9Options, report: Report) {
     if (!/^24\.\d+\.\d+$/.test(String(node))) fail("builds." + build + ".runtime.node is " + JSON.stringify(node) + ", not the standalone Node 24")
     same(["crossing", build, "sameNextRequest"], ROUTES)
     same(["crossing", build, "givesBackTheAnswers"], ROUTES)
-    if (typeof at("clientCertificate", build, "holds") !== "boolean") fail("clientCertificate." + build + " says nothing of a request with a client certificate")
+    same(["clientCertificate", build, "holds"], true)
   }
   const [comparisons, equal] = [at("sideBySide", "comparisons"), at("sideBySide", "equal")].map(Number)
   if (!(comparisons! > 0)) fail("sideBySide.comparisons compares nothing")

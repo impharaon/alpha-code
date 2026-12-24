@@ -25,7 +25,7 @@ fn a_job_is_written_down_as_the_system_reads_it() {
         arguments: vec![String::from("--scheduled-wake")],
         times: WakeTimes::At(times),
     };
-    let written = plist(&job, "app.wake.daily", "app").unwrap();
+    let written = plist(&job, "app.wake.daily", "app", None).unwrap();
     for part in [
         "<key>Label</key><string>app.wake.daily</string>",
         "<key>AssociatedBundleIdentifiers</key><string>app</string>",
@@ -37,7 +37,7 @@ fn a_job_is_written_down_as_the_system_reads_it() {
         assert!(written.contains(part), "{part} is not in {written}");
     }
     job.times = WakeTimes::Every { minutes: 5 };
-    assert!(plist(&job, "l", "app").unwrap().contains("<key>StartInterval</key><integer>300</integer>"));
+    assert!(plist(&job, "l", "app", None).unwrap().contains("<key>StartInterval</key><integer>300</integer>"));
     for refused in ["", "a/b", "a b", "../x", "名"] {
         assert_eq!(WakeName::new(refused), None, "{refused}");
     }
@@ -104,7 +104,7 @@ mod launchd {
 
         /// Has the system start the job now, as it does when it is due.
         fn is_due(&self) {
-            assert!(self.wakes.ask(["kickstart", &self.service()]).unwrap().succeeded);
+            assert_eq!(self.wakes.ask(["kickstart", &self.service()]).unwrap().code, Some(0));
         }
 
         fn note(&self, what: &str, text: &str) {
@@ -136,7 +136,8 @@ mod launchd {
 
     impl Drop for Computer {
         fn drop(&mut self) {
-            self.wakes.remove(&name("due")).ok();
+            // Not left to what is tried here.
+            Command::new("/bin/launchctl").args(["bootout", &self.service()]).output().ok();
             fs::write(self.folder.join("end"), "").ok();
             for (pid, _) in self.noted("host") {
                 signal("-CONT", pid);
@@ -231,7 +232,7 @@ mod launchd {
 
         wakes.remove(&name("due")).unwrap();
         assert_eq!(wakes.registered(), Ok(Vec::new()));
-        assert!(!wakes.is_loaded(&wakes.label(&name("due"))).unwrap());
+        assert_eq!(wakes.loaded(&wakes.label(&name("due"))), Ok(None));
         assert_eq!(fs::read_dir(computer.folder.join("agents")).unwrap().count(), 0);
         assert_eq!(wakes.remove(&name("due")), Ok(()), "what is not there is removed");
         assert!(runs(host));
@@ -277,5 +278,139 @@ mod launchd {
 
         assert_eq!(fs::read(wakes.file(&wakes.label(&first.name))).unwrap(), written);
         assert!(system().contains("\"Minute\" => 17"), "{}", system());
+    }
+
+    /// `launchctl` in front of which the shell lines `first` run.
+    fn before(computer: &Computer, name: &str, first: &str) -> LaunchdWakes {
+        let program = computer.folder.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{first}\nexec /bin/launchctl \"$@\"\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        LaunchdWakes { launchctl: program, ..computer.wakes.clone() }
+    }
+
+    fn is_due_at(computer: &Computer, hour: u8, minute: u8) -> bool {
+        let text = computer.wakes.ask(["print", &computer.service()]).unwrap().text;
+        text.contains(&format!("\"Hour\" => {hour}\n")) && text.contains(&format!("\"Minute\" => {minute}\n"))
+    }
+
+    fn state(wakes: &LaunchdWakes) -> Vec<WakeState> {
+        wakes.registered().unwrap().into_iter().map(|wake| wake.state).collect()
+    }
+
+    #[test]
+    fn an_application_that_moved_is_noticed_and_registers_its_job_again() {
+        let computer = Computer::new("moved");
+        let [here, there] = ["here", "there"].map(|name| computer.folder.join(name));
+        fs::write(&here, "#!/bin/sh\n").unwrap();
+        let job = |program: &Path| WakeJob { program: program.to_path_buf(), ..computer.job(at(3, 17)) };
+        computer.wakes.register(&job(&here)).unwrap();
+        assert_eq!(state(&computer.wakes), [WakeState::Armed]);
+        fs::rename(&here, &there).unwrap();
+        assert_eq!(state(&computer.wakes), [WakeState::ProgramGone]);
+        computer.wakes.register(&job(&there)).unwrap();
+        assert_eq!(state(&computer.wakes), [WakeState::Armed]);
+        let text = computer.wakes.ask(["print", &computer.service()]).unwrap().text;
+        assert!(text.contains(&format!("program = {}\n", there.display())), "{text}");
+    }
+
+    /// The process that replaced a job ended after it wrote the new one down and before the system had it.
+    #[test]
+    fn a_replacement_that_was_broken_off_is_finished_by_the_next_one() {
+        let computer = Computer::new("broken-off");
+        let ends = before(&computer, "ends", "case \"$1\" in bootout|bootstrap) exit 5;; esac");
+        computer.wakes.register(&computer.job(at(3, 17))).unwrap();
+        let later = computer.job(at(4, 18));
+        let file = computer.wakes.file(&computer.wakes.label(&later.name));
+        let kept = fs::read(&file).unwrap();
+        // Neither what it had is dropped nor the new one loaded, and the file is what it would be by then.
+        assert_eq!(ends.register(&later), Err(SystemFailure::Unknown));
+        assert_eq!(fs::read(&file).unwrap(), kept);
+        let other = LaunchdWakes { agents: computer.folder.join("root"), ..ends.clone() };
+        let written = {
+            let label = computer.wakes.label(&later.name);
+            let mark = sha256(plist(&later, &label, &other.application, None).unwrap().as_bytes()).to_hex();
+            plist(&later, &label, &other.application, Some(&mark)).unwrap()
+        };
+        write_down(&file, written.as_bytes()).unwrap();
+        assert!(is_due_at(&computer, 3, 17));
+
+        computer.wakes.register(&later).unwrap();
+        assert!(is_due_at(&computer, 4, 18), "the system starts it at the time before");
+        // Another one of the same job changes nothing: the system tells the user of each it is given.
+        let untouched = before(&computer, "untouched", "case \"$1\" in bootout|bootstrap) exit 5;; esac");
+        assert_eq!(untouched.register(&later), Ok(()));
+        fs::remove_file(&file).unwrap();
+        assert_eq!(untouched.register(&later), Ok(()), "only the file is missing");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_job_is_removed_when_the_folder_it_was_written_in_is_gone() {
+        let computer = Computer::new("no-folder");
+        let service = computer.service();
+        computer.wakes.register(&computer.job(at(3, 17))).unwrap();
+        fs::remove_dir_all(computer.folder.join("agents")).unwrap();
+        assert_eq!(state(&computer.wakes), [WakeState::Armed], "the system still starts it");
+        assert_eq!(computer.wakes.remove(&name("due")), Ok(()));
+        assert_eq!(computer.wakes.ask(["print", &service]).unwrap().code, Some(NO_SUCH_JOB), "the system has it");
+        assert_eq!(computer.wakes.registered(), Ok(Vec::new()));
+        fs::create_dir(computer.folder.join("agents")).unwrap();
+    }
+
+    #[test]
+    fn a_question_the_system_does_not_answer_is_a_failure_and_no_state() {
+        let computer = Computer::new("silent");
+        computer.wakes.register(&computer.job(at(3, 17))).unwrap();
+        for silent in ["list", "print-disabled", "print"] {
+            let wakes = before(&computer, silent, &format!("[ \"$1\" = {silent} ] && exit 5"));
+            assert_eq!(wakes.registered(), Err(SystemFailure::Unknown), "{silent}");
+        }
+        // The system neither drops it nor says that it is not there: nobody may take it for removed.
+        let wakes = before(&computer, "keeps", "case \"$1\" in bootout|print) exit 5;; esac");
+        assert_eq!(wakes.remove(&name("due")), Err(SystemFailure::Unknown));
+        assert!(is_due_at(&computer, 3, 17));
+    }
+
+    /// The first replacement is refused while a second one is asked for: it puts back what was there before
+    /// the second one and not after it.
+    #[test]
+    fn a_replacement_that_fails_does_not_undo_a_later_one() {
+        let computer = Computer::new("two");
+        computer.wakes.register(&computer.job(at(3, 17))).unwrap();
+        let [asked, go] = ["asked", "go"].map(|name| computer.folder.join(name));
+        let refuses = format!(
+            "if [ \"$1\" = bootstrap ] && grep -q '<integer>18<' \"$3\"; then\n\
+             touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; exit 5; fi",
+            asked.display(),
+            go.display()
+        );
+        let wakes = before(&computer, "refuses", &refuses);
+        thread::scope(|scope| {
+            let first = scope.spawn(|| wakes.register(&computer.job(at(4, 18))));
+            computer.until("the first one is under way", |_| asked.exists());
+            let second = scope.spawn(|| wakes.register(&computer.job(at(5, 19))));
+            // Enough for one that waits for nobody.
+            let until = Instant::now() + Duration::from_secs(2);
+            while !second.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::write(&go, "").unwrap();
+            assert_eq!(first.join().unwrap(), Err(SystemFailure::Unknown));
+            assert_eq!(second.join().unwrap(), Ok(()));
+        });
+        assert!(is_due_at(&computer, 5, 19), "the later one was undone");
+    }
+
+    /// Whoever may write in the folder could have a link there under a name that is known before.
+    #[test]
+    fn what_is_written_down_follows_no_link() {
+        let computer = Computer::new("link");
+        let (agents, other) = (computer.folder.join("agents"), computer.folder.join("other"));
+        fs::write(&other, "kept").unwrap();
+        let label = computer.wakes.label(&name("due"));
+        std::os::unix::fs::symlink(&other, agents.join(format!("{label}.next"))).unwrap();
+        computer.wakes.register(&computer.job(at(3, 17))).unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "kept");
+        fs::remove_file(agents.join(format!("{label}.next"))).ok();
     }
 }

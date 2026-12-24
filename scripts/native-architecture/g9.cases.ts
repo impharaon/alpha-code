@@ -324,11 +324,11 @@ test("a receipt with a wrong observation is refused", () => {
     [["withoutTheModule", "noModule", "requests"], 1],
     [["withoutTheModule", "noCargo", "built"], true],
     [["crossing", "native267", "sameNextRequest"], ["platform", "byok"]],
+    [["clientCertificate", "native267RustAi", "holds"], false],
     [["sideBySide", "stepsNotClosed"], 2],
   ]
   for (const [path, value] of wrong) refused(path, value, `${path.join(".")} is ${JSON.stringify(value)}, not `)
   refused(["builds", "native267RustAi", "runtime", "node"], "22.17.0", `builds.native267RustAi.runtime.node is "22.17.0", not the standalone Node 24`)
-  refused(["clientCertificate", "native267"], undefined, "clientCertificate.native267 says nothing of a request with a client certificate")
   expect(messages(receipt(["sideBySide", "comparisons"], 0))).toContain("G9 t12-evidence: sideBySide.comparisons compares nothing")
   refused(["sideBySide", "equal"], 0, "sideBySide.equal is 0 of ")
   refused(["codepuppyRevision"], "HEAD", "codepuppyRevision is no full commit id")

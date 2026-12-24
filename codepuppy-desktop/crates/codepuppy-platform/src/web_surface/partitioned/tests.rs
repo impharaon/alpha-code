@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId};
 use codepuppy_contracts::primitives::Redacted;
+use raw_window_handle::HasWindowHandle;
 
 use super::super::EpochWipeReport;
 use super::super::{
@@ -307,6 +308,66 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
     drop(answer);
     assert_eq!(wipe.join().unwrap().wiped, [partition("wallet-epoch-1")]);
     assert_eq!(undisturbed, Ok(()), "closing a view and the next sign-out do not wait for the disk");
+}
+
+/// A wallet is opened while another window draws: whatever the disk is asked for meanwhile, and however long
+/// it takes, no other view waits for it, and neither does a sign-out. That ends the wallet that is on its
+/// way, and the next wipe leaves nothing of it.
+#[test]
+fn a_wallet_that_waits_for_the_disk_holds_up_nothing_that_is_drawn() {
+    struct NoWindow;
+    impl HasWindowHandle for NoWindow {
+        fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::Unavailable)
+        }
+    }
+    const LONG: Duration = Duration::from_secs(5);
+    let bounds = Some(SurfaceBounds { x: 0, y: 0, width: 320, height: 200 });
+    let (second, third) = (AccountEpoch::new(2), AccountEpoch::new(3));
+    // What an account left is looked for, its directory made, its cookie written and read again.
+    for waits_at in 1..=4 {
+        let root = DataRoot::new();
+        let carrier = Arc::new(root.run(1));
+        carrier.begin_account_epoch(second, WalletOwner::Restored(account("b")));
+        let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, second).unwrap();
+        let (reached, at_the_disk) = mpsc::channel();
+        let (answer, answered) = mpsc::channel::<()>();
+        let answered = Mutex::new(answered);
+        carrier.backend().watch_disk(move || {
+            reached.send(()).ok();
+            answered.lock().unwrap().recv_timeout(LONG).ok();
+        });
+        let opening = Arc::clone(&carrier);
+        let open = std::thread::spawn(move || opening.open_wallet(second, WALLET_URL, session("b", "ticket")));
+        for before in 1..=waits_at {
+            at_the_disk.recv_timeout(LONG).unwrap_or_else(|_| panic!("the disk is used {before} times"));
+            if before < waits_at {
+                answer.send(()).unwrap();
+            }
+        }
+
+        let (drawn, seen) = mpsc::channel();
+        let drawing = Arc::clone(&carrier);
+        let draw = std::thread::spawn(move || {
+            drawing.set_bounds(preview, bounds).unwrap();
+            drawing.host(preview, &NoWindow).unwrap();
+            let another = drawing.open_surface(&SurfaceSpec::HtmlPreviewSandbox, second).unwrap();
+            drawing.set_bounds(another, bounds).unwrap();
+            drawn.send("another view is opened and drawn").unwrap();
+            drawing.begin_account_epoch(third, WalletOwner::Nobody);
+            drawn.send("the account signs out").unwrap();
+        });
+        let undisturbed = [seen.recv_timeout(LONG / 5), seen.recv_timeout(LONG / 5)];
+        drop(answer);
+        draw.join().unwrap();
+        let opened = open.join().unwrap();
+        let expected = ["another view is opened and drawn", "the account signs out"].map(Ok);
+        assert_eq!(undisturbed, expected, "use {waits_at} of the disk");
+        assert_eq!(opened, Err(WebSurfaceError::StaleAccountEpoch), "use {waits_at} of the disk");
+        assert_eq!(carrier.wipe_ended_wallets().failures, [], "use {waits_at} of the disk");
+        let left = root.holds();
+        assert!(left.is_empty() || left == ["Partitions"], "use {waits_at} of the disk: {left:?}");
+    }
 }
 
 #[test]

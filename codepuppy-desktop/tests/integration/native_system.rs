@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{SystemFiles, SystemFilesPort};
+use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
 use codepuppy_ui::system::{KeptAwake, LoginItemPort, LoginItemState, SystemLoginItem};
 
 const ROLE: &str = "CODEPUPPY_SYSTEM_CHECK_ROLE";
@@ -77,23 +77,29 @@ fn tool(program: &str, words: &[&str], paths: &[&Path]) {
     assert!(done.status.success(), "{program}: {}", String::from_utf8_lossy(&done.stderr));
 }
 
-/// What this program says as an application in the role `role`.
+/// What this program says as an application in the role `role`, which it passes.
 fn said_as_an_application(program: &Path, role: &str) -> String {
     let words = ["the_part_of_the_application", "--exact", "--nocapture"];
     let said = Command::new(program).args(words).env(ROLE, role).output().unwrap();
-    String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr)
+    let text = String::from_utf8_lossy(&said.stdout).into_owned() + &String::from_utf8_lossy(&said.stderr);
+    assert!(said.status.success(), "{text}");
+    text
 }
 
 #[test]
 fn the_part_of_the_application() {
     let Ok(role) = std::env::var(ROLE) else { return };
     let item = SystemLoginItem;
-    println!("state {:?}", item.state());
     if role == "turn" {
-        println!("on {:?}", item.turn(true));
-        println!("state on {:?}", item.state());
-        println!("off {:?}", item.turn(false));
-        println!("state off {:?}", item.state());
+        // All of it before anything is looked at: whatever that finds, it is turned off again.
+        let [before, on, while_on, off, after] =
+            [item.state(), item.turn(true), item.state(), item.turn(false), item.state()];
+        println!("{role}: {before:?}, {on:?}, {while_on:?}, {off:?}, {after:?}");
+        assert!(matches!(on, Ok(LoginItemState::On | LoginItemState::WaitsForApproval)), "{on:?}");
+        assert_eq!((before, while_on, off, after), (Ok(LoginItemState::Off), on, Ok(LoginItemState::Off), before));
+    } else {
+        assert_eq!(item.state(), Ok(LoginItemState::Off));
+        println!("{role}: off");
     }
 }
 
@@ -102,12 +108,13 @@ fn an_application_is_not_started_at_login_before_it_is_turned_on() {
     let bundle = Bundle::new("login");
     let program = bundle.holds_this_program("com.tide.codepuppy.adapter-check.login");
     let said = said_as_an_application(&program, "read");
-    assert!(said.contains("state Ok(Off)"), "{said}");
+    assert!(said.contains("read: off"), "{said}");
     // This program itself lies in no bundle, so the system has nothing to start.
     assert_eq!(SystemLoginItem.turn(true), Err(SystemFailure::Unsupported));
     assert_eq!(SystemLoginItem.state(), Ok(LoginItemState::Off));
 }
 
+/// The system tells the user of it, so it runs only where somebody asked for that.
 #[test]
 fn an_application_is_turned_on_and_off_again() {
     if std::env::var_os(ON_THIS_SCREEN).is_none() {
@@ -116,9 +123,7 @@ fn an_application_is_turned_on_and_off_again() {
     let bundle = Bundle::new("turned");
     let program = bundle.holds_this_program("com.tide.codepuppy.adapter-check.turned");
     let said = said_as_an_application(&program, "turn");
-    println!("{said}");
-    assert!(said.contains("\non Ok(On)") || said.contains("\non Ok(WaitsForApproval)"), "{said}");
-    assert!(said.contains("off Ok(Off)") && said.contains("state off Ok(Off)"), "{said}");
+    assert!(said.contains("turn: "), "it took its part: {said}");
 }
 
 #[test]
@@ -164,7 +169,7 @@ fn a_file_is_opened_with_the_application_that_was_chosen() {
 
     let file = bundle.root.join("报告 1.txt");
     fs::write(&file, "x").unwrap();
-    SystemFiles::default().open(&file, Some(IDENTIFIER)).unwrap();
+    SystemFiles::default().open(Handed::Own(&file), Some(IDENTIFIER)).unwrap();
     let until = Instant::now() + PATIENCE;
     while !opened.exists() && Instant::now() < until {
         thread::sleep(Duration::from_millis(50));

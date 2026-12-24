@@ -203,11 +203,14 @@ pub struct PlatformState {
     pub jobs: BTreeMap<String, Value>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
-    /// The page of the wallet, as HTML. Empty: there is none.
+    /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
     pub wallet_page: String,
     /// Every connection ends without an answer.
     pub offline: bool,
 }
+
+/// A page the website ends the connection for instead of sending it.
+pub const LOST_PAGE: &str = "(lost)";
 
 /// The website, the model gateway, the cloud and the published catalog.
 pub struct Platform {
@@ -338,6 +341,7 @@ impl Platform {
                 Reply::Json(200, status)
             }
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
+            "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             "GET /wallet" if !state.wallet_page.is_empty() => {
                 let html = vec![("Content-Type", String::from("text/html"))];
                 Reply::Raw(200, html, state.wallet_page.clone().into_bytes())

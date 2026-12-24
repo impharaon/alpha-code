@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,10 +53,30 @@ pub fn skip_out_of_sight(names: &[&'static str]) {
     exit(0);
 }
 
-/// The cases of `names` the words of the command line ask for, and those words.
+/// Whether the case that runs has left out what only a screen shows.
+static LEFT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the case that asks has to leave out what only a window on a screen shows: that is locked. The
+/// case goes on with the rest and does not count as passed.
+pub fn is_out_of_sight() -> bool {
+    let locked = is_screen_locked();
+    LEFT_OUT.fetch_or(locked, Ordering::Relaxed);
+    locked
+}
+
+/// The cases of `names` the words of the command line ask for, and those words. A run that would try none
+/// of them says so and fails: nobody may take it for one that passed.
 fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let filters: Vec<&String> = words.iter().filter(|word| !word.starts_with('-')).collect();
+    let (mut filters, mut rest) = (Vec::new(), words.iter());
+    while let Some(word) = rest.next() {
+        if word == "--test-threads" {
+            // How many: here it is always one after the other.
+            rest.next();
+        } else if !word.starts_with('-') {
+            filters.push(word);
+        }
+    }
     let is_chosen = |name: &str| filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str()));
     let chosen: Vec<&'static str> = names.iter().copied().filter(|name| is_chosen(name)).collect();
     if words.iter().any(|word| word == "--list") {
@@ -64,9 +84,15 @@ fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
         exit(0);
     }
     if chosen.is_empty() {
-        exit(0);
+        eprintln!("no case is named like {filters:?}; there are {names:?}");
+        exit(2);
     }
     (chosen, words)
+}
+
+/// Has `run` start in `home`, which is all the system's web view knows of the disk.
+pub fn at_home<'a>(run: &'a mut Command, home: &Path) -> &'a mut Command {
+    run.envs([(HOME, home), ("CFFIXED_USER_HOME", home)])
 }
 
 fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {
@@ -75,7 +101,7 @@ fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {
     let home = std::env::temp_dir().join(format!("codepuppy-web-views-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let mut run = program(&home);
-    let mut run = run.args(words).envs([(HOME, &home), ("CFFIXED_USER_HOME", &home)]).spawn().unwrap();
+    let mut run = at_home(run.args(words), &home).spawn().unwrap();
     let until = Instant::now() + PATIENCE;
     let ended = loop {
         match run.try_wait().unwrap() {
@@ -101,7 +127,12 @@ pub fn run_beside(cases: Vec<(&'static str, Work)>) {
         for (name, case) in cases {
             let started = Instant::now();
             let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)).is_ok();
-            println!("test {name} ... {} ({} ms)", if passed { "ok" } else { "FAILED" }, started.elapsed().as_millis());
+            let verdict = match (passed, LEFT_OUT.swap(false, Ordering::Relaxed)) {
+                (false, _) => "FAILED",
+                (true, false) => "ok",
+                (true, true) => "ignored, without a fault but for what only a screen shows, and that is locked",
+            };
+            println!("test {name} ... {verdict} ({} ms)", started.elapsed().as_millis());
             if !passed {
                 exit(101);
             }

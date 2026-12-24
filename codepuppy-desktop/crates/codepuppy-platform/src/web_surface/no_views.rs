@@ -1,7 +1,7 @@
 //! A system whose web views this build has no implementation for: none is drawn, so none is opened.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use raw_window_handle::HasWindowHandle;
@@ -16,6 +16,14 @@ pub(super) fn draws(_profile: WebSurfaceProfile) -> bool {
 pub(super) fn give(_order: Order) {}
 
 pub(super) fn host(_handle: WebSurfaceHandle, _container: &dyn HasWindowHandle) {}
+
+pub(super) fn application_draws() -> bool {
+    false
+}
+
+pub(super) fn application_ends() {}
+
+pub(super) fn between_events(_delay: Duration, _work: impl FnOnce() + 'static) {}
 
 pub(super) fn storage() -> Option<PathBuf> {
     None

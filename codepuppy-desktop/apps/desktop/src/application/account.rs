@@ -458,7 +458,7 @@ impl HostCore {
     /// Opens the wallet of the signed-in account, for a press of `window`: the website is asked for a
     /// session of that account, and the isolated surface of the account opens with it. What the website or
     /// the disk refuses shows in the window and opens nothing else in its place. An answer that comes after
-    /// the account is gone is dropped.
+    /// the account or the window is gone is dropped.
     fn open_wallet(&mut self, window: WindowId) -> Result<(), HostError> {
         self.require_sign_in()?;
         let AccountSeams { service, gateway, .. } = self.account_seams()?;
@@ -467,8 +467,10 @@ impl HostCore {
         let surfaces = self.account.web_surfaces.clone();
         let account = service.snapshot().account.ok_or(HostError::Account(AccountError::NotSignedIn))?;
         let epoch = self.account.published_epoch;
+        page.await_wallet_page(window);
         let open = move || -> Settle<AccountScope> {
             let (opened, refused) = match service.wallet_session(gateway.as_ref(), epoch) {
+                Ok(_) if !page.is_awaited_in(window) => (None, None),
                 Ok(session) => {
                     let session = WebsiteSession { account, ticket: session.ticket, expires_at: session.expires_at };
                     let vouched = WalletOwner::Vouched(session);

@@ -24,7 +24,9 @@ mod macos {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
     use std::{fs, thread};
@@ -49,20 +51,29 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 6] = [
+    const CASES: [Case; 9] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
+        ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_preview_is_drawn_without_script_or_network", preview),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
+        ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
         ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
+        ("a_page_has_the_keyboard_again_after_it_was_covered", keyboard),
         ("fifty_rounds_leave_nothing_behind", fifty_rounds),
     ];
     const TICKET: &str = "ticket-nobody-may-read";
     const KEPT: &str = "kept-by-the-page";
 
+    /// Has this program wipe the partitions in the folder it names, and be no application.
+    const WIPES: &str = "CODEPUPPY_WEB_VIEW_TEST_WIPES";
+
     // ── the process ──────────────────────────────────────────────────────────────────────────
 
     pub fn main() {
+        if let Some(partitions) = std::env::var_os(WIPES) {
+            wipe_without_an_application(partitions.into());
+        }
         let (chosen, home) = supervised::begin(&CASES.map(|(name, _)| name));
         run(home, CASES.into_iter().filter(|(name, _)| chosen.contains(name)).collect());
     }
@@ -183,6 +194,9 @@ mod macos {
 
         /// Waits until the window is about `wanted`: the display has colours of its own.
         fn shows(&self, wanted: [u8; 3]) {
+            if supervised::is_out_of_sight() {
+                return;
+            }
             let mut seen = Vec::new();
             until(|| {
                 seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
@@ -216,6 +230,11 @@ mod macos {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
 
+    #[link(name = "Network", kind = "framework")]
+    unsafe extern "C" {
+        fn nw_proxy_config_get_failover_allowed(proxy: *mut AnyObject) -> bool;
+    }
+
     impl Container {
         /// Whether a document in it may have hosts looked up that it only names. Nothing else shows that:
         /// the system's own resolver asks for them.
@@ -234,6 +253,42 @@ mod macos {
                     CStr::from_ptr(key) == c"LinkDNSPrefetchEnabled"
                         && msg_send![preferences, _isEnabledForFeature: feature]
                 })
+            })
+        }
+
+        /// Whether all that the page in it asks another machine for goes to one proxy, or nowhere if that
+        /// does not answer. The case of the MCP App shows that the system keeps to it.
+        fn is_behind_a_proxy(self) -> bool {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let configuration: *mut AnyObject = msg_send![view, configuration];
+                let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                let proxies: *mut AnyObject = msg_send![store, proxyConfigurations];
+                let count: usize = msg_send![proxies, count];
+                count == 1 && !nw_proxy_config_get_failover_allowed(msg_send![proxies, firstObject])
+            })
+        }
+
+        /// Gives the page in it the keyboard, as a click on one of its fields does.
+        fn is_clicked(self) {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let window: *mut AnyObject = msg_send![view, window];
+                let taken: bool = msg_send![window, makeFirstResponder: view];
+                assert!(taken);
+            });
+        }
+
+        /// Whether what the user types goes to the page in it.
+        fn has_keyboard(self) -> bool {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let window: *mut AnyObject = msg_send![self.0 as *mut AnyObject, window];
+                let responder: *mut AnyObject = msg_send![window, firstResponder];
+                !view.is_null() && responder == view
             })
         }
 
@@ -323,6 +378,9 @@ mod macos {
         }
     }
 
+    /// A page the server ends the connection for instead of sending it.
+    const HANGS_UP: &str = "(hangs up)";
+
     /// What a handshake is noted as. This server speaks no TLS and hangs up.
     const HANDSHAKE: &str = "(handshake)";
 
@@ -343,6 +401,9 @@ mod macos {
         let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
         noted.lock().unwrap().push((path.clone(), head));
         let body = page(&path);
+        if body == HANGS_UP {
+            return;
+        }
         let answer = match body.strip_prefix("goto ") {
             Some(place) => format!("HTTP/1.1 302 Found\r\nLocation: {place}\r\nContent-Length: 0\r\n\r\n"),
             None => format!(
@@ -359,6 +420,7 @@ mod macos {
     #[derive(Default)]
     struct Heard {
         loaded: Mutex<BTreeMap<WebSurfaceHandle, usize>>,
+        failed: Mutex<Vec<WebSurfaceHandle>>,
         left: Mutex<Vec<String>>,
         said: Mutex<Vec<String>>,
     }
@@ -366,6 +428,10 @@ mod macos {
     impl PageEvents for Heard {
         fn loaded(&self, handle: WebSurfaceHandle) {
             *self.loaded.lock().unwrap().entry(handle).or_default() += 1;
+        }
+
+        fn failed(&self, handle: WebSurfaceHandle) {
+            self.failed.lock().unwrap().push(handle);
         }
 
         fn leaves(&self, _: WebSurfaceHandle, url: &str) {
@@ -548,6 +614,7 @@ mod macos {
         }
         settle();
         assert_eq!(other.connections(), 0, "another website is never asked from here");
+        assert_eq!(*host.heard.failed.lock().unwrap(), [], "a page that is shown elsewhere did not fail");
 
         // The next account finds nothing of this one, in the page or on the disk.
         let kept = |home: &Path| files_with(&home.join("Library"), KEPT).len();
@@ -574,6 +641,40 @@ mod macos {
         // Even of a page that was hardly loaded nothing comes back: its cache is written late.
         thread::sleep(Duration::from_millis(1_500));
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    /// The run of a program on the data root that never becomes an application. It says what it wiped.
+    fn wipe_without_an_application(partitions: PathBuf) -> ! {
+        let backend = PlatformWebSurfaceBackend::new(partitions);
+        let wiped = ManagedWebSurfaceCarrier::new(backend, None, FIRST).wipe_ended_wallets();
+        println!("{} wiped, {:?}", wiped.wiped.len(), wiped.failures);
+        std::process::exit(0);
+    }
+
+    /// The directory of a partition is the only trace of the storage the system has for it. A program that
+    /// cannot have that removed says so and leaves the directory for the next one that can.
+    fn not_removed(desk: &Desk) {
+        let site = Site::start(|_| format!("{}<script>localStorage.setItem('kept', '{KEPT}')</script>", filled(GREEN)));
+        let host = Host::new(desk, "not-removed", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.heard.is_loaded(wallet, 1);
+        let kept = || files_with(&desk.home.join("Library"), KEPT).len();
+        until(|| kept() > 0).expect("the page keeps what it stores");
+        host.sign_in(SECOND, "berta");
+
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        let said = other.env(WIPES, &host.partitions).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "0 wiped, [WipePartition]\n");
+        assert_eq!((storages(&desk.home).len(), fs::read_dir(&host.partitions).unwrap().count()), (1, 1));
+
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((storages(&desk.home), kept()), (Vec::new(), 0));
+        assert_eq!(fs::read_dir(&host.partitions).unwrap().count(), 0);
+        // Now that nothing is left, that program finds nothing undone either.
+        fs::create_dir(host.partitions.join("wallet-epoch-9-left")).unwrap();
+        let said = other.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "1 wiped, []\n");
     }
 
     fn preview(desk: &Desk) {
@@ -604,6 +705,7 @@ mod macos {
         desk.shows(BLUE);
         assert_eq!(site.connections(), 0, "a preview reaches no network: {:?}", site.requests("/"));
         assert!(!host.container.looks_names_up());
+        assert!(host.container.is_behind_a_proxy(), "its rules and that switch are the only wall");
         assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
         let processes = BTreeSet::from_iter(host.container.process());
@@ -677,7 +779,7 @@ mod macos {
         let destinations: BTreeSet<String> = asked.lock().unwrap().iter().cloned().collect();
         assert_eq!(destinations, BTreeSet::from([String::from("api.example.com:443")]), "only what it declared");
         site.is_asked(HANDSHAKE, 1);
-        assert!(!host.container.looks_names_up());
+        assert!(!host.container.looks_names_up() && host.container.is_behind_a_proxy());
         assert_eq!(stranger.connections(), 0, "and nothing goes around the proxy: {:?}", stranger.requests("/"));
 
         host.carrier.accept_app_message(shown).unwrap();
@@ -728,7 +830,69 @@ mod macos {
             }
         }
         assert!(host.carrier.backend().captured(handle).is_err(), "the pixels are handed out once");
+
+        // One page takes the place of another that is anywhere on its way: the pixels are those of the last.
+        for delay in 0..24_u64 {
+            let (first, second) = if delay % 2 == 0 { (ORANGE, BLUE) } else { (BLUE, ORANGE) };
+            let [first, last] = [first, second].map(|colour| host.documents.add(&filled(colour)));
+            host.carrier.navigate(handle, &first).unwrap();
+            thread::sleep(Duration::from_micros(delay * 500));
+            host.carrier.navigate(handle, &last).unwrap();
+            let image = host.carrier.backend().captured(handle).expect("the last page has pixels");
+            let ([red, green, blue], seen) = (second, <[u8; 4]>::try_from(&image.rgba[..4]).unwrap());
+            assert!(
+                near(seen, [red, green, blue, 255]),
+                "{seen:?} of the page before, after {delay} half milliseconds"
+            );
+        }
         host.carrier.close(handle).unwrap();
+    }
+
+    fn unreachable(desk: &Desk) {
+        let hangs_up = Arc::new(AtomicBool::new(true));
+        let hung = Arc::clone(&hangs_up);
+        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { filled(GREEN) });
+        let host = Host::new(desk, "unreachable", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        let failed = || host.heard.failed.lock().unwrap().clone();
+        until(|| failed() == [wallet]).expect("nobody hears that the page did not come");
+        assert_eq!(host.heard.loaded.lock().unwrap().len(), 0);
+
+        hangs_up.store(false, Relaxed);
+        assert_eq!(host.open_wallet(FIRST, "anna", &site.url("/wallet")), wallet, "it is the same wallet");
+        host.heard.is_loaded(wallet, 1);
+
+        // Another page of it does not come: the one it shows stays.
+        hangs_up.store(true, Relaxed);
+        host.carrier.navigate(wallet, &site.url("/history")).unwrap();
+        until(|| failed() == [wallet, wallet]).expect("nobody hears that the next page did not come");
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+    }
+
+    /// No window has to be seen for this: the keyboard belongs to a view of the window, whether it is the
+    /// one the user types in or not.
+    fn keyboard(desk: &Desk) {
+        let host = Host::new(desk, "keyboard", None);
+        let page = host.open_preview(&filled(GREEN));
+        host.show(page);
+        assert!(!host.container.has_keyboard(), "a page that is only shown takes no keyboard");
+        let cover = |occlusion| {
+            host.carrier.set_occlusion(occlusion).unwrap();
+            until(|| host.container.views() == 0).unwrap();
+            assert!(!host.container.has_keyboard());
+            host.carrier.set_occlusion(OcclusionState::Visible).unwrap();
+            until(|| host.container.views() == 1).unwrap();
+        };
+        cover(OcclusionState::Occluded);
+        assert!(!host.container.has_keyboard(), "nor does one that comes back");
+        host.container.is_clicked();
+        for occlusion in [OcclusionState::Occluded, OcclusionState::Minimized, OcclusionState::Hidden] {
+            cover(occlusion);
+            assert!(host.container.has_keyboard(), "the user types on in the page after {occlusion:?}");
+        }
+        host.carrier.close(page).unwrap();
     }
 
     fn covered(desk: &Desk) {
@@ -754,17 +918,23 @@ mod macos {
             let (_, before) = drawn();
             until(|| matches!(drawn(), (true, now) if now > before + 5)).is_some()
         };
-        assert!(is_drawing());
+        let unseen = supervised::is_out_of_sight();
+        assert!(unseen || is_drawing());
         for occlusion in [OcclusionState::Occluded, OcclusionState::Minimized, OcclusionState::Hidden] {
             host.carrier.set_occlusion(occlusion).unwrap();
             until(|| host.container.views() == 0).unwrap();
             settle();
             let (visible, before) = drawn();
-            thread::sleep(Duration::from_millis(1_300));
+            let beats = site.requests("/beat").len();
+            thread::sleep(Duration::from_millis(2_000));
             assert_eq!((visible, drawn().1), (false, before), "nothing is drawn while {occlusion:?}");
+            // It may wait for a payment, so it is not stopped: it does something every second and not every
+            // 50 milliseconds.
+            let beats = site.requests("/beat").len() - beats;
+            assert!((1..=4).contains(&beats), "{beats} beats in two seconds while {occlusion:?}");
             host.carrier.set_occlusion(OcclusionState::Visible).unwrap();
             until(|| host.container.process().is_some()).unwrap();
-            assert!(is_drawing(), "the same page goes on after {occlusion:?}");
+            assert!(unseen || is_drawing(), "the same page goes on after {occlusion:?}");
         }
         assert_eq!(site.requests("/wallet").len(), 1, "it was never loaded again");
 

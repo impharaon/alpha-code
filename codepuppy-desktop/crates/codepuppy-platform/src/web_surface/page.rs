@@ -16,6 +16,8 @@ use crate::crypto::sha256;
 pub trait PageEvents: Send + Sync {
     /// The page of `handle` was loaded.
     fn loaded(&self, _handle: WebSurfaceHandle) {}
+    /// A page of `handle` could not be loaded. What it showed before is still there, if anything.
+    fn failed(&self, _handle: WebSurfaceHandle) {}
     /// The wallet `handle` was to go to `url`, another website's page: that one is for the user's browser.
     fn leaves(&self, _handle: WebSurfaceHandle, _url: &str) {}
     /// The MCP App of `handle` sent `message`, as JSON.

@@ -60,7 +60,7 @@ import { confirmShownInstall, resolveHubInstallAsk, type HubInstallApproval } fr
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
-import { credentialLayout } from "../../host/main/codepuppy-secret-files"
+import { storesBesideMask } from "../../host/main/codepuppy-secret-files"
 import type { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { permissionPolicy } from "../../../util/src/codepuppy-permission-timing"
 
@@ -136,7 +136,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     localAppData: process.platform === "win32" ? env.LOCALAPPDATA ?? path.join(home, "AppData", "Local") : path.join(home, "Library"),
     // Node supplies strings; Schema reads only its published path-variable keys.
     pathVariables: env as ProtectedFiles.ProtectedRoots["pathVariables"],
-  }, credentialLayout({ userDataPath: bootstrap.paths.userData }).fence, undefined, {
+  }, storesBesideMask(bootstrap.paths.userData), undefined, {
     displayOf: (call) => displays.get(call.id),
     attachmentOf: stagedAttachments.attachmentOf,
   })

@@ -419,9 +419,8 @@ impl WindowShell {
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 // Every window hears that the application quits; the host they share ends once.
                 if shell.screen.as_ref().is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
-                    shell.host.shutdown(QUIT_WITHIN);
+                    shell.host.end(QUIT_WITHIN, || finished.finish());
                 }
-                finished.finish();
             })
             .args(Vec::new())
     }

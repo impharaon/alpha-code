@@ -258,7 +258,7 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
         allow_always_cmd: Some(""),
         deny_cmd: "approval.deny",
     };
-    assert_eq!(bad_command.validate().unwrap_err(), InvalidKey { key: "", error: IdError::Empty });
+    assert_eq!(bad_command.validate().unwrap_err(), InvalidKey { key: "".into(), error: IdError::Empty });
     let window = |viewport_start, total_count| Node::VirtualList {
         key: "runs/table",
         label_message: "automation.history.label",
@@ -267,7 +267,10 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
         items: vec![Node::Text { key: "runs/row", text: String::new() }],
     };
     assert_eq!(window(9, 10).validate(), Ok(()));
-    assert_eq!(window(10, 10).validate().unwrap_err(), InvalidKey { key: "runs/table", error: IdError::Malformed });
+    assert_eq!(
+        window(10, 10).validate().unwrap_err(),
+        InvalidKey { key: "runs/table".into(), error: IdError::Malformed }
+    );
     assert_eq!(window(usize::MAX, usize::MAX).validate().unwrap_err().key, "runs/table");
     let duplicate = Node::Row {
         key: "dup/row",
@@ -276,7 +279,7 @@ fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
             Node::Badge { key: "dup/section", tone: Tone::Info, label: ChoiceLabel::Text(String::new()) },
         ],
     };
-    assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section", error: IdError::Malformed });
+    assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section".into(), error: IdError::Malformed });
     let bad_tab = Node::Tabs {
         key: "settings/tabs",
         label_message: "settings.sections.label",
@@ -786,7 +789,7 @@ fn a_raster_image_is_drawn_in_its_shape_and_read_by_its_description() {
 
 #[test]
 fn a_raster_image_whose_bytes_are_not_its_pixels_is_refused_and_draws_nothing() {
-    let refused = Err(InvalidKey { key: RASTER, error: IdError::Malformed });
+    let refused = Err(InvalidKey { key: RASTER.into(), error: IdError::Malformed });
     let short = raster(4, 4)[..60].into();
     for (width, height, rgba) in
         [(4, 4, short), (4, 5, raster(4, 4)), (0, 0, [].into()), (u32::MAX, u32::MAX, raster(4, 4))]

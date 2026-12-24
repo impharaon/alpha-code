@@ -10,8 +10,9 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MoneyMinor};
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::SettingsWriteError;
 
-use crate::Node;
+use crate::components::Fact;
 use crate::theme::ThemeChoice;
+use crate::{ChoiceLabel, Node};
 
 /// Display languages of the native desktop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -870,6 +871,32 @@ messages! {
     EditSelectAll = "menu.edit.select-all" { zh: "全选", en: "Select All" }
     WindowMinimize = "menu.window.minimize" { zh: "最小化", en: "Minimize" }
     WindowClose = "menu.window.close" { zh: "关闭窗口", en: "Close Window" }
+
+    // ── words of the components ─────────────────────────────────────────────────────────
+    CommonCancel = "common.cancel" { zh: "取消", en: "Cancel" }
+    CommonClose = "common.close" { zh: "关闭", en: "Close" }
+    CommonClear = "common.clear" { zh: "清除", en: "Clear" }
+    CommonExpand = "common.expand" { zh: "展开", en: "Expand" }
+    CommonRetry = "common.retry" { zh: "重试", en: "Try again" }
+    CommonSubmit = "common.submit" { zh: "提交", en: "Submit" }
+    CommonSaving = "common.saving" { zh: "正在保存", en: "Saving" }
+    CommonSaved = "common.saved" { zh: "已保存", en: "Saved" }
+    CommonSaveFailed = "common.save-failed" { zh: "保存失败", en: "Not saved" }
+    CommonAllow = "common.allow" { zh: "允许", en: "Allow" }
+    CommonDecline = "common.decline" { zh: "不允许", en: "Don’t allow" }
+    CommonRunning = "common.running" { zh: "运行中", en: "Running" }
+    CommonNotSet = "common.not-set" { zh: "未设置", en: "Not set" }
+    CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
+    CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
+    CommonLocation = "common.location" { zh: "位置", en: "Location" }
+    RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
+    StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
+    StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }
+    StatusRunning = "status.running" { zh: "进行中", en: "In progress" }
+    StatusSuccess = "status.success" { zh: "已完成", en: "Done" }
+    StatusWarning = "status.warning" { zh: "需注意", en: "Needs attention" }
+    StatusError = "status.error" { zh: "失败", en: "Failed" }
+    StatusCancelled = "status.cancelled" { zh: "已取消", en: "Cancelled" }
 }
 
 impl Message {
@@ -1083,6 +1110,30 @@ impl I18nCatalog {
         }
     }
 
+    /// A status nobody knows, with its value.
+    pub(crate) fn unknown_status(&self, value: &str) -> String {
+        match self.locale {
+            Locale::ZhCn => format!("未知状态:{value}"),
+            Locale::EnUs => format!("Unknown status: {value}"),
+        }
+    }
+
+    /// The button that closes the thing called `name`.
+    pub(crate) fn close_named(&self, name: &str) -> String {
+        format!("{} {name}", self.text(Message::CommonClose))
+    }
+
+    /// The button that makes the number called `name` smaller, or larger.
+    pub(crate) fn step_named(&self, name: &str, is_more: bool) -> String {
+        let step = match (self.locale, is_more) {
+            (Locale::ZhCn, false) => "减少",
+            (Locale::ZhCn, true) => "增加",
+            (Locale::EnUs, false) => "Decrease",
+            (Locale::EnUs, true) => "Increase",
+        };
+        format!("{step} {name}")
+    }
+
     /// Every message key in `node` that this catalog cannot resolve, in tree order.
     pub fn missing_keys(&self, node: &Node) -> Vec<&'static str> {
         let mut missing = Vec::new();
@@ -1121,7 +1172,7 @@ impl I18nCatalog {
                 check(placeholder_message);
             }
             Node::Badge { label, .. } => {
-                if let crate::ChoiceLabel::Message(message) = label {
+                if let ChoiceLabel::Message(message) = label {
                     check(message);
                 }
             }
@@ -1129,6 +1180,11 @@ impl I18nCatalog {
                 check(label);
                 choices.iter().filter_map(crate::Choice::message_key).for_each(check);
             }
+            Node::Component(component) => component.part().facts(&mut |fact| {
+                if let Fact::Words(Some(ChoiceLabel::Message(message))) = fact {
+                    check(message);
+                }
+            }),
         }
         node.children().iter().for_each(|child| self.collect_missing(child, missing));
     }

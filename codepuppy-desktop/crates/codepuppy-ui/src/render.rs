@@ -3,18 +3,21 @@
 //! caller's dispatcher, so pages stay free of Rune and of state mutation.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use codepuppy_contracts::entities::RiskClassification;
-use rune::{El, FocusGroupAxis, Pixels, col, el, row, text};
+use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 
 use crate::commands::Command;
+use crate::components::{Component, Draw, Host, Memory, Width};
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
 use crate::theme::{DesktopTheme, Tone, risk_tone};
 use crate::widgets::{
-    BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
+    BannerRole, Dispatch, TextBox, action_button, composer_box, control_label, info_banner, status_badge,
+    switch_control, text_box, text_preview_box,
 };
 use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
 
@@ -88,7 +91,7 @@ pub fn option_key(choices: &[Choice], index: usize) -> String {
 }
 
 /// Narrowest text box, in body font sizes, that still shares a [`Node::Row`] line.
-const TEXT_BOX_EMS: f32 = 8.0;
+pub(crate) const TEXT_BOX_EMS: f32 = 8.0;
 
 /// The choice Tab enters a list at: the chosen one, when it can be picked.
 fn entry_index(choices: &[Choice]) -> Option<usize> {
@@ -114,7 +117,7 @@ fn forget_unused_rasters() {
 }
 
 /// The bytes of a picture, as Rune draws them. Bytes that are not its pixels are an empty picture.
-fn raster_pixels(width: u32, height: u32, rgba: &Arc<[u8]>) -> Pixels {
+pub(crate) fn raster_pixels(width: u32, height: u32, rgba: &Arc<[u8]>) -> Pixels {
     if crate::rgba_bytes(width, height) != Some(rgba.len()) {
         return Pixels::new();
     }
@@ -156,7 +159,90 @@ where
     F: Fn(&mut S, UiIntent) + 'static,
 {
     forget_unused_rasters();
-    render_with(node, &context, parts, &Rc::new(dispatch))
+    // What changes on a page is there at once; what moves says so itself.
+    render_with(node, &context, parts, &Rc::new(dispatch)).instant_changes()
+}
+
+/// How wide `node` is among others.
+pub(crate) fn width_of(node: &Node) -> Width {
+    match node {
+        Node::Button { .. } | Node::Switch { .. } | Node::Badge { .. } => Width::Own,
+        Node::TextInput { .. } | Node::Textbox { .. } => Width::Rest,
+        Node::Component(component) => component.part().width(),
+        _ => Width::Full,
+    }
+}
+
+/// Whether `node` is as wide as what it says, and not as the column it is in.
+pub(crate) fn is_narrow(node: &Node) -> bool {
+    width_of(node) == Width::Own
+}
+
+/// What the components of the window remember.
+fn memory_of(parts: WindowParts<'_>) -> Memory {
+    parts.slots.map_or_else(Memory::loose, NativeSlots::memory)
+}
+
+/// The page a component is on.
+struct Page<'a, S, F> {
+    context: &'a RenderContext<'a>,
+    parts: WindowParts<'a>,
+    dispatch: &'a Rc<F>,
+    state: PhantomData<fn(&mut S)>,
+}
+
+impl<S, F> Host for Page<'_, S, F>
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    fn node(&self, node: &Node) -> El {
+        render_with(node, self.context, self.parts, self.dispatch)
+    }
+
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El {
+        let (memory, popup, dispatch) = (memory_of(self.parts), popup.to_owned(), Rc::clone(self.dispatch));
+        let dispatch: Box<dyn Fn(&mut S, UiIntent)> = Box::new(move |state, intent| {
+            if !matches!(intent, UiIntent::Placed { .. }) {
+                memory.close(&popup);
+            }
+            dispatch(state, intent);
+        });
+        render_with(node, self.context, self.parts, &Rc::new(dispatch))
+    }
+
+    fn text_box(&self, shown: &TextBox<'_>) -> El {
+        let dispatch = Rc::clone(self.dispatch);
+        let send: Dispatch<S> = Rc::new(move |state, intent| dispatch(state, intent));
+        text_box(shown, Some(&send), self.context.theme)
+    }
+}
+
+fn draw_component<S, F>(
+    component: &Component,
+    context: &RenderContext<'_>,
+    parts: WindowParts<'_>,
+    dispatch: &Rc<F>,
+) -> El
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    let page = Page { context, parts, dispatch, state: PhantomData };
+    let dispatch = Rc::clone(dispatch);
+    let send = Rc::new(move |state: StateAccess<'_>, intent| {
+        if let Some(state) = state.cast::<S>() {
+            dispatch(state, intent);
+        }
+    });
+    component.part().draw(&Draw {
+        catalog: context.catalog,
+        theme: context.theme,
+        selected: parts.selected,
+        memory: memory_of(parts),
+        send,
+        host: &page,
+    })
 }
 
 fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, parts: WindowParts<'_>, dispatch: &Rc<F>) -> El
@@ -173,7 +259,7 @@ where
             .key(*key)
             .w_full()
             .gap(theme.space(3))
-            .children(children.iter().map(|child| render_with(child, context, parts, dispatch))),
+            .children(in_column(children, |child| render_with(child, context, parts, dispatch))),
         Node::Heading { key, message } => text(say(message))
             .key(*key)
             .role(Role::Heading.aria())
@@ -258,15 +344,7 @@ where
         Node::Row { key, children } => {
             // What does not fit beside its neighbours, at a large font size say, goes on the next line.
             let line = row().key(*key).w_full().flex_wrap().items_center().gap(theme.space(2));
-            line.children(children.iter().map(|child| {
-                let drawn = render_with(child, context, parts, dispatch);
-                // A text box takes the width its neighbours leave, instead of pushing them out.
-                if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) {
-                    drawn.grow(1.0).flex_basis(type_scale.body * TEXT_BOX_EMS)
-                } else {
-                    drawn
-                }
-            }))
+            line.children(in_row(children, type_scale.body, |child| render_with(child, context, parts, dispatch)))
         }
         Node::Section { key, title_message, children } => col()
             .key(*key)
@@ -282,7 +360,7 @@ where
                     .font(type_scale.strong(type_scale.body))
                     .color(palette.text_primary.color()),
             )
-            .children(children.iter().map(|child| render_with(child, context, parts, dispatch))),
+            .children(in_column(children, |child| render_with(child, context, parts, dispatch))),
         Node::Tabs { key, label_message, tabs } => {
             let list = row()
                 .key(*key)
@@ -377,7 +455,22 @@ where
                 }),
             )
         }
+        Node::Component(component) => draw_component(component, context, parts, dispatch),
     }
+}
+
+/// The children of a column, drawn by `draw`: each as wide as the column, but a button or a badge.
+pub(crate) fn in_column<'n>(children: &'n [Node], draw: impl Fn(&'n Node) -> El) -> impl Iterator<Item = El> {
+    children.iter().map(move |child| if is_narrow(child) { draw(child).self_start() } else { draw(child) })
+}
+
+/// The children of a row that wraps, drawn by `draw` for text of `body` points: one that takes text is as
+/// wide as the others leave it.
+pub(crate) fn in_row<'n>(children: &'n [Node], body: f32, draw: impl Fn(&'n Node) -> El) -> impl Iterator<Item = El> {
+    children.iter().map(move |child| {
+        let drawn = draw(child);
+        if width_of(child) == Width::Rest { drawn.grow(1.0).flex_basis(body * TEXT_BOX_EMS) } else { drawn }
+    })
 }
 
 /// What an approval request says.

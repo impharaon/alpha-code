@@ -12,11 +12,13 @@
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
+//! - [`components`]: the components of the design system, which pages are made of.
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
 //! - [`native_slot`]: where a window has the views the operating system draws.
 #![forbid(unsafe_code)]
 
 pub mod commands;
+pub mod components;
 pub mod i18n;
 pub mod icons;
 pub mod native_slot;
@@ -50,8 +52,8 @@ pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
     render_node, render_node_in, section_title_key,
 };
-pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
+pub use theme::{dress_app, risk_tone};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
     BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, press_scope, status_badge, switch_control,
@@ -59,6 +61,7 @@ pub use widgets::{
 };
 
 use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError, RiskClassification};
+use components::{Component, Fact, NodeKey};
 use rune_headless::list_nav::{NavAction, NavPolicy};
 use rune_headless::{RovingFocus, RovingOutcome};
 
@@ -82,6 +85,24 @@ pub enum Role {
     List,
     ListItem,
     Img,
+    Checkbox,
+    RadioGroup,
+    Slider,
+    Combobox,
+    Menu,
+    MenuItem,
+    SpinButton,
+    Dialog,
+    AlertDialog,
+    Region,
+    Form,
+    /// The way to a page.
+    Navigation,
+    Meter,
+    Progressbar,
+    Separator,
+    /// Only room or a line: not read.
+    Presentation,
 }
 
 impl Role {
@@ -105,6 +126,22 @@ impl Role {
             Self::List => "list",
             Self::ListItem => "listitem",
             Self::Img => "img",
+            Self::Checkbox => "checkbox",
+            Self::RadioGroup => "radiogroup",
+            Self::Slider => "slider",
+            Self::Combobox => "combobox",
+            Self::Menu => "menu",
+            Self::MenuItem => "menuitem",
+            Self::SpinButton => "spinbutton",
+            Self::Dialog => "dialog",
+            Self::AlertDialog => "alertdialog",
+            Self::Region => "region",
+            Self::Form => "form",
+            Self::Navigation => "navigation",
+            Self::Meter => "meter",
+            Self::Progressbar => "progressbar",
+            Self::Separator => "separator",
+            Self::Presentation => "presentation",
         }
     }
 }
@@ -115,6 +152,16 @@ impl Role {
 pub enum ChoiceLabel {
     Message(&'static str),
     Text(String),
+}
+
+impl ChoiceLabel {
+    /// The message key of a translated label.
+    pub const fn message_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Text(_) => None,
+        }
+    }
 }
 
 /// One choice of a selection list.
@@ -139,10 +186,7 @@ impl Choice {
 
     /// The message key of a translated label.
     pub const fn message_key(&self) -> Option<&'static str> {
-        match self.label {
-            ChoiceLabel::Message(message) => Some(message),
-            ChoiceLabel::Text(_) => None,
-        }
+        self.label.message_key()
     }
 }
 
@@ -292,6 +336,8 @@ pub enum Node {
     NativeRegion {
         key: &'static str,
     },
+    /// A component of the design system: `Button::new(..).into()`.
+    Component(Component),
 }
 
 /// Bytes of a `width` by `height` RGBA8 picture; `None` for one without pixels or too large to hold.
@@ -311,13 +357,13 @@ pub struct ActionListButton {
 /// Which key of a node failed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidKey {
-    pub key: &'static str,
+    pub key: NodeKey,
     pub error: IdError,
 }
 
 impl Node {
     /// Stable accessibility key of this node.
-    pub const fn key(&self) -> &'static str {
+    pub fn key(&self) -> &str {
         match self {
             Self::Column { key, .. }
             | Self::Heading { key, .. }
@@ -339,11 +385,12 @@ impl Node {
             | Self::Code { key, .. }
             | Self::RasterImage { key, .. }
             | Self::NativeRegion { key } => key,
+            Self::Component(component) => component.part().key(),
         }
     }
 
     /// Accessibility role of this node.
-    pub const fn role(&self) -> Role {
+    pub fn role(&self) -> Role {
         match self {
             Self::Column { .. } => Role::Group,
             Self::Heading { .. } => Role::Heading,
@@ -361,6 +408,7 @@ impl Node {
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
+            Self::Component(component) => component.part().role(),
         }
     }
 
@@ -369,7 +417,18 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Component(component) => component.part().nodes(),
             _ => &[],
+        }
+    }
+
+    /// The nodes this node contains, in order, to change them.
+    pub fn children_mut(&mut self) -> &mut [Node] {
+        match self {
+            Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
+            Self::VirtualList { items, .. } => items,
+            Self::Component(component) => component.part_mut().nodes_mut(),
+            _ => &mut [],
         }
     }
 
@@ -381,6 +440,32 @@ impl Node {
         self.children().iter().find_map(|child| child.find(key))
     }
 
+    /// The component keyed `key`, if it is a `C`: `page.component::<Button>("settings/save")`.
+    pub fn component<'a, C>(&'a self, key: &str) -> Option<&'a C>
+    where
+        &'a C: TryFrom<&'a Node>,
+    {
+        self.find(key).and_then(|node| node.try_into().ok())
+    }
+
+    /// Shows what the input method is composing after the text of the editable field keyed `field`.
+    pub fn show_composition(&mut self, field: &str, composition: &str) {
+        if self.key() != field {
+            return self.children_mut().iter_mut().for_each(|child| child.show_composition(field, composition));
+        }
+        match self {
+            Self::Textbox { preedit, .. } => *preedit = Some(composition.to_owned()),
+            // A field that shows a placeholder has no place for a composition, so it is drawn as the text box
+            // it is while something is typed.
+            Self::TextInput { key, label_message, value, editable: true, .. } => {
+                let (key, message, value) = (*key, *label_message, std::mem::take(value));
+                *self = Self::Textbox { key, message, value, preedit: Some(composition.to_owned()) };
+            }
+            Self::Component(component) => component.part_mut().compose(composition),
+            _ => {}
+        }
+    }
+
     /// Checks every accessibility key, message key and command id in the tree, that accessibility
     /// keys are unique and that a picture has the bytes of its pixels.
     pub fn validate(&self) -> Result<(), InvalidKey> {
@@ -388,25 +473,24 @@ impl Node {
         self.validate_into(&mut seen)
     }
 
-    fn validate_into(&self, seen: &mut std::collections::BTreeSet<&'static str>) -> Result<(), InvalidKey> {
+    fn validate_into<'a>(&'a self, seen: &mut std::collections::BTreeSet<&'a str>) -> Result<(), InvalidKey> {
+        let invalid = |key: &str, error| InvalidKey { key: NodeKey::Owned(key.to_owned()), error };
         let key = self.key();
-        A11yNodeKey::new(key).map_err(|error| InvalidKey { key, error })?;
+        A11yNodeKey::new(key).map_err(|error| invalid(key, error))?;
         if !seen.insert(key) {
-            return Err(InvalidKey { key, error: IdError::Malformed });
+            return Err(invalid(key, IdError::Malformed));
         }
-        let check_message = |message: &'static str| {
-            I18nKey::new(message).map(|_| ()).map_err(|error| InvalidKey { key: message, error })
-        };
-        let check_command = |command: &'static str| {
-            CommandId::new(command).map(|_| ()).map_err(|error| InvalidKey { key: command, error })
-        };
+        let check_message =
+            |message: &'static str| I18nKey::new(message).map(|_| ()).map_err(|error| invalid(message, error));
+        let check_command =
+            |command: &'static str| CommandId::new(command).map(|_| ()).map_err(|error| invalid(command, error));
         let check_choices = |choices: &[Choice]| {
             choices.iter().try_for_each(|choice| {
-                A11yNodeKey::new(choice.key).map_err(|error| InvalidKey { key: choice.key, error })?;
+                A11yNodeKey::new(choice.key).map_err(|error| invalid(choice.key, error))?;
                 choice.message_key().map_or(Ok(()), check_message)
             })
         };
-        let check_children = |children: &[Node], seen: &mut std::collections::BTreeSet<&'static str>| {
+        let check_children = |children: &'a [Node], seen: &mut std::collections::BTreeSet<&'a str>| {
             children.iter().try_for_each(|child| child.validate_into(seen))
         };
         match self {
@@ -450,7 +534,7 @@ impl Node {
                 // The mounted window must lie inside the list it claims to be part of.
                 let end = viewport_start.checked_add(items.len());
                 if end.is_none_or(|end| end > *total_count) {
-                    return Err(InvalidKey { key, error: IdError::Malformed });
+                    return Err(invalid(key, IdError::Malformed));
                 }
                 check_children(items, seen)
             }
@@ -460,9 +544,27 @@ impl Node {
             }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
-                if fits { Ok(()) } else { Err(InvalidKey { key, error: IdError::Malformed }) }
+                if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
             }
             Self::NativeRegion { .. } => Ok(()),
+            Self::Component(component) => {
+                let mut checked = Ok(());
+                component.part().facts(&mut |fact| {
+                    let next = match fact {
+                        Fact::Words(words) => words.and_then(ChoiceLabel::message_key).map_or(Ok(()), check_message),
+                        Fact::Sends(Some(UiIntent::Command(command))) => check_command(command),
+                        Fact::Sends(Some(UiIntent::Choose { listbox, .. })) => {
+                            A11yNodeKey::new(listbox).map(|_| ()).map_err(|error| invalid(listbox, error))
+                        }
+                        Fact::Sends(Some(UiIntent::Placed { .. }) | None) => Ok(()),
+                    };
+                    if checked.is_ok() {
+                        checked = next;
+                    }
+                });
+                checked?;
+                check_children(self.children(), seen)
+            }
         }
     }
 }
@@ -592,6 +694,6 @@ mod tests {
                 Node::Text { key: "dup/a", text: String::new() },
             ],
         };
-        assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/a", error: IdError::Malformed });
+        assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/a".into(), error: IdError::Malformed });
     }
 }

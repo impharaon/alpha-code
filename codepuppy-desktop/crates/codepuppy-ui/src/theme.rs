@@ -4,10 +4,10 @@
 
 use codepuppy_contracts::entities::RiskClassification;
 use codepuppy_contracts::settings::AppearanceSettings;
-use rune::{Env, Family};
+use rune::{Cursor, Cx, Env, Family, HelpLook, Side};
 
-use crate::tokens::weight;
 pub use crate::tokens::{Palette, Shadows, Swatch, ToneColors};
+use crate::tokens::{focus, leading, motion, radius, weight};
 
 /// The colour scheme of the settings, or of one window that was switched.
 pub use codepuppy_contracts::settings::ColorScheme as ThemeChoice;
@@ -227,6 +227,48 @@ impl DesktopTheme {
     pub fn radius(&self) -> f32 {
         self.tokens.corner_radius as f32
     }
+
+    /// Gives the window what the components leave to it: the colour of words without one, the ring of the
+    /// keyboard, the pointer over what can be pressed, and the look of tooltips. Every run of a window's
+    /// view calls it.
+    pub fn dress<S>(&self, cx: &mut Cx<S>) {
+        let palette = self.palette;
+        cx.foreground(palette.text_primary.color());
+        cx.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
+        cx.press_cursor(Cursor::Pointer);
+        cx.press_on_return();
+        cx.focus_into_popovers();
+        let words = self.typography.regular(self.typography.caption);
+        let key = self.typography.medium(self.typography.micro);
+        let ink = palette.tooltip_text.color();
+        let fade = f64::from(motion::FAST);
+        cx.help_look(
+            HelpLook::system(self.mode == ColorMode::Dark)
+                .fill(palette.tooltip_background.color())
+                .ink(ink)
+                .ring(0.0, ink)
+                .radius(radius::SM)
+                .padding(8.0, 5.0)
+                .font(words.lh(words.size * leading::SNUG))
+                .max_width(Some(260.0))
+                .gap(6.0)
+                .delay(0.4)
+                .skip_delay(0.3)
+                .on_focus(true)
+                .fade(fade, fade, 1.0)
+                .shadows(self.shadows.md.iter().rev().map(|layer| layer.shadow()))
+                .side(Side::Top)
+                .keycaps(palette.tooltip_key.color(), ink, key, false)
+                .keycap_shape(key.size * 20.0 / 11.0, 5.0, radius::XS, 3.0, 8.0),
+        );
+    }
+}
+
+/// What every window of the application is opened with: its letters are as thin as those of the released
+/// client, which turns the font smoothing of macOS off, and Tab stops at every control and not at text
+/// fields alone, whatever the system's keyboard navigation says.
+pub fn dress_app<S: 'static>(app: rune::App<S>) -> rune::App<S> {
+    app.font_smoothing(rune::FontSmoothing::Off).tab_visits_controls(true)
 }
 
 #[cfg(test)]

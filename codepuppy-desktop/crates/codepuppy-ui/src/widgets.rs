@@ -6,9 +6,15 @@
 use std::rc::Rc;
 
 use rune::rune_a11y::Action;
-use rune::{Color, El, KeyEvent, LiveRegion, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{
+    Color, Cursor, El, Key, KeyEvent, LiveRegion, Mods, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    text_input,
+};
 
-use crate::theme::{DesktopTheme, Swatch, Tone};
+use crate::components::{TextSize, field_frame, overlay_layer};
+use crate::render::UiIntent;
+use crate::theme::{DesktopTheme, Palette, Swatch, Tone};
+use crate::tokens::leading;
 use crate::{Choice, Role, TabsIntent, tabs_key};
 
 /// Key of the outer window frame built by [`app_frame`].
@@ -132,10 +138,8 @@ where
                 .child(col().w_full().padding(theme.space(4)).child(body)),
         );
     let frame = col().key(FRAME_KEY).w_full().h_full().fill(paint(palette.window_background)).child(nav).child(panel);
-    match status {
-        Some(status) => frame.child(row().key(STATUS_KEY).w_full().padding(theme.space(2)).child(status)),
-        None => frame,
-    }
+    let status = status.map(|status| row().key(STATUS_KEY).w_full().padding(theme.space(2)).child(status));
+    frame.children(status).child(overlay_layer())
 }
 
 /// Key of the scroll viewport the page of the tab keyed `tab` is drawn in.
@@ -329,91 +333,120 @@ fn edit_scope_key(key: &str) -> String {
     format!("{key}:edit")
 }
 
-/// Rune's text input keyed `key` with `content` in it, all of it selected or none.
-fn published_input(key: &str, content: &str, selected: bool, theme: &DesktopTheme) -> El {
-    let font = theme.typography.regular(theme.typography.body);
-    if selected {
-        let mut edit = TextEdit::new(content);
-        edit.set_selection(0, content.len());
-        text_input(&edit, font).key(key)
-    } else {
-        text_input(&TextEdit::new(content), font).key(key)
-    }
+/// A box text is typed in, without the frame it is in.
+pub(crate) struct TextBox<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    /// The committed text.
+    pub content: &'a str,
+    /// The input method's open composition, after the text.
+    pub preedit: Option<&'a str>,
+    /// Shown while there is no text.
+    pub placeholder: &'a str,
+    /// What a reader hears after the name: a hint, or what is wrong.
+    pub described: Option<&'a str>,
+    /// All of the text is selected.
+    pub is_selected: bool,
+    pub is_editable: bool,
+    pub is_enabled: bool,
+    pub is_invalid: bool,
+    pub is_required: bool,
+    pub is_multiline: bool,
+    /// What Return sends unless the input method is composing.
+    pub submit: Option<UiIntent>,
+    /// What Return sends, and the keyboard leaving.
+    pub commit: Option<UiIntent>,
+    pub font: TextStyle,
+    pub ink: Swatch,
+    /// Points around the text: top, right, bottom, left.
+    pub padding: [f32; 4],
+    /// How high it is at least.
+    pub least: f32,
 }
 
-/// The text box keyed `key` as a screen reader finds it, over what the field draws. Rune publishes
+/// Where what a press or a key sends goes.
+pub(crate) type Dispatch<S> = Rc<dyn Fn(&mut S, UiIntent)>;
+
+/// The text box as a screen reader finds it, over what the field draws. Rune publishes
 /// `Role::TextInput` for its own text input only, and an ordinary element with `role="textbox"` as a
 /// group; the field draws its text itself, so this one's is not seen.
-fn published_text(key: &str, label: &str, content: &str, selected: bool, theme: &DesktopTheme) -> El {
-    published_input(key, content, selected, theme)
-        .label(label)
-        .single_line()
+fn published_text(shown: &TextBox<'_>) -> El {
+    let mut edit = TextEdit::new(shown.content);
+    if shown.is_selected {
+        edit.set_selection(0, shown.content.len());
+    }
+    let mut input = text_input(&edit, shown.font)
+        .key(shown.key)
+        .label(shown.label)
         .color(Color::TRANSPARENT)
         .focusable(true)
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .invalid(shown.is_invalid)
+        .required(shown.is_required)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    if !shown.is_multiline {
+        input = input.single_line();
+    }
+    if let Some(described) = shown.described {
+        input = input.description(described);
+    }
+    input
 }
 
-/// The frame a text box keyed `key` is drawn in.
-fn text_frame(key: &str, theme: &DesktopTheme) -> El {
-    let palette = &theme.palette;
-    col()
-        .key(format!("{key}:frame"))
-        .role("none")
-        .w_full()
-        .min_h(theme.typography.body * 2.5)
-        .radius(theme.radius())
-        .fill(paint(palette.muted_background))
-        .border(1.0, paint(palette.border))
-}
-
-/// An editable text box (`role="textbox"`) the application edits itself: it shows the committed
-/// `content` (or the muted `placeholder`), then the input method's open composition, then a caret
-/// that holds the window's input method, so typed text, dead keys and CJK composition reach
-/// `App::on_ime`. Its accessible value is the committed content only. While `selected`, all of the
-/// content is highlighted and reads as selected.
-pub fn composer_box<S: 'static>(
-    key: &str,
-    label: &str,
-    content: &str,
-    preedit: Option<&str>,
-    placeholder: &str,
-    selected: bool,
-    theme: &DesktopTheme,
-) -> El {
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let composing = preedit.filter(|text| !text.is_empty());
-    let (shown, ink) = if content.is_empty() && composing.is_none() {
-        (placeholder, palette.text_muted)
+/// The text of the box as it is drawn: the content, or the quiet placeholder while there is none.
+fn drawn_text(shown: &TextBox<'_>, is_composing: bool, palette: &Palette) -> El {
+    let (words, ink) = if shown.content.is_empty() && !is_composing {
+        (shown.placeholder, palette.text_muted)
     } else {
-        (content, palette.text_primary)
+        (shown.content, shown.ink)
     };
-    let selected = selected && !content.is_empty();
-    let drawn = text(shown.to_owned())
-        .key(preview_text_key(key))
-        .font(type_scale.regular(type_scale.body))
+    text(words.to_owned())
+        .key(preview_text_key(shown.key))
+        .font(shown.font)
         .color(paint(ink))
         .shrink()
         .wrap()
-        .a11y_hidden();
+        .a11y_hidden()
+}
+
+/// An editable text box (`role="textbox"`) the application edits itself: it shows the committed
+/// content (or the muted placeholder), then the input method's open composition, then, while it has the
+/// focus, a caret that holds the window's input method, so typed text, dead keys and CJK composition
+/// reach `App::on_ime`. Its accessible value is the committed content only. While selected, all of the
+/// content is highlighted and reads as selected. One that is not editable can be read and reached.
+pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S>>, theme: &DesktopTheme) -> El {
+    let palette = theme.palette;
+    let key = shown.key;
+    let [top, right, bottom, left] = shown.padding;
+    if !shown.is_editable {
+        let drawn = drawn_text(shown, false, palette);
+        let drawn = row().w_full().min_h(shown.least).items_start().pt(top).pr(right).pb(bottom).pl(left).child(drawn);
+        let input = published_text(shown);
+        let input = if shown.is_enabled { input.read_only(true) } else { input.disabled(true) };
+        return col().w_full().child(input).child(drawn);
+    }
+    let composing = shown.preedit.filter(|text| !text.is_empty());
+    let drawn = drawn_text(shown, composing.is_some(), palette);
+    let is_selected = shown.is_selected && !shown.content.is_empty();
     // Text wider than the field wraps in it, with the caret on its last line.
-    let mut line = row().items_end().child(if selected { drawn.fill(paint(palette.accent_subtle)) } else { drawn });
+    let mut line = row().items_end().child(if is_selected { drawn.fill(paint(palette.accent_subtle)) } else { drawn });
     if let Some(composition) = composing {
         // A composition too long to follow the text goes under it, and wraps inside the field.
         line = line.flex_wrap().child(
             text(composition.to_owned())
                 .key(preedit_text_key(key))
-                .font(type_scale.regular(type_scale.body))
+                .font(shown.font)
                 .color(paint(palette.accent))
                 .shrink()
                 .wrap()
                 .a11y_hidden(),
         );
     }
+    // The caret is the ring of an empty box: it shows as long as the field has the focus.
     let caret = el()
         .key(caret_key(key))
-        .size(1.5, type_scale.body * 1.25)
-        .fill(paint(palette.text_primary))
+        .size(CARET, shown.font.size * 1.25)
+        .focus_ring_for(key, CARET, -CARET, paint(palette.text_primary))
+        .focus_ring_always()
         .ime_cursor()
         .a11y_hidden();
     // Rune keeps the input method from the application while a text input of its own has the focus, so
@@ -422,7 +455,7 @@ pub fn composer_box<S: 'static>(
     // at. An assistive edit is declined, for the application takes text only as it is typed.
     let scope = edit_scope_key(key);
     let (inside, field) = (scope.clone(), key.to_owned());
-    let input = published_text(key, label, content, selected, theme)
+    let input = published_text(shown)
         .tab_index(-1)
         .a11y_text_actions(&[Action::ReplaceSelectedText])
         .on_a11y_text_action(|_: &mut S, _, _| false)
@@ -432,35 +465,91 @@ pub fn composer_box<S: 'static>(
                 tx.focus_in(inside.clone(), field.clone(), ring);
             }
         });
-    let edited = col()
+    // A dialog starts at its first field.
+    let mut edited = col()
         .key(key)
         .focusable(true)
+        .autofocus()
+        .no_focus_ring()
         .active_descendant(key)
+        .cursor(Cursor::Text)
         .w_full()
-        .grow(1.0)
-        .padding(theme.space(3))
+        .min_h(shown.least)
+        .pt(top)
+        .pr(right)
+        .pb(bottom)
+        .pl(left)
         .child(line.child(caret));
-    text_frame(key, theme).child(input).child(col().key(scope).role("none").w_full().grow(1.0).child(edited))
+    let on_return: Vec<UiIntent> = [shown.commit, shown.submit].into_iter().flatten().collect();
+    if let Some(send) = send.filter(|_| !on_return.is_empty() && composing.is_none() && !shown.is_multiline) {
+        let send = Rc::clone(send);
+        edited = edited.on_key(move |state: &mut S, event: &KeyEvent, _: &mut Tx| {
+            let is_return = event.key == Key::Enter && event.mods == Mods::NONE;
+            if is_return {
+                on_return.iter().for_each(|intent| send(state, *intent));
+            }
+            is_return
+        });
+    }
+    if let (Some(send), Some(commit)) = (send, shown.commit) {
+        let send = Rc::clone(send);
+        edited = edited.on_focus_change(move |state: &mut S, focused, _: &mut Tx| {
+            if !focused {
+                send(state, commit);
+            }
+        });
+    }
+    col().w_full().child(input).child(col().key(scope).role("none").w_full().child(edited))
+}
+
+/// How wide a caret is.
+const CARET: f32 = 1.5;
+
+/// The facts of the text box keyed `key` of a page that says no more than its text.
+fn plain_box<'a>(key: &'a str, label: &'a str, content: &'a str, theme: &DesktopTheme) -> TextBox<'a> {
+    let font = theme.typography.regular(theme.typography.body);
+    let above = (32.0 - TextSize::Body.design() * leading::SNUG) / 2.0;
+    TextBox {
+        key,
+        label,
+        content,
+        preedit: None,
+        placeholder: "",
+        described: None,
+        is_selected: false,
+        is_editable: true,
+        is_enabled: true,
+        is_invalid: false,
+        is_required: false,
+        is_multiline: false,
+        submit: None,
+        commit: None,
+        font: font.lh(font.size * leading::SNUG),
+        ink: theme.palette.text_primary,
+        padding: [above, 10.0, above, 10.0],
+        least: 0.0,
+    }
+}
+
+/// An editable text box in its frame.
+pub fn composer_box<S: 'static>(
+    key: &str,
+    label: &str,
+    content: &str,
+    preedit: Option<&str>,
+    placeholder: &str,
+    selected: bool,
+    theme: &DesktopTheme,
+) -> El {
+    let shown = TextBox { preedit, placeholder, is_selected: selected, ..plain_box(key, label, content, theme) };
+    field_frame(theme.palette, key, text_box::<S>(&shown, None, theme))
 }
 
 /// A read-only text box (`role="textbox"`, `aria-readonly`) showing `content` as typed, CJK
 /// included, or the muted `placeholder` when empty. Its accessible value is the content.
 pub fn text_preview_box(key: &str, label: &str, content: &str, placeholder: &str, theme: &DesktopTheme) -> El {
-    let palette = &theme.palette;
-    let type_scale = &theme.typography;
-    let (shown, ink) =
-        if content.is_empty() { (placeholder, palette.text_muted) } else { (content, palette.text_primary) };
-    text_frame(key, theme)
-        .padding(theme.space(3))
-        .child(published_text(key, label, content, false, theme).read_only(true))
-        .child(
-            text(shown.to_owned())
-                .key(preview_text_key(key))
-                .font(type_scale.regular(type_scale.body))
-                .color(paint(ink))
-                .wrap()
-                .a11y_hidden(),
-        )
+    let shown = TextBox { placeholder, is_editable: false, ..plain_box(key, label, content, theme) };
+    field_frame(theme.palette, key, text_box::<()>(&shown, None, theme))
 }
 
 #[cfg(test)]

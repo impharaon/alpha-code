@@ -4,18 +4,14 @@
     {
       "id": "route.home",
       "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
-        "codepuppy-desktop/apps/desktop/src/navigation.rs"
-      ],
-      "requiredSymbols": ["Surface::Models", "landing", "open_window"],
+      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/bootstrap.rs"],
+      "requiredSymbols": ["Surface::Models", "open_window"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one",
-        "codepuppy-desktop/tests/integration/production_composition_g6.rs::the_application_itself_starts_on_the_production_profile"
+        "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one"
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "原生没有首页。第一个窗口直接打开模型页，没有问候语、项目列表、工作区标签和配置损坏提示。"
+      "gap": "原生没有首页。第一个窗口直接打开模型页，没有问候语、项目列表、工作区标签和配置损坏提示。没有用例断言启动后的第一页是模型页，用例只走过没有选文件夹的冷启动。"
     },
     {
       "id": "route.directory",
@@ -43,8 +39,8 @@
       ],
       "requiredSymbols": ["SessionService", "go_to_chat"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_chat_link_opens_its_workspace_and_session_and_leaves_every_other_draft_alone",
-        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::a_link_reaches_the_running_application_and_lands_without_a_restart"
+        "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_conversation_entry_settles_one_answer_and_never_sends_twice",
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_chat_link_opens_its_workspace_and_session_and_leaves_every_other_draft_alone"
       ],
       "evidenceLevel": "④",
       "status": "verified"
@@ -244,7 +240,7 @@
     },
     {
       "id": "inline.permission",
-      "nativeOwnerCrate": "codepuppy-permissions",
+      "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-permissions/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs",
@@ -284,7 +280,8 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-settings/src/service.rs",
         "codepuppy-desktop/apps/desktop/src/commands.rs",
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs"
+        "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
+        "codepuppy-desktop/crates/codepuppy-settings/src/lib.rs"
       ],
       "requiredSymbols": ["quarantine_corrupt", "SettingsRepair", "LaunchError"],
       "verificationTests": [
@@ -1694,7 +1691,7 @@
         "codepuppy-desktop/apps/desktop/src/application/settings.rs",
         "codepuppy-desktop/features/settings/src/full.rs"
       ],
-      "requiredSymbols": ["ClearLevel", "press_clear", "CLEAR_DATA"],
+      "requiredSymbols": ["ClearLevel", "press_clear", "CLEAR_DATA", "DataRootWiper"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
@@ -1752,7 +1749,7 @@
       "id": "session.new",
       "legacyIds": ["session.new"],
       "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
+      "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/shell.rs"
@@ -1906,15 +1903,15 @@
       "id": "app.standard",
       "legacyIds": ["role:about", "role:hide", "role:hideOthers", "role:unhide", "role:quit"],
       "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-ui",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/shell.rs",
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs"
       ],
       "requiredSymbols": ["standard_menus", "name_menus", "on_quit_cleanup"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs",
-        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese",
+        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed"
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
@@ -1924,7 +1921,7 @@
       "id": "sidebar.toggle",
       "legacyIds": ["sidebar.toggle", "rail.toggle"],
       "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
+      "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-ui/src/widgets.rs",
         "codepuppy-desktop/apps/desktop/src/navigation.rs"
@@ -1941,7 +1938,7 @@
       "id": "command.palette",
       "legacyIds": ["command.palette"],
       "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
+      "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
@@ -1966,7 +1963,6 @@
       "requiredSymbols": ["ConversationStop", "conversation.stop"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
-        "codepuppy-desktop/apps/desktop/src/commands.rs::page_commands_run_the_action_of_their_page_and_sends_keep_their_delivery",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::a_control_never_starts_an_engine_and_reaches_the_one_that_runs"
       ],
       "evidenceLevel": "⑥",
@@ -2030,7 +2026,7 @@
       "id": "app.checkForUpdates",
       "legacyIds": ["app.checkForUpdates"],
       "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
+      "nativeOwnerCrate": "codepuppy-platform",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/release_manifest.rs",
         "codepuppy-desktop/apps/desktop/src/shell.rs"
@@ -2072,7 +2068,7 @@
       "requiredSymbols": ["LazyEngine", "shutdown"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
-        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs"
+        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed"
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
@@ -2233,7 +2229,7 @@
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs"
       ],
-      "requiredSymbols": ["approval.allow-once", "approval.deny", "submit_approval"],
+      "requiredSymbols": ["approval.allow-once", "approval.deny", "submit_approval", "ApprovalAllowOnce"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
         "codepuppy-desktop/apps/desktop/src/commands.rs::page_commands_run_the_action_of_their_page_and_sends_keep_their_delivery",
@@ -2373,7 +2369,7 @@
         "codepuppy-desktop/crates/codepuppy-workspace/src/app_state.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs"
       ],
-      "requiredSymbols": ["ClearLevel", "press_clear"],
+      "requiredSymbols": ["ClearLevel", "press_clear", "DataRootWiper"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_data_clear_empties_the_data_root_and_nothing_outside_it",
         "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws",
@@ -2535,7 +2531,14 @@
       "probes": [
         {
           "file": "scripts/native-architecture/upstream-rust-inventory.json",
-          "contains": ["packages/desktop/crates/terminal/Cargo.toml"]
+          "contains": [
+            "packages/desktop/crates/opencode-ui/Cargo.toml",
+            "packages/desktop/crates/opencode-pickers/Cargo.toml",
+            "packages/desktop/crates/session-view/Cargo.toml",
+            "packages/desktop/crates/opencode-code-view/Cargo.toml",
+            "packages/desktop/crates/terminal/Cargo.toml",
+            "packages/desktop/features/composer-input/Cargo.toml"
+          ]
         }
       ],
       "facts": [
@@ -2642,8 +2645,8 @@
       ],
       "probes": [
         {
-          "file": "scripts/native-sdk-probe/verify-t12.ts",
-          "contains": ["switchAxes"]
+          "file": "packages/core/test/session-runner-recorded.test.ts",
+          "contains": ["executes one recorded prompt through the recorded HTTP transport"]
         }
       ],
       "facts": [
@@ -3049,6 +3052,14 @@
         {
           "file": "scripts/native-package/engine-runtime.ts",
           "contains": ["src/main/sidecar.ts"]
+        },
+        {
+          "file": "scripts/native-architecture/upstream-rust-inventory.json",
+          "contains": [
+            "packages/desktop/crates/opencode-kit/Cargo.toml",
+            "packages/desktop/crates/opencode-runtime/Cargo.toml",
+            "packages/desktop/crates/opencode-servers/Cargo.toml"
+          ]
         }
       ],
       "facts": [
@@ -3128,6 +3139,10 @@
         {
           "file": "scripts/native-sdk-probe/switch-axes.ts",
           "contains": ["credentials", "approvals"]
+        },
+        {
+          "file": "scripts/native-architecture/upstream-rust-inventory.json",
+          "contains": ["packages/ai-rs/crates/opencode-ai/Cargo.toml"]
         }
       ],
       "facts": [
@@ -3476,7 +3491,7 @@
       "class": "previously-static",
       "proofSide": "engine-ts",
       "evidenceLevel": "②",
-      "gap": "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+      "gap": "只有 TypeScript 用例证明。它是本仓库的检查脚本 `scripts/north-star-guard.sh`，在提交代码时运行，不随引擎或候选包运行，原生桌面没有对应的行为。"
     },
     {
       "id": "adr033-receipt-premises",
@@ -3505,7 +3520,7 @@
         "codepuppy-desktop/crates/codepuppy-permissions/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs"
       ],
-      "requiredSymbols": ["submit_approval", "ApprovalReceipt"],
+      "requiredSymbols": ["submit_approval", "ApprovalReceipt", "PermissionsService"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
@@ -3525,7 +3540,7 @@
       "proofSide": "native",
       "evidenceLevel": "⑥",
       "closedBy": ["#2060", "#2062", "#2063"],
-      "closure": "「始终允许」按引擎查找的名称保存，重启后仍有效。允许一条命令不会放行别的命令，只有单条命令能按前缀匹配。",
+      "closure": "「始终允许」按引擎查找的名称保存，重启后仍有效。允许一条命令不会放行别的命令，只有单条命令能按前缀匹配。收回一条规则后，项目的每个名称下都立即失效。",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-permissions/src/rules.rs",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs"
@@ -3535,7 +3550,8 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
         "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::allowing_a_command_always_allows_that_command_and_nothing_else",
-        "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::a_pattern_allows_no_second_command_redirection_or_substitution"
+        "codepuppy-desktop/crates/codepuppy-permissions/src/rules/tests.rs::a_pattern_allows_no_second_command_redirection_or_substitution",
+        "codepuppy-desktop/apps/desktop/src/application/approvals.rs::a_rule_that_is_taken_back_is_gone_under_every_name_of_the_project_at_once"
       ]
     },
     {
@@ -3821,7 +3837,7 @@
       "class": "previously-static",
       "proofSide": "engine-ts",
       "evidenceLevel": "②",
-      "gap": "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行，没有原生用例断言这项决定。"
+      "gap": "只有 TypeScript 用例证明。它是引擎用例的预加载脚本 `scripts/test-isolation/preload.ts`，只在跑测试时起作用，不随引擎或候选包运行，原生桌面没有对应的行为。"
     },
     {
       "id": "project-agent-permissions",
@@ -3864,7 +3880,10 @@
       "class": "other",
       "proofSide": "native",
       "evidenceLevel": "③",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/application/extensions_host.rs"],
+      "nativeSourceFiles": [
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
+      ],
       "requiredSymbols": ["grant_project_trust"],
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
@@ -3985,7 +4004,7 @@
       "class": "previously-gapped",
       "proofSide": "native",
       "evidenceLevel": "④",
-      "closedBy": ["#2063"],
+      "closedBy": ["#2062", "#2063"],
       "closure": "打开的文件属于已启用的语言服务时，桌面发出 `codepuppy.package.lsp.open`。",
       "gap": "用例核对发出的消息，没有让真实语言服务返回过诊断。",
       "nativeSourceFiles": [

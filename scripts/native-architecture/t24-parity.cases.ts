@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test"
 import {
   IPC_FAMILIES,
   SYSTEM_CALLBACKS,
+  type T24Manifest,
   T24_MANIFEST,
   T24_MUTATIONS,
   UPSTREAM_GROUPS,
@@ -15,9 +16,11 @@ import {
   missedMutations,
   missingHistory,
   nativeCommands,
+  says,
   shownOnCandidate,
   verifyT24Parity,
 } from "./verify-t24-parity"
+import { AUTHORITIES, type Binding, CALLBACKS, COMMANDS, IPC, SURFACES, UPSTREAM } from "./t24-bindings"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
 import readiness from "../../docs/verification/2026-12-22-c6-t24-t25-t26-readiness/readiness-report.json"
 
@@ -74,6 +77,121 @@ describe("the manifest on this checkout", () => {
     const onboarding = T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")
     expect(onboarding?.status).toBe("justified-not-applicable")
     expect(onboarding?.justification).toContain("U-15")
+  })
+})
+
+type Row = { id: string } & Record<string, unknown>
+const SECTIONS = {
+  surfaces: "surface",
+  ipc: "IPC capability",
+  commands: "command",
+  systemCallbacks: "system callback",
+  upstreamGroups: "upstream group",
+  authorities: "authority",
+  ep14Corrections: "EP-14 correction",
+} as const
+const rowsOf = (manifest: T24Manifest, section: keyof typeof SECTIONS) => manifest[section] as unknown as Row[]
+/** The order of a list says nothing here. */
+const same = (left: unknown, right: unknown) => {
+  const plain = (value: unknown) =>
+    JSON.stringify(Array.isArray(value) ? value.map((item) => JSON.stringify(item)).sort() : (value ?? null))
+  return plain(left) === plain(right)
+}
+
+/** Every two of `count` rows once, in rounds in which no row is in two pairs. */
+function rounds(count: number): [number, number][][] {
+  const even = count + (count % 2)
+  return Array.from({ length: even - 1 }, (_, round) => {
+    const ring = [0, ...Array.from({ length: even - 1 }, (_, at) => 1 + ((at + round) % (even - 1)))]
+    return Array.from({ length: even / 2 }, (_, at): [number, number] => [ring[at]!, ring[even - 1 - at]!]).filter(
+      ([left, right]) => left < count && right < count,
+    )
+  })
+}
+
+describe("what stands in a row belongs to it", () => {
+  // Nobody has to think of the mistake: whatever any two rows of a section can exchange is exchanged, field by field. A level below what
+  // the tests of its row show is an understatement and true of both, so levels are raised instead, one by one.
+  test.each(Object.keys(SECTIONS) as (keyof typeof SECTIONS)[])(
+    "no two rows of %s exchange anything unnoticed",
+    (section) => {
+      const real = rowsOf(T24_MANIFEST, section)
+      const fields = [...new Set(real.flatMap((row) => Object.keys(row)))].filter((field) => field !== "evidenceLevel")
+      const unnoticed: string[] = []
+      let exchanged = 0
+      for (const field of fields) {
+        for (const pairs of rounds(real.length)) {
+          const manifest = structuredClone(T24_MANIFEST)
+          const rows = rowsOf(manifest, section)
+          const changed = pairs.filter(([left, right]) => {
+            const [one, other] = [rows[left]!, rows[right]!]
+            // Two rows that differ in nothing but their id are the same claim about either.
+            if (
+              same(one[field], other[field]) ||
+              (field === "id" && fields.every((key) => key === "id" || same(one[key], other[key])))
+            )
+              return false
+            ;[one[field], other[field]] = [other[field], one[field]] as never
+            for (const row of [one, other]) if (row[field] === undefined) delete row[field]
+            return true
+          })
+          if (changed.length === 0) continue
+          exchanged += changed.length
+          const { errors } = verifyT24Parity(manifest)
+          for (const [left, right] of changed) {
+            const [one, other] = [real[left]!.id, real[right]!.id]
+            if (!errors.some((error) => [one, other].some((id) => error.startsWith(`${SECTIONS[section]} ${id} `))))
+              unnoticed.push(`${field} of ${one} and ${other}`)
+          }
+        }
+      }
+      expect(unnoticed).toEqual([])
+      expect(exchanged).toBeGreaterThan(real.length)
+    },
+    120_000,
+  )
+
+  test("no row claims a level above what its tests show", () => {
+    const levels = ["②", "③", "④", "⑤", "⑥", "⑦"]
+    for (const section of Object.keys(SECTIONS) as (keyof typeof SECTIONS)[]) {
+      const manifest = structuredClone(T24_MANIFEST)
+      const rows = rowsOf(manifest, section).filter((row) => row.evidenceLevel)
+      const shown = new Map(rows.map((row) => [row.id, row.evidenceLevel as string]))
+      // One level up at a time, until each was refused.
+      for (let round = 0; round < levels.length && shown.size; round++) {
+        for (const row of rows)
+          if (shown.has(row.id)) row.evidenceLevel = levels[levels.indexOf(row.evidenceLevel as string) + 1] ?? "⑧"
+        const { errors } = verifyT24Parity(manifest)
+        for (const { id } of rows)
+          if (
+            errors.some(
+              (error) => error.startsWith(`${SECTIONS[section]} ${id} `) && /claims|evidence level/.test(error),
+            )
+          )
+            shown.delete(id)
+      }
+      expect([...shown.keys()]).toEqual([])
+    }
+  })
+
+  test("every word of a binding is said by a test its row cites", () => {
+    const tables = {
+      surfaces: SURFACES,
+      ipc: IPC,
+      commands: COMMANDS,
+      systemCallbacks: CALLBACKS,
+      upstreamGroups: UPSTREAM,
+      authorities: AUTHORITIES,
+    }
+    const unused = Object.entries(tables).flatMap(([section, table]) =>
+      Object.entries(table as Record<string, Binding>).flatMap(([id, { seen }]) => {
+        const row = rowsOf(T24_MANIFEST, section as keyof typeof SECTIONS).find((row) => row.id === id)
+        if (!row) return [`${section} ${id} is no row`]
+        const tests = (row.verificationTests as string[] | undefined) ?? []
+        return seen.filter((word) => !tests.some((name) => says(name, word))).map((word) => `${id}: ${word}`)
+      }),
+    )
+    expect(unused).toEqual([])
   })
 })
 
@@ -136,7 +254,16 @@ describe("the negative checks", () => {
     const { sourceCommit, productTrees } = readiness.candidate
     const errors = (said: unknown) => verifyT24Parity(undefined, said).errors
     expect(errors({ sourceCommit, productTrees })).toEqual([])
-    for (const bad of [undefined, null, "", 7, "HEAD", sourceCommit.slice(0, 10), sourceCommit.toUpperCase(), `${sourceCommit}\n`]) {
+    for (const bad of [
+      undefined,
+      null,
+      "",
+      7,
+      "HEAD",
+      sourceCommit.slice(0, 10),
+      sourceCommit.toUpperCase(),
+      `${sourceCommit}\n`,
+    ]) {
       expect(errors({ sourceCommit: bad, productTrees })).toEqual([expect.stringContaining("candidate.sourceCommit")])
       for (const path of ["codepuppy-desktop", "packages"])
         expect(errors({ sourceCommit, productTrees: { ...productTrees, [path]: bad } })).toEqual([
@@ -147,13 +274,18 @@ describe("the negative checks", () => {
     expect(errors(null)).toHaveLength(3)
 
     // Any commit of this checkout has trees to compare; the candidate's own is not in every clone.
-    const git = (object: string) => Bun.spawnSync(["git", "rev-parse", object], { cwd: import.meta.dir }).stdout.toString().trim()
+    const git = (object: string) =>
+      Bun.spawnSync(["git", "rev-parse", object], { cwd: import.meta.dir })
+        .stdout.toString()
+        .trim()
     const here = { "codepuppy-desktop": git("HEAD:codepuppy-desktop"), packages: git("HEAD:packages") }
     const head = git("HEAD")
     expect(errors({ sourceCommit: head, productTrees: here })).toEqual([])
     for (const path of ["codepuppy-desktop", "packages"])
       expect(errors({ sourceCommit: head, productTrees: { ...here, [path]: "0".repeat(40) } })).toEqual([
-        expect.stringMatching(new RegExp(`productTrees\\["${path}"\\] is 0{40}, and that of ${head} is ${here[path as keyof typeof here]}`)),
+        expect.stringMatching(
+          new RegExp(`productTrees\\["${path}"\\] is 0{40}, and that of ${head} is ${here[path as keyof typeof here]}`),
+        ),
       ])
     // Without the commit only the shape can be judged, and nobody has to fetch it.
     expect(errors({ sourceCommit: "0".repeat(40), productTrees })).toEqual([])

@@ -2,8 +2,11 @@
 //! automations page. Runs, their staging and their reconciliation belong to the automation host;
 //! this binding only labels what it reads.
 
-use codepuppy_automation::{CloudJobState, LinkedCloudJob, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{
+    CloudJobState, CronDays, LinkedCloudJob, LocalTime, LocalZone, RunFailureReason, RunPhase, RunRecord, ScheduleSpec,
+};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_ui::Locale;
 use feature_automation::{
     AutomationRowView, ChangedTaskView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, ViewProps,
@@ -18,11 +21,12 @@ pub fn props(
     selected: Option<&AutomationId>,
     (new, change): (NewAutomation, Option<TaskDraft>),
     followed: impl Fn(&CloudJobId) -> bool,
-    locale: Locale,
+    (now, locale): (UtcTimestamp, Locale),
 ) -> ViewProps {
     let Some(service) = view.service() else {
         return ViewProps {
             automations: Vec::new(),
+            paused: false,
             selected: None,
             history: Vec::new(),
             cloud_jobs: Vec::new(),
@@ -30,7 +34,7 @@ pub fn props(
             changed_task: None,
         };
     };
-    let snapshot = service.snapshot();
+    let (snapshot, zone) = (service.snapshot(), view.zone());
     let automations: Vec<AutomationRowView> = snapshot
         .tasks
         .iter()
@@ -38,7 +42,8 @@ pub fn props(
             id: task.id.clone(),
             name: task.name.clone(),
             enabled: task.enabled,
-            schedule: schedule_label(&task.schedule, locale),
+            schedule: schedule_label(&task.schedule, zone, locale),
+            next_run: task.next_due.map(|due| next_label(due, now, zone, locale)),
             last_run: service.history(&task.id).last().map(|run| run_view(run, locale)),
         })
         .collect();
@@ -47,12 +52,15 @@ pub fn props(
     let runs = chosen.as_ref().map(|id| service.history(id)).unwrap_or_default();
     let cloud_jobs = runs.last().map_or(&[][..], |run| &run.cloud_jobs);
     let cloud_jobs = cloud_jobs.iter().rev().map(|linked| cloud_view(linked, &followed)).collect();
-    let history = runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run, locale), label: slot_label(run) });
+    let history = runs
+        .iter()
+        .rev()
+        .map(|run| RunHistoryRowView { run: run_view(run, locale), label: past_label(run.slot, now, zone, locale) });
     let history = history.collect();
     let new_task = NewTaskView {
         typed: new.typed,
         message: new.message,
-        schedules: NEW_SCHEDULES.iter().map(|schedule| schedule_label(schedule, locale)).collect(),
+        schedules: NEW_SCHEDULES.iter().map(|schedule| schedule_label(schedule, zone, locale)).collect(),
         schedule: new.schedule,
     };
     let changed_task = change.map(|change| ChangedTaskView {
@@ -60,10 +68,18 @@ pub fn props(
         name: change.name,
         instructions: change.prompt,
         field: change.field,
-        schedules: change.schedules.iter().map(|schedule| schedule_label(schedule, locale)).collect(),
+        schedules: change.schedules.iter().map(|schedule| schedule_label(schedule, zone, locale)).collect(),
         schedule: change.schedule,
     });
-    ViewProps { automations, selected: chosen, history, cloud_jobs, new_task: Some(new_task), changed_task }
+    ViewProps {
+        automations,
+        paused: snapshot.paused,
+        selected: chosen,
+        history,
+        cloud_jobs,
+        new_task: Some(new_task),
+        changed_task,
+    }
 }
 
 fn cloud_view(linked: &LinkedCloudJob, followed: impl Fn(&CloudJobId) -> bool) -> CloudJobRowView {
@@ -106,77 +122,79 @@ const fn unsandboxed_note(locale: Locale) -> &'static str {
     }
 }
 
-/// `MM-DD HH:MM` of `at`, in UTC (civil-from-days on the proleptic Gregorian calendar).
-fn utc_label(at: codepuppy_contracts::primitives::UtcTimestamp, with_year: bool) -> String {
-    let millis = at.epoch_millis();
-    let days = millis.div_euclid(86_400_000);
-    let of_day = millis.rem_euclid(86_400_000) / 60_000;
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let (hour, minute) = (of_day / 60, of_day % 60);
-    if with_year {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-    } else {
-        format!("{month:02}-{day:02} {hour:02}:{minute:02}")
+/// `今天 09:00`, `昨天 09:00` or `12-20 09:00`: when `at` was on the clock on the wall.
+fn past_label(at: UtcTimestamp, now: UtcTimestamp, zone: &LocalZone, locale: Locale) -> String {
+    let (then, today) = (zone.local(at), zone.local(now));
+    let LocalTime { month, day, hour, minute, .. } = then;
+    match (today.day_number() - then.day_number(), locale) {
+        (0, Locale::ZhCn) => format!("今天 {hour:02}:{minute:02}"),
+        (0, Locale::EnUs) => format!("Today {hour:02}:{minute:02}"),
+        (1, Locale::ZhCn) => format!("昨天 {hour:02}:{minute:02}"),
+        (1, Locale::EnUs) => format!("Yesterday {hour:02}:{minute:02}"),
+        _ => format!("{month:02}-{day:02} {hour:02}:{minute:02}"),
     }
 }
 
-/// `MM-DD HH:MM` of the run's slot, in UTC.
-fn slot_label(run: &RunRecord) -> String {
-    utc_label(run.slot, false)
-}
-
-fn utc_offset(minutes: i16) -> String {
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let minutes = minutes.unsigned_abs();
-    if minutes.is_multiple_of(60) {
-        format!("UTC{sign}{}", minutes / 60)
-    } else {
-        format!("UTC{sign}{}:{:02}", minutes / 60, minutes % 60)
+/// `今天 18:00`, `明天 09:00` or `12 月 28 日 09:00`: when `at` will be on the clock on the wall.
+fn next_label(at: UtcTimestamp, now: UtcTimestamp, zone: &LocalZone, locale: Locale) -> String {
+    let (then, today) = (zone.local(at), zone.local(now));
+    let LocalTime { month, day, hour, minute, .. } = then;
+    match (then.day_number() - today.day_number(), locale) {
+        (0, Locale::ZhCn) => format!("今天 {hour:02}:{minute:02}"),
+        (0, Locale::EnUs) => format!("Today {hour:02}:{minute:02}"),
+        (1, Locale::ZhCn) => format!("明天 {hour:02}:{minute:02}"),
+        (1, Locale::EnUs) => format!("Tomorrow {hour:02}:{minute:02}"),
+        (_, Locale::ZhCn) => format!("{month} 月 {day} 日 {hour:02}:{minute:02}"),
+        (_, Locale::EnUs) => format!("{month}/{day} {hour:02}:{minute:02}"),
     }
 }
 
-/// An interval in the largest unit it is a whole number of.
-fn interval_label(every_minutes: u32, chinese: bool) -> String {
-    let units = [(7 * 24 * 60, "周", "week"), (24 * 60, "天", "day"), (60, "小时", "hour"), (1, "分钟", "min")];
-    let whole = units.into_iter().find(|(minutes, ..)| every_minutes.is_multiple_of(*minutes));
-    let (minutes, zh, en) = whole.unwrap_or((1, "分钟", "min"));
-    match (every_minutes / minutes, chinese) {
-        (1, true) => format!("每{zh}"),
-        (count, true) => format!("每 {count} {zh}"),
-        (1, false) => format!("Every {en}"),
-        (count, false) if minutes == 1 => format!("Every {count} {en}"),
-        (count, false) => format!("Every {count} {en}s"),
+/// The days of the week, from Sunday.
+const WEEKDAYS: [(&str, &str); 7] =
+    [("日", "Sun"), ("一", "Mon"), ("二", "Tue"), ("三", "Wed"), ("四", "Thu"), ("五", "Fri"), ("六", "Sat")];
+
+/// The days a cron expression comes on, in words; `None` for days that have none.
+fn days_label(days: &CronDays, chinese: bool) -> Option<String> {
+    let said = |zh: &str, en: &str| Some(if chinese { zh.to_owned() } else { en.to_owned() });
+    match days {
+        CronDays::Every => said("每天", "Every day"),
+        CronDays::OfMonth(day) if chinese => Some(format!("每月 {day} 日")),
+        CronDays::OfMonth(day) => Some(format!("Every month on day {day}")),
+        CronDays::Weekdays(days) => match days[..] {
+            [1, 2, 3, 4, 5] => said("工作日", "Weekdays"),
+            [0, 6] => said("周末", "Weekends"),
+            _ => {
+                let names = days.iter().filter_map(|day| WEEKDAYS.get(usize::from(*day)));
+                let names: Vec<_> = names.map(|(zh, en)| if chinese { *zh } else { *en }).collect();
+                Some(if chinese { format!("每周{}", names.join("/")) } else { format!("Every {}", names.join("/")) })
+            }
+        },
+        CronDays::Other => None,
     }
 }
 
-fn schedule_label(schedule: &ScheduleSpec, locale: Locale) -> String {
+/// A schedule in words. One that has none is `自定义时间`: nobody has to read cron.
+fn schedule_label(schedule: &ScheduleSpec, zone: &LocalZone, locale: Locale) -> String {
     let chinese = locale == Locale::ZhCn;
-    match *schedule {
-        ScheduleSpec::Interval { every_minutes } => interval_label(every_minutes, chinese),
-        ScheduleSpec::DailyAt { hour, minute, tz_offset_minutes } => {
-            let zone = utc_offset(tz_offset_minutes);
-            if chinese {
-                format!("每天 {hour:02}:{minute:02}（{zone}）")
-            } else {
-                format!("Daily at {hour:02}:{minute:02} ({zone})")
-            }
+    match schedule {
+        ScheduleSpec::Interval { every_minutes } if every_minutes % 60 == 0 => match (every_minutes / 60, chinese) {
+            (hours, true) => format!("每 {hours} 小时"),
+            (1, false) => String::from("Every hour"),
+            (hours, false) => format!("Every {hours} hours"),
+        },
+        ScheduleSpec::Interval { every_minutes } if chinese => format!("每 {every_minutes} 分钟"),
+        ScheduleSpec::Interval { every_minutes } => format!("Every {every_minutes} min"),
+        ScheduleSpec::Cron { expr } => {
+            let words = days_label(&expr.days(), chinese).zip(expr.time());
+            words.map_or_else(
+                || String::from(if chinese { "自定义时间" } else { "Custom" }),
+                |(days, (hour, minute))| format!("{days} {hour:02}:{minute:02}"),
+            )
         }
-        ScheduleSpec::Weekly { hour, minute, tz_offset_minutes, .. } => {
-            let zone = utc_offset(tz_offset_minutes);
-            if chinese {
-                format!("每周 {hour:02}:{minute:02}（{zone}）")
-            } else {
-                format!("Weekly at {hour:02}:{minute:02} ({zone})")
-            }
+        ScheduleSpec::OnceAt { at } => {
+            let LocalTime { month, day, hour, minute, .. } = zone.local(*at);
+            let once = if chinese { "一次性" } else { "Once" };
+            format!("{once} · {month}/{day} {hour:02}:{minute:02}")
         }
-        ScheduleSpec::OnceAt { at } => utc_label(at, true),
     }
 }

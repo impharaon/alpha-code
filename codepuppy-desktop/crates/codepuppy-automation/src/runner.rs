@@ -33,6 +33,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
+use crate::local_time::LocalZone;
 use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
 use crate::{
     AutomationContext, AutomationStoragePort, Command, DomainError, Snapshot, StageRequest, StagedProbe, TurnOutcome,
@@ -87,12 +88,21 @@ impl AutomationTask {
         ScheduleState {
             automation: &self.id,
             enabled: self.enabled,
-            spec: self.schedule,
+            spec: &self.schedule,
             overlap: self.overlap,
             catch_up: self.catch_up,
             anchor: self.anchor,
             next_due: self.next_due,
         }
+    }
+
+    const fn is_on_the_wall(&self) -> bool {
+        matches!(self.schedule, ScheduleSpec::Cron { .. })
+    }
+
+    /// When it is due next, from `now` on. One that is switched off or `paused` is not due.
+    fn next_from(&self, now: UtcTimestamp, zone: &LocalZone, paused: bool) -> Option<UtcTimestamp> {
+        (self.enabled && !paused).then(|| self.schedule.next_after(now, self.anchor, zone)).flatten()
     }
 }
 
@@ -270,13 +280,16 @@ impl RunRecord {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AutomationsDocument {
     pub schema_version: u32,
+    /// The user paused all tasks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     pub tasks: Vec<TaskEntry>,
     pub runs: Vec<RunRecord>,
 }
 
 impl Default for AutomationsDocument {
     fn default() -> Self {
-        Self { schema_version: AUTOMATIONS_SCHEMA_VERSION, tasks: Vec::new(), runs: Vec::new() }
+        Self { schema_version: AUTOMATIONS_SCHEMA_VERSION, paused: false, tasks: Vec::new(), runs: Vec::new() }
     }
 }
 
@@ -337,8 +350,9 @@ impl AutomationService {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let tasks = self.document.tasks.iter().map(|entry| entry.task.clone()).collect();
-        Snapshot { tasks, runs: self.document.runs.clone(), unsaved: self.unsaved }
+        let AutomationsDocument { paused, tasks, runs, .. } = &self.document;
+        let tasks = tasks.iter().map(|entry| entry.task.clone()).collect();
+        Snapshot { tasks, runs: runs.clone(), paused: *paused, unsaved: self.unsaved }
     }
 
     pub fn task(&self, id: &AutomationId) -> Option<&AutomationTask> {
@@ -368,6 +382,16 @@ impl AutomationService {
         self.document.runs.iter().filter(|run| &run.automation == automation).collect()
     }
 
+    /// Whether the user paused all tasks.
+    pub const fn paused(&self) -> bool {
+        self.document.paused
+    }
+
+    /// Whether a task that is due has a time of the day, which the clock on the wall decides.
+    pub fn goes_by_the_wall(&self) -> bool {
+        self.document.tasks.iter().any(|TaskEntry { task, .. }| task.next_due.is_some() && task.is_on_the_wall())
+    }
+
     /// Whether `automation` has an unfinished run (and a queued slot).
     pub fn busy(&self, automation: &AutomationId) -> Busy {
         let running = self.document.runs.iter().any(|run| &run.automation == automation && !run.phase.is_terminal());
@@ -394,7 +418,7 @@ impl AutomationService {
     }
 
     /// What a tick at `now` has to do. Changes nothing.
-    pub fn due_at(&self, now: UtcTimestamp) -> DueWork {
+    pub fn due_at(&self, now: UtcTimestamp, zone: &LocalZone) -> DueWork {
         let mut due = DueWork::Nothing;
         for entry in &self.document.tasks {
             let task = &entry.task;
@@ -403,7 +427,7 @@ impl AutomationService {
             }
             let busy = self.busy(&task.id);
             let unqueues = task.queued.is_some() && busy == Busy::Idle;
-            let action = evaluate(&task.schedule_state(), now, busy).action;
+            let action = evaluate(&task.schedule_state(), now, zone, busy).action;
             if (unqueues || matches!(action, DueAction::Fire(_))) && !entry.asks_for_no_sandbox() {
                 return DueWork::Start;
             }
@@ -417,6 +441,7 @@ impl AutomationService {
     pub fn apply(&mut self, command: Command, ctx: &AutomationContext<'_>) -> Result<Snapshot, DomainError> {
         match command {
             Command::SetEnabled { id, enabled } => self.set_enabled(&id, enabled, ctx)?,
+            Command::SetPaused { paused } => self.set_paused(paused, ctx)?,
             Command::UpdateTask { id, edit } => self.update_task(&id, edit, ctx)?,
             Command::DeleteTask { id } => self.delete_task(&id, ctx)?,
             Command::Tick => {
@@ -444,7 +469,7 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         task.schedule.validate()?;
-        task.next_due = if task.enabled { task.schedule.next_after(ctx.clock.now_utc(), task.anchor) } else { None };
+        task.next_due = task.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused);
         task.queued = None;
         let entry = TaskEntry { task, agent: None, workspace_directory: project };
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
@@ -468,13 +493,13 @@ impl AutomationService {
             return Err(DomainError::BlankTask);
         }
         schedule.validate()?;
-        let now = ctx.clock.now_utc();
+        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let task = self.task_mut(id).ok_or(DomainError::UnknownAutomation)?;
         let before = task.clone();
         (task.name, task.prompt) = (name, prompt);
         if task.schedule != schedule {
             (task.schedule, task.anchor, task.queued) = (schedule, now, None);
-            task.next_due = if task.enabled { schedule.next_after(now, now) } else { None };
+            task.next_due = task.next_from(now, ctx.zone, paused);
         }
         let written = self.persist(ctx);
         if let (Err(_), Some(task)) = (&written, self.task_mut(id)) {
@@ -519,12 +544,50 @@ impl AutomationService {
         enabled: bool,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let now = ctx.clock.now_utc();
+        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
         let task = self.task_mut(id).ok_or(DomainError::UnknownAutomation)?;
         task.enabled = enabled;
-        task.next_due = if enabled { task.schedule.next_after(now, task.anchor) } else { None };
+        task.next_due = task.next_from(now, ctx.zone, paused);
         task.queued = None;
         self.persist(ctx)
+    }
+
+    /// Pauses all tasks or lets them go on. While they are paused none is due; a run that has started goes
+    /// on, and the user can still start one. What passed meanwhile is not made up for. When it cannot be
+    /// stored, everything stays as it was.
+    pub fn set_paused(&mut self, paused: bool, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        if self.document.paused == paused {
+            return Ok(());
+        }
+        let before = self.document.clone();
+        let now = ctx.clock.now_utc();
+        self.document.paused = paused;
+        for TaskEntry { task, .. } in &mut self.document.tasks {
+            (task.next_due, task.queued) = (task.next_from(now, ctx.zone, paused), None);
+        }
+        let written = self.persist(ctx);
+        if written.is_err() {
+            self.document = before;
+        }
+        written
+    }
+
+    /// The clock on the wall is in another time zone now: what still has to come at a time of the day comes
+    /// at that time there. What is due already stays due.
+    pub fn moved_to_zone(&mut self, ctx: &AutomationContext<'_>) {
+        let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
+        let mut moved = false;
+        for TaskEntry { task, .. } in &mut self.document.tasks {
+            if task.is_on_the_wall() && task.next_due.is_some_and(|due| due > now) {
+                let next_due = task.next_from(now, ctx.zone, paused);
+                moved |= next_due != task.next_due;
+                task.next_due = next_due;
+            }
+        }
+        if moved {
+            // What cannot be written now is written with the next change.
+            self.persist(ctx).ok();
+        }
     }
 
     /// Evaluates every schedule at the clock's instant and starts what is due. A slot is used up
@@ -856,7 +919,7 @@ impl AutomationService {
         let busy = self.busy(id);
         let Some(task) = self.task(id) else { return Ok(()) };
         let previous_due = task.next_due;
-        let decision = evaluate(&task.schedule_state(), now, busy);
+        let decision = evaluate(&task.schedule_state(), now, ctx.zone, busy);
         if let Some(task) = self.task_mut(id) {
             task.next_due = decision.next_due;
         }

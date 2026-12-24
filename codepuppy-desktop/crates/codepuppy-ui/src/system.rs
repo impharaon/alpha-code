@@ -5,11 +5,12 @@
 //! `open_folder`, `save_file`, `share`. Everything that needs no window is in `codepuppy_platform::system`,
 //! with the same kinds of failure. [`LoginItemPort`] and [`KeptAwake`] are used on a lane.
 
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
 use rune::{
-    ClipboardContent, ClipboardImage, CopyError, FileDialogError, KeepAwakeError, KeepAwakeGuard, PowerEvent,
-    ShareError, Tx,
+    ClipboardContent, ClipboardImage, CopyError, FileDialogError, KeepAwakeError, KeepAwakeGuard, LocalTime,
+    PowerEvent, ShareError, Tx,
 };
 
 /// The kind of what the window toolkit refused.
@@ -51,6 +52,12 @@ impl FailureKind for FileDialogError {
     fn kind(&self) -> SystemFailure {
         SystemFailure::Unknown
     }
+}
+
+/// How many seconds the clock on the user's wall was, is or will be ahead of UTC at `at`, daylight saving
+/// included. The system is asked for its time zone: never on the thread that draws.
+pub fn local_offset_seconds(at: UtcTimestamp) -> i32 {
+    LocalTime::at(at.epoch_millis()).offset
 }
 
 /// Whether the application starts when the user logs in.

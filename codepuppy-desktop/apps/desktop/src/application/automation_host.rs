@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, ScheduleSpec,
-    Snapshot, StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EngineRefusal, LinkedCloudJob, LocalZone, RecoveredRun, RunPhase, RunRecord,
+    ScheduleSpec, Snapshot, StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
@@ -47,11 +47,14 @@ pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often the cloud is asked about the jobs a run waits for.
 pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
+/// How often the time zone of the computer is read while a time of the day has to come: whoever travels finds
+/// nine o'clock where the clock on the wall has it.
+pub(crate) const ZONE_EVERY: Duration = Duration::from_secs(600);
 /// How long an engine may take to say that it knows which runs nobody attends.
 const UNATTENDED_WITHIN: Duration = Duration::from_secs(10);
 
 /// The schedules a new automation can be made with: every hour, every day and every week from the
-/// moment it is made. They need no time zone, which the host does not know.
+/// moment it is made.
 pub(crate) const NEW_SCHEDULES: [ScheduleSpec; 3] = [
     ScheduleSpec::Interval { every_minutes: 60 },
     ScheduleSpec::Interval { every_minutes: 24 * 60 },
@@ -88,7 +91,7 @@ impl TaskDraft {
     fn of(task: &AutomationTask, set_aside: String) -> Self {
         let mut schedules = NEW_SCHEDULES.to_vec();
         let schedule = schedules.iter().position(|offered| *offered == task.schedule).unwrap_or_else(|| {
-            schedules.insert(0, task.schedule);
+            schedules.insert(0, task.schedule.clone());
             0
         });
         let (id, name, prompt) = (task.id.clone(), task.name.clone(), task.prompt.clone());
@@ -344,6 +347,8 @@ struct Watched {
     asking: bool,
     /// When it was last asked.
     asked: Option<MonotonicInstant>,
+    /// When the time zone was last read.
+    zone_read: Option<MonotonicInstant>,
 }
 
 impl ScheduleWatch {
@@ -355,6 +360,8 @@ impl ScheduleWatch {
 /// What a turn of the schedule needs the engine for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScheduleNeed {
+    /// Only a look at the time zone.
+    Zone,
     /// Nothing: slots have passed that start no run.
     Ledger,
     /// Unfinished runs are looked up.
@@ -406,6 +413,8 @@ pub struct AutomationHost {
     on_demand: Option<Arc<LazyEngine>>,
     told: ToldLast,
     recovered: Vec<RecoveredRun>,
+    /// The clock on the wall, as it was read last.
+    zone: LocalZone,
     watch: Arc<ScheduleWatch>,
     writing: WindowsWriting,
 }
@@ -432,6 +441,7 @@ type WindowsWriting = Arc<Mutex<BTreeMap<WindowId, Writing>>>;
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
     recovered: Vec<RecoveredRun>,
+    zone: LocalZone,
     watch: Arc<ScheduleWatch>,
     writing: WindowsWriting,
 }
@@ -464,6 +474,7 @@ impl AutomationHost {
             on_demand,
             told: ToldLast::default(),
             recovered: Vec::new(),
+            zone: LocalZone::default(),
             watch: Arc::default(),
             writing: Arc::default(),
         }
@@ -473,13 +484,17 @@ impl AutomationHost {
     /// demand, only an unfinished run starts it.
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
-        if let (Ok(service), Some(engine)) = (self.service.as_mut(), self.engine.as_ref()) {
-            let (engine, storage) = (engine.as_ref(), self.storage.as_ref());
-            let on_demand = self.on_demand.as_ref();
-            let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
-            let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock };
-            self.recovered = service.recover_on_startup(&ctx);
-        }
+        self.zone = LocalZone::default();
+        let recovers = self.engine.is_some();
+        let recovered = self.with(false, ids, clock, |service, ctx| {
+            Ok(if recovers { service.recover_on_startup(ctx) } else { Vec::new() })
+        });
+        self.recovered = recovered.unwrap_or_default();
+    }
+
+    /// Reads the time zone of the computer. In another one, what has a time of the day moves with it.
+    pub(crate) fn read_zone(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |_, _| Ok(()))
     }
 
     /// Whether an automation is switched on, so the schedule has something to run.
@@ -500,6 +515,7 @@ impl AutomationHost {
         AutomationView {
             service: self.service.clone(),
             recovered: self.recovered.clone(),
+            zone: self.zone.clone(),
             watch: Arc::clone(&self.watch),
             writing: Arc::clone(&self.writing),
         }
@@ -533,8 +549,16 @@ impl AutomationHost {
         };
         let on_demand = self.on_demand.as_ref();
         let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
-        let ctx = AutomationContext { engine, unattended: &unattended, storage: self.storage.as_ref(), ids, clock };
-        Ok(act(service, &ctx)?)
+        let zone = LocalZone::read(clock);
+        self.watch.watched().zone_read = Some(clock.monotonic());
+        let storage = self.storage.as_ref();
+        let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock, zone: &zone };
+        if zone != self.zone {
+            service.moved_to_zone(&ctx);
+        }
+        let done = act(service, &ctx);
+        self.zone = zone;
+        Ok(done?)
     }
 
     /// Adds or replaces a task. One that is replaced stays in its project.
@@ -556,6 +580,16 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, ctx))
+    }
+
+    /// Pauses all tasks or lets them go on.
+    pub(crate) fn set_paused(
+        &mut self,
+        paused: bool,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.set_paused(paused, ctx))
     }
 
     pub fn set_enabled(
@@ -799,11 +833,12 @@ impl AutomationView {
         if watched.wake.observe(clock).is_some() || woke {
             watched.followed = None;
             watched.failed = None;
+            watched.zone_read = None;
         }
         if watched.under_way || !rested(now, watched.failed, RETRY_AFTER) {
             return None;
         }
-        let due = service.due_at(clock.now_utc());
+        let due = service.due_at(clock.now_utc(), &self.zone);
         // A slot that finds a run active needs to know whether that run has ended meanwhile.
         let look_up =
             service.has_unfinished() && (due != DueWork::Nothing || rested(now, watched.followed, FOLLOW_EVERY));
@@ -811,10 +846,18 @@ impl AutomationView {
             DueWork::Start => ScheduleNeed::Start,
             _ if look_up => ScheduleNeed::LookUp,
             DueWork::Passed => ScheduleNeed::Ledger,
+            DueWork::Nothing if service.goes_by_the_wall() && rested(now, watched.zone_read, ZONE_EVERY) => {
+                ScheduleNeed::Zone
+            }
             DueWork::Nothing => return None,
         };
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))
+    }
+
+    /// The clock on the wall, as it was read last.
+    pub(crate) const fn zone(&self) -> &LocalZone {
+        &self.zone
     }
 
     /// The cloud jobs unfinished runs wait for.

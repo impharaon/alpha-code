@@ -666,6 +666,9 @@ messages! {
     // ── automation ──────────────────────────────────────────────────────────────────────
     AutomationListLabel = "automation.list.label" { zh: "自动化任务", en: "Automation tasks" }
     AutomationEmpty = "automation.empty" { zh: "还没有自动化任务", en: "No automation tasks yet" }
+    AutomationPauseAll = "automation.pause-all" { zh: "全部暂停", en: "Pause all" }
+    AutomationResumeAll = "automation.resume-all" { zh: "全部恢复", en: "Resume all" }
+    AutomationNextRunLabel = "automation.next-run.label" { zh: "下次运行", en: "Next run" }
     AutomationScheduleLabel = "automation.schedule.label" { zh: "运行时间", en: "Schedule" }
     AutomationRunNow = "automation.run-now" { zh: "立即运行", en: "Run now" }
     AutomationCancelRun = "automation.cancel-run" { zh: "取消运行", en: "Cancel run" }

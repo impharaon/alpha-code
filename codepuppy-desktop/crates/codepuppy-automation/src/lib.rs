@@ -18,9 +18,13 @@
 //! ports the composition root supplies; the storage adapter decides where the state lives.
 #![forbid(unsafe_code)]
 
+pub mod cron;
+pub mod local_time;
 pub mod runner;
 pub mod schedule;
 
+pub use cron::{Cron, CronDays, CronLimits};
+pub use local_time::{LocalTime, LocalZone};
 pub use runner::{
     AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob,
     RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit, TickReport, run_id_for,
@@ -41,6 +45,8 @@ pub struct Snapshot {
     pub tasks: Vec<AutomationTask>,
     /// Every recorded run, newest last.
     pub runs: Vec<RunRecord>,
+    /// Whether the user paused all of them: none is due until they go on.
+    pub paused: bool,
     /// True when the last change is not yet known to be on disk.
     pub unsaved: bool,
 }
@@ -58,6 +64,10 @@ pub enum Command {
     SetEnabled {
         id: AutomationId,
         enabled: bool,
+    },
+    /// The user paused all tasks, or lets them go on.
+    SetPaused {
+        paused: bool,
     },
     /// The user changed a task.
     UpdateTask {
@@ -236,6 +246,8 @@ pub struct AutomationContext<'a> {
     pub storage: &'a dyn AutomationStoragePort,
     pub ids: &'a dyn IdMintPort,
     pub clock: &'a dyn ClockPort,
+    /// The clock on the user's wall, by which times of the day are meant.
+    pub zone: &'a LocalZone,
 }
 
 #[cfg(test)]

@@ -93,7 +93,8 @@ impl HostSeams {
         engine: Arc<dyn EngineActivatorPort>,
         read_variable: impl Fn(&str) -> Option<String>,
     ) -> Result<HostSeams, CompositionError> {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         let ids: Arc<dyn IdMintPort> = Arc::new(boot_id_mint(clock.as_ref()));
         let resolved = resolve_data_layout(layout)?;
         let sealed_key = resolved.path(LayoutKey::Credentials).to_path_buf();

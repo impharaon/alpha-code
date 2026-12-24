@@ -207,10 +207,9 @@ impl App<'_> {
             next_due: None,
             queued: None,
         };
-        let (hour, minute, tz_offset_minutes) = (9, 0, 480);
-        let daily = task("daily", DAILY, true, ScheduleSpec::DailyAt { hour, minute, tz_offset_minutes });
+        let daily = task("daily", DAILY, true, ScheduleSpec::cron("0 9 * * *").unwrap());
         let id = daily.id.clone();
-        let monday = ScheduleSpec::Weekly { weekdays_mask: 1, hour: 10, minute, tz_offset_minutes };
+        let monday = ScheduleSpec::cron("0 10 * * 1").unwrap();
         self.host().upsert_automation(daily).unwrap();
         self.host().upsert_automation(task("weekly", "每周一检查未完成事项", false, monday)).unwrap();
         self.machine.gateway.says_next("已把三件事写进周报");

@@ -31,6 +31,8 @@ const CHANGE_FIELD_CHOICE_KEY: &str = "automation/change-field-choice";
 const CHANGE_SCHEDULE_KEY: &str = "automation/change-schedule";
 /// Every schedule on offer for an edited task shares this choice key; the renderer numbers the rows.
 const CHANGE_SCHEDULE_CHOICE_KEY: &str = "automation/change-schedule-choice";
+/// Command id of the button that pauses all tasks or lets them go on.
+pub const PAUSE_COMMAND: &str = "automation.pause.toggle";
 /// Command id of the button that opens the selected task for changes.
 pub const EDIT_COMMAND: &str = "automation.edit";
 /// Command id of the button that removes the selected task.
@@ -130,6 +132,8 @@ pub struct AutomationRowView {
     pub enabled: bool,
     /// The schedule worded in the page's locale by the caller (`每天 09:00`).
     pub schedule: String,
+    /// When it runs next, worded in the page's locale by the caller; `None` while it does not.
+    pub next_run: Option<String>,
     /// The latest run, if the task has run.
     pub last_run: Option<RunView>,
 }
@@ -241,6 +245,8 @@ impl ChangedTaskView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub automations: Vec<AutomationRowView>,
+    /// The user paused all of them.
+    pub paused: bool,
     /// The task shown in detail; the first task when `None` or no longer listed.
     pub selected: Option<AutomationId>,
     /// Runs of the selected task, newest first.
@@ -267,6 +273,8 @@ impl ViewProps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
     Select(AutomationId),
+    /// Pause all tasks, or let them go on.
+    SetPaused(bool),
     SetEnabled {
         id: AutomationId,
         enabled: bool,
@@ -386,6 +394,13 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
         },
         Node::Row { key: "automation/status", children: status },
     ];
+    children.extend(row.next_run.clone().map(|text| Node::TextInput {
+        key: "automation/next-run",
+        label_message: Message::AutomationNextRunLabel.key(),
+        value: text,
+        placeholder_message: Message::AutomationNextRunLabel.key(),
+        editable: false,
+    }));
     let note = row.last_run.as_ref().and_then(|run| run.note.clone());
     children.extend(note.map(|text| Node::Text { key: "automation/last-run-note", text }));
     children.extend([
@@ -543,6 +558,8 @@ pub fn view(props: &ViewProps) -> Node {
     match props.selected_row() {
         None => children.push(Node::Notice { key: "automation/empty", message: Message::AutomationEmpty.key() }),
         Some(row) => {
+            let pause = if props.paused { Message::AutomationResumeAll } else { Message::AutomationPauseAll };
+            children.push(button("automation/pause-all", pause, PAUSE_COMMAND, true));
             children.push(task_list(props, selected));
             children.extend(detail(row));
             if !props.cloud_jobs.is_empty() {
@@ -593,6 +610,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => {
             let row = props.selected_row()?;
             match id {
+                PAUSE_COMMAND => Some(FeatureAction::SetPaused(!props.paused)),
                 ENABLED_COMMAND => Some(FeatureAction::SetEnabled { id: row.id.clone(), enabled: !row.enabled }),
                 EDIT_COMMAND => Some(FeatureAction::Change(row.id.clone())),
                 DELETE_COMMAND => Some(FeatureAction::Delete(row.id.clone())),

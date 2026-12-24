@@ -20,7 +20,8 @@ fn task(name: &str, enabled: bool, last_run: Option<RunView>) -> AutomationRowVi
         id: id(&format!("auto_{name}")),
         name: name.to_owned(),
         enabled,
-        schedule: String::from("每天 09:00（UTC+8）"),
+        schedule: String::from("每天 09:00"),
+        next_run: enabled.then(|| String::from("明天 09:00")),
         last_run,
     }
 }
@@ -44,6 +45,7 @@ fn every_state_history() -> Vec<RunHistoryRowView> {
 fn props(last_run: Option<RunView>) -> ViewProps {
     ViewProps {
         automations: vec![task("每日简报", true, last_run), task("周报", false, None)],
+        paused: false,
         selected: None,
         history: every_state_history(),
         cloud_jobs: Vec::new(),
@@ -64,6 +66,7 @@ fn cloud_job(value: &str, steps: Option<(u32, u32)>, badge: Option<RunBadge>) ->
 fn empty() -> ViewProps {
     ViewProps {
         automations: Vec::new(),
+        paused: false,
         selected: None,
         history: Vec::new(),
         cloud_jobs: Vec::new(),
@@ -78,7 +81,7 @@ fn changed(field: TaskField) -> ChangedTaskView {
         name: String::from("每日简报"),
         instructions: String::from("写一份简报"),
         field,
-        schedules: vec![String::from("每天 09:00（UTC+8）"), String::from("每小时")],
+        schedules: vec![String::from("每天 09:00"), String::from("每小时")],
         schedule: 0,
     }
 }
@@ -316,7 +319,7 @@ fn the_detail_shows_the_schedule_switch_and_last_run() {
     assert_eq!((schedule.role, schedule.label.as_deref()), ("textbox", Some("运行时间")));
     assert_eq!(
         element(&rt, &codepuppy_ui::widgets::preview_text_key("automation/schedule")).text.as_deref(),
-        Some("每天 09:00（UTC+8）")
+        Some("每天 09:00")
     );
     let switch = element(&rt, "automation/enabled");
     assert_eq!((switch.role, switch.label.as_deref()), ("switch", Some("启用任务")));
@@ -334,6 +337,30 @@ fn the_detail_shows_the_schedule_switch_and_last_run() {
         intent_action(&off, UiIntent::Command(ENABLED_COMMAND)),
         Some(FeatureAction::SetEnabled { id: id("auto_周报"), enabled: true })
     );
+}
+
+#[test]
+fn the_detail_says_when_a_task_runs_next_and_nothing_of_one_that_does_not() {
+    let rt = runtime(&props(None), Locale::ZhCn);
+    let next = element(&rt, "automation/next-run");
+    assert_eq!((next.role, next.label.as_deref()), ("textbox", Some("下次运行")));
+    let text = element(&rt, &codepuppy_ui::widgets::preview_text_key("automation/next-run")).text;
+    assert_eq!(text.as_deref(), Some("明天 09:00"));
+    let off = ViewProps { selected: Some(id("auto_周报")), ..props(None) };
+    assert_eq!(view(&off).find("automation/next-run"), None);
+}
+
+#[test]
+fn all_tasks_are_paused_and_go_on_with_one_button() {
+    for (paused, label) in [(false, "全部暂停"), (true, "全部恢复")] {
+        let props = ViewProps { paused, ..props(None) };
+        let mut rt = runtime(&props, Locale::ZhCn);
+        assert_eq!(element(&rt, "automation/pause-all").label.as_deref(), Some(label));
+        let intent = press(&mut rt, "automation/pause-all").unwrap();
+        assert_eq!(intent_action(&props, intent), Some(FeatureAction::SetPaused(!paused)));
+    }
+    assert_eq!(view(&empty()).find("automation/pause-all"), None, "there is nothing to pause");
+    assert_eq!(intent_action(&empty(), UiIntent::Command(PAUSE_COMMAND)), None);
 }
 
 #[test]

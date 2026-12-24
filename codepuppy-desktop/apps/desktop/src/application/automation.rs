@@ -502,7 +502,7 @@ impl HostCore {
     /// their way.
     fn create_automation(&mut self, window: WindowId, instructions: String, index: usize) -> Result<(), HostError> {
         let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
-        let schedule = *NEW_SCHEDULES.get(index).ok_or(unknown)?;
+        let schedule = NEW_SCHEDULES.get(index).cloned().ok_or(unknown)?;
         // An unreadable ledger takes no further automation.
         self.automation.view.readable()?;
         let minted =
@@ -575,7 +575,7 @@ impl HostCore {
         index: usize,
     ) -> Result<(), HostError> {
         let written = self.automation_change(window).filter(|change| change.id == id);
-        let schedule = written.as_ref().and_then(|change| change.schedules.get(index)).copied();
+        let schedule = written.as_ref().and_then(|change| change.schedules.get(index)).cloned();
         let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
         let edit = TaskEdit { name, prompt, schedule: schedule.ok_or(unknown)? };
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
@@ -632,6 +632,14 @@ impl HostCore {
         // What is due is the business of the one process of the data root.
         let Some(owner) = self.root_ownership() else { return false };
         let Some((turn, need)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else { return false };
+        if need == ScheduleNeed::Zone {
+            let mut look = AutomationJob::unasked(AutomationHost::read_zone);
+            look.settled = Box::new(move |_, _, _| {
+                drop(turn);
+                None
+            });
+            return self.automation_job(look).is_ok();
+        }
         if need != ScheduleNeed::Ledger && !self.start.account_known() {
             // An engine is not started signed out only because nobody looked who is signed in. What
             // is due stays due.
@@ -655,7 +663,7 @@ impl HostCore {
         };
         let job = AutomationJob { window: None, change: Box::new(change), settled: Box::new(settled) };
         let queued = match need {
-            ScheduleNeed::Ledger => self.automation_job(job),
+            ScheduleNeed::Zone | ScheduleNeed::Ledger => self.automation_job(job),
             ScheduleNeed::LookUp => self
                 .automation_engine_job(job, EngineAsk::AtWork(ActivationPolicy::OnEvent, ActivationReason::Recovery)),
             ScheduleNeed::Start => {
@@ -728,7 +736,7 @@ impl HostCore {
             state.parts.automation().selected(),
             (new, change),
             followed,
-            state.summary.locale,
+            (self.kernel.clock.now_utc(), state.summary.locale),
         )
     }
 
@@ -776,6 +784,10 @@ impl DesktopHost {
                 core.select_automation(window, Some(id));
                 Ok(())
             }
+            AutomationAction::SetPaused(paused) => core
+                .automation_job(AutomationJob::pressed(window, move |host, ids, clock| {
+                    host.set_paused(paused, ids, clock)
+                })),
             AutomationAction::SetEnabled { id, enabled } => core
                 .automation_job(AutomationJob::pressed(window, move |host, ids, clock| {
                     host.set_enabled(&id, enabled, ids, clock)
@@ -901,7 +913,7 @@ impl DesktopHost {
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::path::Path;
-    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Instant;
 
@@ -935,7 +947,7 @@ mod tests {
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
-    use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER};
+    use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
     use super::*;
     use crate::HostEnvironment;
     use crate::composition::StartOrder;
@@ -1452,6 +1464,8 @@ mod tests {
     struct Clock {
         awake: ManualClock,
         slept_millis: AtomicI64,
+        /// How far ahead of UTC the clock on the wall is, in minutes.
+        wall: AtomicI32,
     }
 
     impl Clock {
@@ -1472,6 +1486,10 @@ mod tests {
 
         fn monotonic(&self) -> MonotonicInstant {
             self.awake.monotonic()
+        }
+
+        fn local_offset_seconds(&self, _: UtcTimestamp) -> i32 {
+            self.wall.load(Ordering::SeqCst) * 60
         }
     }
 
@@ -1537,7 +1555,7 @@ mod tests {
                 name: format!("cp-automation-{started}-{name}"),
                 workspace: None,
                 disk: Disk::default(),
-                clock: Arc::new(Clock { awake, slept_millis: AtomicI64::new(0) }),
+                clock: Arc::new(Clock { awake, slept_millis: AtomicI64::new(0), wall: AtomicI32::new(480) }),
                 ids: Arc::default(),
                 engines: Arc::default(),
                 cloud: Arc::default(),
@@ -1612,7 +1630,12 @@ mod tests {
         /// Records an automation that is due in an hour, then ends the desktop again.
         fn with_hourly(self) -> Self {
             let host = self.start();
-            host.upsert_automation(AutomationTask {
+            host.upsert_automation(self.hourly()).unwrap();
+            self
+        }
+
+        fn hourly(&self) -> AutomationTask {
+            AutomationTask {
                 id: hourly(),
                 name: String::from("brief"),
                 prompt: String::from("write the brief"),
@@ -1623,8 +1646,12 @@ mod tests {
                 anchor: self.clock.now_utc(),
                 next_due: None,
                 queued: None,
-            })
-            .unwrap();
+            }
+        }
+
+        /// Records an automation on `schedule`, then ends the desktop again. It is 13:46 on the wall.
+        fn with(self, schedule: ScheduleSpec) -> Self {
+            self.start().upsert_automation(AutomationTask { schedule, ..self.hourly() }).unwrap();
             self
         }
 
@@ -1928,6 +1955,69 @@ mod tests {
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);
         assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
+    }
+
+    /// What the read-only field `key` of the page holds.
+    fn shown(rt: &mut Runtime<crate::WindowShell>, key: &str) -> Option<String> {
+        drawn(rt, &codepuppy_ui::widgets::preview_text_key(key))
+    }
+
+    #[test]
+    fn nine_in_the_morning_is_nine_on_the_wall_wherever_the_computer_is() {
+        let world = World::new("wall").with(ScheduleSpec::cron("0 9 * * *").unwrap());
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        assert_eq!(shown(&mut rt, "automation/schedule").as_deref(), Some("每天 09:00"));
+        assert_eq!(shown(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
+
+        // It is flown to New York, where it is one o'clock at night.
+        world.clock.wall.store(-300, Ordering::SeqCst);
+        rest(&host);
+        assert_eq!(world.engines.starts(), []);
+        world.pass(ZONE_EVERY);
+        rest(&host);
+        assert_eq!(shown(&mut rt, "automation/next-run").as_deref(), Some("今天 09:00"));
+        assert!(!host.poll_automation_schedule(), "the zone was read a moment ago");
+        world.pass(Duration::from_secs(8 * 3600));
+        rest(&host);
+        assert_eq!(runs(&host), [], "it is not nine there yet");
+        world.pass(Duration::from_secs(5 * 60));
+        drive(&host, "the run at nine", runs_now);
+        assert_eq!(shown(&mut rt, "automation/next-run").as_deref(), Some("明天 09:00"));
+        assert_eq!(drawn(&mut rt, "automation/run-0-label").as_deref(), Some("今天 09:00"));
+    }
+
+    #[test]
+    fn a_press_pauses_all_and_what_passed_meanwhile_is_not_made_up_for() {
+        let world = World::new("paused").with_hourly();
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        press(&mut rt, "automation/pause-all");
+        rest(&host);
+        assert!(host.automation_snapshot().unwrap().paused);
+        assert!(!has(&mut rt, "automation/next-run"));
+        world.clock.advance_millis(3 * HOUR);
+        host.on_system_wake();
+        rest(&host);
+        assert_eq!((runs(&host), world.engines.starts()), (Vec::new(), Vec::new()));
+
+        // What the user starts runs all the same.
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+
+        press(&mut rt, "automation/pause-all");
+        rest(&host);
+        assert_eq!(runs(&host).len(), 1, "no slot of the pause is made up for");
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the next slot", |host| runs(host).len() == 2);
+    }
+
+    fn has(rt: &mut Runtime<crate::WindowShell>, key: &str) -> bool {
+        redraw(rt);
+        rt.find(key).is_some()
     }
 
     // ── one engine for the runs and the conversations ───────────────────────────────────────

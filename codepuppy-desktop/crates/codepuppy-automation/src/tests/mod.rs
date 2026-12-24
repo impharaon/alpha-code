@@ -15,6 +15,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimest
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
+use crate::local_time::LocalZone;
 use crate::{
     AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
     TurnOutcome, UnattendedRun, UnattendedRunsPort,
@@ -329,6 +330,7 @@ pub(crate) struct Harness {
     pub engine: ModelEngine,
     pub clock: ManualClock,
     pub ids: SequentialIdMint,
+    pub zone: LocalZone,
 }
 
 impl Harness {
@@ -338,12 +340,13 @@ impl Harness {
             engine: ModelEngine::default(),
             clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
             ids: SequentialIdMint::default(),
+            zone: LocalZone::fixed(480),
         }
     }
 
     pub fn ctx(&self) -> AutomationContext<'_> {
         let (engine, storage) = (&self.engine, &self.storage);
-        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock }
+        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock, zone: &self.zone }
     }
 }
 

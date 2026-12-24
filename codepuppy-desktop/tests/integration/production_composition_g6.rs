@@ -47,6 +47,7 @@ use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Reda
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::extensions_host::CustomizationError;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
 use codepuppy_desktop::composition::engine::{EngineDemand, EngineStart};
@@ -82,7 +83,6 @@ use codepuppy_platform::{
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
-use codepuppy_ui::Message;
 use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
@@ -1946,8 +1946,9 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
     let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
     assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
-    let unreachable = HostError::OperationRefused(Message::CustomizationConnectorFailed);
-    assert_eq!(host.job_error(window), Some(unreachable), "the network is down, and the page says it");
+    let failure = host.job_error(window);
+    let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
+    assert!(unreachable, "the network is down, and the page says it: {failure:?}");
 }
 
 /// An engine calls models as the account it is started for, and as no other: its platform route and

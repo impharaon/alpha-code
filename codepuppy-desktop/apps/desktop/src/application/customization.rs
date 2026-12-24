@@ -14,7 +14,6 @@ use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use feature_customization::{
@@ -152,39 +151,6 @@ enum Step {
     GoesOn,
     /// It is over, with what the page says about it.
     Ends(Option<Message>),
-}
-
-/// How a window names why its press did nothing. What the ledger could not take is said by the
-/// status line as it always is; what never got that far is refused in the page's own words.
-fn refused(error: CustomizationError) -> HostError {
-    use CustomizationError as E;
-    HostError::OperationRefused(match error {
-        E::AddressRefused | E::Unreachable(_) | E::Answered(_) | E::WrongSize => Message::CustomizationConnectorFailed,
-        E::SecretsMissing | E::AwaitsAuthorization | E::Authorization(_) => Message::CustomizationNeedsAuth,
-        E::Setting(_) => Message::SettingsErrorInvalidInput,
-        E::Import(_) | E::ImportUnread(_) | E::ImportUnfit(_) => Message::CustomizationImportFailed,
-        E::NotConnected(_)
-        | E::WrongContent
-        | E::CatalogUntrusted(_)
-        | E::CatalogUnreadable(_)
-        | E::Ledger(PackagesDbError::ChannelRollback)
-        | E::NotOffered
-        | E::Withdrawn
-        | E::ConsentChanged
-        | E::RequestGone
-        | E::Refused(_)
-        | E::Archive(_)
-        | E::HostCode(_)
-        | E::NothingToAuthorize
-        | E::ConnectionRecord(_)
-        | E::Untestable => Message::AutomationRunFailed,
-        kept @ (E::LedgerUnavailable(_)
-        | E::Ledger(_)
-        | E::SnapshotUnpublished
-        | E::Supervisor(_)
-        | E::Domain(_)
-        | E::FilesUnwritten(_)) => return HostError::Customization(kept),
-    })
 }
 
 /// The least time between two looks at the idle connectors.
@@ -411,7 +377,7 @@ impl Own<'_, ExtensionsScope> {
                 Step::GoesOn => return None,
                 Step::Ends(message) => (message, None),
             },
-            Err(error) => (None, Some(refused(error))),
+            Err(error) => (None, Some(error.into())),
         };
         self.answer(press, message);
         failure
@@ -779,7 +745,7 @@ impl HostCore {
     /// some window, as only then the user has let this app into it.
     fn requested_scope(&self, request: &str) -> Result<LedgerScope, HostError> {
         let asked = self.extensions.view.requested.iter().find(|asked| asked.request == request);
-        let Some(directory) = &asked.ok_or_else(|| refused(CustomizationError::RequestGone))?.directory else {
+        let Some(directory) = &asked.ok_or(CustomizationError::RequestGone)?.directory else {
             return Ok(LedgerScope::Global);
         };
         let open = self.workspace.snapshot().open.into_iter().find(|open| open.directory == *directory);
@@ -847,7 +813,7 @@ impl HostCore {
         let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
         let path = Path::new(folder).join(typed.trim());
         if !path.is_absolute() {
-            return Err(refused(CustomizationError::ImportUnread(PreviewReadError::NotFound)));
+            return Err(CustomizationError::ImportUnread(PreviewReadError::NotFound).into());
         }
         let (lane, read) = (self.extensions.outside_lane(LaneName::Folder), move || read_import(&path));
         Ok(press.outside(lane, read, move |own, plugin, effects| {
@@ -866,7 +832,7 @@ impl HostCore {
     fn asked_skill(&self, shown: &SkillRef) -> Result<AskedSkill, HostError> {
         let mut asked = self.extensions.view.skills.iter();
         let asked = asked.find(|asked| customization_binding::skill_ref(asked).as_ref() == Some(shown));
-        asked.cloned().ok_or_else(|| refused(CustomizationError::ConsentChanged))
+        asked.cloned().ok_or(CustomizationError::ConsentChanged.into())
     }
 
     pub(super) fn customization_props(
@@ -967,7 +933,7 @@ impl DesktopHost {
                 // What the window shows is what is agreed to, and nothing that took its place since.
                 let shown = core.extensions.view.consents.get(&window).filter(|asked| asked.key == key(item));
                 let digest = shown.map(|asked| asked.definition.digest);
-                let digest = digest.ok_or_else(|| refused(CustomizationError::ConsentChanged))?;
+                let digest = digest.ok_or(CustomizationError::ConsentChanged)?;
                 let press = core.press_in(window)?;
                 let install = core.extensions.install_job(press, move |host| host.allow_consent(window, &digest));
                 core.begin_press(press, install)?;
@@ -1187,6 +1153,7 @@ mod tests {
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
+    use crate::bindings::status::WINDOW_ERROR_KEY;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -1737,6 +1704,14 @@ mod tests {
         host(rt).job_error(rt.state.window())
     }
 
+    /// Why the last press failed, as the window says it.
+    fn failure(rt: &Runtime<WindowShell>) -> Option<&'static str> {
+        match host(rt).presented(rt.state.window()).unwrap().status.find(WINDOW_ERROR_KEY)? {
+            Node::Alert { message, .. } => Some(message),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn state(rt: &Runtime<WindowShell>, key: &PackageKey) -> Option<PackageRuntimeState> {
         host(rt).package_state(&key.id, &key.scope)
     }
@@ -1787,13 +1762,13 @@ mod tests {
 
         // A connector that waits for its authorization is not asked, and is not called broken.
         press(&mut rt, "customization/detail-test");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::CustomizationNeedsAuth)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((notice(&rt), desk.web.handshakes.load(Ordering::SeqCst)), (None, 0));
 
         // A sign-in the user closes authorizes nothing.
         desk.user.closes.store(true, Ordering::SeqCst);
         press(&mut rt, "customization/detail-authorize");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::CustomizationNeedsAuth)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
         assert_eq!((desk.connections(), status(&rt)), (Vec::new(), says(Message::CustomizationNeedsAuth)));
 
         desk.user.closes.store(false, Ordering::SeqCst);
@@ -1847,12 +1822,12 @@ mod tests {
     fn a_catalog_that_cannot_be_fetched_or_verified_is_named_and_the_last_good_one_stays() {
         let desk = Desk::new("refusals");
         let offer = Offer::connector(false);
-        let unreachable = Some(HostError::OperationRefused(Message::CustomizationConnectorFailed));
-        let untrusted = Some(HostError::OperationRefused(Message::AutomationRunFailed));
+        let unreachable = Some(Message::CustomizationConnectorFailed.key());
+        let untrusted = Some(Message::CustomizationCatalogUntrusted.key());
         let mut rt = desk.start();
         press(&mut rt, "customization/tab-connectors");
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
+        assert_eq!((failure(&rt), notice(&rt), offered(&rt)), (unreachable, None, Vec::new()));
 
         desk.web.publish(2, std::slice::from_ref(&offer));
         press(&mut rt, "customization/refresh");
@@ -1863,22 +1838,23 @@ mod tests {
         let stable = format!("{ORIGIN}/catalog/v2/channels/stable.json");
         desk.web.put(&format!("{stable}.sig"), signature_of(b"another document").into_bytes());
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), notice(&rt), offered(&rt).len()), (untrusted.clone(), None, 1));
+        assert_eq!((failure(&rt), notice(&rt), offered(&rt).len()), (untrusted, None, 1));
 
         // An older publication, signed as it was, is refused by this run and by the next.
         desk.web.publish(1, &[]);
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt).len()), (untrusted.clone(), 1));
+        assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
 
         // A download that is not the published file installs nothing.
         desk.web.put(&offer.address(), vec![0; offer.zip.len()]);
         press(&mut rt, &action_list_key("customization/catalog", 0, "install"));
-        assert_eq!((error(&rt), notice(&rt), state(&rt, &offer.key())), (untrusted.clone(), None, None));
+        let unverified = Some(Message::CustomizationNotVerified.key());
+        assert_eq!((failure(&rt), notice(&rt), state(&rt, &offer.key())), (unverified, None, None));
         assert!(!desk.tree(&offer.definition).exists());
         drop(rt);
         let mut rt = desk.start();
         press(&mut rt, "customization/refresh");
-        assert_eq!((error(&rt), offered(&rt)), (untrusted, Vec::new()));
+        assert_eq!((failure(&rt), offered(&rt)), (untrusted, Vec::new()));
     }
 
     #[test]
@@ -1886,7 +1862,7 @@ mod tests {
         let desk = Desk::new("alone");
         let mut rt = desk.start_alone();
         press(&mut rt, "customization/refresh");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::AppOperationFailed.key()));
         assert_eq!(notice(&rt), None);
     }
 
@@ -2624,7 +2600,7 @@ mod tests {
         let broken = ask_to_install(&mut rt, here.clone());
         press(&mut rt, "customization/request-confirm");
         assert_eq!(installed_from_chat(broken), HubInstallReply::refused(HubInstallRefusal::Unavailable));
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationNotVerified.key()));
 
         desk.web.put(&offer.address(), offer.zip.clone());
         let asking = ask_to_install(&mut rt, here);
@@ -2880,7 +2856,7 @@ mod tests {
         *desk.web.revoked.lock().unwrap() = vec![1, 2];
         desk.web.publish(2, std::slice::from_ref(&offer));
         press(&mut rt, "customization/refresh");
-        assert_eq!(error(&rt), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert_eq!(failure(&rt), Some(Message::CustomizationCatalogUntrusted.key()));
         assert_eq!(offered(&rt), Vec::<String>::new(), "nobody vouches for it any more");
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
         let asked = host(&rt).core.borrow().extensions_host().request_from_chat(&request).err();
@@ -3153,15 +3129,16 @@ mod tests {
         let missing = desk.root.join("other-tool/no-such.json");
         type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());
         press(&mut rt, IMPORT_KEY);
-        let failed = Some(HostError::OperationRefused(Message::CustomizationImportFailed));
-        assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (failed.clone(), missing.to_str()));
+        let gone = Some(Message::WorkspaceFileGone.key());
+        assert_eq!((failure(&rt), field(&rt, IMPORT_INPUT_KEY).as_deref()), (gone, missing.to_str()));
         assert!(page(&rt).find("customization/consent").is_none());
 
         // The same field, a file that is there, and no server in it.
         write_durable(&missing, b"{ \"theme\": \"dark\" }", Confidentiality::Ordinary, &PlatformWriteHardening)
             .unwrap();
         press(&mut rt, IMPORT_KEY);
-        assert_eq!((error(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
+        let failed = Some(Message::CustomizationImportFailed.key());
+        assert_eq!((failure(&rt), page(&rt).find("customization/consent").is_none()), (failed, true));
         write_durable(
             &missing,
             br#"{ "notes": { "command": "./notes" } }"#,
@@ -3196,8 +3173,8 @@ mod tests {
         type_text(&mut rt, option_input(0), "/tmp/a");
         type_text(&mut rt, option_input(1), "x");
         press(&mut rt, OPTIONS_SAVE);
-        let refused = Some(HostError::OperationRefused(Message::SettingsErrorInvalidInput));
-        assert_eq!((error(&rt), options(&desk)), (refused, json!({})));
+        let refused = Some(Message::SettingsErrorInvalidInput.key());
+        assert_eq!((failure(&rt), options(&desk)), (refused, json!({})));
         assert_eq!(field(&rt, option_input(1)).as_deref(), Some("20x"), "it can be corrected");
 
         // Another entry of the page has fields of its own.

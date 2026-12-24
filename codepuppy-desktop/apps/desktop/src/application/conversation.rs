@@ -659,13 +659,12 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            props.anchor = conversation_binding::page_anchor(snapshot, session, &snapshot.scroll_anchor(&viewport));
             let folds = conversation_binding::ToolCardFolds {
                 shell_expanded: general.shell_tool_parts_expanded,
                 edit_expanded: general.edit_tool_parts_expanded,
                 turned: &part.turned_cards,
             };
-            conversation_binding::fold_cards(&mut props, snapshot, session, folds);
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
         }
         props
     }
@@ -793,8 +792,8 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state).scrolled(scroll);
-        let anchor = conversation_binding::session_anchor(core.conversation.snapshot(), &session, page);
+        let page = core.conversation_props(window, state);
+        let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;
         core.kernel.redraw();
@@ -878,13 +877,8 @@ impl DesktopHost {
             ConversationAction::CancelElicitation => {
                 return self.core.borrow_mut().settle_elicitation(window, ElicitationVerdict::Cancel);
             }
-            ConversationAction::ToggleToolCard(item) => {
+            ConversationAction::ToggleToolCard(card) => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                let Some(card) = conversation_binding::tool_call_at(core.conversation.snapshot(), &session, item)
-                else {
-                    return Ok(());
-                };
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
                 if !part.turned_cards.remove(&card) {

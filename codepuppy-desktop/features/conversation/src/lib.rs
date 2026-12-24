@@ -2,7 +2,7 @@
 //! composer, as a pure view over the session projection.
 //!
 //! The timeline is a virtual list: only a window of [`VIEWPORT_ROWS`] rows is mounted, starting at
-//! the scroll anchor. Mounted rows recycle a fixed set of slot keys (the row's position modulo the
+//! the scroll anchor. The page says which rows that are ([`viewport`]) and is given no others. Mounted rows recycle a fixed set of slot keys (the row's position modulo the
 //! window size), so a row keeps its keys while it stays in view. When the conversation is longer than
 //! the window, or the window has left the newest rows, history controls move it ([`scroll_intent`],
 //! [`ViewProps::scrolled`]). Approval requests show in a bar under the timeline that never traps
@@ -11,7 +11,9 @@
 
 mod elicitation;
 
-use codepuppy_contracts::entities::{InboxItemId, PreviewResourceRef, RiskClassification, SessionId};
+use std::ops::Range;
+
+use codepuppy_contracts::entities::{InboxItemId, PartId, PreviewResourceRef, RiskClassification, SessionId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
@@ -160,6 +162,8 @@ impl ToolStatusView {
 /// One tool call card. `summary` is `None` for a metadata-only card (third party or unverified).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
+    /// The part of the call the card shows.
+    pub part: PartId,
     pub title: String,
     pub summary: Option<String>,
     pub provenance: ProvenanceView,
@@ -210,7 +214,7 @@ pub enum TimelineItemView {
     AssistantText {
         text: String,
     },
-    /// Hidden unless reasoning summaries are shown.
+    /// Among the rows only while reasoning summaries are shown.
     Reasoning {
         summary: String,
     },
@@ -234,8 +238,19 @@ pub enum TimelineItemView {
 pub enum TimelineAnchor {
     #[default]
     FollowTail,
-    /// The row at this index of [`ViewProps::timeline`] is the first in view.
+    /// The row at this index of the conversation is the first in view.
     Pinned { item: usize },
+}
+
+/// The rows in view of a conversation of `total_rows` rows that is scrolled to `anchor`. The window stays full
+/// whenever there are enough rows.
+pub fn viewport(total_rows: usize, anchor: TimelineAnchor) -> Range<usize> {
+    let last_full = total_rows.saturating_sub(VIEWPORT_ROWS);
+    let start = match anchor {
+        TimelineAnchor::FollowTail => last_full,
+        TimelineAnchor::Pinned { item } => item.min(last_full),
+    };
+    start..start.saturating_add(VIEWPORT_ROWS).min(total_rows)
 }
 
 /// One follow-up waiting in the session queue.
@@ -265,8 +280,12 @@ pub struct ChatView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub session: Option<SessionId>,
-    pub timeline: Vec<TimelineItemView>,
+    /// How many rows the conversation has to show.
+    pub total_rows: usize,
     pub anchor: TimelineAnchor,
+    /// The rows in view: those of [`viewport`].
+    pub timeline: Vec<TimelineItemView>,
+    /// Whether reasoning is among the rows.
     pub show_reasoning_summaries: bool,
     pub execution: ExecutionView,
     pub queued: Vec<QueuedPromptView>,
@@ -299,8 +318,9 @@ impl ViewProps {
     pub fn new(session: Option<SessionId>) -> Self {
         Self {
             session,
-            timeline: Vec::new(),
+            total_rows: 0,
             anchor: TimelineAnchor::FollowTail,
+            timeline: Vec::new(),
             show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
             queued: Vec::new(),
@@ -330,9 +350,9 @@ impl ViewProps {
         !self.attachment_input.trim().is_empty()
     }
 
-    /// Index of the first row in view among the rows the timeline shows.
+    /// Index of the first row in view among the rows of the conversation.
     pub fn viewport_start(&self) -> usize {
-        window(self, &visible(self)).0
+        viewport(self.total_rows, self.anchor).start
     }
 
     /// Whether the timeline keeps the newest rows in view as they arrive.
@@ -340,37 +360,35 @@ impl ViewProps {
         matches!(self.anchor, TimelineAnchor::FollowTail)
     }
 
+    /// The first row in view while the newest rows are.
+    const fn last_full(&self) -> usize {
+        self.total_rows.saturating_sub(VIEWPORT_ROWS)
+    }
+
     /// The anchor after `scroll`. Moving newer onto the newest rows follows the tail again.
     pub fn scrolled(&self, scroll: TimelineScroll) -> TimelineAnchor {
-        let rows = visible(self);
-        let last_full = rows.len().saturating_sub(VIEWPORT_ROWS);
-        let (start, _) = window(self, &rows);
-        let target = match scroll {
+        let start = self.viewport_start();
+        let item = match scroll {
             TimelineScroll::Older => start.saturating_sub(SCROLL_STEP),
             TimelineScroll::Newer => start.saturating_add(SCROLL_STEP),
             TimelineScroll::Latest => return TimelineAnchor::FollowTail,
         };
-        match rows.get(target) {
-            Some((item, _)) if target < last_full => TimelineAnchor::Pinned { item: *item },
-            _ => TimelineAnchor::FollowTail,
-        }
+        if item < self.last_full() { TimelineAnchor::Pinned { item } } else { TimelineAnchor::FollowTail }
     }
 
     /// Whether `scroll` would move the window now.
     fn can_scroll(&self, scroll: TimelineScroll) -> bool {
-        let rows = visible(self);
-        let (start, _) = window(self, &rows);
         match scroll {
-            TimelineScroll::Older => start > 0,
-            TimelineScroll::Newer => start < rows.len().saturating_sub(VIEWPORT_ROWS),
+            TimelineScroll::Older => self.viewport_start() > 0,
+            TimelineScroll::Newer => self.viewport_start() < self.last_full(),
             TimelineScroll::Latest => !self.following_tail(),
         }
     }
 
     /// Whether the history controls are shown: there is more than one window of rows, or the window
     /// has left the tail.
-    fn shows_history(&self) -> bool {
-        visible(self).len() > VIEWPORT_ROWS || !self.following_tail()
+    const fn shows_history(&self) -> bool {
+        self.total_rows > VIEWPORT_ROWS || !self.following_tail()
     }
 
     const fn running(&self) -> bool {
@@ -441,8 +459,8 @@ pub enum FeatureAction {
     ToggleTiers,
     /// Send the next messages of this chat in this tier.
     SelectTier(PermissionTier),
-    /// Open or fold the tool card at this index of [`ViewProps::timeline`].
-    ToggleToolCard(usize),
+    /// Open or fold the card of this tool call.
+    ToggleToolCard(PartId),
     /// Go to a chat nothing was said in yet.
     NewChat,
     /// Open the list of past chats, or close it again.
@@ -529,32 +547,6 @@ const fn fold_button(open: bool) -> ActionListButton {
     ActionListButton { part: "fold", message: message.key() }
 }
 
-/// The rows the timeline shows, in order: reasoning is left out unless summaries are shown.
-fn visible(props: &ViewProps) -> Vec<(usize, &TimelineItemView)> {
-    props
-        .timeline
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| props.show_reasoning_summaries || !matches!(item, TimelineItemView::Reasoning { .. }))
-        .collect()
-}
-
-/// The first shown row and the mounted rows. The window stays full whenever there are enough rows.
-fn window<'a>(
-    props: &ViewProps,
-    rows: &'a [(usize, &'a TimelineItemView)],
-) -> (usize, &'a [(usize, &'a TimelineItemView)]) {
-    let last_full = rows.len().saturating_sub(VIEWPORT_ROWS);
-    let start = match props.anchor {
-        TimelineAnchor::FollowTail => last_full,
-        TimelineAnchor::Pinned { item } => {
-            rows.iter().position(|(index, _)| *index >= item).unwrap_or(last_full).min(last_full)
-        }
-    };
-    let end = start.saturating_add(VIEWPORT_ROWS).min(rows.len());
-    (start, rows.get(start..end).unwrap_or_default())
-}
-
 const fn slot(position: usize) -> &'static SlotKeys {
     &SLOTS[position % VIEWPORT_ROWS]
 }
@@ -638,13 +630,12 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
 }
 
 fn timeline_node(props: &ViewProps) -> Node {
-    let rows = visible(props);
-    let (start, mounted) = window(props, &rows);
-    let items = mounted.iter().enumerate().map(|(offset, (_, item))| row_node(slot(start + offset), item)).collect();
+    let start = props.viewport_start();
+    let items = props.timeline.iter().enumerate().map(|(offset, item)| row_node(slot(start + offset), item)).collect();
     Node::VirtualList {
         key: TIMELINE,
         label_message: Message::ConversationTimelineLabel.key(),
-        total_count: rows.len(),
+        total_count: props.total_rows,
         viewport_start: start,
         items,
     }
@@ -942,15 +933,12 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
         UiIntent::Choose { listbox, index: 0 } => {
-            let rows = visible(props);
-            let (start, mounted) = window(props, &rows);
-            let pressed = mounted.iter().enumerate().find(|(offset, _)| slot(start + offset).actions == listbox);
-            match pressed? {
-                (_, (_, TimelineItemView::Artifact { preview, .. })) => {
-                    Some(FeatureAction::OpenPreview(preview.clone()))
-                }
-                (_, (item, TimelineItemView::ToolCard(card))) => {
-                    card.fold().map(|_| FeatureAction::ToggleToolCard(*item))
+            let start = props.viewport_start();
+            let mut mounted = props.timeline.iter().enumerate();
+            match mounted.find(|(offset, _)| slot(start + offset).actions == listbox)?.1 {
+                TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
+                TimelineItemView::ToolCard(card) => {
+                    card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone()))
                 }
                 _ => None,
             }

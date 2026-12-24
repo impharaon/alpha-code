@@ -42,8 +42,8 @@ codepuppy-engine = { path = "crates/codepuppy-engine" }
 codepuppy-platform = { path = "crates/codepuppy-platform" }
 codepuppy-storage = { path = "crates/codepuppy-storage" }
 
-# External crates. Every anomalyco/rune crate shares one git URL and rev (E5); only the two
-# crates the design system renders with are declared (`rune-kit-core` carries an upstream look).
+# External crates. Every anomalyco/rune crate shares one git URL and rev (E5), and stands here because a
+# package takes it that the baseline lets. `rune-kit-core` does not: it carries an upstream look.
 # Rune features: real window surfaces (Metal, WGSL, CPU fallback), the desktop shell, text editing
 # and input methods, selection, the accessibility tree and platform accessibility, embedded fonts.
 serde = { version = "1", features = ["derive"] }

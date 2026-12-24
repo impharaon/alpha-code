@@ -208,7 +208,7 @@ function checkLayout(files: Map<string, string>, report: Report) {
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
-    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("],
+    "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "await holding(out,", "exchange(made, out)"],
     "engine-runtime.ts": ["placeNode(", "askNode("],
     "engine-drive.ts": ["= runningProblems("],
     "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],

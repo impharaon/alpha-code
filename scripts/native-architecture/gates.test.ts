@@ -11,6 +11,7 @@ import "./g11-checkout.cases"
 import "./t08-reader.cases"
 import "../native-package/detached.cases"
 import "../native-package/node-runtime.cases"
+import "../native-package/place.cases"
 
 const repoRoot = join(import.meta.dir, "../..")
 const hasRealWorkspace = existsSync(join(repoRoot, "codepuppy-desktop/Cargo.toml"))

@@ -5,13 +5,14 @@
 //       [--build native267|native267RustAi]
 //
 // `<out>/<build>/Code Puppy.app` is the application, under the identity of the released client (`identity.ts`), and
-// `<out>/<build>/release/` what would be published, so no build finds what another one left. Its version is the one of the workspace, and there is no way to give it another. Nothing is published here, and
-// the manifest is signed with a key that is made for this one build and kept nowhere.
+// `<out>/<build>/release/` what would be published. The folder `<out>/<build>` is exchanged as a whole, so a build that fails leaves the
+// former candidate and nobody finds parts of two (`place.ts`). Its version is the one of the workspace, and there is no way to give it
+// another. Nothing is published here, and the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { parseMacSigningOutputs } from "./release-manifest"
 import { BUILDS, chooseBuild, type BuildId, type SourceTree } from "./builds"
@@ -40,6 +41,7 @@ import {
   type Channel,
 } from "./candidate"
 import { buildEngineRuntime, repository } from "./engine-runtime"
+import { exchange, holding, strangers } from "./place"
 import { TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
 
@@ -153,12 +155,15 @@ export function assembleApplication(bundle: string, desktop: string, channel: Ch
 /** Packs an application as the updater of an installed one unpacks it. */
 export const archiveApplication = (bundle: string, zip: string) => Bun.$`ditto -c -k --sequesterRsrc --keepParent ${bundle} ${zip}`.quiet()
 
-/** Where cargo keeps what it makes for `buildId`: a folder of its own below the one it was told of. */
-export const cargoTarget = (buildId: BuildId, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId)
+/**
+ * Where cargo keeps what it makes for one build of one channel: a folder of its own below the one it was told of. The channel is
+ * compiled in and the program has one name, so two of them in one folder would take each other's.
+ */
+export const cargoTarget = (buildId: BuildId, channel: Channel, otherwise: string) => join(resolve(process.env.CARGO_TARGET_DIR ?? otherwise), buildId, channel)
 
 /** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. */
 export async function buildReleaseTest(name: string, channel: Channel, buildId: BuildId = "native267") {
-  const target = cargoTarget(buildId, join(workspace, "target"))
+  const target = cargoTarget(buildId, channel, join(workspace, "target"))
   if (!relative(repository, target).startsWith("..")) throw new Error("CARGO_TARGET_DIR lies in the repository")
   const printed = await cargoRelease(["test", "--no-run", "--test", name, "--message-format=json"], channel, target)
   const built = printed.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
@@ -188,20 +193,29 @@ async function main() {
   const buildId = chooseBuild(values.build, sourceTree())
   const out = join(resolve(values.out), buildId)
   if (!relative(repository, out).startsWith("..")) throw new Error("--out lies in the repository; a candidate is never built into it")
+  const others = strangers(out, [...CHANNELS.map(appBundle), "release", "candidate.json"])
+  if (others.length > 0) throw new Error(`${out} is replaced as a whole, and it holds ${others.join(", ")}`)
+  await holding(out, () => build(out, channel, buildId))
+}
 
+/** Builds the candidate, checks it, and lets it take the place of the one at `out`. */
+async function build(out: string, channel: Channel, buildId: BuildId) {
   const version = clientVersion()
   const sourceCommit = git("rev-parse", "HEAD")
   // The bill and the manifest of one commit say one time, whenever they are made.
   const timestamp = new Date(git("show", "-s", "--format=%cI", "HEAD")).toISOString()
   const modified = git("status", "--porcelain", "--untracked-files=all").split("\n").filter(Boolean)
 
-  const staging = join(out, `.staging-${process.pid}`)
-  const bundle = join(staging, appBundle(channel))
+  const staging = join(dirname(out), `.staging-${process.pid}`)
+  /** Becomes the folder of the candidate as it is. */
+  const made = join(staging, buildId)
+  const bundle = join(made, appBundle(channel))
   mkdirSync(engineDirectory(bundle), { recursive: true })
   try {
-    const target = cargoTarget(buildId, join(resolve(values.out), ".cargo-target"))
+    const target = cargoTarget(buildId, channel, join(dirname(out), ".cargo-target"))
     const [desktop, facts] = await Promise.all([
-      buildDesktop(channel, target),
+      // Taken away at once: the next build of this channel writes to the same place.
+      buildDesktop(channel, target).then((program) => (cpSync(program, join(staging, DESKTOP_CRATE)), join(staging, DESKTOP_CRATE))),
       buildEngineRuntime({ out: engineDirectory(bundle), buildId, marker: `candidate-${sourceCommit.slice(0, 12)}` }),
     ])
     assembleApplication(bundle, desktop, channel, version)
@@ -224,7 +238,7 @@ async function main() {
     const problems = [...missingContents(paths), ...forbiddenContents(files, machineFolders()), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
-    const release = join(staging, "release")
+    const release = join(made, "release")
     mkdirSync(release)
     const [zip, dmg] = [join(release, releaseFile("zip")), join(release, releaseFile("dmg"))]
     const image = join(staging, "image")
@@ -274,12 +288,9 @@ async function main() {
       manifest: { keyId: manifest.keyId, testKey: true },
       macSigning: signing,
     }
-    writeFileSync(join(staging, "candidate.json"), `${JSON.stringify(candidate, null, 2)}\n`)
-    // Whole or not at all: what stood here is replaced only by a candidate that passed.
-    for (const made of [appBundle(channel), "release", "candidate.json"]) {
-      rmSync(join(out, made), { recursive: true, force: true })
-      renameSync(join(staging, made), join(out, made))
-    }
+    writeFileSync(join(made, "candidate.json"), `${JSON.stringify(candidate, null, 2)}\n`)
+    // What stood here is replaced only by a candidate that passed, and goes with the staging.
+    exchange(made, out)
     console.log(JSON.stringify(candidate, null, 2))
     console.log(`built ${join(out, appBundle(channel))} with ${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`)
   } finally {

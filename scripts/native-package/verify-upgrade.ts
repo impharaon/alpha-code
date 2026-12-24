@@ -221,7 +221,7 @@ async function main() {
       unpack(values.bundle, dirname(native))
     } else {
       holds = "the program of this tree, without an engine"
-      assembleApplication(native, await buildDesktop(RELEASED, cargoTarget("native267", join(folder, "cargo"))), RELEASED, clientVersion())
+      assembleApplication(native, await buildDesktop(RELEASED, cargoTarget("native267", RELEASED, join(folder, "cargo"))), RELEASED, clientVersion())
       const unlike = identityProblems(RELEASED, native, plistOf(native))
       hold(unlike.length === 0, unlike.join("\n"))
     }

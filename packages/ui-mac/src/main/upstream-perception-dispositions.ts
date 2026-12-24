@@ -21,6 +21,19 @@ export type UpstreamDisposition =
   | { readonly kind: "rehome-to-codepuppy-tool"; readonly targetNamespace: "codepuppy" }
   | { readonly kind: "core-engine-internal" }
   | { readonly kind: "retire-upstream-only"; readonly reason: string }
+  | ({ readonly kind: "held" } & UpstreamHold)
+/**
+ * Why something OpenCode 2.6.7 brought is not offered yet, item by item. A hold is not a retirement and not a product
+ * restriction: it ends when its reason does.
+ *   · `conflict`   — it collides with the named decision (an active clause of docs/decisions/adr-registry.json);
+ *   · `unverified` — nothing speaks against it, but the named part has not been tried in Code Puppy;
+ *   · `usable`     — it ran in the built engine behind Code Puppy's approvals and fence (the third start of
+ *                    docs/verification/2026-12-23-t06-opencode-267-port/probe/run.ts) and needs only the owner's word, who
+ *                    decides which upstream switch opens (ADR-048 decision 2).
+ */
+export type UpstreamHold =
+  | { readonly verdict: "conflict"; readonly authority: `ADR-${string}#${string}`; readonly reason: string }
+  | { readonly verdict: "unverified" | "usable"; readonly reason: string }
 export type UpstreamCapability =
   | { readonly kind: "plugin"; readonly id: string; readonly surfaceDigest: string }
   | { readonly kind: "skill"; readonly id: `skill://${string}`; readonly surfaceDigest: string }
@@ -35,7 +48,14 @@ const REHOMED: UpstreamDisposition = { kind: "rehome-to-codepuppy-tool", targetN
 const retire = (reason: string): UpstreamDisposition => ({ kind: "retire-upstream-only", reason })
 const absorb = (targetSkill: string): UpstreamDisposition => ({ kind: "absorb-to-codepuppy-skill", targetSkill })
 const PROVIDER_OR_UPSTREAM_SHELL = retire("Not loaded: models and providers come from Code Puppy's catalog, and the upstream shell's sources are not used (UPSTREAM_ONLY_PLUGINS, I-46).")
-const HELD = retire("New in OpenCode 2.6.7 and not offered yet: it acts outside what Code Puppy's approvals and tiers cover today, so it stays out until the owner decides (HELD_UPSTREAM_PLUGINS).")
+const conflict = (authority: `ADR-${string}#${string}`, reason: string) => ({ verdict: "conflict", authority, reason }) as const
+const unverified = (reason: string) => ({ verdict: "unverified", reason }) as const
+const usable = (reason: string) => ({ verdict: "usable", reason }) as const
+const held = (hold: UpstreamHold): UpstreamDisposition => ({ kind: "held", ...hold })
+const FULL_CODEMODE = conflict("ADR-033#permissions", "Its durable calls run their hooks under a new child ID (core tool.ts `durableRunner`), not the ID of the call the user sees, so an approval and its call no longer pair.")
+const MACHINES = conflict("ADR-051#sandbox", "Commands and file changes on another computer run where no Code Puppy fence exists; listing machines and ending a port forward ask nobody.")
+const AGENTS = unverified("Starting a child is asked and refused exactly as the subagent tool is, but the tier is bound to children of that tool only (ext policy/execution.ts), so an agent() child of an unfenced session stays fenced.")
+const SEARCH = usable("Searching and reading earlier conversations works and asks nobody; it covers every project's conversations. Turning it on builds a text index inside the conversation database.")
 const plugin = (id: string, surfaceDigest: string, disposition: UpstreamDisposition): UpstreamPerceptionDisposition => ({ capability: { kind: "plugin", id, surfaceDigest }, disposition })
 const skill = (id: `skill://${string}`, surfaceDigest: string, disposition: UpstreamDisposition): UpstreamPerceptionDisposition => ({ capability: { kind: "skill", id, surfaceDigest }, disposition })
 const toolNamespace = (id: string, surfaceDigest: string, disposition: UpstreamDisposition): UpstreamPerceptionDisposition => ({ capability: { kind: "tool-namespace", id, surfaceDigest }, disposition })
@@ -52,7 +72,7 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   plugin("opencode.vcs.git", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.agent", "sha256:af82925e9760a3e5ee51772b2537fe2b46a725a3e632e314cf5a318500e493ad", ENGINE),
   plugin("opencode.fork-notice", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
-  plugin("opencode.home-memory", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.home-memory", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(conflict("ADR-022#schedule", "The engine would start its own daily maintenance conversation, paid by the user; it also keeps one memory for all projects (ADR-045#injection)."))),
   plugin("opencode.plan", "sha256:83ba6f522140b2ca323aef71b02c1a3fdebab5e98e40d8e0bae800e3c5588b2c", ENGINE),
   plugin("opencode.command", "sha256:8764518ab1b6ca3ada61eac927b0e272ed1e5d479ae155e7b9802f48cdfc1fbe", ENGINE),
   plugin("opencode.goal", "sha256:102b6239983b95c31cdbbeead8dc2cbe2032644829078f313fc1199d5762a88d", ENGINE),
@@ -111,30 +131,30 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   plugin("opencode.prompt.verbosity", "sha256:c0e636afce7bb9821022cfb70cc808864afa2197e93be394dd5c92cd27a51d69", ENGINE),
   plugin("opencode.prompt.identity", "sha256:c83d7e8815447e6114bf74cdb444b5696990762922a54068fc9dc745b112b3ad", ENGINE),
   plugin("opencode.tool.edit", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
-  plugin("opencode.tool.env-secret", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.tool.env-secret", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(conflict("ADR-050#redact", "It keeps secrets in the engine's own store and puts them into every shell command."))),
   plugin("opencode.tool.glob", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.grep", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.image-generate", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
-  plugin("opencode.tool.video-generate", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
-  plugin("opencode.tool.classify", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.tool.video-generate", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(unverified("The tool appears only with a video model, and no Code Puppy catalog has one; paying for a video and showing the result have not been tried."))),
+  plugin("opencode.tool.classify", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(unverified("The tool appears only with a decision model, and no Code Puppy catalog has one; `cloud_decide` covers this through the user's account today."))),
   plugin("opencode.tools", "sha256:16997ab96b1d42156185a8575810c268104b9ae77e86af778c5820a7b63ef6d1", REHOMED),
-  plugin("opencode.tools.mcp-events", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.tools.mcp-events", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(conflict("ADR-022#schedule", "It lists server events for one use, the trigger of an engine automation, which stays with the desktop's scheduler."))),
   plugin("opencode.tools.mcp-resources", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", REHOMED),
   plugin("opencode.tool.question", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.read", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.artifact", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", REHOMED),
-  plugin("opencode.tool.automation", "sha256:4d4634a3b5dbd470034b6b99c387b9d5fa810171e871ca04fbde271ab8695f59", HELD),
-  plugin("opencode.tool.cancel", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
-  plugin("opencode.tool.wait", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
-  plugin("opencode.tool.cd", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
-  plugin("opencode.tool.machine", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
-  plugin("opencode.tool.cross-session", "sha256:c0e636afce7bb9821022cfb70cc808864afa2197e93be394dd5c92cd27a51d69", HELD),
-  plugin("opencode.tool.session-interrupt", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
-  plugin("opencode.tool.session-search", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.tool.automation", "sha256:4d4634a3b5dbd470034b6b99c387b9d5fa810171e871ca04fbde271ab8695f59", held(conflict("ADR-022#schedule", "Scheduled tasks belong to the desktop's scheduler alone (U-28)."))),
+  plugin("opencode.tool.cancel", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(FULL_CODEMODE)),
+  plugin("opencode.tool.wait", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(FULL_CODEMODE)),
+  plugin("opencode.tool.cd", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(MACHINES)),
+  plugin("opencode.tool.machine", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(MACHINES)),
+  plugin("opencode.tool.cross-session", "sha256:c0e636afce7bb9821022cfb70cc808864afa2197e93be394dd5c92cd27a51d69", held(conflict("ADR-051#sandbox", "A conversation that asks for every write can create one in the automatic tier, or send an instruction to an existing one, which then acts under its own tier; nobody is asked."))),
+  plugin("opencode.tool.session-interrupt", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(unverified("It works and asks nobody: one conversation can stop any other, a scheduled run included. What the user sees in the stopped one has not been tried."))),
+  plugin("opencode.tool.session-search", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(SEARCH)),
   plugin("opencode.tool.shell", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.skill", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.subagent", "sha256:c0e636afce7bb9821022cfb70cc808864afa2197e93be394dd5c92cd27a51d69", ENGINE),
-  plugin("opencode.tool.codemode-agents", "sha256:a5e47bfbef23c69d5efc9c5cde48adf26271a6a8cd46bb5adfa62e78e4608f22", HELD),
+  plugin("opencode.tool.codemode-agents", "sha256:a5e47bfbef23c69d5efc9c5cde48adf26271a6a8cd46bb5adfa62e78e4608f22", held(AGENTS)),
   plugin("opencode.tool.todo", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.webfetch", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.tool.websearch", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
@@ -150,13 +170,13 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   plugin("opencode.config.image", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.config.location-watcher", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.config.shell", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
-  plugin("opencode.config.session-search", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.config.session-search", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(SEARCH)),
   plugin("opencode.config.snapshot", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.config.tool-output", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.config.compatibility", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", retire("Inherited .claude / .agents skills are not loaded (ADR-047 N3); explicit import only.")),
   plugin("opencode.config.skill", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.mcp.skill", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", retire("A hosted engine offers a server's skills only with its approved launch (#1885); the plugin is excluded before the generation is built.")),
-  plugin("opencode.config.identity", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", HELD),
+  plugin("opencode.config.identity", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", held(conflict("ADR-039#catalog", "It adds its own sign-in to model providers; providers and their sign-in come from Code Puppy's catalog (I-46)."))),
   plugin("opencode.config.provider", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
   plugin("opencode.provider.discovery", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", PROVIDER_OR_UPSTREAM_SHELL),
   plugin("opencode.provider.dynamic", "sha256:453e9d356f1b1f4d17ba16f75b92c62f36617a977b70c1470feab541b96c3c0a", ENGINE),
@@ -165,7 +185,7 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   skill("skill://opencode/SKILL.md", "sha256:edad9ae91a6b37985d10b769f2f13bf96db2f0389567642d2161b70bfbdb78db", absorb("customize-codepuppy")),
   skill("skill://report/SKILL.md", "sha256:34779c6d430e67f655d92a0a5245452c799163fc135d1e420ee2bba37f882928", absorb("codepuppy-diagnostics")),
   skill("skill://browser/SKILL.md", "sha256:398ca3dd6559092c07e7d1236216d4586d7a83613a3c721359063ef75b347557", retire("Ships with the upstream browser plugin, which Code Puppy does not load.")),
-  skill("skill://codemode-agents/SKILL.md", "sha256:6e24931a1d10d63ab75a1e613fa0499f2559872482ad504487c27a152cb11df8", HELD),
+  skill("skill://codemode-agents/SKILL.md", "sha256:6e24931a1d10d63ab75a1e613fa0499f2559872482ad504487c27a152cb11df8", held(AGENTS)),
   toolNamespace("<default>", "sha256:96d2cef62cf67e2a62eb190dde6e78c30bc55b0c2c3bdbff78f12461998cc4ea", ENGINE),
   toolNamespace("opencode.session", "sha256:a262ae70d11211f03a9d4b55321161cecd557ec2f8012bb7e893082d7090e614", REHOMED),
   toolNamespace("opencode", "sha256:45527bc078c62ff355cbfa97bfceb4ece81eb2323d381da7fbc6b6c531d5d29f", REHOMED),
@@ -177,8 +197,41 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   toolNamespace("browser.trace", "sha256:d88b8889a544cb5b9a60d2a93190b36276182b36e74212eaebb821d97156471f", retire("Registered by the upstream browser plugin, which Code Puppy does not load.")),
   toolNamespace("browser.cpu", "sha256:834d2c842d7ee5aac04093249239d706631bfc2ecbbff0dc69619016a9ed827d", retire("Registered by the upstream browser plugin, which Code Puppy does not load.")),
   toolNamespace("browser.heap", "sha256:6161cf8b3796a1bffa4bf4688fe8f746523ec6b1640070b7e45c680fdc2588ee", retire("Registered by the upstream browser plugin, which Code Puppy does not load.")),
-  toolNamespace("machine", "sha256:0c3f7dd4fb0f91c4187709cf0153e1a61836deee451df8e9ed4590d57455fee2", HELD),
+  toolNamespace("machine", "sha256:0c3f7dd4fb0f91c4187709cf0153e1a61836deee451df8e9ed4590d57455fee2", held(MACHINES)),
 ];
+
+const NOT_LOADED = "Only a part Code Puppy does not load reads it, so turning it on changes nothing: "
+/** The upstream switches Code Puppy ships off (`ENGINE_EXPERIMENTAL_FLAGS`), each with its own verdict. */
+export const ENGINE_FLAG_HOLDS: Readonly<Record<string, UpstreamHold>> = {
+  media_blob: unverified("Moves new images and files out of the messages into one table. Deleting, exporting and reopening such a conversation has not been tried."),
+  session_asset: unverified("Indexes a conversation's media for one endpoint; no Code Puppy screen reads it."),
+  artifacts: unverified("The tools are ready under Code Puppy's name, but no Code Puppy screen shows an artifact the engine keeps."),
+  console_watches: conflict("ADR-053#roots", NOT_LOADED + "the OpenCode Console plugin."),
+  model_promotions: conflict("ADR-039#catalog", NOT_LOADED + "the models.dev catalog (I-46)."),
+  model_speeds: conflict("ADR-039#catalog", NOT_LOADED + "the models.dev catalog (I-46)."),
+  full_codemode: FULL_CODEMODE,
+  codemode_wait: FULL_CODEMODE,
+  subagent_join: unverified("A subagent reports only after its background work ends, over several runs; its tier binding ends with the first run (ext policy/execution.ts)."),
+  codemode_repl: FULL_CODEMODE,
+  codemode_shell_timeout: usable("A command inside a script stops at its timeout and says so. Without it such a command runs until it exits."),
+  codemode_agents: AGENTS,
+  machines: MACHINES,
+  home_memory: conflict("ADR-022#schedule", "The switch of opencode.home-memory."),
+  project_overlay: conflict("ADR-049#project-trust", "A hosted engine reads no personal project folder of OpenCode (core config/discovery.ts `overlay`), so turning it on changes nothing."),
+  opencode_api: conflict("ADR-051#sandbox", "A script could reach the engine's whole HTTP interface, approvals included. Upstream keeps it out of release builds whatever the config says."),
+  idle_compaction: unverified("Writes a summary nobody asked for, paid by the user, after a long conversation goes idle; not tried with a package's compaction hooks."),
+  compaction_jobs: usable("A compacted conversation keeps the list of its subagents and running background work."),
+  sqlite_fts: SEARCH,
+  portkey: conflict("ADR-039#catalog", NOT_LOADED + "the Portkey provider (I-46)."),
+  bifrost: conflict("ADR-039#catalog", NOT_LOADED + "the Bifrost provider (I-46)."),
+  identity_status: conflict("ADR-039#catalog", NOT_LOADED + "opencode.config.identity."),
+  browser_stream_tunnel: conflict("ADR-056#frontend", NOT_LOADED + "the upstream browser plugin."),
+  rich_media: conflict("ADR-056#frontend", NOT_LOADED + "the upstream terminal interface."),
+  mcp_apps: unverified("Code Puppy shows MCP App views itself (#1886). On, the engine would also announce them to servers and hide app-only tools from the model; neither has been tried."),
+  no_project: conflict("ADR-025#workspace", "It puts a conversation without a project into the engine's data folder, which may not stand in for the user's workspace."),
+  sidebar_multi_select: conflict("ADR-056#frontend", NOT_LOADED + "the upstream sidebar."),
+  env_secrets: conflict("ADR-050#redact", "The switch of opencode.tool.env-secret."),
+}
 
 export const UNCLASSIFIED_UPSTREAM_CAPABILITY = "unclassified upstream capability"
 export type UpstreamPerceptionDelta = { readonly reason: "missing" | "new" | "changed"; readonly capability: UpstreamCapability }

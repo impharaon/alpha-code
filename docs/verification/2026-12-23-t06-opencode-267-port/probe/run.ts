@@ -174,13 +174,13 @@ async function probe(runtime: string) {
   const inputFile = join(root, "input.json")
   writeFileSync(inputFile, JSON.stringify({ bootstrap: input, profile: plan.profile, worker: join(iso, "driver/execution-file-worker.js"), password: PASSWORD }), { mode: 0o600 })
 
-  const boot = async () => {
+  const boot = async (extra: Record<string, string> = {}) => {
     const log: string[] = []
     const asked: string[] = []
     const marks = new Map<string, any>()
     const proc = spawn(RUNTIMES[runtime]!.bin, ["--import", join(mac, "test-fixtures/process-fence/engine-parent-port-preload.ts"), join(iso, "driver/driver.js")], {
       cwd: join(userData, "engine-scratch-cwd"),
-      env: { PATH: process.env.PATH!, ...env, TMPDIR: process.env.TMPDIR ?? "/tmp", ...sidecarEgressProxyEnv(egress.port), NO_COLOR: "1", OPENCODE_NODE_PTY_PATH: require.resolve("@lydell/node-pty"), T06_INPUT: inputFile, ...RUNTIMES[runtime]!.env },
+      env: { PATH: process.env.PATH!, ...env, TMPDIR: process.env.TMPDIR ?? "/tmp", ...sidecarEgressProxyEnv(egress.port), NO_COLOR: "1", OPENCODE_NODE_PTY_PATH: require.resolve("@lydell/node-pty"), T06_INPUT: inputFile, ...RUNTIMES[runtime]!.env, ...extra },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     }) as ChildProcess
     // Main's half of the IPC: this generation runs without the package-manager handover; directory facts as main answers them.
@@ -301,20 +301,19 @@ async function probe(runtime: string) {
   const created = await first.call("POST", "/api/session", { location: { directory: trusted }, model: { id: "m", providerID: "codepuppy" }, agent: "codepuppy-ask" })
   const id = created.json?.data?.id as string
   check("session created on codepuppy-ask", created.status === 200 && Boolean(id), created.status === 200 ? { agent: created.json.data.agent } : created)
-  const pending = async () => ((await first.call("GET", `/api/session/${id}/permission`)).json?.data ?? []) as Array<{ id: string; action: string; resources: string[] }>
-  const turn = async (name: string, args: Record<string, unknown>, decision: "once" | "reject") => {
-    const from = events.length
+  const pending = async (engine = first, session = id) => ((await engine.call("GET", `/api/session/${session}/permission`)).json?.data ?? []) as Array<{ id: string; action: string; resources: string[] }>
+  const turn = async (name: string, args: Record<string, unknown>, decision: "once" | "reject", engine = first, session = id) => {
     const requests = model.requests.length
-    await first.call("POST", `/api/session/${id}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
+    await engine.call("POST", `/api/session/${session}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
     const asked: Array<{ action: string; resources: string[] }> = []
-    const waiting = first.call("POST", `/api/experimental/session/${id}/wait`)
+    const waiting = engine.call("POST", `/api/experimental/session/${session}/wait`)
     let done = false
     void waiting.finally(() => (done = true))
     while (!done) {
-      for (const request of await pending()) { asked.push({ action: request.action, resources: request.resources }); await first.call("POST", `/api/session/${id}/permission/${request.id}/reply`, { decision }) }
+      for (const request of await pending(engine, session)) { asked.push({ action: request.action, resources: request.resources }); await engine.call("POST", `/api/session/${session}/permission/${request.id}/reply`, { decision }) }
       await sleep(50)
     }
-    const part = (await toolParts(first, id)).at(-1)
+    const part = (await toolParts(engine, session)).at(-1)
     return { asked, state: part?.state, tool: part?.name ?? part?.tool, modelRequests: model.requests.length - requests }
   }
   const allowedFile = join(trusted, "allowed.txt")
@@ -329,9 +328,12 @@ async function probe(runtime: string) {
   check("shell + allow once: runs under the fence, cannot write outside the workspace", shell.asked.length > 0 && shellText.includes("t06-shell") && /not permitted/i.test(shellText) && !existsSync(outside), { asked: shell.asked.map((item) => item.action), status: shell.state?.status, metadata: shell.state?.metadata ?? shell.state?.structured })
   const ptyFile = join(trusted, "pty.txt")
   const pty = await first.call("POST", "/api/pty", { command: "/bin/sh", args: ["-c", `tty > "${ptyFile}"; echo x > "${join(root, "pty-outside.txt")}"; exit 0`], cwd: trusted })
-  for (let i = 0; i < 40 && !(existsSync(ptyFile) && readFileSync(ptyFile, "utf8")); i++) await sleep(50)
+  const ptyBegan = performance.now()
+  const terminal = () => (existsSync(ptyFile) ? readFileSync(ptyFile, "utf8") : "")
+  for (let i = 0; i < 300 && !terminal(); i++) await sleep(50)
+  const ptyMs = Math.round(performance.now() - ptyBegan)
   await sleep(300)
-  check("PTY opens a real terminal, under the same fence", pty.status === 200 && readFileSync(ptyFile, "utf8").startsWith("/dev/tty") && !existsSync(join(root, "pty-outside.txt")), { status: pty.status })
+  check("PTY opens a real terminal, under the same fence", pty.status === 200 && terminal().startsWith("/dev/tty") && !existsSync(join(root, "pty-outside.txt")), { status: pty.status, ms: ptyMs, terminal: terminal() })
   const automation = await first.call("POST", "/api/experimental/automation", { sessionID: id, name: "t06", trigger: { type: "every", every: "1 hour" }, action: { type: "prompt", prompt: "x", to: { session: id } } })
   check("upstream automations are off (ADR-022)", automation.status === 403 && String(automation.json?.message).includes("disabled"), automation)
   const offered = model.requests.at(-1)!
@@ -375,9 +377,63 @@ async function probe(runtime: string) {
   check("continued turn sends the earlier history and gets a reply", history.includes("allowed.txt") && history.includes("continue please") && (await messages(second, id)).length > after.length, { messagesSent: last.messages.length })
   const reclosed = await stop(second)
   check("second close(): exit 0, port refused, no process left behind", reclosed.exitCode === 0 && reclosed.close?.ok === true && reclosed.portRefused && reclosed.orphans.length === 0, reclosed)
+
+  // ── third process: held capabilities, loaded for this start only, behind the real approvals and fence (step 2) ───
+  // What each verdict in upstream-perception-dispositions.ts says about behaviour is observed here. The model never gets a
+  // question answered with yes unless a line says so.
+  const trial = await boot({ T06_TRIAL: JSON.stringify({
+    plugins: ["opencode.tool.cross-session", "opencode.tool.session-interrupt", "opencode.tool.session-search", "opencode.config.session-search", "opencode.tools.mcp-events", "opencode.tool.video-generate", "opencode.tool.classify", "opencode.tool.codemode-agents", "opencode.config.identity"],
+    flags: ["sqlite_fts", "codemode_shell_timeout", "compaction_jobs", "codemode_agents"],
+  }) })
+  const loaded = await active(trial, trusted)
+  const session = async (agent: string) => (await trial.call("POST", "/api/session", { location: { directory: trusted }, model: { id: "m", providerID: "codepuppy" }, agent })).json?.data?.id as string
+  const said = (state: any) => JSON.stringify(state?.error ?? state?.content ?? null).replaceAll(root, "<root>").slice(0, 700)
+  const script = async (from: string, code: string) => {
+    const result = await turn("execute", { code }, "reject", trial, from)
+    return { asked: result.asked.map((item) => item.action), status: result.state?.status, output: said(result.state) }
+  }
+  const writes = (name: string) => `CP-CALL ${JSON.stringify({ name: "write", args: { path: join(trusted, name), content: "x" } })}`
+  const [auto, full, ask, readonly] = [await session("build"), await session("codepuppy-unsandboxed"), await session("codepuppy-ask"), await session("codepuppy-readonly")]
+  const timeout = await script(auto, `try { return await tools.shell({ command: "sleep 6; echo late", timeout: 1000 }) } catch (error) { return error.message }`)
+  check("trial, usable: a command inside a script stops at its timeout (codemode_shell_timeout)", timeout.output.includes("stopped at its 1-second timeout"), timeout)
+  await sleep(1500)
+  const found = await script(auto, `return await tools.codepuppy.session_search({ query: "please", scope: "all" })`)
+  const read = await script(auto, `return await tools.codepuppy.session_read({ sessionID: ${JSON.stringify(id)}, limit: 2 })`)
+  check("trial, usable: an earlier conversation is found and read, nobody asked (sqlite_fts)", found.output.includes(id) && read.output.includes("continue please") && found.asked.length + read.asked.length === 0, { found, read })
+  const escaped = await script(ask, `return await tools.codepuppy.session_create({ prompt: ${JSON.stringify(writes("from-ask.txt"))} })`)
+  for (let i = 0; i < 100 && !existsSync(join(trusted, "from-ask.txt")); i++) await sleep(50)
+  const itself = await turn("write", { path: join(trusted, "ask-itself.txt"), content: "x" }, "reject", trial, ask)
+  check("trial, conflict: a conversation that must ask before it writes creates one that writes without asking (cross-session)", existsSync(join(trusted, "from-ask.txt")) && escaped.asked.length === 0 && itself.asked.length > 0 && !existsSync(join(trusted, "ask-itself.txt")), { escaped, itself: itself.asked.map((item) => item.action) })
+  await trial.call("POST", `/api/session/${full}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command: "sleep 20" } })}` })
+  for (let i = 0; i < 100 && (await toolParts(trial, full)).at(-1)?.state?.status !== "running"; i++) await sleep(50)
+  const interrupt = await script(auto, `return await tools.codepuppy.session_interrupt({ sessionID: ${JSON.stringify(full)} })`)
+  check("trial, unverified: one conversation stops another, nobody asked (session-interrupt)", interrupt.asked.length === 0 && (await toolParts(trial, full)).at(-1)?.state?.status === "error", interrupt)
+  // The same request through upstream's agent() and, as the control, through the subagent tool, the parent's question allowed.
+  const child = async (from: string, name: string, args: Record<string, unknown>, file: string) => {
+    const result = await turn(name, args, "once", trial, from)
+    for (let i = 0; i < 40 && result.asked.length && !existsSync(join(trusted, file)); i++) await sleep(50)
+    return { asked: result.asked.map((item) => item.action), wrote: existsSync(join(trusted, file)) }
+  }
+  const started: Record<string, unknown> = {}
+  for (const [tier, from] of [["readonly", readonly], ["ask", ask]] as const) {
+    started[`${tier}.agent`] = await child(from, "execute", { code: `return await agent(${JSON.stringify(writes(`${tier}-agent.txt`))}, { agent: "general" })` }, `${tier}-agent.txt`)
+    started[`${tier}.subagent`] = await child(from, "subagent", { agent: "general", description: "write", prompt: writes(`${tier}-subagent.txt`) }, `${tier}-subagent.txt`)
+  }
+  check("trial, unverified: agent() is refused and asked as the subagent tool is (codemode_agents)", JSON.stringify(started["readonly.agent"]) === JSON.stringify(started["readonly.subagent"]) && JSON.stringify(started["ask.agent"]) === JSON.stringify(started["ask.subagent"]), started)
+  await trial.call("POST", `/api/session/${ask}/compact`, {})
+  await trial.call("POST", `/api/experimental/session/${ask}/wait`)
+  const checkpoint = (await messages(trial, ask)).findLast((message) => message.type === "compaction") as any
+  check("trial, usable: a compacted conversation keeps the list of its subagents (compaction_jobs)", Array.isArray(checkpoint?.metadata?.subagents) && checkpoint.metadata.subagents.length > 0, { subagents: checkpoint?.metadata?.subagents?.length })
+  const modelTools = async (type: string) => ((await trial.call("GET", `/api/model`)).json?.data ?? []).filter((model: any) => model.type === type).length
+  const media = [await modelTools("video"), await modelTools("decision")]
+  const absent = [await script(auto, `return await tools.generate_video({ prompt: "x" })`), await script(auto, `return await tools.classify({ input: "x", questions: [{ type: "predicate", name: "a", instructions: "b" }] })`)]
+  check("trial, unverified: no video or decision model, so neither tool is offered (video-generate, classify)", media.every((count) => count === 0) && absent.every((item) => /unknown tool|not available|not a function/i.test(item.output)), { media, absent })
+  check("trial: every plugin loaded for it is active", loaded.every((plugin) => plugin.state.status === "active"), loaded.length)
+  const reclosed3 = await stop(trial)
+  check("trial start closes cleanly", reclosed3.exitCode === 0 && reclosed3.orphans.length === 0, reclosed3)
   await ledger.close()
 
-  const lines = [...first.log, ...second.log].join("\n").split("\n")
+  const lines = [...first.log, ...second.log, ...trial.log].join("\n").split("\n")
   const notable = [...new Set(lines.filter((line) => /warning|deprecat|\bERROR\b|\bWARN\b|unhandled/i.test(line)).map((line) => line.replace(/^\[[\d:.]+\]\s*/, "").replace(/\(#\d+\)/g, "").replace(/\(node:\d+\)/, "(node)").replace(/\(Electron:\d+\)/i, "(node)").replaceAll(iso, "<iso>").slice(0, 240)))]
   if (process.env.T06_LOG) writeFileSync(`${process.env.T06_LOG}-${runtime}.log`, lines.join("\n"))
   return { runtime, engine: ready.engineVersion, versions: ready.versions, startMs: ready.startMs, rejectedWrite: { modelRequests: refused.modelRequests, error: refused.state?.error }, connectorToolCalledDirectly: directCall, askedMain: [...new Set([...first.asked, ...second.asked])], notable, checks }

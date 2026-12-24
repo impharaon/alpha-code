@@ -154,7 +154,11 @@ type UpstreamDisposition =
   | { kind: "rehome-to-codepuppy-tool"; targetNamespace: "codepuppy" }
   | { kind: "core-engine-internal" }
   | { kind: "retire-upstream-only"; reason: string }
+  | { kind: "held"; verdict: "conflict" | "unverified" | "usable"; authority?: string; reason: string }
 ```
+
+`held` 是「这次升级先不开」,不是退役,也不是产品限制:`conflict` 写明与哪条现行决策条款冲突,`unverified` 写明哪一处还没试过,
+`usable` 是已在构建出的引擎里、经 Code Puppy 审批与围栏跑通,只等 owner 开。上游实验开关同样逐个给结论(`ENGINE_FLAG_HOLDS`)。
 
 `surfaceDigest` 是规范化模型可见静态材料的 SHA-256，包含 skill body、工具 schema/说明、对应 SystemPart/权限键、内置命令模板、内置助手提示与 OAuth 客户端标识字符串；
 不含运行时用户值、模型名、时间或 token。新项、改名、同 ID 感知材料变化、重复 ID、消失而未登记替代去向，均应阻断。

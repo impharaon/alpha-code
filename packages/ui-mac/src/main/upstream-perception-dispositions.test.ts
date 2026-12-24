@@ -23,8 +23,8 @@ import { testEffect } from "../../../core/test/lib/effect"
 import { PluginTestLayer } from "../../../core/test/plugin/fixture"
 import { define } from "@opencode/plugin/effect/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
-import { ECOSYSTEM_COMPATIBILITY_PLUGIN, ENGINE_EXPERIMENTAL_FLAGS, UPSTREAM_ONLY_PLUGINS } from "./codepuppy-config-injection"
-import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, REHOMED_TOOL_NAMESPACES, UNCLASSIFIED_UPSTREAM_CAPABILITY, UPSTREAM_PERCEPTION_DISPOSITIONS, type UpstreamCapability } from "./upstream-perception-dispositions"
+import { ECOSYSTEM_COMPATIBILITY_PLUGIN, ENGINE_EXPERIMENTAL_FLAGS, HELD_UPSTREAM_PLUGINS, UPSTREAM_ONLY_PLUGINS } from "./codepuppy-config-injection"
+import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, ENGINE_FLAG_HOLDS, REHOMED_TOOL_NAMESPACES, UNCLASSIFIED_UPSTREAM_CAPABILITY, UPSTREAM_PERCEPTION_DISPOSITIONS, type UpstreamCapability } from "./upstream-perception-dispositions"
 
 const it = testEffect(PluginTestLayer)
 
@@ -174,9 +174,22 @@ test("the ledger is one closed set: unique rows, no wildcard, retirements agree 
     expect(row.capability.id).not.toMatch(/[*?]/)
     expect(row.capability.surfaceDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
   }
-  const retired = UPSTREAM_PERCEPTION_DISPOSITIONS.filter((row) => row.capability.kind === "plugin" && row.disposition.kind === "retire-upstream-only").map((row) => row.capability.id).toSorted()
-  // Every plugin the injected config removes is retired here, and only those plus the two the hosted engine excludes before
-  // it builds a generation: Console and the plugin that offers every skill an MCP server lists (#1885).
-  expect(retired).toEqual([...UPSTREAM_ONLY_PLUGINS, ECOSYSTEM_COMPATIBILITY_PLUGIN, "opencode.provider.opencode", "opencode.mcp.skill"].toSorted())
+  const plugins = (kind: string) => UPSTREAM_PERCEPTION_DISPOSITIONS.filter((row) => row.capability.kind === "plugin" && row.disposition.kind === kind).map((row) => row.capability.id).toSorted()
+  // Every plugin the injected config removes is retired or held here, and only those plus the two the hosted engine excludes
+  // before it builds a generation: Console and the plugin that offers every skill an MCP server lists (#1885).
+  expect([...plugins("retire-upstream-only"), ...plugins("held")].toSorted()).toEqual([...UPSTREAM_ONLY_PLUGINS, ECOSYSTEM_COMPATIBILITY_PLUGIN, "opencode.provider.opencode", "opencode.mcp.skill"].toSorted())
+  expect(plugins("held")).toEqual([...HELD_UPSTREAM_PLUGINS].toSorted())
   expect(REHOMED_TOOL_NAMESPACES.toSorted()).toEqual(["opencode", "opencode.session"])
+})
+
+test("everything held has a verdict of its own: each switch that is off, and each conflict names a decision in force", async () => {
+  expect(Object.keys(ENGINE_FLAG_HOLDS).toSorted()).toEqual(Object.keys(ConfigFlag.registry).filter((key) => !ENGINE_EXPERIMENTAL_FLAGS[key as keyof typeof ENGINE_EXPERIMENTAL_FLAGS]).toSorted())
+  const registry = (await Bun.file(new URL("../../../../docs/decisions/adr-registry.json", import.meta.url)).json()) as { decisions: Record<string, { status: string; active_clauses?: Record<string, unknown> }> }
+  const holds = [...UPSTREAM_PERCEPTION_DISPOSITIONS.flatMap((row) => row.disposition.kind === "held" ? [row.disposition] : []), ...Object.values(ENGINE_FLAG_HOLDS)]
+  for (const hold of holds) {
+    expect(hold.reason.length).toBeGreaterThan(20)
+    if (hold.verdict !== "conflict") continue
+    const [decision, clause] = hold.authority.split("#") as [string, string]
+    expect({ authority: hold.authority, inForce: registry.decisions[decision]?.active_clauses?.[clause] !== undefined }).toEqual({ authority: hold.authority, inForce: true })
+  }
 })

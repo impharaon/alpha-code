@@ -132,11 +132,8 @@ export const ECOSYSTEM_COMPATIBILITY_PLUGIN = "opencode.config.compatibility"
  * 表与上游清单逐条相同由 codepuppy-config-injection.test.ts 判,上游加减一个服务商插件即红。
  */
 /**
- * 2.6.7 新增、还没有 Code Puppy 决定的内置插件:模型或用户从没在 Code Puppy 里见过它们,在负责人决定之前不装(闭集账本
- * upstream-perception-dispositions.ts 逐条写了理由)。其中两组与现行决策直接冲突,不只是「没决定」:
- *   · `opencode.tool.cross-session`:模型不经权限询问就能新建会话或向任一现有会话发指令,对方按**自己的**权限档执行 ——
- *     受沙箱约束的会话可借此让「不受限」会话替它做事,绕过 ADR-051 与 ext `policy/execution.ts` 对 subagent 的同一条禁令。
- *   · `opencode.tool.automation`:引擎自带的定时任务;定时只由桌面拥有(ADR-022),另见 governanceFloor 的 `automations: false`。
+ * 2.6.7 新增、暂不装的内置插件。暂不装不是产品限制:每个的结论(与哪条现行决策冲突 / 哪一处还没试过 / 可以用、等负责人开)
+ * 和理由逐条写在闭集账本 upstream-perception-dispositions.ts,理由消失就从这里拿掉;两处一致由该账本的测试判。
  */
 export const HELD_UPSTREAM_PLUGINS = [
   "opencode.home-memory",
@@ -205,7 +202,8 @@ export const UPSTREAM_ONLY_PLUGINS = [
 /**
  * 正式渠道下 Code Puppy 对引擎全部实验开关(`@opencode/schema/config/flag` 的 registry,逐个由测试对齐)的显式取值(裁决书 OOR-1:注入层压在项目与全局之上,显式值压过用户
  * `opencode.json` 的 `experimental.*` / `all_flags`)。`todo` 打开:会话页的任务清单卡要它(编排器 2026-11-09 裁决 U1,
- * #1668 评论 6736872128,可撤回);其余全部固定关,其中 `env_secrets` 关着是 ADR-050 的要求。
+ * #1668 评论 6736872128,可撤回);其余全部固定关,每个的结论与理由见 upstream-perception-dispositions.ts 的 `ENGINE_FLAG_HOLDS`,
+ * 开哪一项由负责人定(ADR-048 决定 2)。
  */
 export const ENGINE_EXPERIMENTAL_FLAGS = {
   todo: true,

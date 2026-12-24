@@ -278,6 +278,21 @@ describe("a step that begins while a connector's process is stopped for its repl
     }),
   )
 
+  const off = files("--off", { CODEPUPPY_MCP_LINGER_MS: "1500" })
+  testEffect(stepLayer({})).live("switched off by the user: the step offers nothing of it and does not wait for the end of its process", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* used(off)
+      const switching = yield* Effect.forkChild(mcp.add("files", { ...off.config, disabled: true } as never))
+      yield* stopping(off.lingering)
+      yield* step
+      // Signal 0 throws once the process is gone.
+      expect(process.kill(Number(fs.readFileSync(off.lingering, "utf8")), 0)).toBe(true)
+      expect(yield* toolNames).toEqual([])
+      yield* Fiber.join(switching)
+    }),
+  )
+
   const restarted = files("--restarted")
   testEffect(stepLayer({})).live("restarted by the user: the step goes on offering its tools and the call waits for the new start", () =>
     Effect.gen(function* () {

@@ -60,19 +60,15 @@ export const DIFFERENCES: readonly { id: string; what: string; when?: (result: R
     when: ({ name }) => /^shape anthropic: .*(delta|stop_details) is \[\]$|content_block\.input is null$/.test(name), level: ({ sends, usages }) => ({ sends, usages, events: [] }),
   },
   {
-    id: "words-for-a-malformed-option", what: "Both refuse an option of a wrong type before anything is sent, as an invalid request that is not asked again. The Rust SDK says what is wrong in its own words.",
-    when: ({ name }) => /^request .*: a malformed /.test(name), level: (said) => ({ ...said, ...(said.error?._tag === "InvalidRequest" ? { error: { ...said.error, message: "" } } : {}) }),
+    id: "words-for-a-malformed-option", what: "Both refuse an option of a wrong type and a base URL that is none before anything is sent, as an invalid request that is not asked again. The Rust SDK says what is wrong in its own words.",
+    when: ({ name }) => /^request .*: (a malformed |a base URL that is none$)/.test(name), level: (said) => ({ ...said, ...(said.error?._tag === "InvalidRequest" ? { error: { ...said.error, message: "" } } : {}) }),
   },
   {
     id: "words-for-a-local-file", what: "The same refusal with other words for a picture given as a file of this machine.",
     when: ({ name }) => name.endsWith("a file of this machine"), level: (said) => error(said, "message"),
   },
   {
-    id: "base-url-with-a-query", what: "With a query in the base URL the official SDK writes the path into the query. The Rust SDK writes it into the path.",
-    when: ({ name }) => name.endsWith("a base URL with a query"), level: (said) => ({ ...said, sends: said.sends.map(({ url: _, ...send }) => send) }),
-  },
-  {
-    id: "other-apis", what: "APIs that no model of the product uses are not in the module. Such a step fails before anything is sent.",
+    id: "other-apis", what: "An API that the engine resolves for none of the three routes is not in the module. Such a step fails before anything is sent.",
     when: ({ name, rust }) => name.startsWith("unsupported: ") && rust.sends.length === 0 && rust.error?._tag === "Unsupported", level: () => ({ sends: [], events: [], usages: true }),
   },
 ]

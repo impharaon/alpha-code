@@ -23,8 +23,9 @@ import { ToolSchemaProjection } from "../../ai/src/protocols/utils/tool-schema.j
 import { ZAIChat } from "../../ai/src/protocols/zai-chat.js"
 import { ZAIMessages } from "../../ai/src/protocols/zai-messages.js"
 import { Auth } from "../../ai/src/route/auth.js"
-import { generateWith, label, unsupportedCompaction, type StreamOptions, type TextOperations } from "../../ai/src/route/client.js"
+import { endpoint, generateWith, label, unsupportedCompaction, type StreamOptions, type TextOperations } from "../../ai/src/route/client.js"
 import { resolve } from "../../ai/src/route/credential.js"
+import { Endpoint } from "../../ai/src/route/endpoint.js"
 import { RequestExecutor } from "../../ai/src/route/executor.js"
 import { Framing } from "../../ai/src/route/framing.js"
 import { Protocol } from "../../ai/src/route/protocol.js"
@@ -128,7 +129,9 @@ const ask = (executor: RequestExecutor.Interface, asked: LLMRequest, options: St
 /** Signs what the module wants sent and sends it once: hooks, proxy, client certificate and time limits are the executor's. */
 const send = (executor: RequestExecutor.Interface, api: Api.Http, request: LLMRequest, step: Extract<Step, { type: "send" }>, options: StreamOptions | undefined) =>
   Effect.gen(function* () {
-    const { url, body } = step
+    const { body } = step
+    // The path goes behind the whole base URL, also behind a query in it. The module would put it in front.
+    const url = Endpoint.applyQuery(yield* Endpoint.render(endpoint(api), { request, body }), request.http?.query).toString()
     const headers = yield* Auth.toEffect(resolve(api.auth, request.model.auth, request.apiKey))({
       request, method: "POST", url, body, headers: Headers.fromInput(step.headers),
     })

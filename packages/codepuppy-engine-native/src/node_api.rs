@@ -173,13 +173,12 @@ impl Arguments {
     fn held(&self) -> Result<&Held, Misuse> {
         let (mut data, mut ours) = (null_mut(), false);
         // SAFETY: `env` and the value are those of the running callback, and the tag lives as long as the program.
-        let status = unsafe { napi_check_object_type_tag(self.env, self.values[0], &CALL, &mut ours) };
-        // SAFETY: as above.
-        if status != NAPI_OK
-            || !ours
-            || unsafe { napi_get_value_external(self.env, self.values[0], &mut data) } != NAPI_OK
-            || data.is_null()
-        {
+        let tagged = unsafe { napi_check_object_type_tag(self.env, self.values[0], &CALL, &mut ours) };
+        if tagged != NAPI_OK || !ours {
+            return Err(NOT_A_CALL);
+        }
+        // SAFETY: `env` and the value are those of the running callback.
+        if unsafe { napi_get_value_external(self.env, self.values[0], &mut data) } != NAPI_OK || data.is_null() {
             return Err(NOT_A_CALL);
         }
         // SAFETY: only `open` gives an external this tag, each made from a boxed `Held`, and Node frees it no earlier than

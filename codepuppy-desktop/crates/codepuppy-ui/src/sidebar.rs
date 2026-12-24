@@ -10,7 +10,7 @@ use rune::{El, ScrollSpec, Shadow, TextStyle, col, el, icon, row, text};
 
 use crate::components::{KeyHints, Loader, Status, StatusMark};
 use crate::frame::{colours, icon_button, medium};
-use crate::icons::IconName;
+use crate::icons::{BrandName, IconName, brand_icon};
 use crate::render::{RenderContext, UiIntent, WindowParts, label_text, raster_pixels, render_with};
 use crate::widgets::control_label;
 use crate::{ChoiceLabel, Node, Role};
@@ -97,7 +97,8 @@ pub struct SideRow {
     pub lead: Option<SideMark>,
     /// The second line.
     pub detail: Option<String>,
-    pub end: Option<SideMark>,
+    /// What stands at its end, one beside the other.
+    pub end: Vec<SideMark>,
     /// What can be done with it: a [`Menu`](crate::Menu) behind a small button.
     pub menu: Option<Node>,
     pub level: SideLevel,
@@ -109,12 +110,18 @@ pub struct SideRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SideMark {
     Icon(IconName),
+    /// The mark of the product it is for.
+    Brand(BrandName),
     /// An icon that says something by itself, read as its label.
     Sign(IconName, ChoiceLabel),
     /// How it is going, as a dot, read as its label.
     Dot(Status, ChoiceLabel),
+    /// The same with the label beside the dot.
+    Status(Status, ChoiceLabel),
     /// It runs, read as its label.
     Running(ChoiceLabel),
+    /// The same with the label beside it.
+    Busy(ChoiceLabel),
     Words(ChoiceLabel),
 }
 
@@ -143,7 +150,7 @@ impl SideRow {
             press,
             lead: None,
             detail: None,
-            end: None,
+            end: Vec::new(),
             menu: None,
             level: SideLevel::Top,
             is_selected: false,
@@ -277,7 +284,7 @@ impl ContextualSidebar {
             SidePart::Row(row) => {
                 keys.push(row.key.as_str());
                 words.push(&row.label);
-                words.extend([&row.lead, &row.end].into_iter().flatten().filter_map(SideMark::words));
+                words.extend(row.lead.iter().chain(&row.end).filter_map(SideMark::words));
             }
             SidePart::Page(_) => {}
         });
@@ -303,8 +310,9 @@ impl ContextualSidebar {
 impl SideMark {
     const fn words(&self) -> Option<&ChoiceLabel> {
         match self {
-            Self::Icon(_) => None,
-            Self::Sign(_, words) | Self::Dot(_, words) | Self::Running(words) | Self::Words(words) => Some(words),
+            Self::Icon(_) | Self::Brand(_) => None,
+            Self::Sign(_, words) | Self::Dot(_, words) | Self::Status(_, words) => Some(words),
+            Self::Running(words) | Self::Busy(words) | Self::Words(words) => Some(words),
         }
     }
 }
@@ -460,8 +468,8 @@ impl<F> Draw<'_, F> {
         render_with(node, self.context, self.parts, self.dispatch)
     }
 
-    /// `parts` one under another; `around` is the room around one that is a page.
-    fn list<S>(&self, parts: &[SidePart], around: f32) -> Vec<El>
+    /// `parts` one under another; `beside` is the room left and right of one that is a page.
+    fn list<S>(&self, parts: &[SidePart], beside: f32) -> Vec<El>
     where
         S: 'static,
         F: Fn(&mut S, UiIntent) + 'static,
@@ -470,7 +478,7 @@ impl<F> Draw<'_, F> {
             SidePart::Row(row) => self.row::<S>(row),
             SidePart::Section(section) => self.section::<S>(section),
             SidePart::Page(node) => {
-                let place = col().key(format!("{}:place", node.key())).w_full().padding(around);
+                let place = col().key(format!("{}:place", node.key())).w_full().px(beside);
                 place.child(self.node::<S>(node))
             }
         };
@@ -521,8 +529,7 @@ impl<F> Draw<'_, F> {
             }
         };
         let count = section.count.as_ref();
-        let count =
-            count.map(|count| control_label(count, medium(theme, type_scale.caption), palette.text_muted).pr(6.0));
+        let count = count.map(|count| control_label(count, medium(theme, type_scale.caption), palette.text_muted));
         let head = head
             .children(count)
             .children(section.buttons.iter().map(|button| self.button::<S>(button, 24.0)))
@@ -578,12 +585,18 @@ impl<F> Draw<'_, F> {
             .children(entry.lead.as_ref().map(|mark| self.mark::<S>(&entry.key, mark, 16.0)))
             .child(words)
             .on_press(self.sends::<S>(entry.press));
+        let end = (!entry.end.is_empty()).then(|| {
+            let marks = entry.end.iter().map(|mark| self.mark::<S>(&entry.key, mark, 14.0));
+            row().gap(6.0).items_center().children(marks)
+        });
+        // Under a menu it is not pressed: the menu stands there as soon as the pointer comes.
+        let (hit, end) = match (&entry.menu, end) {
+            (None, Some(end)) => (hit.child(end), None),
+            (Some(_), Some(end)) => (hit, Some(end.group_opacity(1.0, 0.0))),
+            (_, None) => (hit, None),
+        };
         let height = if entry.detail.is_some() { TALL_ROW_HEIGHT } else { ROW_HEIGHT };
         let from = if entry.level == SideLevel::Top { 8.0 } else { NESTED_FROM };
-        let end = entry.end.as_ref().map(|mark| {
-            let mark = self.mark::<S>(&entry.key, mark, 14.0);
-            if entry.menu.is_none() { mark } else { mark.group_opacity(1.0, 0.0) }
-        });
         let whole = row()
             .key(format!("{}:row", entry.key))
             .w_full()
@@ -619,6 +632,7 @@ impl<F> Draw<'_, F> {
         let drawn = |name: IconName, size: f32| icon(name.drawing(size), size).color(palette.text_secondary.color());
         match mark {
             SideMark::Icon(name) => drawn(*name, size),
+            SideMark::Brand(name) => brand_icon(*name, size, palette.text_primary),
             SideMark::Sign(name, words) => {
                 drawn(*name, size).color(palette.text_muted.color()).role(Role::Img.aria()).label(self.say(words))
             }
@@ -626,9 +640,14 @@ impl<F> Draw<'_, F> {
                 let dot = StatusMark::new(format!("{row}:status"), status.clone()).label(words.clone()).only();
                 self.node::<S>(&dot.into())
             }
+            SideMark::Status(status, words) => {
+                let mark = StatusMark::new(format!("{row}:status"), status.clone()).label(words.clone());
+                self.node::<S>(&mark.into())
+            }
             SideMark::Running(words) => {
                 self.node::<S>(&Loader::new(format!("{row}:running"), words.clone()).only().into())
             }
+            SideMark::Busy(words) => self.node::<S>(&Loader::new(format!("{row}:running"), words.clone()).into()),
             SideMark::Words(words) => {
                 control_label(&self.say(words), type_scale.regular(type_scale.caption), palette.text_muted)
             }

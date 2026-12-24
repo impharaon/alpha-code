@@ -21,13 +21,16 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
 use codepuppy_desktop::bindings::gone::{GONE_KEY, HOME_KEY, NEW_KEY};
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::{
-    ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, SEARCH_KEY, chat_key, chat_part_key, project_key, project_part_key,
+    ARCHIVED_KEY, FILTER_KEY, NEW_CHAT_KEY, NEW_KEY as NEW_AUTOMATION_KEY, REREAD_KEY, RETRY_KEY, SEARCH_KEY,
+    channel_key, chat_key, chat_part_key, package_key, project_key, project_part_key, task_key,
 };
 use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
@@ -45,8 +48,11 @@ use codepuppy_ui::{Command, Locale, Message};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
+use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
+use packages::{definition, install, pid};
+use serde_json::json;
 use support::*;
 
 const END: Duration = Duration::from_secs(20);
@@ -1203,4 +1209,132 @@ fn a_start_without_the_default_folder_goes_on_in_the_last_project() {
     refresh(&mut rt);
     assert_eq!(value(&rt, COMPOSER), "typed there", "it stays where it is");
     assert_eq!(std::fs::read_to_string(default.as_str()).unwrap(), "a file");
+}
+
+/// What the side bar of the center says of the installed packages, with how many there are.
+const PACKAGES: &str = "app/packages:section";
+
+/// Whether one text of the window has all of `words` in it.
+fn says_somewhere(rt: &Runtime<WindowShell>, words: &[&str]) -> bool {
+    let texts = rt.elements().into_iter().filter_map(|info| info.text);
+    texts.into_iter().any(|text| words.iter().all(|words| text.contains(words)))
+}
+
+/// The parts of the center and every installed package, once and by its name, stand left of its page. A press shows
+/// the package on the page that is open if that has it, or else on the one that has them all.
+#[test]
+fn the_sidebar_of_the_center_leads_to_its_parts_and_to_every_package() {
+    let world = World::new("shell-center");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization, WINDOW_SIZE.0);
+    let id = id_of(&rt);
+    let shown = |rt: &Runtime<WindowShell>| host_of(rt).customization_choice(id_of(rt)).unwrap();
+    assert!(row_says(&rt, PACKAGES, "0"));
+    for (id, name) in [("office", "Office files"), ("sound", "audio notes")] {
+        let mut named = definition(id);
+        named["presentation"]["locales"]["en"]["displayName"] = json!(name);
+        host.install_package(&install(&named, false, false)).unwrap();
+    }
+    refresh(&mut rt);
+    let package = |id: &str| ItemRef { id: pid(&format!("acme:{id}")), scope: InstallScope::Global };
+    let (office, sound) = (package_key(&package("office")), package_key(&package("sound")));
+    assert_eq!(
+        [&sound, &office].map(|row| label_of(&rt, row)),
+        ["audio notes", "Office files"].map(|n| Some(n.into()))
+    );
+    assert!(edges(&rt, &sound)[1] < edges(&rt, &office)[1], "they are in the order of their names");
+    assert!(row_says(&rt, PACKAGES, "2"));
+
+    assert_eq!(shown(&rt), (CustomizationChannel::Connectors, None));
+    press(&mut rt, &office);
+    assert_eq!(shown(&rt), (CustomizationChannel::Packages, Some(package("office"))), "it has no connector");
+    let skills = channel_key(CustomizationChannel::Skills);
+    press(&mut rt, skills);
+    assert_eq!(a11y_node(&rt, skills).unwrap().is_selected(), Some(true));
+    press(&mut rt, &sound);
+    assert_eq!(shown(&rt), (CustomizationChannel::Skills, Some(package("sound"))), "the page of the skills has it");
+    assert_eq!((host.job_error(id), host.open_windows().len()), (None, 1));
+}
+
+/// Packages that cannot be read are no empty list, and are read again when the user asks for it.
+#[test]
+fn packages_that_cannot_be_read_are_read_again() {
+    let world = World::new("shell-center-unread");
+    let ledger = world.root.path.join("state/packages.db");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    std::fs::write(&ledger, "no database at all").unwrap();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization, WINDOW_SIZE.0);
+    until(&mut rt, "the button that reads them again", |rt| element(rt, REREAD_KEY).is_some());
+    press(&mut rt, REREAD_KEY);
+    assert!(element(&rt, REREAD_KEY).is_some(), "they still cannot be read");
+    std::fs::remove_file(&ledger).unwrap();
+    press(&mut rt, REREAD_KEY);
+    until(&mut rt, "the packages", |rt| element(rt, REREAD_KEY).is_none() && row_says(rt, PACKAGES, "0"));
+}
+
+/// The automations stand left of their page with what is next for each. A press shows one, the filter narrows the
+/// list, and the button leads to the field a new one is written in. Those that failed last are counted on the
+/// narrow bar.
+#[test]
+fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
+    let root = TempRoot::new("shell-automations", BuildChannel::Dev);
+    let composition = fixtures::sealed_composition(&root);
+    let mut world = wave2::World::new(clock());
+    let inbox = Arc::new(wave2::ModelInbox::default());
+    world.inbox = Some(Arc::clone(&inbox));
+    let host = wave2::start_host(&composition, fixtures::signed_out_config(), &world);
+    let named = |id: &str| AutomationId::new(id).unwrap();
+    for (id, name, every_minutes) in [("digest", "Hourly digest", 60), ("plan", "Weekly plan", 7 * 24 * 60)] {
+        host.upsert_automation(AutomationTask {
+            id: named(id),
+            name: name.into(),
+            prompt: name.into(),
+            enabled: true,
+            schedule: ScheduleSpec::Interval { every_minutes },
+            overlap: OverlapPolicy::Skip,
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor: world.clock.now_utc(),
+            next_due: None,
+            queued: None,
+        })
+        .unwrap();
+    }
+    let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
+    let (digest, plan) = (task_key(&named("digest")), task_key(&named("plan")));
+    let is_shown = |rt: &Runtime<WindowShell>, row: &str| a11y_node(rt, row).unwrap().is_selected() == Some(true);
+    assert!(row_says(&rt, &digest, "Hourly digest") && row_says(&rt, &plan, "Weekly plan"));
+    assert!(is_shown(&rt, &digest), "the page shows the first one");
+    press(&mut rt, &plan);
+    assert_eq!(host.selected_automation(id_of(&rt)), Some(named("plan")));
+    assert!(is_shown(&rt, &plan) && !is_shown(&rt, &digest));
+
+    let place = |index: usize| format!("{FILTER_KEY}#{index}");
+    press(&mut rt, &place(2));
+    assert!(element(&rt, &digest).is_none() && element(&rt, &plan).is_none(), "the cloud starts none");
+    press(&mut rt, &place(1));
+    assert!(element(&rt, &digest).is_some() && element(&rt, &plan).is_some());
+    press(&mut rt, NEW_AUTOMATION_KEY);
+    until(&mut rt, "the field of a new one", |rt| {
+        focused(rt).as_deref() == Some(feature_automation::INSTRUCTIONS_INPUT_KEY)
+    });
+
+    // It runs, and how long it does goes on by itself.
+    world.clock.advance_millis(3_600_000);
+    assert_eq!(host.tick_automations().unwrap(), 1);
+    until(&mut rt, "the run", |rt| row_says(rt, &digest, "Running · 00:00"));
+    world.clock.advance_millis(65_000);
+    until(&mut rt, "the time it takes", |rt| row_says(rt, &digest, "Running · 01:05"));
+    let mode = Surface::Automations.tab_key();
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"));
+    let run = host.automation_snapshot().unwrap().runs[0].clone();
+    inbox.finish(&run.staged, TurnOutcome::Failed);
+    host.settle_automation(&run.run_id, TurnOutcome::Failed).unwrap();
+    refresh(&mut rt);
+    assert!(says_somewhere(&rt, &["Last run failed · "]), "{:?}", drawn(&rt));
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations · Last run failed: 1"));
+    host.automation_action(id_of(&rt), AutomationAction::SetEnabled { id: named("digest"), enabled: false }).unwrap();
+    refresh(&mut rt);
+    assert!(row_says(&rt, &digest, "Paused"));
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"), "one that is paused asks for nothing");
 }

@@ -183,7 +183,10 @@ impl DesktopHost {
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
+        let now = core.kernel.clock.now_utc();
+        let is_late = state.presented.as_ref().is_some_and(|presented| presented.sidebar.is_late(now));
+        let is_new = state.is_changed || state.rendered_generation != core.kernel.generation;
+        is_late || is_new || shown != Some(&published.ui)
     }
 
     /// Takes a press on the frame of `window` itself: a mode, the avatar, the toggle of the rail or the edge

@@ -1,8 +1,16 @@
+use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_session::ChatEntry;
-use codepuppy_ui::Locale;
-use codepuppy_ui::components::{MenuEntry, Trigger};
+use codepuppy_storage::packages_db::{LedgerPackage, PackageKey};
+use codepuppy_ui::components::{MenuEntry, Status, Trigger};
+use codepuppy_ui::{BrandName, Locale};
+use feature_automation::{SideList, SideView, TaskRow};
+use serde_json::json;
 
 use super::*;
+use crate::application::extensions_host::PackageView;
 
 fn folder(path: &str) -> CanonicalDirectory {
     CanonicalDirectory::new(path).unwrap()
@@ -48,11 +56,15 @@ fn rows(parts: &[SidePart]) -> Vec<(String, String)> {
     for part in parts {
         match part {
             SidePart::Row(row) => {
-                let end = match &row.end {
-                    Some(SideMark::Words(text) | SideMark::Running(text)) => words(text),
-                    _ => String::new(),
-                };
-                rows.push((words(&row.label), end));
+                let end = row.end.iter().filter_map(|mark| match mark {
+                    SideMark::Words(text)
+                    | SideMark::Running(text)
+                    | SideMark::Busy(text)
+                    | SideMark::Dot(_, text)
+                    | SideMark::Status(_, text) => Some(words(text)),
+                    _ => None,
+                });
+                rows.push((words(&row.label), end.collect::<Vec<_>>().join(" ")));
             }
             SidePart::Section(section) => rows.extend(self::rows(&section.parts)),
             SidePart::Page(_) => {}
@@ -178,4 +190,120 @@ fn every_state_of_the_list_can_be_drawn_and_leads_somewhere() {
     let sidebar = settings(Surface::Settings, SettingsSectionTab::Memory);
     view(&sidebar).validate().unwrap();
     assert_eq!(sidebar.target(sidebar.drawn.back.as_ref().unwrap().press), Some(&SidebarTarget::Back));
+}
+
+/// The package `id` of `scope`, which its definition calls `name`.
+fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRuntimeState) -> PackageView {
+    let named = |name| {
+        let locales = json!({ "zh": { "displayName": name } });
+        PackageTexts::of(&json!({ "name": id, "presentation": { "displayName": "own", "locales": locales } }))
+    };
+    let package = LedgerPackage {
+        key: PackageKey { id: PackageId::new(id).unwrap(), scope },
+        project_path: None,
+        manifest_digest: Sha256Digest::hash_bytes(b""),
+        content: None,
+        generation: 1,
+        previous_digest: None,
+        enabled: true,
+        preinstalled: false,
+        texts: name.and_then(named),
+        components: Vec::new(),
+    };
+    PackageView {
+        package,
+        state,
+        connector: None,
+        transport: None,
+        quarantined: false,
+        awaits_project_trust: false,
+        options: Vec::new(),
+    }
+}
+
+/// The parts of the center, then every package that is there for the project, once and by its name. What does not
+/// simply work says so.
+#[test]
+fn the_center_lists_its_parts_and_the_packages_of_the_project_by_their_names() {
+    let project = |name: &str| ProjectId::new(name).unwrap();
+    let of = |name: &str| InstallScope::Project { project_id: project(name) };
+    let packages = [
+        package("package:video", Some("音视频"), InstallScope::Global, PackageRuntimeState::Active),
+        package("package:github", Some("GitHub"), InstallScope::Global, PackageRuntimeState::NeedsAuth),
+        package("acme:audit", None, of("shop"), PackageRuntimeState::Disabled),
+        package("acme:audit", None, of("notes"), PackageRuntimeState::Active),
+    ];
+    let shown = CustomizationChannel::Connectors;
+    let sidebar = customization(shown, PackageList::Known(&packages), Some(&project("shop")), "zh");
+    view(&sidebar).validate().unwrap();
+    let said = |label: &str, end: &str| (label.to_owned(), end.to_owned());
+    let parts = ["连接器", "技能", "助手", "扩展包"].map(|part| said(part, ""));
+    let listed = [said("音视频", "已启用"), said("audit", "本项目 已关闭"), said("GitHub", "需要登录")];
+    assert_eq!(rows(&sidebar.drawn.parts), [parts.as_slice(), &listed].concat());
+    assert_eq!(sidebar.drawn.sections()[0].count.as_deref(), Some("3"));
+    let drawn = sidebar.drawn.rows();
+    assert_eq!(
+        drawn.iter().map(|row| row.is_selected).collect::<Vec<_>>(),
+        [true, false, false, false, false, false, false]
+    );
+    assert_eq!(sidebar.target(drawn[1].press), Some(&SidebarTarget::Channel(CustomizationChannel::Skills)));
+    let audit = ItemRef { id: PackageId::new("acme:audit").unwrap(), scope: of("shop") };
+    assert_eq!(sidebar.target(drawn[5].press), Some(&SidebarTarget::Package(audit)));
+    assert_eq!(drawn[6].lead, Some(SideMark::Brand(BrandName::of("GitHub").unwrap())));
+    let elsewhere = customization(shown, PackageList::Known(&packages), None, "zh");
+    assert_eq!(rows(&elsewhere.drawn.parts).len(), 6, "a package of a project is in no other one");
+}
+
+#[test]
+fn what_is_not_known_of_the_packages_and_automations_is_said_in_their_place() {
+    let shown = CustomizationChannel::Packages;
+    for (list, count) in
+        [(PackageList::Loading, Some("…")), (PackageList::Failed, None), (PackageList::Known(&[]), Some("0"))]
+    {
+        let is_failed = matches!(list, PackageList::Failed);
+        let sidebar = customization(shown, list, None, "zh");
+        let node = view(&sidebar);
+        node.validate().unwrap();
+        assert_eq!((rows(&sidebar.drawn.parts).len(), sidebar.drawn.sections()[0].count.as_deref()), (4, count));
+        let again = node.component::<Button>(REREAD_KEY).and_then(|button| sidebar.target(button.press?));
+        assert_eq!(again, is_failed.then_some(&SidebarTarget::RereadPackages));
+    }
+    for list in [SideList::Loading, SideList::Unreadable, SideList::Tasks(Vec::new())] {
+        let side = SideView { list, filter: TaskFilter::Cloud, counts: [0; 3] };
+        let sidebar = automations(&side, UtcTimestamp::from_epoch_millis(0));
+        view(&sidebar).validate().unwrap();
+        assert_eq!(sidebar.target(sidebar.drawn.buttons[0].press), Some(&SidebarTarget::NewAutomation));
+    }
+}
+
+/// A row is an automation with what is next for it. The list is drawn again as the second changes, and only while
+/// it says how long one runs.
+#[test]
+fn an_automation_says_what_is_next_and_a_running_one_how_long() {
+    let task = |id: &str, status: Status, detail: &str| TaskRow {
+        id: AutomationId::new(id).unwrap(),
+        name: format!("task {id}"),
+        detail: detail.to_owned(),
+        status,
+        is_in_cloud: id == "b",
+        is_shown: id == "a",
+    };
+    let at = UtcTimestamp::from_epoch_millis;
+    let list = |status| SideView {
+        list: SideList::Tasks(vec![task("a", status, "明天 09:00"), task("b", Status::Idle, "已暂停")]),
+        filter: TaskFilter::All,
+        counts: [2, 1, 1],
+    };
+    let sidebar = automations(&list(Status::Pending), at(10_000));
+    let node = view(&sidebar);
+    node.validate().unwrap();
+    let drawn = sidebar.drawn.rows();
+    assert_eq!(drawn.iter().map(|row| row.detail.as_deref()).collect::<Vec<_>>(), [Some("明天 09:00"), Some("已暂停")]);
+    assert_eq!(drawn.iter().map(|row| (row.is_selected, row.end.len())).collect::<Vec<_>>(), [(true, 0), (false, 1)]);
+    assert_eq!(sidebar.target(drawn[1].press), Some(&SidebarTarget::Automation(AutomationId::new("b").unwrap())));
+    let filter = |index| sidebar.target(UiIntent::Choose { listbox: FILTER_KEY, index });
+    assert_eq!(filter(2), Some(&SidebarTarget::Automations(TaskFilter::Cloud)));
+    assert!(!sidebar.is_late(at(99_000)));
+    let running = automations(&list(Status::Running), at(10_000));
+    assert_eq!([10_999, 11_000].map(|now| running.is_late(at(now))), [false, true]);
 }

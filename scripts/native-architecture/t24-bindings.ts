@@ -103,7 +103,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");',
       ],
     },
-    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key"],
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key", "package_key", "REREAD_KEY"],
     says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {

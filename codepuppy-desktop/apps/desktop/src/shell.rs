@@ -474,6 +474,7 @@ impl WindowShell {
     /// The buttons of the narrow bar while the window shows `surface`.
     fn modes<'a>(&self, surface: Surface, catalog: &'a I18nCatalog) -> Vec<ModeButton<'a>> {
         let registry = CommandRegistry::from_overrides(&self.host.keybinds());
+        let failed = self.host.failed_automations();
         let button =
             |(mode, page, command, icon, label): (SurfaceMode, Surface, Command, IconName, Message)| ModeButton {
                 key: page.tab_key(),
@@ -481,7 +482,8 @@ impl WindowShell {
                 label: catalog.text(label),
                 shortcut: Some(registry.shortcut_label(command, KeyPlatform::current()))
                     .filter(|keys| !keys.is_empty()),
-                count: 0,
+                attention: (mode == SurfaceMode::Automations && failed > 0)
+                    .then(|| (failed, catalog.filled(Message::ShellAutomationsFailed, &failed.to_string()))),
                 is_selected: surface.mode() == mode,
                 is_last: mode == SurfaceMode::Settings,
             };

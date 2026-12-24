@@ -97,6 +97,8 @@
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/customization.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/automations.rs",
         "codepuppy-desktop/apps/desktop/src/application/sidebar.rs",
         "codepuppy-desktop/apps/desktop/src/application/shell.rs",
         "codepuppy-desktop/crates/codepuppy-ui/src/sidebar.rs",
@@ -117,6 +119,9 @@
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_copied_from_the_sidebar",
         "codepuppy-desktop/tests/scenarios/shell.rs::chats_that_cannot_be_read_are_asked_for_again",
         "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_and_goes_back_to_one",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_of_the_center_leads_to_its_parts_and_to_every_package",
+        "codepuppy-desktop/tests/scenarios/shell.rs::packages_that_cannot_be_read_are_read_again",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_automations_with_what_is_next_for_each",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
         "codepuppy-desktop/apps/desktop/src/navigation.rs::every_surface_round_trips_through_its_tab_key",
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar/tests.rs::a_project_shows_its_latest_chats_and_the_others_once_they_are_asked_for"
@@ -124,7 +129,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_of_every_project",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "对话模式的左栏列出每个项目的对话，可以折叠、归档、改名、复制和删除。定制和自动化的左栏还只有标题，左栏里没有搜索入口。"
+      "gap": "对话模式的左栏列出每个项目的对话，可以折叠、归档、改名、复制和删除。定制页的左栏是频道和已安装的扩展包，自动化的左栏是任务和下次运行时间，但没有「全部暂停」和登录时启动的开关。"
     },
     {
       "id": "overlay.onboarding",

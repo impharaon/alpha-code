@@ -814,6 +814,11 @@ messages! {
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
     CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
+    CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
+    CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
+    CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
     CustomizationConsentAllow = "customization.consent.allow" { zh: "同意并继续安装", en: "Allow and install" }
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
@@ -890,6 +895,13 @@ messages! {
     }
     AutomationNotStarted = "automation.not-started" { zh: "任务没有启动，请重试", en: "The task didn’t start. Try again." }
     AutomationTaskBlank = "automation.task-blank" { zh: "请填写任务名称和内容", en: "Give the task a name and instructions." }
+    AutomationNew = "automation.new" { zh: "新建自动化", en: "New automation" }
+    AutomationPlaceLabel = "automation.place.label" { zh: "运行位置", en: "Runs on" }
+    AutomationPlaceAll = "automation.place.all" { zh: "全部", en: "All" }
+    AutomationPlaceLocal = "automation.place.local" { zh: "本机", en: "This Mac" }
+    AutomationPlaceCloud = "automation.place.cloud" { zh: "云端", en: "Cloud" }
+    AutomationNone = "automation.none" { zh: "没有任务", en: "No automations" }
+    AutomationUnreadable = "automation.unreadable" { zh: "读不到任务列表", en: "The automations can’t be read" }
     AutomationReportNoRerun = "automation.report.no-rerun" {
         zh: "查看报告不会重新运行任务",
         en: "Viewing a report doesn’t run the task again."
@@ -1156,6 +1168,13 @@ messages! {
     ShellChatsMore = "shell.chats.more" { zh: "显示另外 {} 个", en: "Show {} more" }
     ShellChatsFailed = "shell.chats.failed" { zh: "读不到项目与对话", en: "Projects and chats could not be read" }
     ShellChatsNone = "shell.chats.none" { zh: "还没有对话", en: "No chats yet" }
+    ShellCustomize = "shell.customize" { zh: "定制", en: "Customize" }
+    ShellPackages = "shell.packages" { zh: "已安装扩展包", en: "Installed packages" }
+    ShellPackagesLoading = "shell.packages.loading" { zh: "读取中…", en: "Reading…" }
+    ShellPackagesFailed = "shell.packages.failed" { zh: "读不到已安装列表", en: "The installed packages could not be read" }
+    ShellPackagesNone = "shell.packages.none" { zh: "还没有安装扩展包", en: "No packages installed yet" }
+    ShellPackageOfProject = "shell.package.of-project" { zh: "本项目", en: "This project" }
+    ShellAutomationsFailed = "shell.automations.failed" { zh: "{} 个任务上次运行失败", en: "Last run failed: {}" }
     ShellRetry = "shell.retry" { zh: "重试", en: "Try again" }
     ShellChatRunning = "shell.chat.running" { zh: "正在回答", en: "Answering" }
     ShellChatActions = "shell.chat.actions" { zh: "对话操作", en: "Chat actions" }

@@ -7,17 +7,25 @@ use super::*;
 use crate::bindings::gone;
 use crate::bindings::sidebar::{CHATS_SHOWN, ChatList, Projects};
 use crate::navigation::TrailStep;
+use crate::shell::SystemAsk;
 
 impl HostCore {
-    /// What stands left of the page of `state` under `settings`.
-    pub(super) fn sidebar(&self, state: &WindowState, settings: &SettingsSnapshot) -> Sidebar {
+    /// What stands left of the page of `window`, which is in `state`, under `settings`.
+    pub(super) fn sidebar(&self, window: WindowId, state: &WindowState, settings: &SettingsSnapshot) -> Sidebar {
         let surface = state.summary.surface;
         let keybinds = settings.ui.as_ref().map(|ui| ui.value.keybinds.clone()).unwrap_or_default();
         let keys = CommandRegistry::from_overrides(&keybinds).spec(Command::ChatSearch, KeyPlatform::current());
         let sidebar = match surface.mode() {
             SurfaceMode::Chat => sidebar_binding::chats(self.chat_list(state), &I18nCatalog::new(state.summary.locale)),
-            SurfaceMode::Extensions => Sidebar::named(Message::NavCustomization),
-            SurfaceMode::Automations => Sidebar::named(Message::NavAutomations),
+            SurfaceMode::Extensions => {
+                let project = self.chat_project(window).map(|(project, ..)| project);
+                let shown = state.parts.extensions().channel();
+                let language = customization::language(state.summary.locale);
+                sidebar_binding::customization(shown, self.extensions.listed(), project.as_ref(), language)
+            }
+            SurfaceMode::Automations => {
+                sidebar_binding::automations(&self.automation_side(state), self.kernel.clock.now_utc())
+            }
             SurfaceMode::Settings => sidebar_binding::settings(surface, state.parts.settings().section()),
         };
         sidebar.with_search(keys)
@@ -100,6 +108,19 @@ impl DesktopHost {
             SidebarTarget::ShowAll(folder) => return self.core.borrow_mut().show_all_chats(window, folder),
             SidebarTarget::Arrange(change) => self.core.borrow_mut().arrange(change),
             SidebarTarget::Retry => return self.core.borrow_mut().retry_chats(window),
+            SidebarTarget::Channel(channel) => {
+                return self.customization_action(window, CustomizationAction::SelectChannel(channel));
+            }
+            SidebarTarget::Package(package) => self.core.borrow_mut().open_package(window, package),
+            SidebarTarget::RereadPackages => return self.core.borrow_mut().retry_extensions(),
+            SidebarTarget::Automation(id) => {
+                return self.automation_action(window, AutomationAction::Select(id));
+            }
+            SidebarTarget::NewAutomation => {
+                let ask = SystemAsk::Focus(feature_automation::INSTRUCTIONS_INPUT_KEY);
+                self.core.borrow_mut().windows.ask_system(window, ask);
+            }
+            SidebarTarget::Automations(filter) => self.core.borrow_mut().filter_automations(window, filter),
         }
         Ok(())
     }

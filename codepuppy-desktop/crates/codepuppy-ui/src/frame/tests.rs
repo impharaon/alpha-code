@@ -53,7 +53,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         icon,
         label,
         shortcut: Some(String::from("⌘1")),
-        count: usize::from(key == "nav/automations") * 3,
+        attention: (key == "nav/automations").then(|| (3, String::from("3 failed"))),
         is_selected: key == window.mode,
         is_last: key == "nav/settings",
     });
@@ -148,8 +148,9 @@ fn what_a_button_of_the_narrow_bar_is_called_stands_right_of_it() {
             rt.frame(1.0 / 60.0);
         }
         let (words, place) = rt.help_tooltip().unwrap_or_else(|| panic!("{key} is not named"));
+        let failed = if key == "nav/automations" { " · 3 failed" } else { "" };
         let shortcut = if key == ACCOUNT_KEY { Vec::new() } else { caps("⌘1") };
-        assert_eq!(words, std::iter::once(String::from(name)).chain(shortcut).collect::<Vec<_>>().join(" "));
+        assert_eq!(words, std::iter::once(format!("{name}{failed}")).chain(shortcut).collect::<Vec<_>>().join(" "));
         let button = rect(&rt, key);
         assert!(place[0] >= button[0] + button[2], "{key}: {place:?} is not right of {button:?}");
     }
@@ -230,7 +231,9 @@ fn every_mode_and_the_page_keep_their_room_at_every_font_size() {
         for (key, label, _) in MODES {
             let [x, y, width, height] = rect(&rt, key);
             assert!(x >= 0.0 && y >= 44.0 && x + width <= 48.0 && y + height <= WINDOW.1, "{font_size}: {key}");
-            assert_eq!(shown(&rt, key).unwrap().label.as_deref(), Some(label));
+            let asks_for_something = key == "nav/automations";
+            let name = if asks_for_something { "Automations · 3 failed" } else { label };
+            assert_eq!(shown(&rt, key).unwrap().label.as_deref(), Some(name));
             press(&mut rt, key);
             assert_eq!(rt.state.mode, key, "{font_size}");
         }

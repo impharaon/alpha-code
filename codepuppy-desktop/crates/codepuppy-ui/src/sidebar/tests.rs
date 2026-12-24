@@ -76,7 +76,7 @@ fn projects() -> ContextualSidebar {
     let chat = |key: &str, index| SideRow { level: SideLevel::Nested, ..SideRow::new(key, words(key), to(index)) };
     let menu = Menu::new(IconButton::new("ses_1/menu", IconName::More, words("actions")).sm())
         .item(MenuItem::new(words("rename")).press(to(3)));
-    let first = SideRow { menu: Some(menu.into()), end: Some(SideMark::Words(words("3 小时"))), ..chat("ses_1", 2) };
+    let first = SideRow { menu: Some(menu.into()), end: vec![SideMark::Words(words("3 小时"))], ..chat("ses_1", 2) };
     let more = SideRow { level: SideLevel::More, ..SideRow::new("more", words("more"), to(5)) };
     let project = |key: &str, is_folded, press, parts| SideSection {
         fold: Some((is_folded, to(press))),
@@ -190,4 +190,19 @@ fn a_field_in_a_sidebar_shows_what_is_being_composed_in_it() {
         let Some(Node::Textbox { preedit, .. }) = sidebar.find(key) else { panic!("{key} shows none") };
         assert_eq!(preedit.as_deref(), Some("hui"), "{key}");
     }
+}
+
+#[test]
+fn a_row_without_a_menu_is_pressed_on_what_stands_at_its_end_as_well() {
+    let marks = vec![SideMark::Words(words("本项目")), SideMark::Status(Status::Warning, words("需要登录"))];
+    let package = SideRow { end: marks, ..SideRow::new("github", words("GitHub"), to(4)) };
+    let package = package.lead(SideMark::Brand(BrandName::Github));
+    let mut rt = draw_it(ContextualSidebar {
+        parts: vec![SidePart::Row(package)],
+        ..ContextualSidebar::new("app/side", words("Extensions"))
+    });
+    let (row, mark) = (info(&rt, "github").rect, info(&rt, "github:status").rect);
+    assert_eq!(mark[0] + mark[2], row[0] + row[2], "at the end of what is pressed");
+    press(&mut rt, "github:status");
+    assert_eq!(rt.state.presses, [to(4)]);
 }

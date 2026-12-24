@@ -156,7 +156,7 @@ impl HostCore {
         let installed = self.extensions.view().packages.iter().map(|row| &row.package);
         let mut all = palette_binding::settings(catalog);
         all.extend(palette_binding::chats(&projects, now, offset, catalog));
-        all.extend(palette_binding::extensions(installed, catalog));
+        all.extend(palette_binding::extensions(installed, customization::language(catalog.locale()), catalog));
         all.extend(palette_binding::commands(can_run, shortcut, catalog));
         all
     }

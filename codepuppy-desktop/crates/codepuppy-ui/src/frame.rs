@@ -107,8 +107,8 @@ pub struct ModeButton<'a> {
     pub label: &'a str,
     /// Its shortcut, as the user sees it.
     pub shortcut: Option<String>,
-    /// How many things of the mode want a look.
-    pub count: usize,
+    /// How many things of the mode want a look, and what is said of them.
+    pub attention: Option<(usize, String)>,
     pub is_selected: bool,
     /// It stands at the lower end of the bar.
     pub is_last: bool,
@@ -396,11 +396,15 @@ where
     let (colours, palette) = (colours(theme), theme.palette);
     let (on_intent, key) = (Rc::clone(on_intent), mode.key);
     let ink = if mode.is_selected { palette.text_primary } else { palette.text_secondary };
+    let name = match &mode.attention {
+        Some((_, words)) => format!("{} · {words}", mode.label),
+        None => mode.label.to_owned(),
+    };
     let button = el()
         .key(key)
         .role(Role::Button.aria())
-        .label(mode.label)
-        .help(mode.label)
+        .label(name.clone())
+        .help(name)
         .help_side(Side::Right)
         .focusable(true)
         .press_on_return()
@@ -419,10 +423,8 @@ where
     } else {
         button.hover_fill(colours.hover.color())
     };
-    if mode.count == 0 {
-        return button;
-    }
-    let count = control_label(&mode.count.to_string(), theme.typography.strong(9.5), Swatch::opaque(0xffffff));
+    let Some((count, _)) = &mode.attention else { return button };
+    let count = control_label(&count.to_string(), theme.typography.strong(9.5), Swatch::opaque(0xffffff));
     let badge = el().pin(None, Some(1.0), Some(0.0), None).h(14.0).min_w(14.0).px(3.0).radius(7.0).center();
     button.child(badge.fill(colours.count.color()).child(count))
 }

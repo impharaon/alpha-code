@@ -253,7 +253,9 @@ impl DataClear {
             StepEnded::Wiped { credentials_gone, emptied: None } => {
                 self.end(pressed, credentials_gone, None, effects);
             }
-            StepEnded::Wiped { emptied: Some(emptied), .. } => self.emptied(pressed, emptied, around, effects),
+            StepEnded::Wiped { credentials_gone, emptied: Some(emptied) } => {
+                self.emptied(pressed, credentials_gone, emptied, around, effects);
+            }
             StepEnded::Lost(error) => {
                 match take(&pressed.held) {
                     Some(leave) => effects.push(ClearEffect::WipeHere { leave, running: pressed.running }),
@@ -301,12 +303,14 @@ impl DataClear {
         self.pressed = Some(pressed);
     }
 
-    /// The data root was emptied and read again. Whatever a window started beside that lands first and is
+    /// The data root was emptied and read again. It is not done while a credential could not be removed for
+    /// certain. Whatever a window started beside that lands first and is
     /// wiped too: only contents that were read with nothing else running are the first-run state the
     /// windows show.
     fn emptied(
         &mut self,
         mut pressed: PressedClear,
+        credentials_gone: bool,
         emptied: Emptied,
         around: &Around,
         effects: &mut Vec<ClearEffect>,
@@ -320,7 +324,7 @@ impl DataClear {
             return;
         }
         let Emptied { removed, domains } = emptied;
-        self.end(pressed, removed && alone, Some(domains), effects);
+        self.end(pressed, credentials_gone && removed && alone, Some(domains), effects);
     }
 
     /// Ends `pressed`, `done` or not, and has every window show what is left.

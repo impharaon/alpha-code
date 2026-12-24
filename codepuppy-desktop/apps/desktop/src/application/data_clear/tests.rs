@@ -204,6 +204,18 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
+/// The data root is empty and the account could not say that a credential went: whoever asked hears of it.
+#[test]
+fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
+    let mut clearing = Clearing::new();
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    let emptied = Some(Emptied { removed: true, domains: first_run() });
+    let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
+    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
+    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
+}
+
 /// Something runs again as the wipe begins. The first time nothing was removed, and the windows go on with what
 /// they had; once the data root was emptied they show what is left.
 #[test]

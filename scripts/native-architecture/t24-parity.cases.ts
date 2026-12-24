@@ -96,7 +96,7 @@ describe("the manifest on this checkout", () => {
     expect(gap(T24_MANIFEST.ipc, "ipc.wallet")).toContain("WalletSession")
     expect(gap(T24_MANIFEST.ipc, "ipc.web-surface")).toMatch(/HtmlPreviewSandbox.*McpAppSandbox.*WebView2/)
     expect(gap(T24_MANIFEST.ipc, "ipc.runner")).toContain("launchd")
-    expect(gap(T24_MANIFEST.ipc, "ipc.egress")).toContain("originalProxyEnvironment")
+    expect(gap(T24_MANIFEST.ipc, "ipc.egress")).toContain("`https://` 代理")
     expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("unserved_shell")
     // Compared by value: `toMatchObject` of Bun writes a matcher into the object it is given, which is everybody's manifest.
     const onboarding = T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")

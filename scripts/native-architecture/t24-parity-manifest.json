@@ -1697,7 +1697,7 @@
       ],
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、缩放、契约不兼容提示和启动恢复窗口：签名清单校验 `release_manifest.rs` 只有平台层代码，没有接到页面。字号能从 8 调到 72，可以代替一部分缩放。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、缩放、契约不兼容提示和启动恢复窗口：检查和安装更新只有平台层代码 `system/app_update.rs`，没有接到页面。字号能从 8 调到 72，可以代替一部分缩放。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
       "absentInNative": ["check_for_updates", "zoom_factor"]
     },
@@ -2061,7 +2061,7 @@
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "没有检查更新的菜单项。签名清单的校验和准入有平台层代码与用例，没有接到应用。",
+      "gap": "没有检查更新的菜单项。检查、下载和安装有平台层代码与用例，没有接到应用。",
       "absentInNative": ["check_for_updates", "CheckForUpdates"]
     },
     {
@@ -2525,7 +2525,7 @@
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "不会检查、下载或安装更新。清单的签名、渠道和降级检查有平台层代码，没有接到应用。",
+      "gap": "不会检查、下载或安装更新。检查、续传、验签、退出后替换和自动重开在 `system/app_update.rs`，用应用副本走过，没有接到应用。",
       "absentInNative": ["check_for_updates"]
     }
   ],

@@ -29,6 +29,9 @@ pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
     // Windows, links, later launches and menus of the operating system.
+    /// The first statement of a `main` that may run a window: the helper of an update that opened this
+    /// process hears that it runs, and with its first frame that it is up.
+    pub use rune::handoff::init as announce_start;
     pub use rune::{
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,

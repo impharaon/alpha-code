@@ -17,6 +17,7 @@ use codepuppy_models::custom_providers::CustomProviderError;
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
+use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::{Message, Node};
@@ -39,7 +40,7 @@ pub fn view(failure: &HostError) -> Node {
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
 /// same way share theirs.
-fn window_error(error: &HostError) -> Message {
+pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_session::{ControlFailure, DomainError as SessionError};
     use codepuppy_settings::DomainError as SettingsError;
     match error {
@@ -71,6 +72,9 @@ fn window_error(error: &HostError) -> Message {
         HostError::Models(error) => models_error(error),
         HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
         HostError::Settings(SettingsError::DocumentCorrupt) => Message::SettingsErrorNeedsRepair,
+        HostError::Settings(SettingsError::Unread(failure)) => read_error(*failure),
+        HostError::Settings(SettingsError::Unwritten(failure)) => write_error(failure),
+        HostError::Capability(error) => capability_error(error),
         HostError::NoWorkspace => Message::WorkspaceChoose,
         HostError::Workspace(error) => workspace::error_message(error),
         HostError::NoChatSession => Message::ConversationNoChat,
@@ -99,6 +103,24 @@ fn window_error(error: &HostError) -> Message {
         | HostError::UnknownWindow
         | HostError::RandomSource
         | HostError::Clear(ClearError::StaleGeneration | ClearError::WrongPhase) => Message::AppOperationFailed,
+    }
+}
+
+/// What keeps the capability configuration of the user, or an edit of it, from being used.
+pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
+    match error {
+        CapabilityEditError::ReadFailed(failure) => read_error(*failure),
+        CapabilityEditError::NotText { .. } => Message::SettingsCapabilityNoText,
+        CapabilityEditError::Malformed { .. } | CapabilityEditError::NotAnObject { .. } => {
+            Message::SettingsCapabilityBroken
+        }
+        CapabilityEditError::InvalidText
+        | CapabilityEditError::InvalidValue { .. }
+        | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
+        CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
+        CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
+        CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
     }
 }
 
@@ -273,11 +295,20 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
 const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
-        StorageFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
-        StorageFailure::NotAFile
-        | StorageFailure::OutsideDataRoot
-        | StorageFailure::Interrupted
-        | StorageFailure::Other => Message::SettingsErrorWriteFailed,
+        StorageFailure::PermissionDenied => Message::AppDataNoPermission,
+        StorageFailure::NotAFile | StorageFailure::OutsideDataRoot => Message::AppDataBlocked,
+        StorageFailure::Interrupted | StorageFailure::Other => Message::SettingsErrorWriteFailed,
+    }
+}
+
+/// What is stored was not given, so there is nothing to change either.
+const fn read_error(failure: StorageFailure) -> Message {
+    match failure {
+        StorageFailure::PermissionDenied => Message::SettingsErrorNoReadPermission,
+        StorageFailure::NotAFile | StorageFailure::OutsideDataRoot => Message::AppDataBlocked,
+        StorageFailure::StorageFull | StorageFailure::Interrupted | StorageFailure::Other => {
+            Message::SettingsErrorReadFailed
+        }
     }
 }
 
@@ -370,6 +401,35 @@ mod tests {
         let conflict = HostError::from(SettingsError::Write(SettingsWriteError::RevisionConflict));
         assert_eq!(window_error(&conflict), Message::SettingsErrorRevisionConflict);
         assert_eq!(window_error(&SettingsError::DocumentCorrupt.into()), Message::SettingsErrorNeedsRepair);
+    }
+
+    /// Both files of the user fail for the same kinds of reasons, each with its way out.
+    #[test]
+    fn a_settings_document_says_what_the_disk_said_of_it() {
+        let read = |failure| {
+            let (settings, config) = (SettingsError::Unread(failure), CapabilityEditError::ReadFailed(failure));
+            [HostError::from(settings), config.into()]
+        };
+        let written = |failure: MutationFailure<StorageFailure>| {
+            let config = CapabilityEditError::WriteFailed { persisted: None, failure: Some(failure.clone()) };
+            [HostError::from(SettingsError::Unwritten(failure)), config.into()]
+        };
+        let unconfirmed =
+            MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::DurabilityUnconfirmed };
+        for (errors, said) in [
+            (read(StorageFailure::PermissionDenied), Message::SettingsErrorNoReadPermission),
+            (read(StorageFailure::NotAFile), Message::AppDataBlocked),
+            (read(StorageFailure::Other), Message::SettingsErrorReadFailed),
+            (written(MutationFailure::definite(StorageFailure::PermissionDenied)), Message::AppDataNoPermission),
+            (written(MutationFailure::definite(StorageFailure::NotAFile)), Message::AppDataBlocked),
+            (written(MutationFailure::definite(StorageFailure::StorageFull)), Message::WorkspaceDiskFull),
+            (written(MutationFailure::definite(StorageFailure::Other)), Message::SettingsErrorWriteFailed),
+            (written(unconfirmed), Message::AppOperationUnconfirmed),
+        ] {
+            for error in errors {
+                assert_eq!(window_error(&error), said, "{error:?}");
+            }
+        }
     }
 
     /// Per domain, failures the user gets out of in different ways: each line has words of its own.

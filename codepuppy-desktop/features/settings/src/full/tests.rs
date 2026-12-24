@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsWriteError, TitlebarPosition};
+use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, TitlebarPosition};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
 use codepuppy_ui::{
     ChoiceLabel, DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ShortcutReport, ThemeChoice, UiIntent,
@@ -82,6 +82,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         capability: Some(CapabilityDocumentView {
             status: CapabilityDocumentStatus::Edited,
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
+            problem: None,
         }),
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
@@ -656,7 +657,7 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         props.health = health;
         props.settings = None;
         props.endpoints = None;
-        props.last_error = Some(SettingsWriteError::WriteFailed);
+        props.last_error = Some(Message::SettingsErrorWriteFailed);
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
         assert!(tree.find("settings/auto-save").is_none());
@@ -666,12 +667,6 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         let Node::Column { children, .. } = &tree else { panic!("{tree:?}") };
         let place = |key| children.iter().position(|child| child.key() == key);
         assert_eq!(place("settings/repair"), place("settings/health").map(|reason| reason + 1), "{health:?}");
-        let unread = ViewProps { last_error: Some(SettingsWriteError::ReadFailed), ..props.clone() };
-        let said = Message::SettingsErrorNeedsRepair.key();
-        assert!(
-            matches!(view(&unread).find("settings/error"), Some(Node::Alert { message, .. }) if *message == said),
-            "trying again would not help"
-        );
         assert!(matches!(
             tree.find("settings/error"),
             Some(Node::Alert { message: "settings.error.write-failed", .. })
@@ -859,7 +854,7 @@ fn a_model_without_credit_is_explained_and_leads_to_the_code_puppy_account() {
 }
 
 #[test]
-fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_read() {
+fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with_the_stored_one() {
     use CapabilityDocumentStatus as Status;
     let mut props = props(SettingsSectionTab::Permissions);
     let save = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.capability.apply"));
@@ -874,12 +869,18 @@ fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_
         assert_eq!(props.editable(SettingsTextField::Capability), editable, "{status:?}");
         assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
         let tree = view(&props);
-        let unavailable = tree.find("settings/capability-unavailable").is_some();
-        assert_eq!(unavailable, status == Status::Unavailable, "{status:?}");
+        assert!(tree.find("settings/capability-problem").is_none(), "{status:?}");
         assert!(
             matches!(tree.find("settings/capability-save"), Some(Node::Button { enabled, .. }) if *enabled == saves)
         );
     }
+    let file = String::from("/data/capability");
+    let problem = CapabilityProblemView { reason: Message::SettingsCapabilityNoText, file: file.clone() };
+    props.capability.as_mut().unwrap().problem = Some(problem);
+    let tree = view(&props);
+    let reason = tree.find("settings/capability-problem");
+    assert!(matches!(reason, Some(Node::Alert { message: "settings.capability.no-text", .. })), "{reason:?}");
+    assert!(matches!(tree.find("settings/capability-file"), Some(Node::Text { text, .. }) if *text == file));
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
     // A page without an editor offers none.
     props.capability = None;
@@ -895,6 +896,10 @@ fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
             id: String::from("mem_a"),
             text: String::from("提交前先跑测试，再核对每一项改动，最后写清楚为什么要改"),
         }];
+        props.capability.as_mut().unwrap().problem = Some(CapabilityProblemView {
+            reason: Message::SettingsCapabilityBroken,
+            file: format!("/Users/someone{}/capability", "/a folder with a long name".repeat(9)),
+        });
         for locale in [Locale::ZhCn, Locale::EnUs] {
             for font_size in [8, 14, 72] {
                 let rt = runtime_at(view(&props), locale, font_size);

@@ -23,13 +23,16 @@ use std::time::Instant;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
-use codepuppy_settings::{CapabilityDocument, CapabilityEditService};
+use codepuppy_settings::{
+    CapabilityDocument, CapabilityEditError, CapabilityEditService, DomainError as SettingsError,
+};
 use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
+use super::HostError;
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
 use crate::composition::local::MemoryContext;
-use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -62,11 +65,11 @@ struct WriterState {
 }
 
 impl WriteDone {
-    /// An edit that did not reach the disk as far as anyone knows: it was not accepted, or the
+    /// An edit that did not reach the disk as far as anyone knows, for `reason`: it was not accepted, or the
     /// writer ended before it. The next edit names the revision the window shows, so one that did
     /// commit is never overwritten blind.
-    const fn refused((window, seq): (WindowId, u64)) -> WriteDone {
-        WriteDone { window, seq, effect: SettingsEffect::Refused(SettingsWriteError::WriteFailed) }
+    const fn refused((window, seq): (WindowId, u64), reason: HostError) -> WriteDone {
+        WriteDone { window, seq, effect: SettingsEffect::Refused(reason) }
     }
 }
 
@@ -92,7 +95,7 @@ impl WriterState {
         );
         let context = self.context.as_ref().filter(|_| carries && matches!(effect, SettingsEffect::Committed { .. }));
         match context.map(|context| context.refresh()) {
-            Some(Err(_)) => SettingsEffect::Refused(SettingsWriteError::WriteFailed),
+            Some(Err(failure)) => SettingsEffect::Refused(SettingsError::Unwritten(failure).into()),
             _ => effect,
         }
     }
@@ -109,7 +112,7 @@ pub struct CapabilityDesk {
     /// `None` until the composition connects the editor: no page then offers one.
     service: Option<Arc<DesktopCapabilities>>,
     /// The document as last read; `None` until a window asked for it.
-    stored: Option<Result<CapabilityDocument, SettingsWriteError>>,
+    stored: Option<Result<CapabilityDocument, CapabilityEditError>>,
     /// window → the revision its text was typed over, once the stored document moved on from it.
     typed_over: BTreeMap<WindowId, RevisionToken>,
     /// The texts on their way to the disk.
@@ -128,14 +131,15 @@ impl CapabilityDesk {
     /// The document with `typed`, the text of the window it is shown in.
     pub fn view(&self, typed: Option<&String>) -> Option<CapabilityDocumentView> {
         let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
-        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving))
+        let file = self.service.as_ref()?.ports().path();
+        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, file))
     }
 
     /// The document was read again. Every window of `typing` has a text of its own: it stays an edit of
     /// what that window showed when it was typed, so saving it over anything newer is a conflict.
     pub fn read(
         &mut self,
-        found: Result<CapabilityDocument, SettingsWriteError>,
+        found: Result<CapabilityDocument, CapabilityEditError>,
         typing: impl IntoIterator<Item = WindowId>,
     ) {
         let typing: Vec<WindowId> = typing.into_iter().collect();
@@ -153,13 +157,17 @@ impl CapabilityDesk {
         self.saving.iter().any(|(saving, _)| *saving == window)
     }
 
-    /// Takes `text` of `window` for saving and returns the revision it is an edit of; `None` while no
-    /// document it could be an edit of was read.
-    pub fn begin_save(&mut self, window: WindowId, text: &str) -> Option<RevisionToken> {
-        let shown = self.stored.as_ref()?.as_ref().ok()?.revision.clone();
+    /// Takes `text` of `window` for saving and returns the revision it is an edit of; the reason why there
+    /// is none while no document it could be an edit of was read.
+    pub fn begin_save(&mut self, window: WindowId, text: &str) -> Result<RevisionToken, HostError> {
+        let shown = match &self.stored {
+            None => return Err(SettingsError::Write(SettingsWriteError::ReadFailed).into()),
+            Some(Err(error)) => return Err(error.clone().into()),
+            Some(Ok(stored)) => stored.revision.clone(),
+        };
         let base = self.typed_over.get(&window).cloned().unwrap_or(shown);
         self.saving.push((window, text.to_owned()));
-        Some(base)
+        Ok(base)
     }
 
     /// The save of `window` ended, however it did. Its text is an edit of the document read since.
@@ -217,7 +225,7 @@ impl SettingsWriter {
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
         if let Err(refused) = self.lane.submit(edit, run) {
-            self.local.push(WriteDone::refused(refused.meta));
+            self.local.push(WriteDone::refused(refused.meta, refused.reason.into()));
         }
         edit.1
     }
@@ -227,7 +235,8 @@ impl SettingsWriter {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().map(|outcome| match outcome {
             LaneOutcome::Completed { meta: (window, seq), result: effect } => WriteDone { window, seq, effect },
-            LaneOutcome::Aborted { meta } | LaneOutcome::NotBegun { meta } => WriteDone::refused(meta),
+            LaneOutcome::Aborted { meta } => WriteDone::refused(meta, HostError::Interrupted),
+            LaneOutcome::NotBegun { meta } => WriteDone::refused(meta, TaskSubmitError::WorkerStopped.into()),
         }));
         ready.sort_by_key(|done| done.seq);
         ready

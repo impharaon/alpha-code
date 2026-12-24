@@ -127,6 +127,14 @@ messages! {
         zh: "本地记录读不出来，原文件没有改动",
         en: "The local records can’t be read. The file was left as it is."
     }
+    AppDataNoPermission = "app.data.no-permission" {
+        zh: "没有权限写入 Code Puppy 的数据文件夹，没有保存，请检查文件夹权限后重试",
+        en: "Code Puppy isn’t allowed to write to its data folder, so nothing was saved. Check the folder’s permissions and try again."
+    }
+    AppDataBlocked = "app.data.blocked" {
+        zh: "数据文件的位置被别的文件或文件夹占用，请移开后再试",
+        en: "Something else is where a data file belongs. Move it away and try again."
+    }
     AppLinkUnusable = "app.link-unusable" { zh: "这个链接打不开，没有执行任何操作", en: "This link can’t be opened. Nothing was done." }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",
@@ -261,6 +269,10 @@ messages! {
         zh: "设置文件已损坏，没有保存，请先在设置里修复",
         en: "The settings file is damaged, so nothing was saved. Repair it in Settings first."
     }
+    SettingsErrorNoReadPermission = "settings.error.no-read-permission" {
+        zh: "无法读取现有设置，请检查设置文件的读取权限后重试",
+        en: "Existing settings could not be read. Check read permissions for the settings file and try again."
+    }
     SettingsErrorRevisionConflict = "settings.error.revision-conflict" {
         zh: "设置已在其他窗口修改，请确认后重新保存",
         en: "Settings changed in another window. Review and save again."
@@ -389,6 +401,22 @@ messages! {
         en: "Engine and capability configuration"
     }
     SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
+    SettingsCapabilityBroken = "settings.capability.broken" {
+        zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
+        en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."
+    }
+    SettingsCapabilityNoText = "settings.capability.no-text" {
+        zh: "现有能力配置不是文本，没有生效，请用其他应用修正这个文件",
+        en: "The capability configuration isn’t text and isn’t in effect. Correct this file in another app."
+    }
+    SettingsCapabilityInvalid = "settings.capability.invalid" {
+        zh: "能力配置格式有误，没有保存，请修正格式后再保存",
+        en: "The capability configuration has an invalid format and wasn’t saved. Correct the format and save it again."
+    }
+    SettingsCapabilityNoPlugins = "settings.capability.no-plugins" {
+        zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
+        en: "Plugins can’t be added here, so nothing was saved. Take out the added plugin and save again."
+    }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }

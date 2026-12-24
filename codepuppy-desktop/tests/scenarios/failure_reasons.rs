@@ -222,6 +222,179 @@ fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
     }
 }
 
+/// The addresses go to the file on a way of their own. Over a damaged one they ask for the repair as well,
+/// and are applied after it.
+#[test]
+fn an_address_applied_over_a_damaged_settings_file_asks_for_its_repair() {
+    let world = World::new("reasons-address");
+    let path = stored(&world, LayoutKey::Settings);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings);
+    press(&mut rt, "settings/tab-endpoints");
+    fill(&mut rt, "settings/endpoint-web", "https://a.test");
+    write(&path, br#"{"v":1,"ui":"#);
+    press(&mut rt, "settings/endpoints-apply");
+    until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
+    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1,"ui":"#);
+    press(&mut rt, "settings/repair");
+    until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
+    assert_eq!(value(&rt, "settings/endpoint-web"), "https://a.test", "what was typed is still there");
+    press(&mut rt, "settings/endpoints-apply");
+    until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("https://a.test")));
+    assert_eq!(says(&rt, "settings/error"), None);
+}
+
+/// The settings file is whole and the disk stands in the way of it: what does is named, in the section of the
+/// addresses as in every other, and the same press works once that is mended.
+#[test]
+fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way() {
+    let world = World::new("reasons-settings-disk");
+    let path = stored(&world, LayoutKey::Settings);
+    let away = path.with_extension("away");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings);
+    press(&mut rt, "settings/auto-save");
+    until(&mut rt, "a settings file", |_| path.exists());
+
+    let unreadable = |is_so| allow(&path, if is_so { 0o000 } else { 0o600 });
+    let read_only = |is_so| allow(&world.root.path, if is_so { 0o500 } else { 0o700 });
+    let occupied = |is_so| {
+        let is_folder = path.is_dir();
+        if is_so {
+            std::fs::rename(&path, &away).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        } else if is_folder {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&away, &path).unwrap();
+        }
+    };
+    let ways: [(Message, &dyn Fn(bool)); 3] = [
+        (Message::SettingsErrorNoReadPermission, &unreadable),
+        (Message::AppDataNoPermission, &read_only),
+        (Message::AppDataBlocked, &occupied),
+    ];
+    let fields = [
+        ("settings/tab-general", "settings/open-files-with", "dev.zed.Zed", "settings/open-files-with-apply"),
+        ("settings/tab-endpoints", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
+    ];
+    for (tab, field, typed, apply) in fields {
+        press(&mut rt, tab);
+        for (at, (reason, happens)) in ways.iter().enumerate() {
+            // Each save has another value to write.
+            fill(&mut rt, field, [typed, "b", "c"][at]);
+            happens(true);
+            press(&mut rt, apply);
+            until(&mut rt, "a reason", |rt| says(rt, "settings/error").is_some());
+            let said = says(&rt, "settings/error");
+            happens(false);
+            assert_eq!(said, Some(reason.key()), "{field}");
+            press(&mut rt, apply);
+            until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
+        }
+    }
+    let kept = std::fs::read_to_string(&path).unwrap();
+    assert!(kept.contains("dev.zed.Zedbc") && kept.contains("https://a.testbc"), "{kept}");
+}
+
+// ── the capability configuration ────────────────────────────────────────────────────────────
+
+const CAPABILITY: &str = "settings/capability-text";
+const CAPABILITY_PROBLEM: &str = "settings/capability-problem";
+const CAPABILITY_FILE: &str = "settings/capability-file";
+
+/// The user broke the configuration by hand. The engine goes on with the last one it could use, and the page
+/// says so above the text, where it is mended. The file itself is never moved aside.
+#[test]
+fn a_capability_configuration_with_a_mistake_in_it_is_called_that_and_mended_in_its_field() {
+    let world = World::new("reasons-capability");
+    let path = stored(&world, LayoutKey::Config);
+    let shown = |rt: &Runtime<WindowShell>| node(rt, CAPABILITY).is_some();
+    for broken in [r#"{"mcp":"#, "[1]"] {
+        write(&path, broken.as_bytes());
+        let host = world.start();
+        let mut rt = window(&host, Surface::Settings);
+        press(&mut rt, "settings/tab-permissions");
+        until(&mut rt, "the configuration", shown);
+        assert_eq!(says(&rt, CAPABILITY_PROBLEM), Some(Message::SettingsCapabilityBroken.key()), "{broken}");
+        assert_eq!(value(&rt, CAPABILITY), broken);
+        assert_eq!(text_of(&rt, CAPABILITY_FILE).as_deref(), path.to_str(), "the file it is in");
+
+        // Mended half, it is not saved, and that is no matter of trying again either.
+        press(&mut rt, CAPABILITY);
+        type_text(&mut rt, "x");
+        press(&mut rt, "settings/capability-save");
+        until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
+        assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsCapabilityInvalid.key()), "{broken}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        empty(&mut rt, CAPABILITY);
+        fill(&mut rt, CAPABILITY, r#"{"permission":"ask"}"#);
+        press(&mut rt, "settings/capability-save");
+        until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
+        assert_eq!(says(&rt, CAPABILITY_PROBLEM), None, "{broken}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"permission":"ask"}"#);
+        assert!(!stored(&world, LayoutKey::Backups).exists(), "the user's own file was put aside");
+    }
+}
+
+/// What cannot be shown as text here is mended elsewhere: the page names the file, and what keeps it.
+#[test]
+fn a_capability_configuration_that_cannot_be_shown_names_its_file_and_the_reason() {
+    let world = World::new("reasons-capability-closed");
+    let path = stored(&world, LayoutKey::Config);
+    write(&path, b"{}");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings);
+    let ways: [(Message, &dyn Fn()); 3] = [
+        (Message::SettingsErrorNoReadPermission, &|| allow(&path, 0o000)),
+        (Message::SettingsCapabilityNoText, &|| write(&path, &[0xff, 0xfe, b'{', 0])),
+        (Message::AppDataBlocked, &|| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }),
+    ];
+    for (reason, happens) in ways {
+        happens();
+        press(&mut rt, "settings/tab-general");
+        press(&mut rt, "settings/tab-permissions");
+        until(&mut rt, "a reason", |rt| says(rt, CAPABILITY_PROBLEM).is_some());
+        assert_eq!(says(&rt, CAPABILITY_PROBLEM), Some(reason.key()));
+        let file = text_of(&rt, CAPABILITY_FILE);
+        assert_eq!(file.as_deref(), path.to_str(), "{reason:?}");
+        if path.is_file() {
+            allow(&path, 0o600);
+        }
+    }
+    std::fs::remove_dir(&path).unwrap();
+    press(&mut rt, "settings/tab-general");
+    press(&mut rt, "settings/tab-permissions");
+    until(&mut rt, "the text", |rt| says(rt, CAPABILITY_PROBLEM).is_none());
+    assert!(element(&rt, CAPABILITY_FILE).is_none());
+}
+
+/// Broken by hand while a window was typing: its text is not written over that, and it hears that the
+/// configuration changed. Saving once more is its decision.
+#[test]
+fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unreadable_file() {
+    let world = World::new("reasons-capability-meanwhile");
+    let path = stored(&world, LayoutKey::Config);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings);
+    press(&mut rt, "settings/tab-permissions");
+    until(&mut rt, "the configuration", |rt| node(rt, CAPABILITY).is_some());
+    empty(&mut rt, CAPABILITY);
+    fill(&mut rt, CAPABILITY, r#"{"permission":"ask"}"#);
+    write(&path, br#"{"mcp":"#);
+    press(&mut rt, "settings/capability-save");
+    until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
+    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorRevisionConflict.key()));
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"mcp":"#);
+    press(&mut rt, "settings/capability-save");
+    until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"permission":"ask"}"#);
+}
+
 // ── the endpoints of the user's own ─────────────────────────────────────────────────────────
 
 fn type_endpoint(rt: &mut Runtime<WindowShell>) {
@@ -322,7 +495,7 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     press(&mut rt, &action_list_key("customization/catalog", at, "install"));
     until(&mut rt, "the refusal", |rt| host_of(rt).job_error(id_of(rt)).is_some());
     allow(&packages, 0o700);
-    assert_eq!(failure(&rt), Some(Message::WorkspaceFileNoPermission));
+    assert_eq!(failure(&rt), Some(Message::AppDataNoPermission));
     assert_eq!(host.package_state(&video, &InstallScope::Global), None, "nothing is installed");
     install_offered(&mut rt, "Audio and video", &video);
     assert_eq!(failure(&rt), None);

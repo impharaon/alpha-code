@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
-use codepuppy_settings::CapabilityDocument;
+use codepuppy_settings::{CapabilityDocument, CapabilityEditError};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
@@ -41,7 +41,7 @@ pub(crate) struct SettingsWindow {
     /// The input method's open composition in a text field.
     composing: Option<(SettingsTextField, String)>,
     /// Why the window's last edit was refused, until a later edit commits.
-    refused: LastRefusal<SettingsWriteError>,
+    refused: LastRefusal<HostError>,
 }
 
 impl WindowPart for SettingsWindow {
@@ -182,7 +182,7 @@ impl SettingsScope {
 impl Own<'_, SettingsScope> {
     /// The capability document as it is stored now. `settled` is the window whose own save was just
     /// answered: its text is an edit of this document from now on.
-    fn capability_read(&mut self, found: Result<CapabilityDocument, SettingsWriteError>, settled: Option<WindowId>) {
+    fn capability_read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>, settled: Option<WindowId>) {
         let mut typing = self.windows();
         typing.retain(|window| {
             let part = self.window(*window);
@@ -193,7 +193,7 @@ impl Own<'_, SettingsScope> {
     }
 
     /// Takes over the end of the save `seq` of the capability document that `window` asked for.
-    fn capability_saved(&mut self, window: WindowId, seq: u64, text: &str, saved: Result<(), SettingsWriteError>) {
+    fn capability_saved(&mut self, window: WindowId, seq: u64, text: &str, saved: Result<(), CapabilityEditError>) {
         self.writer.capability.save_ended(window);
         let Some(part) = self.window(window) else { return };
         match saved {
@@ -204,7 +204,7 @@ impl Own<'_, SettingsScope> {
                     part.text_drafts.remove(&SettingsTextField::Capability);
                 }
             }
-            Err(code) => part.refused.refused(seq, code),
+            Err(error) => part.refused.refused(seq, error.into()),
         }
     }
 }
@@ -226,7 +226,7 @@ impl HostCore {
         let part = state.parts.settings();
         let window = WindowSettings {
             section: part.section,
-            last_error: part.refused.error().copied(),
+            refused: part.refused.error().cloned(),
             unsaved_scheme: part.unsaved_scheme,
             memory: settings_binding::memory_view(&part.memory),
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
@@ -371,9 +371,9 @@ impl HostCore {
                 WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
                     part.unsaved_scheme = picked;
                 }
-                WriteEffect::Refused(code) => {
+                WriteEffect::Refused(reason) => {
                     part.scheme_edit = picked.map(|picked| (seq, picked));
-                    part.refused.refused(seq, code);
+                    part.refused.refused(seq, reason);
                     continue;
                 }
             }
@@ -461,7 +461,7 @@ impl HostCore {
     pub(super) fn observe_capability(&mut self) {
         let Some(service) = self.settings.writer.capability.service() else { return };
         let read = move || -> Settle<SettingsScope> {
-            let found = service.read_document().map_err(|error| error.code());
+            let found = service.read_document();
             Box::new(move |own, _, _| {
                 own.capability_read(found, None);
                 None
@@ -480,12 +480,12 @@ impl HostCore {
             return Err(TaskSubmitError::QueueFull.into());
         }
         let Some(service) = desk.service() else { return Err(unread) };
-        let Some(base) = desk.begin_save(window, &text) else { return Err(unread) };
+        let base = desk.begin_save(window, &text)?;
         let seq = self.settings.writer.number_edit();
         self.type_setting(window, SettingsTextField::Capability, text.clone());
         let save = move || -> Settle<SettingsScope> {
-            let saved = service.replace(&base, &text).map(|_| ()).map_err(|error| error.code());
-            let found = service.read_document().map_err(|error| error.code());
+            let saved = service.replace(&base, &text).map(|_| ());
+            let found = service.read_document();
             Box::new(move |own, _, _| {
                 own.capability_saved(window, seq, &text, saved);
                 own.capability_read(found, Some(window));
@@ -1217,11 +1217,14 @@ mod tests {
         }
     }
 
-    fn refusal(host: &DesktopHost, window: WindowId) -> Option<SettingsWriteError> {
-        host.core.borrow().windows.get(&window).unwrap().parts.settings().refused.error().copied()
+    /// What the page says of the last edit that `window` did not get made.
+    fn refusal(host: &DesktopHost, window: WindowId) -> Option<codepuppy_ui::Message> {
+        let core = host.core.borrow();
+        let refused = core.windows.get(&window).unwrap().parts.settings().refused.error();
+        refused.map(crate::bindings::status::window_error)
     }
 
-    fn save(host: &DesktopHost, window: WindowId, text: &str) -> Option<SettingsWriteError> {
+    fn save(host: &DesktopHost, window: WindowId, text: &str) -> Option<codepuppy_ui::Message> {
         typed(host, window, text);
         host.settings_action(window, SettingsAction::SaveCapability(text.to_owned())).unwrap();
         host.flush_background();
@@ -1240,7 +1243,7 @@ mod tests {
         assert_eq!(save(&host, window, FIRST), None);
         assert_eq!(root.config_text(), FIRST, "every byte as typed, the comment too");
         assert_eq!(capability_text(&host, window).as_deref(), Some(FIRST));
-        assert_eq!(save(&host, other, SECOND), Some(SettingsWriteError::RevisionConflict));
+        assert_eq!(save(&host, other, SECOND), Some(codepuppy_ui::Message::SettingsErrorRevisionConflict));
         assert_eq!((root.config_text().as_str(), capability_text(&host, other).as_deref()), (FIRST, Some(SECOND)));
         // It has been told: saving again is its decision over the document as it is now.
         assert_eq!(save(&host, other, SECOND), None);
@@ -1279,7 +1282,7 @@ mod tests {
         assert!(start().unwrap().contains("b/two"));
 
         // An edit that is no document never reaches the disk, so the engine loses nothing.
-        assert_eq!(save(&host, window, "{ broken"), Some(SettingsWriteError::InvalidInput));
+        assert_eq!(save(&host, window, "{ broken"), Some(codepuppy_ui::Message::SettingsCapabilityInvalid));
         assert!(start().unwrap().contains("b/two"));
     }
 
@@ -1502,12 +1505,12 @@ mod tests {
             host.flush_background();
             refusal(&host, window)
         };
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(SettingsWriteError::WriteFailed));
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
         assert_eq!(choose(SettingsAction::SetFontSize(19)), None, "another setting has nothing to do with it");
         choose(SettingsAction::SaveMemory(String::from("- of the user\n")));
         assert_eq!(host.memory_refusal(window), Some(codepuppy_workspace::MemoryError::WriteFailed));
         // The same choice is not taken for one that was made already.
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(SettingsWriteError::WriteFailed));
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
         root.empty();
         assert_eq!(choose(SettingsAction::SetMemoryInject(false)), None);
     }

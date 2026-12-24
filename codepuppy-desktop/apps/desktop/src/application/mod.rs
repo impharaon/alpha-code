@@ -248,6 +248,8 @@ pub enum HostError {
     #[error(transparent)]
     Settings(#[from] SettingsError),
     #[error(transparent)]
+    Capability(#[from] codepuppy_settings::CapabilityEditError),
+    #[error(transparent)]
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
     PromptRefused(DefiniteSendError),

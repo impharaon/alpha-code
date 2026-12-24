@@ -368,6 +368,8 @@ impl BrowserOpener for RecordingBrowser {
 pub struct CountingKeys {
     keys: InMemoryMasterKeyStore,
     pub asked: AtomicUsize,
+    /// The user locked the key store: it gives nobody a key until it is opened again.
+    pub locked: AtomicBool,
     /// It holds the same key in every process, as the key store of one computer does.
     lasting: bool,
     /// Where its one key is kept, so that the next process finds the key this one made.
@@ -404,11 +406,16 @@ impl CountingKeys {
     pub fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
     }
+
+    fn answers(&self) -> Result<(), SealError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.locked.load(Ordering::SeqCst) { Err(SealError::Unavailable) } else { Ok(()) }
+    }
 }
 
 impl MasterKeyStore for CountingKeys {
     fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers()?;
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default()).map(Some);
         }
@@ -417,7 +424,7 @@ impl MasterKeyStore for CountingKeys {
     }
 
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers()?;
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default());
         }

@@ -95,8 +95,8 @@ impl EndpointProtocol {
 pub enum FormProblem {
     /// The models domain does not admit what this field holds.
     Refused(CustomProviderField),
-    /// The endpoint or its key could not be stored.
-    NotSaved,
+    /// The endpoint or its key could not be stored, for this reason.
+    NotSaved(Message),
     /// The endpoint may be stored; the list shows whether it is.
     Unconfirmed,
 }
@@ -214,7 +214,7 @@ fn view_key_form(form: &CustomProviderForm, provider: &ProviderId) -> Node {
     ];
     children.extend(form.problem.map(|problem| match problem {
         FormProblem::Refused(_) => problem_node(Message::SettingsErrorInvalidInput),
-        FormProblem::NotSaved => problem_node(Message::SettingsErrorWriteFailed),
+        FormProblem::NotSaved(reason) => problem_node(reason),
         FormProblem::Unconfirmed => problem_node(Message::AppOperationUnconfirmed),
     }));
     children.push(Node::Row {
@@ -243,7 +243,7 @@ pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
         }
     }
     match form.problem {
-        Some(FormProblem::NotSaved) => children.push(problem_node(Message::SettingsErrorWriteFailed)),
+        Some(FormProblem::NotSaved(reason)) => children.push(problem_node(reason)),
         Some(FormProblem::Unconfirmed) => children.push(problem_node(Message::ModelsCustomUnconfirmed)),
         Some(FormProblem::Refused(_)) | None => {}
     }

@@ -1174,7 +1174,9 @@ impl EgressDesk {
         }
         let sites = match self.documents.read(PolicyDocument::EgressSites)? {
             RawReadOutcome::Missing => EgressSitesDocument::default(),
-            RawReadOutcome::Bytes(bytes) => EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Other)?,
+            RawReadOutcome::Bytes(bytes) => {
+                EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable)?
+            }
         };
         lock(&self.state).adopt(sites.clone());
         Ok(sites)

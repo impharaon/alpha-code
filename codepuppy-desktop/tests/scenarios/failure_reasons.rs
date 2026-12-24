@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalToolId, InstallScope, ServerOwner, SessionId, ToolOrigin,
+    ApprovalRequestId, ApprovalScope, CanonicalToolId, InstallScope, ServerOwner, SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ProviderId;
@@ -32,12 +32,15 @@ use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstance
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_permissions::partitions::partition_of;
+use codepuppy_permissions::rules::{CapabilityGrant, CapabilityRule, SavedAt};
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
 use packages::pid;
+use production::account_of;
 use support::*;
 use wave2::{RecordingReplies, Reply, start_host};
 
@@ -393,6 +396,132 @@ fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unre
     press(&mut rt, "settings/capability-save");
     until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"permission":"ask"}"#);
+}
+
+// ── what was allowed for good ───────────────────────────────────────────────────────────────
+
+fn allowed_command(command: &str) -> CapabilityRule {
+    let saved_at = SavedAt::parse("2026-12-01").unwrap();
+    let (action, resource) = (String::from("shell"), command.to_owned());
+    CapabilityRule::from(CapabilityGrant { action, resource, exact: true, saved_at })
+}
+
+/// A rule that could not be taken back holds, so what keeps it matters: a folder that is closed is opened,
+/// and a document nobody can read is not one to try again.
+#[test]
+fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
+    let world = World::new("reasons-rules");
+    let path = stored(&world, LayoutKey::PolicyCapabilityRules);
+    let composition = world.root.compose();
+    let user = partition_of(&ApprovalScope::User, None).unwrap();
+    composition.policy.save_rules(&[user], &[allowed_command("ls")]).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings);
+    press(&mut rt, "settings/tab-permissions");
+    until(&mut rt, "the rule", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
+    let folder = path.parent().unwrap();
+    let ways: [(Message, &dyn Fn(bool)); 2] = [
+        (Message::AppDataNoPermission, &|is_so| allow(folder, if is_so { 0o500 } else { 0o700 })),
+        (Message::AppRecordUnreadable, &|is_so| write(&path, if is_so { b"{ \"version\": 99 }" } else { &whole })),
+    ];
+    let take_back = action_list_key(feature_settings::SAVED_RULES, 0, "revoke");
+    for (reason, happens) in ways {
+        happens(true);
+        press(&mut rt, &take_back);
+        until(&mut rt, "a reason", |rt| failure(rt).is_some());
+        let said = failure(&rt);
+        happens(false);
+        assert_eq!(said, Some(reason));
+        press(&mut rt, "settings/tab-general");
+        press(&mut rt, "settings/tab-permissions");
+        until(&mut rt, "the rule again", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
+    }
+    press(&mut rt, &take_back);
+    until(&mut rt, "the rule to go", |rt| entries(rt, feature_settings::SAVED_RULES).is_empty());
+    assert_eq!(failure(&rt), None);
+}
+
+// ── the sign-in and the keys of the user's own ──────────────────────────────────────────────
+
+/// The keys are sealed with the keychain. When it is closed, or the disk is, the form and the window name
+/// that, and the same press stores the key once it is open.
+#[test]
+fn a_key_that_was_not_stored_names_the_keychain_or_the_disk_and_the_same_press_stores_it() {
+    let world = World::new("reasons-keys");
+    let folder = stored(&world, LayoutKey::ByokKeys).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    let locked = |is_so| world.keys.locked.store(is_so, Ordering::SeqCst);
+    let closed = |is_so| allow(&folder, if is_so { 0o500 } else { 0o700 });
+    let ways: [(Message, &dyn Fn(bool)); 2] =
+        [(Message::AppKeychainUnavailable, &locked), (Message::AppDataNoPermission, &closed)];
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    for (reason, happens) in ways {
+        // A provider the application knows, and an endpoint of the user's own, whose document is stored.
+        press(&mut rt, "models/byok-missing#0:edit");
+        fill(&mut rt, "models/custom-key", "sk-typed-0001");
+        let known = entries(&rt, "models/byok-configured").len();
+        happens(true);
+        press(&mut rt, "models/byok-save");
+        until(&mut rt, "a reason", |rt| says(rt, "models/custom-problem").is_some());
+        let said = (failure(&rt), says(&rt, "models/custom-problem"));
+        happens(false);
+        assert_eq!(said, (Some(reason), Some(reason.key())));
+        press(&mut rt, "models/byok-save");
+        until(&mut rt, "the key", |rt| entries(rt, "models/byok-configured").len() == known + 1);
+    }
+}
+
+/// Nobody has to sign in again now, and the user hears why it will have to be done the next time.
+#[test]
+fn a_sign_in_that_was_not_kept_says_what_stood_in_the_way_and_until_when_it_holds() {
+    let locked = |world: &World, is_so| world.keys.locked.store(is_so, Ordering::SeqCst);
+    let closed = |world: &World, is_so| {
+        let folder = stored(world, LayoutKey::Auth).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        allow(&folder, if is_so { 0o500 } else { 0o700 });
+    };
+    let occupied = |world: &World, is_so| {
+        let auth = stored(world, LayoutKey::Auth);
+        if is_so { std::fs::create_dir_all(&auth).unwrap() } else { std::fs::remove_dir(&auth).unwrap() }
+    };
+    type Way<'a> = &'a dyn Fn(&World, bool);
+    let ways: [(&str, Message, Way); 3] = [
+        ("reasons-sign-in-locked", Message::AccountNotKeptKeychain, &locked),
+        ("reasons-sign-in-closed", Message::AccountNotKeptNoPermission, &closed),
+        ("reasons-sign-in-occupied", Message::AccountNotKept, &occupied),
+    ];
+    for (name, reason, happens) in ways {
+        let world = World::new(name);
+        let host = world.start();
+        let mut rt = window(&host, Surface::Account);
+        // The challenge of the sign-in is stored too, before the browser opens.
+        world.platform.state().signing_in = String::from("alice");
+        press(&mut rt, "account/sign-in");
+        happens(&world, true);
+        let link = format!("codepuppy://auth/callback?state={}&code=code-alice", world.browser.last_state());
+        host.ingest_deep_link(&link).unwrap();
+        until(&mut rt, "a reason", |rt| failure(rt).is_some());
+        let said = failure(&rt);
+        happens(&world, false);
+        assert_eq!(said, Some(reason), "{name}");
+        assert_eq!(account_of(&host).as_deref(), Some("alice"), "{name}: it holds until the application ends");
+        host.shutdown(std::time::Duration::from_secs(5));
+        drop((rt, host));
+        let host = world.start();
+        let mut rt = window(&host, Surface::Account);
+        // Where nothing could be written, the challenge that was answered is still there as well.
+        until(&mut rt, "what was stored", |rt| {
+            ["account/sign-in", "account/pkce-cancel"].iter().any(|key| element(rt, key).is_some())
+        });
+        assert_eq!(account_of(&host), None, "{name}");
+        if element(&rt, "account/pkce-cancel").is_some() {
+            press(&mut rt, "account/pkce-cancel");
+        }
+        until(&mut rt, "the sign-in button", |rt| element(rt, "account/sign-in").is_some());
+    }
 }
 
 // ── the endpoints of the user's own ─────────────────────────────────────────────────────────

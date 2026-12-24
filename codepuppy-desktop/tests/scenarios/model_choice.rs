@@ -380,8 +380,8 @@ fn a_key_that_was_not_stored_says_why_and_one_nobody_confirmed_is_not_called_los
         allow(&credentials, 0o700);
         (failure(&rt).unwrap(), says(&rt, "models/custom-problem").unwrap())
     };
-    let (closed, not_saved) = (Message::AppDataNoPermission.key(), Message::SettingsErrorWriteFailed.key());
-    assert_eq!(save(0o500), (closed, not_saved));
+    let closed = Message::AppDataNoPermission.key();
+    assert_eq!(save(0o500), (closed, closed));
     let unconfirmed = Message::AppOperationUnconfirmed.key();
     assert_eq!(save(0o300), (unconfirmed, unconfirmed));
 }

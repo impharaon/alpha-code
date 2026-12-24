@@ -135,6 +135,10 @@ messages! {
         zh: "数据文件的位置被别的文件或文件夹占用，请移开后再试",
         en: "Something else is where a data file belongs. Move it away and try again."
     }
+    AppKeychainUnavailable = "app.keychain-unavailable" {
+        zh: "系统钥匙串不可用，没有保存，请解锁钥匙串后再试",
+        en: "The system keychain isn’t available, so nothing was saved. Unlock it and try again."
+    }
     AppLinkUnusable = "app.link-unusable" { zh: "这个链接打不开，没有执行任何操作", en: "This link can’t be opened. Nothing was done." }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",
@@ -579,6 +583,22 @@ messages! {
     AccountSignInIncomplete = "account.sign-in.incomplete" {
         zh: "这次登录没有完成，请重新登录",
         en: "This sign-in wasn’t completed. Sign in again."
+    }
+    AccountNotKept = "account.not-kept" {
+        zh: "已登录，但不确定有没有存到这台电脑，下次打开可能要重新登录",
+        en: "You’re signed in, but it may not be stored on this computer. You may have to sign in again next time."
+    }
+    AccountNotKeptKeychain = "account.not-kept.keychain" {
+        zh: "已登录，但系统钥匙串不可用，没有存下来，下次打开要重新登录",
+        en: "You’re signed in, but the system keychain isn’t available, so it wasn’t stored. You’ll have to sign in again next time."
+    }
+    AccountNotKeptFull = "account.not-kept.full" {
+        zh: "已登录，但磁盘空间不足，没有存下来，下次打开要重新登录",
+        en: "You’re signed in, but the disk is full, so it wasn’t stored. You’ll have to sign in again next time."
+    }
+    AccountNotKeptNoPermission = "account.not-kept.no-permission" {
+        zh: "已登录，但没有权限写入 Code Puppy 的数据文件夹，下次打开要重新登录",
+        en: "You’re signed in, but Code Puppy isn’t allowed to write to its data folder. You’ll have to sign in again next time."
     }
     AccountChanged = "account.changed" {
         zh: "账户已切换，这次操作没有执行，请重试",

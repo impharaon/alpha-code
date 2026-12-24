@@ -297,7 +297,24 @@ const fn storage_error(failure: StorageFailure) -> Message {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
         StorageFailure::PermissionDenied => Message::AppDataNoPermission,
         StorageFailure::NotAFile | StorageFailure::OutsideDataRoot => Message::AppDataBlocked,
+        StorageFailure::Unreadable => Message::AppRecordUnreadable,
+        StorageFailure::KeyStoreUnavailable => Message::AppKeychainUnavailable,
         StorageFailure::Interrupted | StorageFailure::Other => Message::SettingsErrorWriteFailed,
+    }
+}
+
+/// What a window says of a sign-in that holds and was not stored: until when, and what stood in the way.
+pub const fn sign_in_not_kept(failure: &MutationFailure<StorageFailure>) -> Message {
+    let MutationFailure::Definite { error } = failure else { return Message::AccountNotKept };
+    match error {
+        StorageFailure::KeyStoreUnavailable => Message::AccountNotKeptKeychain,
+        StorageFailure::StorageFull => Message::AccountNotKeptFull,
+        StorageFailure::PermissionDenied => Message::AccountNotKeptNoPermission,
+        StorageFailure::NotAFile
+        | StorageFailure::OutsideDataRoot
+        | StorageFailure::Unreadable
+        | StorageFailure::Interrupted
+        | StorageFailure::Other => Message::AccountNotKept,
     }
 }
 
@@ -306,13 +323,15 @@ const fn read_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::PermissionDenied => Message::SettingsErrorNoReadPermission,
         StorageFailure::NotAFile | StorageFailure::OutsideDataRoot => Message::AppDataBlocked,
+        StorageFailure::Unreadable => Message::AppRecordUnreadable,
+        StorageFailure::KeyStoreUnavailable => Message::AppKeychainUnavailable,
         StorageFailure::StorageFull | StorageFailure::Interrupted | StorageFailure::Other => {
             Message::SettingsErrorReadFailed
         }
     }
 }
 
-const fn write_error(failure: &MutationFailure<StorageFailure>) -> Message {
+pub const fn write_error(failure: &MutationFailure<StorageFailure>) -> Message {
     match failure {
         MutationFailure::Definite { error } => storage_error(*error),
         MutationFailure::Ambiguous { .. } => Message::AppOperationUnconfirmed,

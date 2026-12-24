@@ -4,7 +4,6 @@
 //! folders, so no decision waits for a disk that does not answer.
 
 use codepuppy_contracts::entities::ApprovalScope;
-use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::rules::{
@@ -15,6 +14,7 @@ use feature_settings::SavedRuleView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, EgressDesk};
 use super::*;
+use crate::bindings::status;
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 
 /// What the approval desk held after its last change.
@@ -421,10 +421,7 @@ impl HostCore {
                         None
                     }
                     // It is not known to be gone.
-                    Err(_) => {
-                        let refused = codepuppy_ui::Message::settings_error(SettingsWriteError::WriteFailed);
-                        Some(HostError::OperationRefused(refused))
-                    }
+                    Err(failure) => Some(HostError::OperationRefused(status::write_error(&failure))),
                 }
             })
         };
@@ -1110,7 +1107,8 @@ mod tests {
         assert_eq!(listed(&host, window), ["ls"]);
         policy.commit(PolicyDocument::CapabilityRules, b"{ \"version\": 99 }").unwrap();
         revoke(&host, window, 0);
-        assert!(host.job_error(window).is_some());
+        let unreadable = HostError::OperationRefused(codepuppy_ui::Message::AppRecordUnreadable);
+        assert_eq!(host.job_error(window), Some(unreadable));
         let kept = policy.read(PolicyDocument::CapabilityRules);
         assert_eq!(kept, Ok(RawReadOutcome::Bytes(b"{ \"version\": 99 }".to_vec())));
     }

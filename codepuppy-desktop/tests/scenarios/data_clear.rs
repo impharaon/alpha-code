@@ -20,8 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::AuthState;
-use codepuppy_contracts::entities::WindowId;
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_contracts::entities::{AutomationId, WindowId};
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
@@ -165,6 +167,48 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
     drop((rt, host));
     let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
     assert_eq!(reopened.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
+}
+
+/// The computer woke up and a due run is being handed to the engine, which the clear ends. The run is still
+/// recorded: before anything is removed, never in the emptied data root.
+#[test]
+fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goes_with_it() {
+    let root = TempRoot::new("clear-wake", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+    let brief = AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: String::from("写一份晨报"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: outside.clock.now_utc(),
+        next_due: None,
+        queued: None,
+    };
+    host.upsert_automation(brief).unwrap();
+    host.flush_background();
+    let handing_over = outside.engine.inbox.hold();
+    outside.clock.advance_millis(3_600_000);
+    assert!(host.on_system_wake(), "the run is due");
+    poll_until(&host, "the hand-over", |_| handing_over.entered() == 1);
+
+    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    let pressed = Instant::now();
+    poll_until(&host, "the clear goes on", |host| {
+        let phase = host.clear_phase();
+        assert!(matches!(phase, ClearPhase::Quiescing { .. }), "the run is still to be recorded: {phase:?}");
+        outside.engine.stop_count() == 1 && pressed.elapsed() > Duration::from_millis(100)
+    });
+    handing_over.open();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+    host.flush_background();
+    assert_eq!((handing_over.entered(), handing_over.overstayed()), (1, 0));
+    assert_eq!(host.automation_snapshot().map(|automations| automations.tasks.len()), Some(0));
+    assert!(is_empty(&root), "nothing of it is written again");
 }
 
 /// The account changes while the terminals are waited for, and one of them stays: nothing is removed, and

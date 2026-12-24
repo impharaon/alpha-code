@@ -84,8 +84,8 @@ impl HostCore {
         }
     }
 
-    /// Does a step of a clear on the engine lane: a poll drains that one last, so everything the other
-    /// lanes had finished by then is applied when the step is.
+    /// Does a step of a clear on the engine lane. What another lane has finished and no poll has read yet
+    /// still counts as under way ([`Self::is_writing`]), whichever of the two a poll reads first.
     fn queue_clear(&mut self, ticket: ClearTicket, step: impl FnOnce() -> ClearReceipt + Send + 'static) {
         let queued =
             self.submit_job(Some(ticket.window()), HostJob::DataClear(ticket), move || HostOutcome::DataClear(step()));

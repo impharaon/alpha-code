@@ -2587,6 +2587,30 @@ mod tests {
         assert_eq!((error(&rt), generation(&desk, &offer.key())), (None, Some(1)));
     }
 
+    /// Its files, and what it then puts on record, are written before anything is removed, and go along.
+    #[test]
+    fn a_data_clear_waits_for_the_install_that_is_on_its_way_and_takes_it_along() {
+        let desk = Desk::new("clear-beside-install");
+        let offer = Offer::connector(false);
+        let mut rt = start_offering(&desk, std::slice::from_ref(&offer));
+        desk.web.stall(Some(offer.address()));
+        press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
+        until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
+
+        host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
+        let pressed = std::time::Instant::now();
+        until(&mut rt, "the clear goes on", |rt| {
+            let phase = host(rt).clear_phase();
+            assert!(matches!(phase, ClearPhase::Quiescing { .. }), "files are still on their way: {phase:?}");
+            pressed.elapsed() > Duration::from_millis(100)
+        });
+        desk.web.stall(None);
+        until(&mut rt, "the clear", |rt| matches!(host(rt).clear_phase(), ClearPhase::Completed { .. }));
+        settle(&mut rt);
+        assert_eq!((error(&rt), state(&rt, &offer.key())), (None, None));
+        assert_eq!(std::fs::read_dir(&desk.root).map_or(0, Iterator::count), 0, "nothing of it is written again");
+    }
+
     #[test]
     fn a_package_the_user_removed_while_its_next_version_was_on_its_way_stays_removed() {
         let desk = Desk::new("removed-on-the-way");

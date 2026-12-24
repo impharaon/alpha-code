@@ -80,11 +80,13 @@ export function createSecretFiles(
   const fold = (file: string) => path.resolve(file).toLowerCase()
   const stores = credentialStores.map((store) => ({ kind: store.kind, path: fold(store.path) }))
   const under = (parent: string, child: string) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep)
-  /** A store, a path inside a directory store, or a directory holding one: walking or resolving it would touch the store. */
-  const reachesStore = (file: string) => {
+  /** A store or a path inside a directory store. */
+  const inStore = (file: string) => {
     const target = fold(file)
-    return stores.some((store) => under(target, store.path) || (store.kind === "dir" && under(store.path, target)))
+    return stores.some((store) => target === store.path || (store.kind === "dir" && under(store.path, target)))
   }
+  /** That, or a directory holding a store: walking or resolving it would touch the store. */
+  const reachesStore = (file: string) => inStore(file) || stores.some((store) => under(fold(file), store.path))
   const directories = new Map<string, { version: string; entries: Dirent[] }>()
   // Per source and directory version, whose entry names and kinds are then fixed: what each entry was found to be.
   const plans = new Map<string, { version: string; entries: EntryPlan[] }>()
@@ -263,6 +265,8 @@ export function createSecretFiles(
             version,
             entries: entries.flatMap((entry): EntryPlan[] => {
               const candidate = path.join(directory, entry.name)
+              // HOME as the project holds them: the walk ends at a store as a link does (SPEC5-04).
+              if (inStore(candidate)) return []
               if (!entry.isDirectory() && !entry.isSymbolicLink()) return [{ candidate, descend: false, link: false }]
               const relative = path.relative(source.root, candidate).split(path.sep).join("/")
               // Published literal subtree exclusions prune IO; only Schema matches protected file paths.

@@ -41,12 +41,11 @@ fn is_locked() -> bool {
 }
 
 /// For cases that are about a window somebody can see: ends the run without having tried them while the
-/// screen is locked, and says so of each of `names` it was asked for. Nothing counts them as passed.
-pub fn skip_out_of_sight(names: &[&'static str]) {
+/// screen is locked, and says so of each of `chosen`. Nothing counts them as passed.
+pub fn skip_out_of_sight(chosen: &[&'static str]) {
     if !is_locked() {
         return;
     }
-    let (chosen, _) = chosen(names);
     chosen.iter().for_each(|name| println!("test {name} ... ignored, the screen is locked and shows no window"));
     println!("test result: 0 passed; {} ignored", chosen.len());
     exit(0);
@@ -63,10 +62,19 @@ pub fn is_out_of_sight() -> bool {
     locked
 }
 
-/// The cases of `names` the words of the command line ask for, and those words.
+/// The cases of `names` the words of the command line ask for, and those words. A run that would try none
+/// of them says so and fails: nobody may take it for one that passed.
 fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let filters: Vec<&String> = words.iter().filter(|word| !word.starts_with('-')).collect();
+    let (mut filters, mut rest) = (Vec::new(), words.iter());
+    while let Some(word) = rest.next() {
+        if word == "--test-threads" {
+            // How many: here it is always one after the other.
+            rest.next();
+        } else if !word.starts_with('-') {
+            filters.push(word);
+        }
+    }
     let is_chosen = |name: &str| filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str()));
     let chosen: Vec<&'static str> = names.iter().copied().filter(|name| is_chosen(name)).collect();
     if words.iter().any(|word| word == "--list") {
@@ -74,7 +82,8 @@ fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
         exit(0);
     }
     if chosen.is_empty() {
-        exit(0);
+        eprintln!("no case is named like {filters:?}; there are {names:?}");
+        exit(2);
     }
     (chosen, words)
 }

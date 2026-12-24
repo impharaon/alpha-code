@@ -92,7 +92,7 @@ fn main() {
         return;
     }
     // The system draws a page only while its window can be seen.
-    supervised::skip_out_of_sight(&[PREVIEW, WALLET]);
+    supervised::skip_out_of_sight(&chosen);
     let Started { world, app, window, other, partitions, ownership } = Started::now();
     supervised::run_beside(vec![(
         if chosen.len() == 1 { chosen[0] } else { "a_preview_and_the_wallet" },

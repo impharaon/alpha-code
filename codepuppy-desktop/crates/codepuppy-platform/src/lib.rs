@@ -20,6 +20,7 @@ pub mod packaging;
 pub mod process;
 pub mod proxy;
 pub mod pty;
+pub mod redaction;
 pub mod release_manifest;
 pub mod signature;
 pub mod single_instance;

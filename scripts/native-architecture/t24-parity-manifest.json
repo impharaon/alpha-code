@@ -1743,7 +1743,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有反馈入口，也不能导出日志。引用的脱敏诊断只在内存里，只有用例读取它，是以后做反馈时最近的接缝。旧端的反馈请求本身没有签名，也没有页面调用。",
+      "gap": "没有反馈入口，也不能导出日志：`system/logs.rs` 能脱敏打包，没有页面调用。引用的脱敏诊断只在内存里，只有用例读取它，是以后做反馈时最近的接缝。旧端的反馈请求本身没有签名，也没有页面调用。",
       "nativeCounterpart": "none",
       "absentInNative": ["feedback", "submit_feedback", "export_debug_logs"]
     },
@@ -2076,7 +2076,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有导出日志的入口。脱敏诊断只在内存里。",
+      "gap": "没有导出日志的入口。`system/logs.rs` 能把日志脱敏后打成一个包，没有页面调用。脱敏诊断只在内存里。",
       "nativeCounterpart": "none",
       "absentInNative": ["export_debug_logs", "export_logs"]
     },

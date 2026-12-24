@@ -16,6 +16,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value, json};
 
 use self::arguments::{Written, written_out};
+pub use self::arguments::{is_credential, is_issued};
 use super::ConvertedPlugin;
 use super::frontmatter::frontmatter;
 use crate::admission::{archive_tree, canonical_json};

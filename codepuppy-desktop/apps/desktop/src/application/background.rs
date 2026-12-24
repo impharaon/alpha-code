@@ -319,6 +319,10 @@ impl HostCore {
                 self.session_read(session, current.then_some(read).flatten().map(|read| *read));
                 None
             }
+            HostOutcome::DataClear(receipt) => {
+                self.clear_step_ended(receipt);
+                None
+            }
             HostOutcome::Apply(apply) => apply(self, &tag, current),
             HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
         };
@@ -392,6 +396,10 @@ impl HostCore {
             }
             HostJob::SessionRead { session } => {
                 self.session_read(session, None);
+                return None;
+            }
+            HostJob::DataClear(ticket) => {
+                self.clear_step_ended(ticket.lost());
                 return None;
             }
             HostJob::Work { on_abort, .. } => {

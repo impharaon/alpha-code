@@ -73,9 +73,11 @@ impl WriteDone {
 impl WriterState {
     fn run(&mut self, job: WriteJob) -> SettingsEffect {
         let named = job.base.as_ref().map(|base| base.revision.clone());
+        let stored = self.service.shared_snapshot().ui.as_ref().map(|ui| ui.revision.clone());
         let base = match self.chain.get(&job.window) {
-            // The window has not shown its own last commit yet: build on what it produced.
-            Some((from, produced)) if *from == named => Some(produced.clone()),
+            // The window has not shown its own last commit yet: build on what it produced. What the window
+            // names may be what is stored once more, as after a clear: then that commit is gone.
+            Some((from, produced)) if *from == named && stored != named => Some(produced.clone()),
             _ => job.base,
         };
         let (effect, produced) = apply(&self.service, base.as_ref(), &job.action);

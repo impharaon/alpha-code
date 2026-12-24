@@ -1,0 +1,179 @@
+//! What a clear does off the frame: it ends what runs, and it empties the data root and reads it again.
+
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_workspace::WipeAuthorization;
+
+use super::{CLEAR_RECHECK, ClearReceipt, ClearTicket, StepEnded, Wipe};
+use crate::application::sidecar_answers::ShutAnswers;
+use crate::application::*;
+use crate::composition::PackagesLedger;
+use crate::runtime::ResourceKind;
+
+/// What still runs as a clear begins and could write to the data root.
+#[derive(Default)]
+pub(super) struct Running {
+    pub(super) engine: Option<Arc<LazyEngine>>,
+    /// Only a data clear ends the terminals; signing out leaves the user's shells alone.
+    pub(super) pty: Option<Arc<dyn PtySupervisor>>,
+    /// Keeps the questions of engines out until a data clear ended, whichever way. What an engine asked
+    /// before that is still answered, and the answer may write.
+    pub(super) answers: Option<ShutAnswers>,
+}
+
+impl Running {
+    /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
+    /// given, until `until`. Returns whether none is left. Off the frame only.
+    fn end(&self, until: Instant) -> bool {
+        let engines = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, until));
+        let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0);
+        let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(until));
+        engines && terminals && answers
+    }
+
+    /// The turns ended with their engines and hold nothing any more, and no answer of theirs may write.
+    pub(super) fn ended(&self) {
+        if let Some(engine) = &self.engine {
+            engine.running_turns().iter().for_each(|session| engine.work_settled(session));
+        }
+        if let Some(answers) = &self.answers {
+            answers.data_root_emptied();
+        }
+    }
+}
+
+/// Stops the engine of this host, whatever holds it, and waits for its end until `until`. Its key
+/// stays, so the next request starts a new one. Off the frame only.
+fn engine_ended(engine: &LazyEngine, until: Instant) -> bool {
+    let registry = engine.registry();
+    loop {
+        registry.tick();
+        if let Ok(key) = engine.key(EnginePurpose::Interactive)
+            && let Some(running) = registry.view(&key)
+        {
+            registry.retire(&key, running.generation);
+        }
+        if registry.is_dormant(ResourceKind::Engine) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(CLEAR_RECHECK);
+    }
+}
+
+/// Ends what runs, after `pause`.
+pub(super) struct Quiesce {
+    pub(super) ticket: ClearTicket,
+    pub(super) running: Arc<Running>,
+    pub(super) until: Instant,
+    pub(super) pause: Duration,
+}
+
+impl Quiesce {
+    pub(super) fn run(self) -> ClearReceipt {
+        std::thread::sleep(self.pause);
+        ClearReceipt { ticket: self.ticket, ended: StepEnded::Quiesced { quiet: self.running.end(self.until) } }
+    }
+}
+
+impl Wipe {
+    /// Ends what was started since, forgets the credentials of `account` and, for a data clear, empties
+    /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest.
+    pub(super) fn run(self, account: Option<Arc<AccountService>>, root: &ClearedRoot) -> ClearReceipt {
+        std::thread::sleep(self.pause);
+        let quiet = self.running.end(self.until);
+        let credentials_gone = account.is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
+        let emptied = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            Some(leave) if self.level == ClearLevel::Data => {
+                // The ledger is a database this host holds open; nothing of it may be written back.
+                root.reopen_ledger(root.packages.unopened());
+                Some(root.empty(leave))
+            }
+            _ => None,
+        };
+        ClearReceipt { ticket: self.ticket, ended: StepEnded::Wiped { quiet, credentials_gone, emptied } }
+    }
+}
+
+/// Every domain of an emptied data root as it was read right after, for the host to take into use
+/// without reading anything itself. What windows and lanes share (the settings, the cloud runs, the
+/// ledgers) was read again in place.
+pub(super) struct ClearedDomains {
+    pub(super) engine: Result<EngineModelsSnapshot, CatalogError>,
+    pub(super) custom: StoredCustomProviders,
+    pub(super) approvals: ApprovalDesk,
+    pub(super) extensions: ExtensionsView,
+    pub(super) automation: AutomationView,
+}
+
+/// What became of the data root a clear emptied.
+pub(super) struct Emptied {
+    /// Whether nothing is left in it.
+    pub(super) removed: bool,
+    pub(super) domains: Box<ClearedDomains>,
+}
+
+/// The data root as a clear empties it and reads it again, on any thread but the one that draws.
+pub(super) struct ClearedRoot {
+    pub(super) wiper: DataRootWiper,
+    pub(super) settings: Arc<DesktopSettings>,
+    pub(super) registration: Arc<dyn RegistrationSource>,
+    pub(super) custom: codepuppy_storage::CustomProvidersFileStore,
+    /// The identity the new approval desk starts under.
+    pub(super) fence: EpochFence,
+    pub(super) journal: ApprovalDecisionJournalStore,
+    pub(super) egress: Option<Arc<EngineEgress>>,
+    pub(super) extensions: Arc<Mutex<ExtensionsHost>>,
+    pub(super) packages: PackagesLedgerSource,
+    pub(super) runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    pub(super) automations: Arc<Mutex<AutomationHost>>,
+    pub(super) cloud: Arc<CloudHost>,
+    pub(super) clock: Arc<dyn ClockPort>,
+    pub(super) diagnostics: Arc<RuntimeDiagnostics>,
+}
+
+impl ClearedRoot {
+    /// Opens the extensions host over `ledger` in place of the one in use, whose ledger closes.
+    pub(super) fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsView {
+        self.diagnostics.frame().note_blocking();
+        let (snapshot, generation) = (self.runtime_snapshot.clone(), self.fence.engine_generation);
+        let mut opened = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
+        let mut host = self.extensions.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.take_over(&mut host);
+        *host = opened;
+        host.view()
+    }
+
+    /// Removes everything `authorization` allows and reads every domain from what is there then. The
+    /// extensions ledger was closed before.
+    pub(super) fn empty(&self, authorization: &WipeAuthorization) -> Emptied {
+        self.diagnostics.frame().note_blocking();
+        if let Some(egress) = &self.egress {
+            egress.reset();
+        }
+        let removed = self.wiper.wipe(authorization).is_ok();
+        // A missing document reads as the defaults; a read failure leaves it unread and says so.
+        self.settings.reload().ok();
+        let mut approvals = ApprovalDesk::new(self.fence.clone(), Some(self.journal.clone()));
+        if let Some(desk) = self.egress.as_ref().and_then(|egress| egress.desk()) {
+            approvals.serve_egress(desk);
+        }
+        let automation = {
+            let mut host = self.automations.lock().unwrap_or_else(PoisonError::into_inner);
+            host.reload();
+            host.view()
+        };
+        self.cloud.reset();
+        let domains = Box::new(ClearedDomains {
+            engine: self.registration.snapshot(),
+            custom: self.custom.read_document(),
+            approvals,
+            extensions: self.reopen_ledger(self.packages.open()),
+            automation,
+        });
+        Emptied { removed, domains }
+    }
+}

@@ -203,17 +203,19 @@ pub fn apply(
     base: Option<&SettingsAuthority>,
     action: &SettingsAction,
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
-    if *action == SettingsAction::Repair {
-        return committed(service.repair(None));
+    match action {
+        SettingsAction::Repair => committed(service.repair(None)),
+        _ => {
+            let published = service.shared_snapshot();
+            let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) else {
+                return committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)));
+            };
+            match service.patch_endpoints(&patch) {
+                Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
+                Err(error) => (SettingsEffect::Refused(error.code()), None),
+            }
+        }
     }
-    let published = service.shared_snapshot();
-    if let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) {
-        return match service.patch_endpoints(&patch) {
-            Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-            Err(error) => (SettingsEffect::Refused(error.code()), None),
-        };
-    }
-    committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)))
 }
 
 /// Whether what `action` stores can be read back. The new-chat model is, with the models domain's

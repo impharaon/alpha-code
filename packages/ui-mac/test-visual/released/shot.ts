@@ -83,6 +83,7 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "account-failed": { go: section("账户与用量"), sees: ["最近 7 日花费", "重试"] },
   "account-menu": { go: button("账户与偏好"), sees: ["退出登录", "今日用量"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
+  "extensions-installed": { go: button("定制中心"), sees: ["搜索连接器", "开发工具包"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
   "chat-menu": { go: chatMenu, sees: ["复制对话内容"] },
   rename: { go: inChatMenu("重命名"), sees: ["重命名对话"] },

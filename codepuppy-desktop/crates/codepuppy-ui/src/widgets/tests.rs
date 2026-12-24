@@ -100,7 +100,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         icon,
         label: catalog.text(label),
         shortcut: None,
-        count: 0,
+        attention: None,
         is_selected: shell.surface == surface,
         is_last: false,
     });

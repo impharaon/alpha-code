@@ -85,9 +85,8 @@ impl DesktopHost {
 
     /// Opens a window that is switched to `theme` for now, if to any.
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
-        // A new window composes in the workspace named on the command line or chosen last; without one
-        // it starts with no chat (a chat link can still open one in it) and a chat action says that no
-        // workspace is open. The data root is never a workspace.
+        // A new window composes in the workspace named on the command line; without one it begins in the
+        // default folder once it is polled (`begin_in_a_folder`). The data root is never a workspace.
         let folder = self.core.borrow().workspace.default_directory().cloned();
         self.add_window(surface, locale, theme, folder)
     }
@@ -185,7 +184,10 @@ impl DesktopHost {
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.is_changed || state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
+        let now = core.kernel.clock.now_utc();
+        let is_late = state.presented.as_ref().is_some_and(|presented| presented.sidebar.is_late(now));
+        let is_new = state.is_changed || state.rendered_generation != core.kernel.generation;
+        is_late || is_new || shown != Some(&published.ui)
     }
 
     /// Takes a press on the frame of `window` itself: a mode, the toggle of the rail or the edge of a column.

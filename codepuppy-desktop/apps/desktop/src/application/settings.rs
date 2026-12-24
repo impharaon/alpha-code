@@ -699,6 +699,10 @@ impl DesktopHost {
         };
         match action {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
+            Some(SettingsAction::ClearCredentials) => {
+                self.core.borrow_mut().ask_to_clear(window, ClearLevel::Credentials)
+            }
+            Some(SettingsAction::ClearData) => self.core.borrow_mut().ask_to_clear(window, ClearLevel::Data),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }

@@ -135,3 +135,24 @@ fn smaller_icons_have_a_stronger_line_and_none_is_read_out() {
     let read = runtime.accessibility_tree().nodes;
     assert!(read.iter().all(|(_, node)| node.label().is_none() && node.role() != Role::Image), "{read:?}");
 }
+
+#[test]
+fn a_product_is_recognized_by_name_as_in_the_released_client() {
+    let known = [
+        ("GitHub 仓库", BrandName::Github),
+        ("package:xlsx-tools", BrandName::Excel),
+        ("Word 文档", BrandName::Word),
+        ("read-docx", BrandName::Word),
+        ("PPT", BrandName::Ppt),
+        ("merge pdf", BrandName::Pdf),
+        ("Google Drive", BrandName::Drive),
+        ("浏览器控制", BrandName::Chrome),
+        ("VS Code", BrandName::Vscode),
+    ];
+    for (name, brand) in known {
+        assert_eq!(BrandName::of(name), Some(brand), "{name}");
+    }
+    for name in ["password", "word_count", "pdfs", "overdrive", "开发工具包", ""] {
+        assert_eq!(BrandName::of(name), None, "{name}");
+    }
+}

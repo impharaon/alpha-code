@@ -13,12 +13,13 @@
       "requiredSymbols": ["FIRST_PAGE", "GREETING_KEY", "greeted"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。首页没有工作区标签和配置损坏提示，没选文件夹时还不能直接发消息。"
+      "gap": "启动后的第一页是首页：问候语和输入框，项目与对话在左栏。不用先选文件夹就能发消息，对话开在默认文件夹里。首页没有工作区标签和配置损坏提示。"
     },
     {
       "id": "route.directory",
@@ -64,13 +65,14 @@
       "requiredSymbols": ["NEW_CHAT", "ChatSlot"],
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
         "codepuppy-desktop/features/conversation/src/tests.rs::a_new_chat_and_every_past_one_is_a_press_away"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "要先打开文件夹才能新建对话。输入框里不能切换目录，也没有草稿标签页。"
+      "gap": "新建对话时，输入框里不能切换目录，也没有草稿标签页。"
     },
     {
       "id": "route.session",
@@ -95,6 +97,8 @@
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/customization.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/automations.rs",
         "codepuppy-desktop/apps/desktop/src/application/sidebar.rs",
         "codepuppy-desktop/apps/desktop/src/application/shell.rs",
         "codepuppy-desktop/crates/codepuppy-ui/src/sidebar.rs",
@@ -115,6 +119,9 @@
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_copied_from_the_sidebar",
         "codepuppy-desktop/tests/scenarios/shell.rs::chats_that_cannot_be_read_are_asked_for_again",
         "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_and_goes_back_to_one",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_of_the_center_leads_to_its_parts_and_to_every_package",
+        "codepuppy-desktop/tests/scenarios/shell.rs::packages_that_cannot_be_read_are_read_again",
+        "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_automations_with_what_is_next_for_each",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
         "codepuppy-desktop/apps/desktop/src/navigation.rs::every_surface_round_trips_through_its_tab_key",
         "codepuppy-desktop/apps/desktop/src/bindings/sidebar/tests.rs::a_project_shows_its_latest_chats_and_the_others_once_they_are_asked_for"
@@ -122,7 +129,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::the_sidebar_lists_the_chats_of_every_project",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "对话模式的左栏列出每个项目的对话，可以折叠、归档、改名、复制和删除。定制和自动化的左栏还只有标题，左栏里没有搜索入口。"
+      "gap": "对话模式的左栏列出每个项目的对话，可以折叠、归档、改名、复制和删除。定制页的左栏是频道和已安装的扩展包，自动化的左栏是任务和下次运行时间，但没有「全部暂停」和登录时启动的开关。"
     },
     {
       "id": "overlay.onboarding",
@@ -1885,6 +1892,7 @@
       ],
       "requiredSymbols": ["ClearLevel", "press_clear", "CLEAR_DATA", "DataRootWiper"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_clear_is_asked_about_before_anything_goes",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
         "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_data_clear_empties_the_data_root_and_nothing_outside_it",
@@ -1893,7 +1901,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "先停引擎和终端，再清空数据根，不动根以外的文件。按一次就开始，没有二次确认，也不显示占用大小。",
+      "gap": "先问一次并说明约多大，确认后停引擎和终端，再清空数据根，不动根以外的文件。平时看不到占用大小。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。",
       "absentInNative": ["storage_usage"]
     },
     {
@@ -2365,6 +2373,7 @@
       ],
       "requiredSymbols": ["CLEAR_DATA", "press_clear"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_clear_is_asked_about_before_anything_goes",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
         "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::a_data_clear_empties_the_data_root_and_nothing_outside_it"
@@ -2372,7 +2381,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "入口从菜单移到设置页，清除有效。按一次就开始，没有二次确认。"
+      "gap": "入口从菜单移到设置页，问过才清除，清完应用不退出。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。"
     },
     {
       "id": "help.static",
@@ -2614,7 +2623,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "写入方全部停下后才清空，停不下来就什么都不删。没有二次确认。"
+      "gap": "写入方全部停下后才清空，停不下来就什么都不删。清除凭证时，连接器的密钥和登录还在，正式版会一并删除。"
     },
     {
       "id": "sleep-wake",

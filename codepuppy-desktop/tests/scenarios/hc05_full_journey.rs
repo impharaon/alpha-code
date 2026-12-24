@@ -362,6 +362,8 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         go(rt, Surface::Settings);
         press(rt, "settings/tab-general");
         press_only(rt, "settings/clear-data");
+        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());
         let until_then = Instant::now() + Duration::from_millis(300);

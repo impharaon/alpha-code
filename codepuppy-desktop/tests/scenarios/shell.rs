@@ -23,18 +23,23 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
 use codepuppy_desktop::bindings::gone::{GONE_KEY, HOME_KEY, NEW_KEY};
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::{
-    ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, SEARCH_KEY, chat_key, chat_part_key, project_key, project_part_key,
+    ARCHIVED_KEY, FILTER_KEY, NEW_CHAT_KEY, NEW_KEY as NEW_AUTOMATION_KEY, REREAD_KEY, RETRY_KEY, SEARCH_KEY,
+    channel_key, chat_key, chat_part_key, package_key, project_key, project_part_key, task_key,
 };
 use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
-use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
+use codepuppy_desktop::{
+    DesktopHost, HostError, Place, Surface, UserFiles, WindowShell, headless_smoke, parse_arguments,
+};
 use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::{
     ACCOUNT_KEY, BODY_KEY, NOTICE_CLOSE_KEY, NOTICES_KEY, RAIL_EDGE_KEY, RAIL_KEY, SIDEBAR_EDGE_KEY, SIDEBAR_KEY,
@@ -42,11 +47,15 @@ use codepuppy_ui::frame::{
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
+use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
+use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
+use packages::{definition, install, pid};
+use serde_json::json;
 use support::*;
 
 const END: Duration = Duration::from_secs(20);
@@ -1120,4 +1129,257 @@ fn a_new_chat_is_one_shortcut_away_on_every_page() {
         assert_eq!(label_of(&rt, &chat_key(&session)).as_deref(), Some(text));
         assert_eq!(host.open_windows().len(), 1, "it is the same window");
     }
+}
+
+/// The folder for whoever is in no project, which nobody made yet.
+fn default_folder(home: &TempRoot) -> CanonicalDirectory {
+    std::fs::create_dir_all(&home.path).unwrap();
+    let place = std::fs::canonicalize(&home.path).unwrap().join("code-puppy");
+    CanonicalDirectory::new(place.to_str().unwrap()).unwrap()
+}
+
+/// The application as it starts by itself: nobody named a folder, and `default` is the one for that.
+fn start_by_itself(world: &World, default: &CanonicalDirectory) -> DesktopHost {
+    let mut composed = world.compose();
+    let default_folder = Some(default.as_str().into());
+    composed.environment.user_files = UserFiles { system: None, default_folder };
+    composed.desktop_host(world.config(None))
+}
+
+/// Nobody chooses a folder before their first message: a start, a new window and the new chat of the sidebar are
+/// in the default one, which is made then, whatever project the user was in last. In a project ⌘N stays there.
+#[test]
+fn a_chat_needs_no_folder_to_be_chosen_first() {
+    let (world, (shop, _), _roots) = world_with_projects("shell-default", 1);
+    let home = TempRoot::new("shell-default-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    let host = start_by_itself(&world, &default);
+    let is_in = |rt: &Runtime<WindowShell>, folder: &CanonicalDirectory, id: Option<&str>| {
+        let shown = host_of(rt).chat(id_of(rt));
+        shown.is_some_and(|shown| (&shown.directory, shown.session.as_ref().map(SessionId::as_str)) == (folder, id))
+    };
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
+    assert!(Path::new(default.as_str()).is_dir());
+    assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, WINDOW_ERROR_KEY).is_none());
+    ready_to_chat(&world, &mut rt, "sam");
+    let first = send(&world, &mut rt, "A first question");
+    assert_eq!(world.engine.state().chats[&first].location["directory"], default.as_str());
+
+    // What was begun in a project stays there.
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    key(&mut rt, Key::Command('n'), Mods::CMD);
+    assert!(is_in(&rt, &shop, None), "in a project a new chat is one of it");
+    fill(&mut rt, COMPOSER, "for the shop");
+    press(&mut rt, NEW_CHAT_KEY);
+    until(&mut rt, "a chat of no project", |rt| is_in(rt, &default, None));
+    assert_eq!(value(&rt, COMPOSER), "");
+    host.run_command(id_of(&rt), Command::GoBack).unwrap();
+    until(&mut rt, "the project again", |rt| is_in(rt, &shop, None));
+    assert_eq!(value(&rt, COMPOSER), "for the shop");
+
+    // The page of a chat that is gone leads home, or to a new chat where that one was.
+    let gone = format!("codepuppy://chat?directory={}&session=ses_none", shop.as_str().replace('/', "%2F"));
+    for (way, folder) in [(HOME_KEY, &default), (NEW_KEY, &shop)] {
+        host.ingest_deep_link(&gone).unwrap();
+        until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+        press(&mut rt, way);
+        until(&mut rt, way, |rt| is_in(rt, folder, None) && element(rt, GREETING_KEY).is_some());
+    }
+
+    let mut beside = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut beside, "the default folder", |rt| is_in(rt, &default, None));
+    host.workspace_action(id_of(&rt), WorkspaceAction::CloseWorkspace).unwrap();
+    until(&mut rt, "it is in no project", |rt| is_in(rt, &default, None));
+    press(&mut rt, &chat("ses_shop0"));
+    until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
+    drop((beside, rt, host));
+    let mut rt = window(&start_by_itself(&world, &default), FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));
+    world.nothing_left_this_computer();
+}
+
+/// Where the default folder cannot be made, the window says so and goes on in the project of the last run.
+#[test]
+fn a_start_without_the_default_folder_goes_on_in_the_last_project() {
+    let world = World::new("shell-no-default");
+    let home = TempRoot::new("shell-no-default-home", BuildChannel::Dev);
+    let default = default_folder(&home);
+    std::fs::write(default.as_str(), "a file").unwrap();
+    drop(window(&world.start(), FIRST_PAGE, WINDOW_SIZE.0));
+
+    let host = start_by_itself(&world, &default);
+    let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
+    until(&mut rt, "the last project", |rt| {
+        host.chat(id_of(rt)).is_some_and(|chat| chat.directory == world.directory())
+    });
+    let told = Some(HostError::OperationRefused(Message::WorkspaceDefaultFolderFailed));
+    assert_eq!(host.job_error(id_of(&rt)), told);
+    fill(&mut rt, COMPOSER, "typed there");
+    press(&mut rt, NEW_CHAT_KEY);
+    refresh(&mut rt);
+    assert_eq!(value(&rt, COMPOSER), "typed there", "it stays where it is");
+    assert_eq!(std::fs::read_to_string(default.as_str()).unwrap(), "a file");
+}
+
+/// What the side bar of the center says of the installed packages, with how many there are.
+const PACKAGES: &str = "app/packages:section";
+
+/// Whether one text of the window has all of `words` in it.
+fn says_somewhere(rt: &Runtime<WindowShell>, words: &[&str]) -> bool {
+    let texts = rt.elements().into_iter().filter_map(|info| info.text);
+    texts.into_iter().any(|text| words.iter().all(|words| text.contains(words)))
+}
+
+/// The parts of the center and every installed package, once and by its name, stand left of its page. A press shows
+/// the package on the page that is open if that has it, or else on the one that has them all.
+#[test]
+fn the_sidebar_of_the_center_leads_to_its_parts_and_to_every_package() {
+    let world = World::new("shell-center");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization, WINDOW_SIZE.0);
+    let id = id_of(&rt);
+    let shown = |rt: &Runtime<WindowShell>| host_of(rt).customization_choice(id_of(rt)).unwrap();
+    assert!(row_says(&rt, PACKAGES, "0"));
+    for (id, name) in [("office", "Office files"), ("sound", "audio notes")] {
+        let mut named = definition(id);
+        named["presentation"]["locales"]["en"]["displayName"] = json!(name);
+        host.install_package(&install(&named, false, false)).unwrap();
+    }
+    refresh(&mut rt);
+    let package = |id: &str| ItemRef { id: pid(&format!("acme:{id}")), scope: InstallScope::Global };
+    let (office, sound) = (package_key(&package("office")), package_key(&package("sound")));
+    assert_eq!(
+        [&sound, &office].map(|row| label_of(&rt, row)),
+        ["audio notes", "Office files"].map(|n| Some(n.into()))
+    );
+    assert!(edges(&rt, &sound)[1] < edges(&rt, &office)[1], "they are in the order of their names");
+    assert!(row_says(&rt, PACKAGES, "2"));
+
+    assert_eq!(shown(&rt), (CustomizationChannel::Connectors, None));
+    press(&mut rt, &office);
+    assert_eq!(shown(&rt), (CustomizationChannel::Packages, Some(package("office"))), "it has no connector");
+    let skills = channel_key(CustomizationChannel::Skills);
+    press(&mut rt, skills);
+    assert_eq!(a11y_node(&rt, skills).unwrap().is_selected(), Some(true));
+    press(&mut rt, &sound);
+    assert_eq!(shown(&rt), (CustomizationChannel::Skills, Some(package("sound"))), "the page of the skills has it");
+    assert_eq!((host.job_error(id), host.open_windows().len()), (None, 1));
+}
+
+/// Packages that cannot be read are no empty list, and are read again when the user asks for it.
+#[test]
+fn packages_that_cannot_be_read_are_read_again() {
+    let world = World::new("shell-center-unread");
+    let ledger = world.root.path.join("state/packages.db");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    std::fs::write(&ledger, "no database at all").unwrap();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization, WINDOW_SIZE.0);
+    until(&mut rt, "the button that reads them again", |rt| element(rt, REREAD_KEY).is_some());
+    press(&mut rt, REREAD_KEY);
+    assert!(element(&rt, REREAD_KEY).is_some(), "they still cannot be read");
+    std::fs::remove_file(&ledger).unwrap();
+    press(&mut rt, REREAD_KEY);
+    until(&mut rt, "the packages", |rt| element(rt, REREAD_KEY).is_none() && row_says(rt, PACKAGES, "0"));
+}
+
+/// The automations stand left of their page with what is next for each. A press shows one, the filter narrows the
+/// list, and the button leads to the field a new one is written in. Those that failed last are counted on the
+/// narrow bar.
+#[test]
+fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
+    let root = TempRoot::new("shell-automations", BuildChannel::Dev);
+    let composition = fixtures::sealed_composition(&root);
+    let mut world = wave2::World::new(clock());
+    let inbox = Arc::new(wave2::ModelInbox::default());
+    world.inbox = Some(Arc::clone(&inbox));
+    let host = wave2::start_host(&composition, fixtures::signed_out_config(), &world);
+    let named = |id: &str| AutomationId::new(id).unwrap();
+    for (id, name, every_minutes) in [("digest", "Hourly digest", 60), ("plan", "Weekly plan", 7 * 24 * 60)] {
+        host.upsert_automation(AutomationTask {
+            id: named(id),
+            name: name.into(),
+            prompt: name.into(),
+            enabled: true,
+            schedule: ScheduleSpec::Interval { every_minutes },
+            overlap: OverlapPolicy::Skip,
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor: world.clock.now_utc(),
+            next_due: None,
+            queued: None,
+        })
+        .unwrap();
+    }
+    let mut rt = window(&host, Surface::Automations, WINDOW_SIZE.0);
+    let (digest, plan) = (task_key(&named("digest")), task_key(&named("plan")));
+    let is_shown = |rt: &Runtime<WindowShell>, row: &str| a11y_node(rt, row).unwrap().is_selected() == Some(true);
+    assert!(row_says(&rt, &digest, "Hourly digest") && row_says(&rt, &plan, "Weekly plan"));
+    assert!(is_shown(&rt, &digest), "the page shows the first one");
+    press(&mut rt, &plan);
+    assert_eq!(host.selected_automation(id_of(&rt)), Some(named("plan")));
+    assert!(is_shown(&rt, &plan) && !is_shown(&rt, &digest));
+
+    let place = |index: usize| format!("{FILTER_KEY}#{index}");
+    press(&mut rt, &place(2));
+    assert!(element(&rt, &digest).is_none() && element(&rt, &plan).is_none(), "the cloud starts none");
+    press(&mut rt, &place(1));
+    assert!(element(&rt, &digest).is_some() && element(&rt, &plan).is_some());
+    press(&mut rt, NEW_AUTOMATION_KEY);
+    until(&mut rt, "the field of a new one", |rt| {
+        focused(rt).as_deref() == Some(feature_automation::INSTRUCTIONS_INPUT_KEY)
+    });
+
+    // It runs, and how long it does goes on by itself.
+    world.clock.advance_millis(3_600_000);
+    assert_eq!(host.tick_automations().unwrap(), 1);
+    until(&mut rt, "the run", |rt| row_says(rt, &digest, "Running · 00:00"));
+    world.clock.advance_millis(65_000);
+    until(&mut rt, "the time it takes", |rt| row_says(rt, &digest, "Running · 01:05"));
+    let mode = Surface::Automations.tab_key();
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"));
+    let run = host.automation_snapshot().unwrap().runs[0].clone();
+    inbox.finish(&run.staged, TurnOutcome::Failed);
+    host.settle_automation(&run.run_id, TurnOutcome::Failed).unwrap();
+    refresh(&mut rt);
+    assert!(says_somewhere(&rt, &["Last run failed · "]), "{:?}", drawn(&rt));
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations · Last run failed: 1"));
+    host.automation_action(id_of(&rt), AutomationAction::SetEnabled { id: named("digest"), enabled: false }).unwrap();
+    refresh(&mut rt);
+    assert!(row_says(&rt, &digest, "Paused"));
+    assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"), "one that is paused asks for nothing");
+}
+
+/// Nothing goes before the user said yes to what goes: Escape and 「取消」 leave everything as it is.
+#[test]
+fn a_clear_is_asked_about_before_anything_goes() {
+    let world = World::new("shell-clear");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
+    press(&mut rt, SettingsSectionTab::General.tab_key());
+    let is_idle = || matches!(host.clear_phase(), ClearPhase::Idle);
+    let (cancel, confirm) = ("app/clear-dialog:cancel", "app/clear-dialog:confirm");
+    for (button, yes) in
+        [("settings/clear-credentials", "Clear and sign out"), ("settings/clear-data", "Delete permanently")]
+    {
+        scroll_to(&mut rt, button);
+        press_only(&mut rt, button);
+        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        assert_eq!(label_of(&rt, confirm).as_deref(), Some(yes));
+        press(&mut rt, cancel);
+        assert!(element(&rt, confirm).is_none() && is_idle(), "{button}");
+        press_only(&mut rt, button);
+        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        key(&mut rt, Key::Escape, Mods::NONE);
+        until(&mut rt, "its end", |rt| element(rt, confirm).is_none());
+        assert!(is_idle(), "{button}");
+    }
+
+    // What would go is counted meanwhile, and what stays is said with it.
+    press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "how much it is", |rt| says_somewhere(rt, &["This deletes about ", "your project files"]));
+    press_only(&mut rt, confirm);
+    until(&mut rt, "the clear", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
+    assert!(element(&rt, confirm).is_none());
 }

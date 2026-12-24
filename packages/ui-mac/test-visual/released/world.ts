@@ -30,6 +30,15 @@ const nine = (days: number) => new Date(NOW).setHours(9, 0, 0, 0) + minutes(60 *
 
 // ── main ────────────────────────────────────────────────────────────────────────────────────
 
+/** 「extensions-installed」一页里已安装的包,最后一个是关着的。 */
+const packages = page === "extensions-installed"
+  ? [
+      { id: "package:video", name: "音视频", isOn: true },
+      { id: "package:github", name: "GitHub", isOn: true },
+      { id: "package:dev-kit", name: "开发工具包", isOn: false },
+    ]
+  : []
+
 /** `given` 里没有的能力照样能调用(订阅回退订函数,别的回 `undefined`),并记下名字,好知道画面缺的是哪份数据。 */
 function surface(path: string, given: object): unknown {
   return new Proxy(given as Record<string, unknown>, {
@@ -217,7 +226,15 @@ const api = {
     connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
   },
   // 定制中心
-  extensions: { status: async () => [], onStatusChanged: listen, discoverExternalCandidates: async () => [] },
+  extensions: {
+    status: async () => packages.map(({ id, name, isOn }) => ({
+      packageId: id, scopeKey: "", v: 1, revision: 1, observedAt: NOW, installed: true, enabled: isOn,
+      operation: { kind: "idle" }, components: [], observation: "current", displayName: name, surface: "package",
+      readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
+      display: { state: isOn ? "enabled" : "disabled", actions: [] },
+    })),
+    onStatusChanged: listen, discoverExternalCandidates: async () => [],
+  },
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
     listInstalls: async () => ({ global: [], project: [], warnings: [] }),
@@ -225,7 +242,13 @@ const api = {
     onSessionGrantsEnded: listen,
     factorySkillIds: async () => [],
     inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: [], warnings: [] }),
-    installedPackages: async () => ({ ok: true, packages: [] }),
+    installedPackages: async () => ({
+      ok: true,
+      packages: packages.map(({ id, name, isOn }) => ({
+        packageId: id, desiredState: isOn ? "enabled" : "disabled", installedGraphDigest: `sha256:${"0".repeat(64)}`,
+        displayName: name, rootComponentName: name, version: "1.0.0", origin: null, components: [],
+      })),
+    }),
     nativeSources: async () => ({ ok: true, rows: [] }),
     advisoryActive: async () => ({ ids: [], fresh: true }),
     remoteCatalog: async () => ({ source: "none", error: "" }),

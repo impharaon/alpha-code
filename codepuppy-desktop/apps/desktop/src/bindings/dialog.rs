@@ -1,9 +1,11 @@
-//! The dialog above the page of a window: what a chat is to be called, or whether it is to be deleted.
+//! The dialog above the page of a window: what a chat is to be called, whether it is to be deleted, or whether
+//! what is stored is to be cleared.
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_session::EngineControl;
 use codepuppy_ui::components::{AlertDialog, Button, Dialog, TextField};
 use codepuppy_ui::{I18nCatalog, Message, Node, UiIntent, nodes};
+use codepuppy_workspace::ClearLevel;
 
 /// Key of the dialog, of the field in it and of its buttons.
 pub const DIALOG: &str = "app/chat-dialog";
@@ -11,8 +13,16 @@ pub const NAME_KEY: &str = "app/chat-dialog-name";
 pub const CONFIRM_KEY: &str = "app/chat-dialog:confirm";
 pub const CANCEL_KEY: &str = "app/chat-dialog:cancel";
 
+/// Key of the question before a clear, and of its buttons.
+pub const CLEAR_DIALOG: &str = "app/clear-dialog";
+pub const CLEAR_CONFIRM_KEY: &str = "app/clear-dialog:confirm";
+pub const CLEAR_CANCEL_KEY: &str = "app/clear-dialog:cancel";
+
 const CONFIRM: &str = "app.dialog.confirm";
 const CANCEL: &str = "app.dialog.cancel";
+const CLEAR_CREDENTIALS: &str = "app.clear.credentials";
+const CLEAR_DATA: &str = "app.clear.data";
+const CLEAR_NOTHING: &str = "app.clear.cancel";
 
 /// What is asked about a chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,11 +45,21 @@ pub struct ChatDialog {
     pub has_failed: bool,
 }
 
+/// Whether what `level` covers is to be cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearQuestion {
+    pub level: ClearLevel,
+    /// How many bytes would go, once that was counted.
+    pub bytes: Option<u64>,
+}
+
 /// What a press in the dialog means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogPress {
     Confirm,
     Cancel,
+    Clear(ClearLevel),
+    ClearNothing,
 }
 
 impl ChatDialog {
@@ -81,6 +101,9 @@ pub fn press(intent: UiIntent) -> Option<DialogPress> {
     match intent {
         UiIntent::Command(CONFIRM) => Some(DialogPress::Confirm),
         UiIntent::Command(CANCEL) => Some(DialogPress::Cancel),
+        UiIntent::Command(CLEAR_CREDENTIALS) => Some(DialogPress::Clear(ClearLevel::Credentials)),
+        UiIntent::Command(CLEAR_DATA) => Some(DialogPress::Clear(ClearLevel::Data)),
+        UiIntent::Command(CLEAR_NOTHING) => Some(DialogPress::ClearNothing),
         _ => None,
     }
 }
@@ -118,10 +141,75 @@ pub fn view(dialog: &ChatDialog, catalog: &I18nCatalog) -> Node {
     }
 }
 
+/// Draws the question before a clear. `keychain` is whether what opens the stored credentials is in the keychain of
+/// the system, where a clear leaves it.
+pub fn clear_view(asked: ClearQuestion, keychain: bool, catalog: &I18nCatalog) -> Node {
+    let (title, detail, confirm, command) = match asked.level {
+        ClearLevel::Credentials => (
+            Message::SettingsClearCredentialsTitle,
+            catalog.text(Message::SettingsClearCredentialsDetail).to_owned(),
+            Message::SettingsClearCredentialsConfirm,
+            CLEAR_CREDENTIALS,
+        ),
+        ClearLevel::Data => {
+            let much = match asked.bytes {
+                Some(bytes) => catalog.filled(Message::SettingsClearDataSize, &size_text(bytes)),
+                None => catalog.text(Message::SettingsClearDataAll).to_owned(),
+            };
+            let detail = format!("{much}\n\n{}", catalog.text(Message::SettingsClearDataDetail));
+            (Message::SettingsClearDataTitle, detail, Message::SettingsClearDataConfirm, CLEAR_DATA)
+        }
+    };
+    let kept = keychain.then(|| catalog.text(Message::SettingsClearKeepsKey));
+    let detail = kept.into_iter().fold(detail, |detail, kept| format!("{detail}\n\n{kept}"));
+    let asks = AlertDialog::new(CLEAR_DIALOG, title, detail).danger();
+    asks.confirm(confirm, command).cancel(CLEAR_NOTHING).into()
+}
+
+/// A size as in the released client.
+#[allow(clippy::cast_precision_loss, reason = "it is rounded to a few digits")]
+fn size_text(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let size = bytes as f64;
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KB", (size / KB).round()),
+        1_048_576..1_073_741_824 => format!("{} MB", (size / KB.powi(2) * 10.0).round() / 10.0),
+        _ => format!("{} GB", (size / KB.powi(3) * 100.0).round() / 100.0),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_ui::Locale;
+
     use super::*;
+
+    /// Each clear says what goes and what stays, and its button starts that one and no other.
+    #[test]
+    fn the_question_before_a_clear_says_what_goes_and_what_stays() {
+        let catalog = I18nCatalog::new(Locale::ZhCn);
+        let kept = catalog.text(Message::SettingsClearKeepsKey);
+        for (level, bytes, keychain, says) in [
+            (ClearLevel::Credentials, None, true, "并退出登录。"),
+            (ClearLevel::Data, None, false, "将删除全部数据。此操作不可撤销。"),
+            (ClearLevel::Data, Some(13_002_342), true, "将删除约 12.4 MB 数据。此操作不可撤销。"),
+        ] {
+            let node = clear_view(ClearQuestion { level, bytes }, keychain, &catalog);
+            node.validate().unwrap();
+            assert!(catalog.missing_keys(&node).is_empty());
+            let drawn = format!("{node:?}");
+            assert!(drawn.contains(says), "{level:?}: {drawn}");
+            assert_eq!(drawn.contains(kept), keychain, "{level:?}");
+            let sends = [CLEAR_CREDENTIALS, CLEAR_DATA].map(|command| drawn.contains(command));
+            assert_eq!(sends, [level == ClearLevel::Credentials, level == ClearLevel::Data]);
+        }
+        assert_eq!(press(UiIntent::Command(CLEAR_DATA)), Some(DialogPress::Clear(ClearLevel::Data)));
+        assert_eq!(press(UiIntent::Command(CLEAR_CREDENTIALS)), Some(DialogPress::Clear(ClearLevel::Credentials)));
+        let sizes = [900, 2_048, 1_572_864, 12 << 20, 1_610_612_736].map(size_text);
+        assert_eq!(sizes, ["900 B", "2 KB", "1.5 MB", "12 MB", "1.5 GB"]);
+    }
 
     #[test]
     fn a_name_without_a_word_is_none_and_one_answer_is_sent_at_a_time() {

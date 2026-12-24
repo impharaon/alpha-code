@@ -59,7 +59,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         icon,
         label,
         shortcut: Some(String::from("⌘1")),
-        count: usize::from(key == "nav/automations") * 3,
+        attention: (key == "nav/automations").then(|| (3, String::from("3 failed"))),
         is_selected: key == window.mode,
         is_last: key == "nav/settings",
     });
@@ -143,6 +143,33 @@ fn tab_to(rt: &mut Runtime<Window>, target: &str) {
     panic!("{target} is not reachable with Tab");
 }
 
+/// What a button of the narrow bar is called stands right of it with its shortcut, as in the released client:
+/// over the first one macOS has the buttons that close, minimise and zoom the window. The picture says nothing.
+#[test]
+fn what_a_button_of_the_narrow_bar_is_called_stands_right_of_it() {
+    let mut rt = runtime(Window::new());
+    for (key, name) in MODES.map(|(key, name, _)| (key, Some(name))).into_iter().chain([(ACCOUNT_KEY, None)]) {
+        rt.pointer_move(900.0, 400.0);
+        settle(&mut rt);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        let said = rt.help_tooltip();
+        let Some(name) = name else {
+            assert!(said.is_none(), "{key}: {said:?}");
+            continue;
+        };
+        let (words, place) = said.unwrap_or_else(|| panic!("{key} is not named"));
+        let failed = if key == "nav/automations" { " · 3 failed" } else { "" };
+        let says = std::iter::once(format!("{name}{failed}")).chain(caps("⌘1"));
+        assert_eq!(words, says.collect::<Vec<_>>().join(" "));
+        let button = rect(&rt, key);
+        assert!(place[0] >= button[0] + button[2], "{key}: {place:?} is not right of {button:?}");
+    }
+}
+
 /// The measures of the released client: the title bar, the narrow bar, the sidebar, the page and the rail.
 #[test]
 fn the_places_are_where_the_released_client_has_them() {
@@ -218,7 +245,9 @@ fn every_mode_and_the_page_keep_their_room_at_every_font_size() {
         for (key, label, _) in MODES {
             let [x, y, width, height] = rect(&rt, key);
             assert!(x >= 0.0 && y >= 44.0 && x + width <= 48.0 && y + height <= WINDOW.1, "{font_size}: {key}");
-            assert_eq!(shown(&rt, key).unwrap().label.as_deref(), Some(label));
+            let asks_for_something = key == "nav/automations";
+            let name = if asks_for_something { "Automations · 3 failed" } else { label };
+            assert_eq!(shown(&rt, key).unwrap().label.as_deref(), Some(name));
             press(&mut rt, key);
             assert_eq!(rt.state.mode, key, "{font_size}");
         }

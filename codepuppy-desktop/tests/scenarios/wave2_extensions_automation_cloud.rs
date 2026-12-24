@@ -217,6 +217,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(refused(&error), Some(&InstallRefusal::UndeclaredGrant(String::from("network"))));
     assert!(!ledger.exists(), "a refused package never reaches the ledger");
     let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     assert!(element(&rt, "customization/empty").is_some());
 
     // Install: one transaction, and the engine reads the full snapshot the ledger derives from it.
@@ -356,6 +357,7 @@ fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
     host.install_package(&install(&definition("office"), false, false)).unwrap();
     host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     press(&mut rt, "customization/installed-item");
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
     let enabled = |rt: &codepuppy_ui::host::Runtime<codepuppy_desktop::WindowShell>| {
@@ -526,7 +528,8 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
         Some(PackageRuntimeState::Active),
         "the rows read before stay"
     );
-    let rt = runtime(host.open_window(Surface::Customization), false);
+    let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     assert!(element(&rt, "customization/installed-item").is_some(), "the page is not shown empty");
 }
 

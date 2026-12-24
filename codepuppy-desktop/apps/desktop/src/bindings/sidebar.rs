@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::{ChatAge, ProjectChat, ProjectEntry};
 use codepuppy_ui::components::{Button, EmptyState, IconButton, Menu, MenuItem, Place, Skeleton};
@@ -12,9 +12,17 @@ use codepuppy_ui::{
     SideRow, SideSearch, SideSection, UiIntent, nodes,
 };
 use codepuppy_workspace::LayoutChange;
+use feature_automation::TaskFilter;
+use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 
 use crate::navigation::Surface;
+
+mod automations;
+mod customization;
+
+pub use automations::{FILTER_KEY, NEW_KEY, automations, task_key};
+pub use customization::{PackageList, REREAD_KEY, channel_key, customization, package_key};
 
 /// Key of the sidebar, and of the list a press in it names.
 pub const SIDEBAR: &str = "app/sidebar-body";
@@ -75,6 +83,16 @@ pub enum SidebarTarget {
     Arrange(LayoutChange),
     /// Asks for the list again.
     Retry,
+    /// A part of the Customization Center.
+    Channel(CustomizationChannel),
+    /// An installed package, on the page of the center.
+    Package(ItemRef),
+    /// Reads the installed packages again.
+    RereadPackages,
+    Automation(AutomationId),
+    NewAutomation,
+    /// Which automations are listed.
+    Automations(TaskFilter),
 }
 
 /// What stands left of a page, with where everything in it leads.
@@ -82,11 +100,13 @@ pub enum SidebarTarget {
 pub struct Sidebar {
     pub drawn: ContextualSidebar,
     targets: Vec<SidebarTarget>,
+    /// The second it was drawn in, if it says how long something runs.
+    drawn_in: Option<i64>,
 }
 
 impl Sidebar {
     fn new(title: ChoiceLabel) -> Sidebar {
-        Sidebar { drawn: ContextualSidebar::new(SIDEBAR, title), targets: Vec::new() }
+        Sidebar { drawn: ContextualSidebar::new(SIDEBAR, title), targets: Vec::new(), drawn_in: None }
     }
 
     /// A sidebar that only has a name.
@@ -101,6 +121,11 @@ impl Sidebar {
         self
     }
 
+    /// Whether it would say another time at `now` than it does.
+    pub fn is_late(&self, now: UtcTimestamp) -> bool {
+        self.drawn_in.is_some_and(|second| second != second_of(now))
+    }
+
     /// The press that does `target`.
     fn to(&mut self, target: SidebarTarget) -> UiIntent {
         self.targets.push(target);
@@ -111,9 +136,14 @@ impl Sidebar {
     pub fn target(&self, intent: UiIntent) -> Option<&SidebarTarget> {
         match intent {
             UiIntent::Choose { listbox: SIDEBAR, index } => self.targets.get(index),
+            UiIntent::Choose { listbox: FILTER_KEY, index } => automations::PLACES.get(index),
             _ => None,
         }
     }
+}
+
+const fn second_of(at: UtcTimestamp) -> i64 {
+    at.epoch_millis().div_euclid(1000)
 }
 
 /// Draws `sidebar`.
@@ -242,7 +272,7 @@ fn row(sidebar: &mut Sidebar, listed: &ProjectChat, all: &Projects<'_>, catalog:
         SideMark::Words(ChoiceLabel::Text(age_text(age, catalog)))
     };
     SideRow {
-        end: Some(end),
+        end: vec![end],
         menu: Some(menu.into()),
         level: SideLevel::Nested,
         is_selected: all.shown == Some(chat),

@@ -527,6 +527,7 @@ impl WindowShell {
     /// The buttons of the narrow bar while the window shows `surface`.
     fn modes<'a>(&self, surface: Surface, catalog: &'a I18nCatalog) -> Vec<ModeButton<'a>> {
         let registry = CommandRegistry::from_overrides(&self.host.keybinds());
+        let failed = self.host.failed_automations();
         let button =
             |(mode, page, command, icon, label): (SurfaceMode, Surface, Command, IconName, Message)| ModeButton {
                 key: page.tab_key(),
@@ -534,7 +535,8 @@ impl WindowShell {
                 label: catalog.text(label),
                 shortcut: Some(registry.shortcut_label(command, KeyPlatform::current()))
                     .filter(|keys| !keys.is_empty()),
-                count: 0,
+                attention: (mode == SurfaceMode::Automations && failed > 0)
+                    .then(|| (failed, catalog.filled(Message::ShellAutomationsFailed, &failed.to_string()))),
                 is_selected: surface.mode() == mode,
                 is_last: mode == SurfaceMode::Settings,
             };
@@ -797,6 +799,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
+            // While an input method has something open, for whichever chat, Rune asks no window but only what has
+            // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
+            .on_key_preview(typed_key)
             .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
                 if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
                     return;

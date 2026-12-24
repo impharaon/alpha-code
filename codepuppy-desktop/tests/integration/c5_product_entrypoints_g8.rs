@@ -1038,6 +1038,8 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+    press_only(&mut rt, "app/clear-dialog:confirm");
     until(&mut rt, "the reset", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
     assert!(!runs(first) && !runs(second), "no terminal is left");
     refresh(&mut other);

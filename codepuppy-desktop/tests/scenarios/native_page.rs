@@ -28,19 +28,21 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
+use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
@@ -53,7 +55,9 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 30] = [
+/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
+/// first two in a box of the system, which no page has.
+const PAGES: [&str; 34] = [
     "home",
     "chat",
     "composer",
@@ -71,6 +75,7 @@ const PAGES: [&str; 30] = [
     "wallet-failed",
     "wallet-sign-in",
     "extensions",
+    "extensions-installed",
     "automations",
     "chat-menu",
     "rename",
@@ -84,6 +89,9 @@ const PAGES: [&str; 30] = [
     "terminal",
     "preview",
     "code",
+    "clear-credentials",
+    "clear-data",
+    "tooltip",
 ];
 
 /// The pages of the rail, beside a chat whose model changed two files.
@@ -202,7 +210,9 @@ fn main() {
     app.begins(look == "dark");
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
-    app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+    if page != "tooltip" {
+        app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+    }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
     }
@@ -374,11 +384,29 @@ impl App<'_> {
                 self.press("customization/refresh");
                 self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
             }
+            "extensions-installed" => {
+                self.installs();
+                go(&mut self.rt, Surface::Customization);
+                self.until("the packages", |rt| says(rt, "开发工具包") && !says(rt, "正在生效"));
+            }
             "automations" => self.automates(),
             "chat-menu" => self.chat_menu(None),
             "rename" => self.chat_menu(Some("重命名")),
             "delete" => self.chat_menu(Some("删除")),
             "gone" => self.goes_back_to_a_deleted_chat(),
+            "clear-credentials" | "clear-data" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press(&format!("settings/{page}"));
+                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
+                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+            }
+            "tooltip" => {
+                let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();
+                self.rt.pointer_move(x, y);
+                for _ in 0..90 {
+                    self.rt.frame(1.0 / 60.0);
+                }
+            }
             "zoomed" => {
                 self.chats();
                 key(&mut self.rt, Key::Command('='), Mods::CMD);
@@ -498,6 +526,26 @@ impl App<'_> {
     fn chats(&mut self) {
         self.asks();
         self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+    }
+
+    /// Three packages, one of them switched off.
+    fn installs(&mut self) {
+        let mut loaded = HashMap::new();
+        for (id, name, is_on) in
+            [("video", "音视频", true), ("github", "GitHub", true), ("dev-kit", "开发工具包", false)]
+        {
+            let mut package = packages::definition(id);
+            package["id"] = json!(format!("package:{id}"));
+            package["presentation"]["locales"]["zh"]["displayName"] = json!(name);
+            let mut install = packages::install(&package, false, false);
+            if !is_on {
+                install.desired_state = DesiredState::Disabled;
+            }
+            self.host().install_package(&install).unwrap();
+            let key = PackageKey { id: install.package_id, scope: InstallScope::Global };
+            loaded.insert(key, packages::content(&package));
+        }
+        self.host().extensions_loaded(loaded);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

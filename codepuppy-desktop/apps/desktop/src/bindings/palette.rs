@@ -9,7 +9,7 @@ use codepuppy_ui::components::{CommandPalette, PaletteGroup, PaletteItem, Palett
 use codepuppy_ui::{Command, I18nCatalog, IconName, Message, Node, UiIntent};
 use feature_customization::{CustomizationChannel, ItemRef};
 
-use super::customization::channel_of;
+use super::customization::{channel_of, name_of};
 use super::sidebar::{SidebarTarget, settings_pages};
 
 /// Key of the field, and of the list below it.
@@ -135,7 +135,11 @@ pub fn files(paths: &[String], catalog: &I18nCatalog) -> Vec<PaletteEntry> {
 }
 
 /// The extensions that are installed, each once.
-pub fn extensions<'a>(installed: impl Iterator<Item = &'a LedgerPackage>, catalog: &I18nCatalog) -> Vec<PaletteEntry> {
+pub fn extensions<'a>(
+    installed: impl Iterator<Item = &'a LedgerPackage>,
+    language: &str,
+    catalog: &I18nCatalog,
+) -> Vec<PaletteEntry> {
     let entry = |package: &LedgerPackage| {
         let channel = channel_of(package);
         let icon = match channel {
@@ -148,7 +152,7 @@ pub fn extensions<'a>(installed: impl Iterator<Item = &'a LedgerPackage>, catalo
             InstallScope::Project { .. } => Message::PaletteInProject,
         };
         let words = |message: Message| Some(catalog.text(message).to_owned());
-        let item = PaletteItem::new(PaletteGroup::Extensions, icon, package.key.id.as_str());
+        let item = PaletteItem::new(PaletteGroup::Extensions, icon, name_of(package, language));
         let target = ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() };
         let item = PaletteItem { place: words(place), end: words(channel.message()), ..item };
         (item, PaletteTarget::Extension(channel, target))

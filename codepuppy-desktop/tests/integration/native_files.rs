@@ -211,9 +211,9 @@ fn a_folder_is_chosen_in_the_dialog_of_the_system_and_gone_back_to_from_the_list
     assert_eq!(directory(&rt).as_ref(), Some(&other));
     drop((rt, host));
 
-    // The next start is in the last one and knows them all.
+    // The next start is in the default one and knows them all.
     let (_host, mut rt) = desktop.start(false, Surface::Workspace);
-    until(&mut rt, "the last folder", |rt| directory(rt).as_ref() == Some(&other));
+    until(&mut rt, "the default folder", |rt| directory(rt).as_ref() == Some(&default));
     rail::of_folder(&mut rt, Message::WorkspaceSwitchFolder);
     until(&mut rt, "the list", |rt| folders(rt).len() == 3);
     assert_eq!(folders(&rt), [default_label.clone(), name(&other), name(&project)]);

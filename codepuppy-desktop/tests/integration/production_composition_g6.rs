@@ -753,6 +753,18 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     support::key(&mut rt, Key::Escape, Mods::NONE);
     step(&mut rt);
     assert_eq!(carrier.placement(page), placed);
+    // The question before a clear stays where a shortcut leads to another page.
+    host.set_surface(window, Surface::Settings);
+    step(&mut rt);
+    press(&mut rt, "settings/clear-data");
+    support::key(&mut rt, Key::Command('1'), Mods::CMD);
+    step(&mut rt);
+    let is_asked = |rt: &Runtime<WindowShell>| element(rt, "app/clear-dialog:confirm").is_some();
+    assert!(is_asked(&rt) && host.window(window).unwrap().surface == Surface::Conversation);
+    assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no question");
+    support::key(&mut rt, Key::Escape, Mods::NONE);
+    step(&mut rt);
+    assert_eq!((is_asked(&rt), carrier.placement(page)), (false, placed));
     host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
     step(&mut rt);
     assert!(carrier.backend().surface(page).is_none(), "closed with its folder");

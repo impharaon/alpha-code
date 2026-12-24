@@ -78,7 +78,7 @@ export const SURFACES: Record<string, Binding> = {
         'let session = desk.host.chat(one).unwrap().session.expect("the chat has its session");',
       ],
     },
-    seen: ["NEW_CHAT"],
+    seen: ["NEW_CHAT", "NEW_CHAT_KEY"],
     says: { gap: "新建对话" },
   },
   "route.session": {
@@ -103,7 +103,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");',
       ],
     },
-    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key"],
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key", "package_key", "REREAD_KEY"],
     says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {
@@ -973,7 +973,7 @@ export const COMMANDS: Record<string, Binding> = {
       ],
     },
     seen: ["ClearData", "begin_clear", "settings/clear-data"],
-    says: { gap: "二次确认" },
+    says: { gap: "连接器的密钥和登录" },
     published: /^label:清除数据/,
   },
   "help.static": {

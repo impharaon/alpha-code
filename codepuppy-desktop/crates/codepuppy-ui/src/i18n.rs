@@ -421,6 +421,26 @@ messages! {
         zh: "macOS 钥匙串里的 com.tide.codepuppy.desktop 会留下。加密的文件删掉后它什么也打不开；不想留的话，可以在“钥匙串访问”里删掉",
         en: "The com.tide.codepuppy.desktop entry in the macOS keychain stays. It opens nothing once the encrypted files are gone, and you can delete it in Keychain Access."
     }
+    SettingsClearCredentialsTitle = "settings.clear.credentials.title" { zh: "清除凭证", en: "Clear credentials" }
+    SettingsClearCredentialsDetail = "settings.clear.credentials.detail" {
+        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥与登录仍会保留。",
+        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys and sign-ins of connectors (MCP) stay."
+    }
+    SettingsClearCredentialsConfirm = "settings.clear.credentials.confirm" { zh: "清除并登出", en: "Clear and sign out" }
+    SettingsClearDataTitle = "settings.clear.data.title" { zh: "永久删除全部数据?", en: "Permanently delete all data?" }
+    SettingsClearDataAll = "settings.clear.data.all" {
+        zh: "将删除全部数据。此操作不可撤销。",
+        en: "This deletes all data. It can’t be undone."
+    }
+    SettingsClearDataSize = "settings.clear.data.size" {
+        zh: "将删除约 {} 数据。此操作不可撤销。",
+        en: "This deletes about {} of data. It can’t be undone."
+    }
+    SettingsClearDataDetail = "settings.clear.data.detail" {
+        zh: "· 应用数据(设置/日志/密钥/凭证)\n· 当前环境安装物\n· 会话数据库、项目元数据与引擎凭证\n\n不会触碰:你的项目文件、各项目内 .codepuppy 目录、其他应用的数据与配置。",
+        en: "· App data (settings, logs, keys, credentials)\n· Everything installed in this environment\n· The chat database, project metadata and engine credentials\n\nNot touched: your project files, the .codepuppy folder in each project, and the data and configuration of other apps."
+    }
+    SettingsClearDataConfirm = "settings.clear.data.confirm" { zh: "永久删除", en: "Delete permanently" }
     SettingsClearIncomplete = "settings.clear.incomplete" {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."
@@ -883,6 +903,11 @@ messages! {
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
     CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
+    CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
+    CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
+    CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
     CustomizationConsentAllow = "customization.consent.allow" { zh: "同意并继续安装", en: "Allow and install" }
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
@@ -959,6 +984,13 @@ messages! {
     }
     AutomationNotStarted = "automation.not-started" { zh: "任务没有启动，请重试", en: "The task didn’t start. Try again." }
     AutomationTaskBlank = "automation.task-blank" { zh: "请填写任务名称和内容", en: "Give the task a name and instructions." }
+    AutomationNew = "automation.new" { zh: "新建自动化", en: "New automation" }
+    AutomationPlaceLabel = "automation.place.label" { zh: "运行位置", en: "Runs on" }
+    AutomationPlaceAll = "automation.place.all" { zh: "全部", en: "All" }
+    AutomationPlaceLocal = "automation.place.local" { zh: "本机", en: "This Mac" }
+    AutomationPlaceCloud = "automation.place.cloud" { zh: "云端", en: "Cloud" }
+    AutomationNone = "automation.none" { zh: "没有任务", en: "No automations" }
+    AutomationUnreadable = "automation.unreadable" { zh: "读不到任务列表", en: "The automations can’t be read" }
     AutomationReportNoRerun = "automation.report.no-rerun" {
         zh: "查看报告不会重新运行任务",
         en: "Viewing a report doesn’t run the task again."
@@ -1225,6 +1257,13 @@ messages! {
     ShellChatsMore = "shell.chats.more" { zh: "显示另外 {} 个", en: "Show {} more" }
     ShellChatsFailed = "shell.chats.failed" { zh: "读不到项目与对话", en: "Projects and chats could not be read" }
     ShellChatsNone = "shell.chats.none" { zh: "还没有对话", en: "No chats yet" }
+    ShellCustomize = "shell.customize" { zh: "定制", en: "Customize" }
+    ShellPackages = "shell.packages" { zh: "已安装扩展包", en: "Installed packages" }
+    ShellPackagesLoading = "shell.packages.loading" { zh: "读取中…", en: "Reading…" }
+    ShellPackagesFailed = "shell.packages.failed" { zh: "读不到已安装列表", en: "The installed packages could not be read" }
+    ShellPackagesNone = "shell.packages.none" { zh: "还没有安装扩展包", en: "No packages installed yet" }
+    ShellPackageOfProject = "shell.package.of-project" { zh: "本项目", en: "This project" }
+    ShellAutomationsFailed = "shell.automations.failed" { zh: "{} 个任务上次运行失败", en: "Last run failed: {}" }
     ShellRetry = "shell.retry" { zh: "重试", en: "Try again" }
     ShellChatRunning = "shell.chat.running" { zh: "正在回答", en: "Answering" }
     ShellChatActions = "shell.chat.actions" { zh: "对话操作", en: "Chat actions" }

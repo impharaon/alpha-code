@@ -347,6 +347,9 @@ fn blank(text: &str) -> bool {
 
 type Clock = (u32, u32, Option<&'static str>);
 
+/// What to do can begin with the word for a whole hour: 「10 点整理周报」.
+const BEGIN_WITH_WHOLE: [&str; 7] = ["整理", "整合", "整改", "整顿", "整治", "整编", "整个"];
+
 /// `早上 9 点半`, `9 点 15 分`, `18:30`, `at 8`, `at 8:30 pm`. `directly` behind the days an hour may be a
 /// Chinese numeral too: 「学一点」 is no time.
 fn clock(place: Place<'_>, directly: bool) -> Option<(Clock, Place<'_>)> {
@@ -360,7 +363,8 @@ fn clock(place: Place<'_>, directly: bool) -> Option<(Clock, Place<'_>)> {
     let (hour, after) = if directly || part.is_some() { from.number() } else { from.digits() }?;
     let part = part.map(|(part, _)| PARTS_OF_DAY[part]);
     if let Some((_, after)) = after.spaces().word(&["点", "时"]) {
-        let after = after.maybe(&["钟", "整"]);
+        let is_word = |word: &&str| after.rest().starts_with(word);
+        let after = if BEGIN_WITH_WHOLE.iter().any(is_word) { after } else { after.maybe(&["钟", "整"]) };
         let (minute, after) = minutes(after.spaces()).unwrap_or((0, after));
         return Some(((hour, minute, part), after));
     }

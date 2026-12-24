@@ -43,6 +43,11 @@ fn a_day_and_a_time_are_a_schedule_and_the_rest_is_what_to_do() {
         ),
         ("每个周末上午 10 点，整理这周的议题", "0 10 * * 0,6", "整理这周的议题"),
         ("每周末 10 点 备份笔记", "0 10 * * 0,6", "备份笔记"),
+        // The whole hour, and the word that only begins like it.
+        ("每天 9 点整跑测试", "0 9 * * *", "跑测试"),
+        ("每天 9 点钟跑测试", "0 9 * * *", "跑测试"),
+        ("每周一 10 点整理周报", "0 10 * * 1", "整理周报"),
+        ("每天 18 点整合当天的记录", "0 18 * * *", "整合当天的记录"),
         // What an input method for Chinese writes between the two.
         ("每天 18:30；总结今日提交", "30 18 * * *", "总结今日提交"),
         ("每周一 9 点：整理周报", "0 9 * * 1", "整理周报"),

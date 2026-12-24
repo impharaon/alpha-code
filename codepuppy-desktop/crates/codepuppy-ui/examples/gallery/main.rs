@@ -39,7 +39,8 @@ fn main() {
     let spec = AppSpec {
         scenes: scenes![
             "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet",
-            "notices", "settings", "form", "catalog", "process", "approval", "page", "table", "nodes",
+            "notices", "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges",
+            "written", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty",
         ],
         ..AppSpec::new("Code Puppy", (760.0, 720.0), window, view)
     };

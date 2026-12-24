@@ -1629,7 +1629,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     match intent {
         UiIntent::Command(id) => command_action(props, id),
         UiIntent::Choose { listbox, index } => choose_action(props, listbox, index),
-        UiIntent::Link { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
+        UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 

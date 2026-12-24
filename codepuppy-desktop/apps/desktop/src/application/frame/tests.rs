@@ -12,6 +12,7 @@ use codepuppy_session::timeline::{
     TimelineEvent,
 };
 use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+use codepuppy_ui::components::Markdown;
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
 use feature_settings::{FontSlot, GeneralToggle};
 
@@ -286,9 +287,9 @@ fn rows(page: &Node) -> (usize, usize, Vec<String>) {
     let said = |row: &Node| {
         let Node::Column { children, .. } = row else { panic!("{row:?}") };
         let text = children.iter().find_map(|child| match child {
-            Node::Text { text, .. } | Node::LinkedText { text, .. } => Some(text.clone()),
+            Node::Text { text, .. } => Some(text.clone()),
             Node::ActionList { entries, .. } => entries.first().cloned(),
-            _ => None,
+            other => <&Markdown>::try_from(other).ok().map(|answer| answer.text.clone()),
         });
         text.unwrap()
     };

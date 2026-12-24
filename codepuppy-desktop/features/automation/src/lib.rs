@@ -609,11 +609,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                     .map(|row| FeatureAction::OpenRunReport(row.run.run_id.clone())),
             }
         }
-        UiIntent::Choose { .. }
-        | UiIntent::Link { .. }
-        | UiIntent::Placed { .. }
-        | UiIntent::Terminal { .. }
-        | UiIntent::Diff { .. } => None,
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 

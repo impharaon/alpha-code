@@ -219,13 +219,16 @@ impl ToolCardFolds<'_> {
     }
 }
 
-fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>) -> TimelineItemView {
+/// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
+fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
             MessageRole::User => {
                 TimelineItemView::UserText { message: row.message.id.clone(), text: text.text.clone() }
             }
-            MessageRole::Assistant => TimelineItemView::AssistantText { text: text.text.clone() },
+            MessageRole::Assistant => {
+                TimelineItemView::AssistantText { text: text.text.clone(), is_streaming: is_writing }
+            }
         },
         PartContent::Reasoning(reasoning) => TimelineItemView::Reasoning { summary: reasoning.summary.clone() },
         PartContent::ToolCall(call) => TimelineItemView::ToolCard(ToolCardView {
@@ -259,8 +262,19 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let first = timeline.first_row(&session.scroll_anchor(viewport), reasoning);
     page.anchor = first.map_or(TimelineAnchor::FollowTail, |item| TimelineAnchor::Pinned { item });
     page.total_rows = timeline.row_count(reasoning);
-    let rows = timeline.rows(feature_conversation::viewport(page.total_rows, page.anchor), reasoning);
-    page.timeline = rows.into_iter().map(|row| timeline_item(row, folds)).collect();
+    let in_view = feature_conversation::viewport(page.total_rows, page.anchor);
+    let rows = timeline.rows(in_view.clone(), reasoning);
+    let running = match timeline.status() {
+        ExecutionStatus::Running { turn_id } => Some(turn_id),
+        _ => None,
+    };
+    let last = page.total_rows.checked_sub(1);
+    let shown = in_view.zip(rows).map(|(place, row)| {
+        // A turn writes at the end. Before its first word the last row is one of the turn before.
+        let is_writing = Some(place) == last && running == Some(&row.message.turn_id);
+        timeline_item(row, folds, is_writing)
+    });
+    page.timeline = shown.collect();
 }
 
 /// The anchor the session domain keeps for the chat `id` once `page` was moved by `scroll`.

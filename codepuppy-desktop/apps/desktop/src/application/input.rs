@@ -975,7 +975,7 @@ pub(super) mod tests {
         rt.frame(0.0);
         let after = drawn(&rt);
         // What neither font has, such as Chinese, is drawn in another one before and after.
-        assert!(before.contains("Inter") && !after.contains("Inter"), "{before:?} and {after:?}");
+        assert!(before.contains("System Font") && !after.contains("System Font"), "{before:?} and {after:?}");
     }
 
     #[test]

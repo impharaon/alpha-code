@@ -763,10 +763,12 @@ impl Desk {
 
     /// The texts of the conversation `window` shows, as drawn.
     fn rows(&self, window: usize) -> Vec<String> {
-        let row = |key: &str| key.starts_with("conversation/item-") && key.ends_with(":body");
+        // The answers are of one paragraph, which is one block.
+        let row =
+            |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.map(|info| (info.key, info.text.or(info.label).unwrap_or_default())).collect();
+        let rows: BTreeMap<_, _> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
         rows.into_values().collect()
     }
 

@@ -10,7 +10,6 @@
 //! - [`theme`]: the CodePuppy [`DesktopTheme`]: the tokens of one look and the type scale.
 //! - [`icons`]: the line icons and the marks of other products and of vendors.
 //! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
-//! - [`links`]: the links of a Markdown text.
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`components`]: the components of the design system, which pages are made of.
@@ -27,7 +26,6 @@ mod diff;
 pub mod frame;
 pub mod i18n;
 pub mod icons;
-pub mod links;
 pub mod native_slot;
 pub mod render;
 pub mod sidebar;
@@ -75,7 +73,6 @@ pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count,
 pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, window_frame};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use icons::{BrandName, IconName, ProviderMark};
-pub use links::{TextLink, link_key, linked_text};
 pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
@@ -132,6 +129,8 @@ pub enum Role {
     Meter,
     Progressbar,
     Separator,
+    Tree,
+    TreeItem,
     /// Only room or a line: not read.
     Presentation,
     Terminal,
@@ -174,6 +173,8 @@ impl Role {
             Self::Meter => "meter",
             Self::Progressbar => "progressbar",
             Self::Separator => "separator",
+            Self::Tree => "tree",
+            Self::TreeItem => "treeitem",
             Self::Presentation => "presentation",
             Self::Terminal => "terminal",
         }
@@ -248,12 +249,6 @@ pub enum Node {
     Text {
         key: &'static str,
         text: String,
-    },
-    /// Text with links in it. A press on one arrives as [`UiIntent::Link`] with this node's key.
-    LinkedText {
-        key: &'static str,
-        text: String,
-        links: Vec<TextLink>,
     },
     Notice {
         key: &'static str,
@@ -434,7 +429,6 @@ impl Node {
             Self::Column { key, .. }
             | Self::Heading { key, .. }
             | Self::Text { key, .. }
-            | Self::LinkedText { key, .. }
             | Self::Notice { key, .. }
             | Self::Alert { key, .. }
             | Self::Button { key, .. }
@@ -464,7 +458,7 @@ impl Node {
         match self {
             Self::Column { .. } => Role::Group,
             Self::Heading { .. } => Role::Heading,
-            Self::Text { .. } | Self::LinkedText { .. } | Self::Code { .. } => Role::Text,
+            Self::Text { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
             Self::Button { .. } => Role::Button,
@@ -583,7 +577,7 @@ impl Node {
             | Self::Notice { message, .. }
             | Self::Alert { message, .. }
             | Self::Textbox { message, .. } => check_message(message),
-            Self::Text { .. } | Self::LinkedText { .. } | Self::Code { .. } => Ok(()),
+            Self::Text { .. } | Self::Code { .. } => Ok(()),
             Self::Button { message, command, .. } | Self::Switch { message, command, .. } => {
                 check_message(message)?;
                 check_command(command)
@@ -645,13 +639,7 @@ impl Node {
                             A11yNodeKey::new(listbox).map(|_| ()).map_err(|error| invalid(listbox, error))
                         }
                         Fact::Sends(
-                            Some(
-                                UiIntent::Placed { .. }
-                                | UiIntent::Link { .. }
-                                | UiIntent::Terminal { .. }
-                                | UiIntent::Diff { .. },
-                            )
-                            | None,
+                            Some(UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. }) | None,
                         ) => Ok(()),
                     };
                     if checked.is_ok() {

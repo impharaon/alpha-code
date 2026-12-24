@@ -152,8 +152,7 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["TIER_BUTTON", "attachment_input"],
-    absent: ["SlashCommand", "NSOpenPanel"],
-    says: { gap: "斜杠命令" },
+    says: { gap: "输入框旁" },
   },
   "overlay.model-picker": {
     action: "PickerAction",
@@ -174,8 +173,8 @@ export const SURFACES: Record<string, Binding> = {
       in: "a_stream_is_shown_and_stopped",
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
-    seen: ["conversation/item-"],
-    absent: ["pulldown_cmark"],
+    seen: ["conversation/item-", "Markdown"],
+    absent: ["DiagramFrame"],
     says: { gap: "Markdown" },
   },
   "overlay.settings": {
@@ -347,7 +346,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.session": {
     action: "chats_in",
-    unserved: 8,
+    unserved: 3,
     proof: {
       in: "the_next_start",
       says: [
@@ -356,14 +355,13 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
       ],
     },
-    seen: ["CHAT_SEARCH", "ListedChat", "open_chat_session"],
-    absent: ["session_stats", "export_session", "UNUserNotificationCenter"],
-    says: { gap: "八个通道" },
+    seen: ["CHAT_SEARCH", "ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key"],
+    absent: ["UNUserNotificationCenter"],
+    says: { gap: "三个通道", justification: "Markdown" },
     published: /^(session-.+|plugin-session-.+|show-notification|parse-markdown)$/,
   },
   "ipc.turn": {
     action: "EngineControl",
-    unserved: 3,
     proof: {
       in: "a_stream_is_shown_and_stopped",
       says: [
@@ -381,7 +379,7 @@ export const IPC: Record<string, Binding> = {
       in: "a_connector_asks_the_user",
       says: ["press(&mut run.rt, ELICITATION_SUBMIT);", 'assert!(run.told().contains("the user said friday"),'],
     },
-    seen: ["ELICITATION_SUBMIT", "ElicitationView"],
+    seen: ["ELICITATION_SUBMIT", "ElicitationView", "elicitation_page"],
     says: { gap: "表单能填写" },
     published: /elicitation\.ts$/,
   },
@@ -493,7 +491,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));",
       ],
     },
-    seen: ["FILES_KEY", "SaveFile", "workspace/file", "link_key"],
+    seen: ["FILES_KEY", "SaveFile", "workspace/file", "workspace/preview-text"],
     absent: ["installed_editors"],
     says: { gap: "编辑器" },
     published:
@@ -819,7 +817,7 @@ export const COMMANDS: Record<string, Binding> = {
       says: ["type_font_size(&mut other, 17);", "assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);"],
     },
     seen: ["font_size"],
-    absent: ["zoom_in", "ZoomIn"],
+    absent: ["zoom_in", "view.zoomIn"],
     says: { gap: "缩小" },
     published: /^view\.(resetZoom|zoomIn|zoomOut)$/,
   },
@@ -880,8 +878,7 @@ export const COMMANDS: Record<string, Binding> = {
         'run.wait("the end of the request to the model", |_| held.hung_up());',
       ],
     },
-    seen: ["EngineControl"],
-    says: { gap: "mod+period" },
+    seen: ["EngineControl", "STOP"],
     native: /^conversation\.stop$/,
   },
   "mode.chat": {
@@ -995,7 +992,7 @@ export const COMMANDS: Record<string, Binding> = {
         'until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);',
       ],
     },
-    seen: ["ConversationSendSteer"],
+    seen: ["ConversationSendSteer", "conversation/send-steer"],
     says: { gap: "插入" },
     native: /^(models\.picker\.toggle|conversation\.(send.*|reconcile))$/,
     published: /(?!)/,

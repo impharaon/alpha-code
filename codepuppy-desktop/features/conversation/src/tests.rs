@@ -75,7 +75,7 @@ fn timeline(reasoning: bool) -> Vec<TimelineItemView> {
             expanded: None,
         }),
         TimelineItemView::ToolCard(downgraded_card()),
-        TimelineItemView::AssistantText { text: String::from("会议有三个结论。") },
+        TimelineItemView::AssistantText { text: String::from("会议有三个结论。"), is_streaming: false },
         TimelineItemView::Artifact { label: String::from("会议纪要.docx"), preview: artifact() },
         TimelineItemView::TurnError { message: String::from("工具服务暂时不可用") },
     ];
@@ -350,8 +350,8 @@ fn tool_cards_transcripts_and_turn_errors_name_their_state() {
 
 #[test]
 fn the_window_follows_the_tail_or_starts_at_the_pinned_row() {
-    let many: Vec<TimelineItemView> =
-        (0..40).map(|index| TimelineItemView::AssistantText { text: format!("第 {index} 段") }).collect();
+    let said = |index| TimelineItemView::AssistantText { text: format!("第 {index} 段"), is_streaming: false };
+    let many: Vec<TimelineItemView> = (0..40).map(said).collect();
     let start_of = |props: &ViewProps| match view(props).find("conversation/timeline") {
         Some(Node::VirtualList { viewport_start, items, total_count, .. }) => {
             (*viewport_start, items.len(), *total_count)
@@ -369,7 +369,7 @@ fn the_window_follows_the_tail_or_starts_at_the_pinned_row() {
     // A row keeps its slot keys while it stays in view.
     for item in [5, 6] {
         let rt = runtime(&at(TimelineAnchor::Pinned { item }), Locale::ZhCn);
-        assert_eq!(element(&rt, "conversation/item-10:body").text.as_deref(), Some("第 10 段"));
+        assert_eq!(element(&rt, "conversation/item-10:body:block0").text.as_deref(), Some("第 10 段"));
     }
 }
 

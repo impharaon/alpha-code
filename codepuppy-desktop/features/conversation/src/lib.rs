@@ -19,9 +19,8 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::{
-    ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, linked_text, risk_tone,
-};
+use codepuppy_ui::components::{Markdown, markdown_link};
+use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
 
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
@@ -266,6 +265,8 @@ pub enum TimelineItemView {
     },
     AssistantText {
         text: String,
+        /// Whether the turn that runs still writes it.
+        is_streaming: bool,
     },
     /// Among the rows only while reasoning summaries are shown.
     Reasoning {
@@ -747,9 +748,8 @@ const fn chip_tone(status: ChipStatus) -> Tone {
 fn row_node(keys: &'static SlotKeys, item: &TimelineItemView, moving: bool) -> Node {
     let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
     let children = match item {
-        TimelineItemView::AssistantText { text: content } => {
-            let (text, links) = linked_text(content);
-            vec![Node::LinkedText { key: keys.body, text, links }]
+        TimelineItemView::AssistantText { text: content, is_streaming } => {
+            vec![Markdown::new(keys.body, content).streaming(*is_streaming).into()]
         }
         TimelineItemView::UserText { text: content, .. } => vec![
             text(content),
@@ -1280,19 +1280,19 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
-        UiIntent::Choose { listbox, index: 0 } => match mounted(props, |keys| keys.actions == listbox)? {
-            TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
-            TimelineItemView::ToolCard(card) => card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone())),
-            _ => None,
-        },
-        UiIntent::Link { text, index } => match mounted(props, |keys| keys.body == text)? {
-            TimelineItemView::AssistantText { text } => {
-                let link = linked_text(text).1.into_iter().nth(index)?;
-                Some(FeatureAction::OpenLink(link.target))
+        UiIntent::Choose { listbox, index } => {
+            match mounted(props, |keys| [keys.body, keys.actions].contains(&listbox))? {
+                TimelineItemView::AssistantText { text, .. } => markdown_link(text, index).map(FeatureAction::OpenLink),
+                TimelineItemView::Artifact { preview, .. } if index == 0 => {
+                    Some(FeatureAction::OpenPreview(preview.clone()))
+                }
+                TimelineItemView::ToolCard(card) if index == 0 => {
+                    card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone()))
+                }
+                _ => None,
             }
-            _ => None,
-        },
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
+        }
+        UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 
@@ -1305,7 +1305,6 @@ pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScro
         }
         UiIntent::Choose { .. }
         | UiIntent::Command(_)
-        | UiIntent::Link { .. }
         | UiIntent::Placed { .. }
         | UiIntent::Terminal { .. }
         | UiIntent::Diff { .. } => None,

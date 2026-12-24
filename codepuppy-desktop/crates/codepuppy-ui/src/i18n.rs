@@ -458,6 +458,8 @@ messages! {
     WorkspacePreviewZoomActual = "workspace.preview.zoom-actual" { zh: "原始大小", en: "Actual size" }
     WorkspacePreviewZoomOut = "workspace.preview.zoom-out" { zh: "缩小", en: "Zoom out" }
     WorkspacePreviewZoomIn = "workspace.preview.zoom-in" { zh: "放大", en: "Zoom in" }
+    WorkspacePreviewZoomLeast = "workspace.preview.zoom-least" { zh: "已经是最小", en: "Already at the smallest size" }
+    WorkspacePreviewZoomMost = "workspace.preview.zoom-most" { zh: "已经是最大", en: "Already at the largest size" }
     WorkspacePreviewNotLaidOut = "workspace.preview.not-laid-out" {
         zh: "无法还原原始版式，已改为呈现提取出的文字与表格。",
         en: "The original layout couldn’t be shown. This is the text and tables of the document."
@@ -482,8 +484,20 @@ messages! {
     }
     WorkspaceProducedChecked = "workspace.produced.checked" { zh: "已检查", en: "Checked" }
     WorkspaceProducedUnchecked = "workspace.produced.unchecked" { zh: "未经结构检查", en: "Structure not checked" }
+    WorkspacePreviewIsolated = "workspace.preview.isolated" { zh: "隔离", en: "Isolated" }
+    WorkspacePreviewReading = "workspace.preview.reading" { zh: "正在读取文件内容…", en: "Reading file…" }
+    WorkspaceFileMenu = "workspace.file.menu" { zh: "文件操作", en: "File actions" }
+    WorkspaceFilePrevious = "workspace.file.previous" { zh: "上一个文件", en: "Previous file" }
+    WorkspaceFileNoPrevious = "workspace.file.no-previous" { zh: "没有上一个文件", en: "No previous file" }
+    WorkspaceFileNext = "workspace.file.next" { zh: "下一个文件", en: "Next file" }
+    WorkspaceFileNoNext = "workspace.file.no-next" { zh: "没有下一个文件", en: "No next file" }
+    WorkspaceFileOpenWindow = "workspace.file.open-window" { zh: "在独立窗口打开", en: "Open in a separate window" }
     WorkspaceTurnLabel = "workspace.turn.label" { zh: "本回合变更", en: "Changes this turn" }
     WorkspaceTurnFiles = "workspace.turn.files" { zh: "{count} 个文件", en: "Files: {count}" }
+    WorkspaceTurnCounts = "workspace.turn.counts" {
+        zh: "{added} 处新增、{removed} 处删除",
+        en: "{added} additions, {removed} deletions"
+    }
     WorkspaceTurnLayout = "workspace.turn.layout" { zh: "对照视图", en: "Diff view" }
     WorkspaceTurnUnified = "workspace.turn.unified" { zh: "统一", en: "Unified" }
     WorkspaceTurnSplit = "workspace.turn.split" { zh: "拆分", en: "Split" }
@@ -1165,6 +1179,8 @@ messages! {
     EditCopy = "menu.edit.copy" { zh: "复制", en: "Copy" }
     EditPaste = "menu.edit.paste" { zh: "粘贴", en: "Paste" }
     EditSelectAll = "menu.edit.select-all" { zh: "全选", en: "Select All" }
+    LinkOpen = "menu.link.open" { zh: "打开链接", en: "Open Link" }
+    LinkCopy = "menu.link.copy" { zh: "复制链接", en: "Copy Link" }
     WindowMinimize = "menu.window.minimize" { zh: "最小化", en: "Minimize" }
     WindowClose = "menu.window.close" { zh: "关闭窗口", en: "Close Window" }
 
@@ -1185,6 +1201,10 @@ messages! {
     CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
     CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
     CommonLocation = "common.location" { zh: "位置", en: "Location" }
+    CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
+    CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
+    CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
     StatusIdle = "status.idle" { zh: "空闲", en: "Idle" }
     StatusPending = "status.pending" { zh: "等待中", en: "Waiting" }
@@ -1523,7 +1543,6 @@ impl I18nCatalog {
             Node::Column { .. }
             | Node::Row { .. }
             | Node::Text { .. }
-            | Node::LinkedText { .. }
             | Node::Code { .. }
             | Node::RasterImage { .. }
             | Node::NativeRegion { .. }

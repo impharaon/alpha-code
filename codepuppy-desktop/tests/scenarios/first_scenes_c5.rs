@@ -297,12 +297,6 @@ fn is_idle(rt: &Runtime<WindowShell>) -> bool {
     status == Some(ExecutionStatus::Idle) && host.pending_background_jobs() == 0
 }
 
-/// The texts of the chat a window shows, from the first to the last.
-fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
-    let rows = drawn(rt).into_iter();
-    rows.filter(|(key, _)| key.starts_with("conversation/item-") && key.ends_with(":body")).map(|row| row.1).collect()
-}
-
 impl<'a> Run<'a> {
     /// The application was started and has a window. Nothing is drawn yet.
     fn start(machine: &'a Machine) -> Self {

@@ -366,6 +366,15 @@ impl SessionService {
         self.snapshot.submissions.insert(message_id, record);
     }
 
+    /// The prompt `message_id` was never handed to the engine and never will be: it is no submission, and
+    /// its draft is as it was. Anything already known of it stays.
+    pub fn prompt_not_sent(&mut self, message_id: &MessageId) {
+        let is_sending = |record: &SubmissionRecord| record.state == SubmissionState::Sending;
+        if self.snapshot.submissions.get(message_id).is_some_and(is_sending) {
+            self.snapshot.submissions.remove(message_id);
+        }
+    }
+
     /// Applies what a send came back with to the submission it was for. The event stream may have
     /// settled it first: what is already certain (admitted, or definitely refused) stays.
     pub fn settle_prompt_submission(

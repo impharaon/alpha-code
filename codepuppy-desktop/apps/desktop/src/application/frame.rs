@@ -103,13 +103,13 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::FirstFrame);
-        core.diagnostics.frame().watch_current_thread();
-        core.diagnostics.enter_phase(codepuppy_contracts::runtime::StartupPhase::L1);
+        core.kernel.diagnostics.frame().watch_current_thread();
+        core.kernel.diagnostics.enter_phase(codepuppy_contracts::runtime::StartupPhase::L1);
         if let Some(state) = core.windows.get_mut(&window)
             && !state.links_ready
         {
             state.links_ready = true;
-            state.opening.extend(core.app.deep_links.mark_ready(window).into_iter().map(Opening::Link));
+            state.opening.extend(core.links.mark_ready(window).into_iter().map(Opening::Link));
             core.open_waiting(window);
         }
         let settings = core.settings.shared_snapshot();
@@ -119,19 +119,19 @@ impl DesktopHost {
         let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
         let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
         let (page, workspace) = core.page(window, &settings, &models).unzip();
-        let generation = core.generation;
-        let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);
-        let published_epoch = core.account.published_epoch;
+        let generation = core.kernel.generation;
+        let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
+        let published_epoch = core.account.epoch();
         let approval = core
             .windows
             .get(&window)
-            .and_then(|state| core.approvals.view.shown_in(state))
+            .and_then(|state| core.approvals.view().shown_in(state))
             .map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
         let Some(state) = core.windows.get_mut(&window) else {
             let look = DesktopTheme::for_env(ui.appearance.color_scheme, env, ui.appearance.font_size);
-            return Frame::Closed { locale: core.locale, theme: look.with_fonts(&ui.appearance) };
+            return Frame::Closed { locale: core.kernel.locale, theme: look.with_fonts(&ui.appearance) };
         };
         let summary = state.summary;
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));

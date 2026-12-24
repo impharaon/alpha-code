@@ -20,6 +20,7 @@ import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/nativ
 // The suites of G3's wire vectors, G8, G9, G10, T08 and what they stand on live beside their gates and run here, which is where the test gate looks.
 // Whatever starts a process or needs a folder or the history runs in native-architecture.test.ts.
 import "../../../../scripts/native-architecture/wire.cases"
+import { HOST_SOURCES } from "../../../../scripts/native-architecture/g5-host.cases"
 import "../../../../scripts/native-architecture/g8.test"
 import "../../../../scripts/native-architecture/g9.cases"
 import "../../../../scripts/native-architecture/g10.cases"
@@ -884,7 +885,8 @@ function g5Workspace() {
   ].join("\n"))
   files.set("features/conversation/src/lib.rs", files.get("features/conversation/src/lib.rs")!
     .replace("pub struct ViewProps;", "pub struct ViewProps {\n    pub show_reasoning_summaries: bool,\n}"))
-  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n")
+  for (const [file, code] of Object.entries(HOST_SOURCES)) files.set("apps/desktop/src/application/" + file, code)
+  files.set("apps/desktop/src/application/mod.rs", "pub mod conversation;\n\npub fn run() {}\n" + HOST_SOURCES["mod.rs"])
   files.set("apps/desktop/src/application/conversation.rs", [
     "use codepuppy_contracts::models::PreflightBlockReason;\nuse codepuppy_contracts::settings::{CodePuppySettings, SettingsWriteError};",
     "use crate::bindings::conversation as conversation_binding;",
@@ -1269,9 +1271,9 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "state.preedit.clone(), show_reasoning)", "state.preedit.clone(), false)")(tree)
+  const fixed = edit("apps/desktop/src/application/conversation.rs", "part.preedit.clone(), show_reasoning)", "part.preedit.clone(), false)")(tree)
   expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
-  const decided = edit("apps/desktop/src/application/models.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
+  const decided = edit("apps/desktop/src/application/conversation/sending.rs", "(SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline)",
     "(SendCheck::Ready { .. }, None) => Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
 })

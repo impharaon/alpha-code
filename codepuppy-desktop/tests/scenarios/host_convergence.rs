@@ -14,12 +14,13 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_account::Edition;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, SessionId, ToolOrigin,
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration, SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -34,6 +35,7 @@ use codepuppy_platform::Ed25519Verifier;
 use codepuppy_platform::network::http::{HttpExchangePort, HttpRequest, HttpResponse, TransportFailure};
 use codepuppy_platform::signature::CatalogSignatureVerifier;
 use codepuppy_preview::{PreviewBody, PreviewReadError, PreviewReadPort, PreviewStatus, ReadGrant};
+use codepuppy_session::SubmissionState;
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::{Command, Locale, ThemeChoice, approval_part_key};
 use feature_account::FeatureAction as AccountAction;
@@ -512,15 +514,49 @@ fn a_slow_file_and_a_slow_download_hold_up_no_decision_no_plan_and_no_change_of_
 
 /// ④: nobody looks at what the background did while presses go on. What is held stays within the places of
 /// the lane, however it ends: every accepted answer reaches the engine once under its own id though its
-/// window closed, and a host that ends while it is full returns by its deadline and says what it left.
+/// window closed, and a host that ends while it is full returns by its deadline with an end for each of
+/// them. The process ends then, as the application does: a reply that did not come back by its deadline is
+/// in the journal of the next start, and what was not begun waits for the user again and never happens.
 #[test]
 fn a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits() {
+    const QUITS_ON: &str = "CODEPUPPY_CONVERGENCE_QUITS_ON";
+    const SAYS: &str = "it ended ";
+    if let Some(path) = std::env::var_os(QUITS_ON) {
+        println!("{SAYS}{}", quit_with_a_full_host(&TempRoot::borrowed(path.into(), BuildChannel::Dev)));
+        std::process::exit(0);
+    }
     let root = TempRoot::new("c1-saturated", BuildChannel::Dev);
-    let composition = sealed_composition(&root);
+    let mut application = std::process::Command::new(std::env::current_exe().unwrap());
+    let name = "a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits";
+    let ended = application.args([name, "--exact", "--nocapture"]).env(QUITS_ON, &root.path).output().unwrap();
+    let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+    assert!(ended.status.success(), "{said}{}", String::from_utf8_lossy(&ended.stderr));
+    let (_, ends) = said.split_once(SAYS).unwrap();
+    let ends: serde_json::Value = serde_json::from_str(ends.trim()).unwrap();
+    let named = |what: &str| -> Vec<String> { serde_json::from_value(ends[what].clone()).unwrap() };
+
+    let asked: Vec<String> = (0..PLACES + 8).map(|n| format!("apr_{n:02}")).collect();
+    assert_eq!(named("sent"), asked[..4], "in order, and none that was waiting for the fourth");
+    let waiting: BTreeSet<String> = named("waiting").into_iter().collect();
+    assert_eq!(waiting, asked[3..].iter().cloned().collect(), "each of the others is a card again");
+    assert_eq!((ends["unconfirmed"].as_u64(), ends["notBegun"].as_u64()), (Some(2), Some(PLACES as u64 - 3)));
+    assert_eq!(ends["prompts"], serde_json::json!({ "first": "unconfirmed" }), "the second one was not sent");
+    assert_eq!(ends["drafts"], serde_json::json!(["first", "second"]), "and neither is gone");
+
+    // The next start finds the one answer nobody heard of.
+    let unresolved = root.compose().approval_journal.load().unwrap();
+    assert_eq!(unresolved.into_keys().collect::<Vec<_>>(), [request("apr_03")]);
+}
+
+/// Ends a host with more under way than its end has time for, and says what became of it.
+fn quit_with_a_full_host(root: &TempRoot) -> serde_json::Value {
+    let composition = sealed_composition(root);
     write_engine_models(&composition, &[(PLATFORM, "fable")]);
     let mut world = World::new(clock());
     let replies = RecordingReplies::new(&composition);
+    let prompts = ScriptedTransport::new(Vec::new(), Vec::new());
     world.replies = Some(Arc::clone(&replies));
+    world.prompts = Some(prompts.clone());
     world.inbox = Some(Arc::new(ModelInbox::default()));
     let host = start_host(&composition, config(Locale::ZhCn), &world);
     host.upsert_automation(hourly("auto-many")).unwrap();
@@ -541,6 +577,15 @@ fn a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits(
     assert_eq!(taken, PLACES, "nobody took an end back, however fast the worker was");
     wait_until("the changes are made", || load("automation").unread == PLACES);
 
+    // Two prompts, the first of which gets no answer.
+    let unanswered = prompts.hold();
+    let writers = ["first", "second"].map(|text| {
+        let window = host.open_window(Surface::Models).window();
+        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        window
+    });
+    unanswered.wait_entered(1);
     let gate = replies.hold();
     let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
     assert_eq!((0..asked.len()).filter(|_| allow().is_ok()).count(), PLACES);
@@ -554,12 +599,25 @@ fn a_full_host_ends_what_it_accepted_once_though_its_window_closes_and_it_quits(
     let begun = std::time::Instant::now();
     let report = host.shutdown(std::time::Duration::from_millis(300));
     assert!(begun.elapsed() < StepGate::PATIENCE, "the end waited for {:?}", begun.elapsed());
-    assert_eq!(report.unconfirmed_work, PLACES - 3, "the one on its way and those behind it");
     assert_eq!(load("automation").held(), 0, "the lane beside it ended what it had");
-    gate.open();
-    wait_until("the lane left behind", || replies.sent().len() == PLACES);
-    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
-    assert_eq!(answered, asked[..PLACES].iter().map(|name| request(name)).collect::<Vec<_>>(), "once each, in order");
+    assert_eq!((load("decision").held(), load("prompt").held()), (0, 0), "nothing is left without an end");
+    let sent = replies.sent().into_iter().map(|sent| sent.request.as_str().to_owned());
+    let prompts = host.session_snapshot().submissions.into_values().map(|record| {
+        let state = match record.state {
+            SubmissionState::Unconfirmed { .. } => "unconfirmed",
+            SubmissionState::Sending => "sending",
+            SubmissionState::Rejected { .. } => "refused",
+        };
+        (record.submission.text, state)
+    });
+    serde_json::json!({
+        "sent": sent.collect::<Vec<_>>(),
+        "waiting": pending(&host).iter().map(|request| request.as_str()).collect::<Vec<_>>(),
+        "unconfirmed": report.unconfirmed_work,
+        "notBegun": report.work_not_begun,
+        "prompts": prompts.collect::<BTreeMap<_, _>>(),
+        "drafts": writers.map(|window| host.draft(window)),
+    })
 }
 
 /// The background worker ends inside a decision: the decision is reported as unknown, its card is
@@ -593,8 +651,12 @@ fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
     assert_eq!(host.job_error(window), Some(HostError::Interrupted));
     assert_eq!(pending(&host), [request("apr_died"), request("apr_next")], "the desk decided neither");
     assert_eq!(replies.sent().len(), 1, "nothing is sent again on its own");
-    assert_eq!(allow(), Err(HostError::Busy(TaskSubmitError::WorkerStopped)));
-    assert_eq!(pending(&host).len(), 2, "a refused press keeps the card");
+    // Another worker decides what is pressed next.
+    allow().unwrap();
+    host.flush_background();
+    assert_eq!(pending(&host), [request("apr_next")]);
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, ["apr_died", "apr_died"].map(request), "by the user, not by itself");
 }
 
 /// Two windows show one session, each in its own project. "Always" is remembered for the project
@@ -823,9 +885,14 @@ fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_
     assert_eq!(session.unsettled().count(), accepted, "each stays open for the read-only check");
     assert!(session.admitted.is_empty());
     assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
-    let gone = Err(HostError::Busy(TaskSubmitError::WorkerStopped));
-    assert_eq!(host.conversation_action(window, ConversationAction::Send), gone);
-    assert_eq!(host.draft(window), format!("waiting {waiting}"));
+    // What the user sends next goes out: another worker is there.
+    let next = format!("waiting {waiting}");
+    assert_eq!(host.draft(window), next);
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    host.flush_background();
+    let sent: Vec<String> = transport.submitted().into_iter().map(|sent| sent.text).collect();
+    assert_eq!(sent, [String::from("first"), next]);
+    assert_eq!(host.draft(window), "");
 }
 
 /// The account changes while a prompt is on its way: the answer the earlier account got is not the
@@ -863,6 +930,57 @@ fn a_prompt_answered_after_an_account_switch_is_checked_by_its_id_and_not_sent_a
     assert_eq!((transport.submitted().len(), transport.probe_count()), (1, 1));
     assert_eq!(host.chat(window).unwrap().session, sent[0].session_id);
     assert_eq!(host.draft(window), "");
+}
+
+/// The engine is another one, the window shows another folder or is closed by the time a prompt is
+/// answered: the engine that took it says so for its id, whoever runs now, and what the window went on to
+/// stays as it is.
+#[test]
+fn a_prompt_is_admitted_by_its_id_whatever_became_of_its_engine_its_folder_and_its_window() {
+    for gone in ["engine", "folder", "window"] {
+        let root = TempRoot::new("c1-moved-on", BuildChannel::Dev);
+        let composition = root.compose();
+        write_engine_models(&composition, &[(PLATFORM, "fable")]);
+        let other = root.path.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+        let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+        let (window, stays) = (host.open_window(Surface::Models).window(), host.open_window(Surface::Models).window());
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("on its way"))).unwrap();
+        host.conversation_action(stays, ConversationAction::EditDraft(String::from("not sent"))).unwrap();
+        let gate = transport.hold();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        gate.wait_entered(1);
+        match gone {
+            "engine" => host.session_stream_reconnected(EngineGeneration::new(GENERATION.get() + 1)),
+            "folder" => {
+                let path = other.to_string_lossy().into_owned();
+                host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
+                wait_until("the other folder", || {
+                    host.poll_background();
+                    host.chat(window).is_some_and(|chat| chat.directory.as_str().ends_with("other"))
+                });
+                let typed = ConversationAction::EditDraft(String::from("in the other folder"));
+                host.conversation_action(window, typed).unwrap();
+            }
+            _ => host.close_window(window),
+        }
+        gate.open();
+        host.flush_background();
+
+        let (sent, session) = (transport.submitted(), host.session_snapshot());
+        assert_eq!((sent.len(), transport.probe_count()), (1, 0), "{gone}");
+        assert_eq!(session.unsettled().count(), 0, "{gone}");
+        assert_eq!(session.admitted[sent[0].session_id.as_ref().unwrap()], [sent[0].message_id.clone()], "{gone}");
+        assert_eq!((host.draft(stays).as_str(), host.chat(stays).unwrap().session), ("not sent", None), "{gone}");
+        let shown = host.chat(window).map(|chat| (chat.session, host.draft(window)));
+        let expected = match gone {
+            "engine" => Some((sent[0].session_id.clone(), String::new())),
+            "folder" => Some((None, String::from("in the other folder"))),
+            _ => None,
+        };
+        assert_eq!(shown, expected, "{gone}");
+    }
 }
 
 /// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of

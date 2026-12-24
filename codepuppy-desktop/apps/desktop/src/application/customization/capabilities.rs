@@ -7,7 +7,7 @@ use codepuppy_contracts::runtime::{ActivationPolicy, AuthorizationState};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_storage::packages_db::{LedgerComponentKind, PackageKey};
 
-use super::extensions_host::PackageView;
+use super::super::extensions_host::PackageView;
 use super::*;
 use crate::runtime::capability_cache::{
     CapabilityReadError, PackageMetadata, PackageStamp, PackageStanding, ToolMetadata,
@@ -73,12 +73,17 @@ impl CapabilitySource for CommittedRows<'_> {
     }
 }
 
-impl HostCore {
-    /// Shows `view` as the installed packages. The capability snapshot forgets exactly the packages
-    /// that differ from the ones shown before.
-    pub(super) fn show_extensions(&mut self, view: ExtensionsView) {
-        let before = std::mem::replace(&mut self.extensions.view, view);
-        let now = &self.extensions.view;
+impl ExtensionsScope {
+    /// Shows what a look at the host found, unless a later one is shown already. The capability snapshot
+    /// forgets exactly the packages that differ from the ones shown before.
+    pub(super) fn show(&mut self, look: ExtensionsLook) {
+        let ExtensionsLook { number, view } = look;
+        if number <= self.seen {
+            return;
+        }
+        self.seen = number;
+        let before = std::mem::replace(&mut self.view, view);
+        let now = &self.view;
         for row in &now.packages {
             match before.packages.iter().find(|old| old.package.key == row.package.key) {
                 Some(old) if old.package != row.package => {
@@ -99,25 +104,27 @@ impl HostCore {
         // Read ahead of the first send. The rows are in memory, so this cannot wait for the ledger.
         self.capabilities.warm(&CommittedRows { view: now, project: None }).ok();
     }
+}
 
+impl HostCore {
     /// Takes the capability snapshot of a send from `window`'s chat. It never holds up the send: the
     /// engine reads the published runtime snapshot itself.
-    pub(super) fn capabilities_for_send(&mut self, window: WindowId) {
-        let lookup = self.clock.monotonic();
-        let account = self.account.host.as_ref().map(|account| account.service.snapshot());
+    pub(in crate::application) fn capabilities_for_send(&mut self, window: WindowId) {
+        let lookup = self.kernel.clock.monotonic();
+        let account = self.account.service().map(|account| account.snapshot());
         let chat = self.chat_project(window);
         let versions = SnapshotVersions {
-            account_epoch: self.account.published_epoch,
+            account_epoch: self.account.epoch(),
             credential_epoch: CredentialEpoch(account.map_or(0, |account| account.credential_generation.get())),
-            engine_generation: self.server.engine_generation,
+            engine_generation: self.server.generation(),
             config_revision: self.settings.shared_snapshot().ui.as_ref().map(|ui| ui.revision.clone()),
             policy_revision: None,
-            registration: self.registrations,
+            registration: self.server.registrations(),
             workspace: chat.as_ref().map(|(_, workspace, _)| (workspace.clone(), true)),
         };
         let project = chat.as_ref().map(|(project, ..)| project);
         let rows = CommittedRows { view: &self.extensions.view, project };
-        self.capabilities.snapshot_for_send(&versions, &rows).ok();
-        self.diagnostics.record_permission_context(lookup, self.clock.monotonic());
+        self.extensions.capabilities.snapshot_for_send(&versions, &rows).ok();
+        self.kernel.diagnostics.record_permission_context(lookup, self.kernel.clock.monotonic());
     }
 }

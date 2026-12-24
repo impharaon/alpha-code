@@ -18,7 +18,7 @@ use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemorySc
 
 use super::background::TICK_EVERY;
 use crate::composition::local::{DesktopMemory, MemoryContext};
-use crate::runtime::{DrainOutcome, LaneGauge, LaneOutcome, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane};
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -180,7 +180,7 @@ impl MemoryWorker {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().filter_map(|outcome| match outcome {
             LaneOutcome::Completed { result, .. } => result,
-            LaneOutcome::Aborted { meta: refused } => refused,
+            LaneOutcome::Aborted { meta: refused } | LaneOutcome::NotBegun { meta: refused } => refused,
         }));
         ready.sort_by_key(|done| done.seq);
         ready
@@ -201,11 +201,17 @@ impl MemoryWorker {
         self.settled(ended)
     }
 
-    /// [`Self::finish`] for as long as `deadline` allows; the jobs left are counted. For the end of
-    /// the application.
-    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<MemoryDone> {
-        let DrainOutcome { ended, unconfirmed } = self.lane.finish_until(deadline);
-        DrainOutcome { ended: self.settled(ended), unconfirmed }
+    /// [`Self::finish`] for as long as `deadline` allows. For the end of the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> Vec<MemoryDone> {
+        let ended = self.lane.finish_until(deadline);
+        self.settled(ended)
+    }
+
+    /// How every job ended that is left once the worker was stopped, counted in `left`.
+    pub fn end(&mut self, left: &mut LeftWork) -> Vec<MemoryDone> {
+        let ended = self.lane.end();
+        left.count(&ended);
+        self.settled(ended)
     }
 
     /// Accepts nothing more; what was accepted still runs.

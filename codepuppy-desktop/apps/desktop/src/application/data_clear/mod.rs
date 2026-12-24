@@ -39,9 +39,37 @@ pub(super) const CLEAR_FAILED: HostError = HostError::OperationRefused(codepuppy
 /// it, also when the worker ended in between.
 type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
 
+/// The one-click data clear of the data root.
+pub(super) struct ClearScope {
+    wiper: DataRootWiper,
+    clear: DataClear,
+}
+
+impl ClearScope {
+    pub(super) fn start(wiper: DataRootWiper) -> Self {
+        Self { wiper, clear: DataClear::default() }
+    }
+
+    /// The folder a clear empties.
+    pub(super) fn root(&self) -> &std::path::Path {
+        self.wiper.root()
+    }
+
+    /// Whether a clear is under way.
+    pub(super) fn is_running(&self) -> bool {
+        self.clear.is_running()
+    }
+}
+
+/// What a clear has the host do.
+pub(super) enum ClearDone {
+    /// Go on by how a step of it ended.
+    Step(ClearReceipt),
+}
+
 /// The state of this use case.
 #[derive(Default)]
-pub(super) struct DataClear {
+struct DataClear {
     coordinator: DataClearCoordinator,
     /// The clear a window pressed for, until it ended.
     pressed: Option<PressedClear>,
@@ -67,7 +95,7 @@ struct PressedClear {
 
 /// The step of a pressed clear that a background job does, by which its end is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ClearTicket {
+struct ClearTicket {
     window: WindowId,
     generation: ClearGeneration,
 }
@@ -104,6 +132,9 @@ struct Around {
 enum ClearEffect {
     /// Do this step in the background.
     Quiesce(Quiesce),
+    /// What the windows hold of the data root is forgotten, right before it is emptied: what is typed from
+    /// then on is not of it. When it is emptied `again`, only what was begun in it beside goes.
+    Leave { again: bool },
     /// Forget the credentials and, for a data clear, empty the data root, in the background after `pause`.
     Wipe(Wipe),
     /// The step that wipes was lost, and the lane takes no other: do here what the leave still allows.
@@ -147,11 +178,11 @@ impl PressedClear {
 }
 
 impl DataClear {
-    pub(super) fn phase(&self) -> &ClearPhase {
+    fn phase(&self) -> &ClearPhase {
         self.coordinator.phase()
     }
 
-    pub(super) fn is_running(&self) -> bool {
+    fn is_running(&self) -> bool {
         matches!(
             self.phase(),
             ClearPhase::Quiescing { .. } | ClearPhase::ReadyToWipe { .. } | ClearPhase::Wiping { .. }
@@ -241,6 +272,9 @@ impl DataClear {
         pressed.running.ended();
         pressed.until = around.at + CLEAR_WITHIN;
         pressed.held = Arc::new(Mutex::new(Some(leave)));
+        if pressed.level == ClearLevel::Data {
+            effects.push(ClearEffect::Leave { again: false });
+        }
         effects.push(pressed.wipe(Duration::ZERO));
         self.pressed = Some(pressed);
     }
@@ -258,6 +292,7 @@ impl DataClear {
     ) {
         let alone = !around.writing && !around.terminals && pressed.wiped_at == Some(around.submitted);
         if quiet && !alone && around.at < pressed.until {
+            effects.push(ClearEffect::Leave { again: true });
             effects.push(pressed.wipe(CLEAR_RECHECK));
             self.pressed = Some(pressed);
             return;
@@ -300,12 +335,12 @@ fn take(held: &HeldWipe) -> Option<WipeAuthorization> {
 
 impl ClearTicket {
     /// The window that pressed, which hears how it ended.
-    pub(super) const fn window(self) -> WindowId {
+    const fn window(self) -> WindowId {
         self.window
     }
 
     /// What is known of the step once its worker ended before it.
-    pub(super) const fn lost(self) -> ClearReceipt {
+    const fn lost(self) -> ClearReceipt {
         ClearReceipt { ticket: self, ended: StepEnded::Lost(HostError::Interrupted) }
     }
 }

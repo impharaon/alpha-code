@@ -16,8 +16,8 @@ use feature_settings::{
     SettingsTextField, ViewProps as SettingsProps,
 };
 
+use crate::application::WindowMemory;
 use crate::composition::{SettingsPortsBox, short_revision};
-use crate::windows::WindowMemory;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`

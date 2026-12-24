@@ -10,9 +10,9 @@ impl HostCore {
         state.summary.surface = surface;
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
-            state.collapsed_approvals.clear();
+            self.unfold_approvals(window);
         }
-        self.generation += 1;
+        self.kernel.redraw();
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
@@ -23,7 +23,7 @@ impl HostCore {
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
-        let locale = self.core.borrow().locale;
+        let locale = self.core.borrow().kernel.locale;
         self.open_window_with(surface, locale, None)
     }
 
@@ -32,13 +32,13 @@ impl DesktopHost {
         // A new window composes in the workspace named on the command line or chosen last; without one
         // it starts with no chat (a chat link can still open one in it) and a chat action says that no
         // workspace is open. The data root is never a workspace.
-        let folder = self.core.borrow().workspace.default_directory.clone();
+        let folder = self.core.borrow().workspace.default_directory().cloned();
         self.add_window(surface, locale, theme, folder)
     }
 
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
-        let locale = self.core.borrow().locale;
+        let locale = self.core.borrow().kernel.locale;
         self.add_window(Surface::Models, locale, None, Some(folder))
     }
 
@@ -50,7 +50,7 @@ impl DesktopHost {
         folder: Option<CanonicalDirectory>,
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
-        let window = core.ids.mint_window_id();
+        let window = core.kernel.ids.mint_window_id();
         let summary = WindowSummary { surface, theme, locale, picker_open: false };
         // A staged start looks the folder up once the window drew its first frame.
         let (now, later) = match folder {
@@ -63,7 +63,7 @@ impl DesktopHost {
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(Opening::Folder));
         core.windows.insert(window, state);
-        core.generation += 1;
+        core.kernel.redraw();
         core.observe_memory(Some(window));
         let workspace =
             core.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone());
@@ -80,18 +80,14 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.windows.remove(window);
         core.close_wallet(window);
-        core.app.deep_links.window_gone(window);
+        core.links.window_gone(window);
+        core.kernel.window_gone(window);
         core.give_up_unconfirmed(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         core.leave_workspaces(window);
-        let keys: Vec<DraftKey> =
-            core.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
-        for key in keys {
-            // Discarding a draft cannot fail.
-            core.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
-        }
-        core.generation += 1;
+        core.discard_drafts(window);
+        core.kernel.redraw();
     }
 
     /// The chat `window` composes in.
@@ -101,7 +97,7 @@ impl DesktopHost {
 
     /// The leases `window` holds now (its terminals); they go back when it closes.
     pub fn window_leases(&self, window: WindowId) -> Vec<ResourceLease> {
-        self.core.borrow().windows.leases_of(window).into_iter().map(|held| held.lease).collect()
+        self.core.borrow().leases_of(window)
     }
 
     /// Every open window, the oldest first.
@@ -130,7 +126,7 @@ impl DesktopHost {
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
         let shown = state.presented.as_ref().map(|presented| &presented.settings);
-        state.rendered_generation != core.generation || shown != Some(&published.ui)
+        state.rendered_generation != core.kernel.generation || shown != Some(&published.ui)
     }
 
     /// Selects the surface whose navigation tab is `key`.
@@ -165,14 +161,10 @@ impl DesktopHost {
                 return self.automation_action(window, AutomationAction::RunNow(id));
             }
             CommandRoute::ToggleTheme => {
-                let mut core = self.core.borrow_mut();
-                let saved = core.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
-                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-                state.switch_scheme(saved);
-                core.generation += 1;
+                self.core.borrow_mut().switch_scheme(window)?;
             }
             CommandRoute::SignIn => {
-                let edition = self.core.borrow().account.host.as_ref().map(|account| account.edition);
+                let edition = self.core.borrow().account.edition();
                 let edition = edition.ok_or(HostError::AccountUnavailable)?;
                 return self.account_action(window, AccountAction::SignIn(edition));
             }
@@ -181,7 +173,7 @@ impl DesktopHost {
                 // account signs out nothing.
                 let epoch = {
                     let core = self.core.borrow();
-                    if core.account.host.is_none() {
+                    if core.account.service().is_none() {
                         return Err(HostError::AccountUnavailable);
                     }
                     core.shown_epoch(window)
@@ -192,11 +184,7 @@ impl DesktopHost {
             CommandRoute::NewWindow => {
                 let WindowSummary { locale, theme, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
                 let opened = self.open_window_with(Surface::Models, locale, theme).window();
-                let mut core = self.core.borrow_mut();
-                let unsaved_scheme = core.windows.get(&window).and_then(|state| state.unsaved_scheme);
-                if let Some(state) = core.windows.get_mut(&opened) {
-                    state.unsaved_scheme = unsaved_scheme;
-                }
+                self.core.borrow_mut().keep_unsaved_scheme(window, opened);
             }
         }
         Ok(())
@@ -204,7 +192,7 @@ impl DesktopHost {
 
     /// The settings section `window` shows.
     pub fn settings_section(&self, window: WindowId) -> Option<SettingsSectionTab> {
-        self.core.borrow().windows.get(&window).map(|state| state.section)
+        self.core.borrow().windows.get(&window).map(|state| state.parts.settings().section())
     }
 
     /// The Customization Center channel `window` shows, with the entry selected in it.
@@ -213,12 +201,12 @@ impl DesktopHost {
         window: WindowId,
     ) -> Option<(feature_customization::CustomizationChannel, Option<feature_customization::ItemRef>)> {
         let core = self.core.borrow();
-        let state = core.windows.get(&window)?;
-        Some((state.customization.channel, state.customization.selected.clone()))
+        let page = core.windows.get(&window)?.parts.extensions();
+        Some((page.channel(), page.selected().cloned()))
     }
 
     /// The automation selected on `window`'s automations page.
     pub fn selected_automation(&self, window: WindowId) -> Option<codepuppy_contracts::entities::AutomationId> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.automation.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.parts.automation().selected().cloned())
     }
 }

@@ -22,7 +22,7 @@ use codepuppy_storage::CredentialFileStore;
 
 use super::*;
 use crate::bootstrap::LaterLaunch;
-use crate::runtime::{CacheCounters, DROP_GRACE, ResourceKind, ShutdownReport};
+use crate::runtime::{DROP_GRACE, ResourceKind, ShutdownReport};
 
 /// How long the schedule without a window rests between two looks while work is on its way, and while
 /// there is none.
@@ -47,24 +47,10 @@ pub enum BackgroundResume {
     NothingScheduled,
 }
 
-/// A send pressed before it was known which models there are.
-pub(super) struct HeldSend {
-    pub(super) window: WindowId,
-    pub(super) key: DraftKey,
-    pub(super) directory: CanonicalDirectory,
-    pub(super) delivery: PromptDelivery,
-}
-
 /// What a staged start still has to restore.
 pub(super) struct StagedStart {
     order: StartOrder,
     models_due: bool,
-    /// What is stored about models was read, or is known not to be readable.
-    models_known: bool,
-    /// Somebody asked which models there are before that.
-    models_asked: bool,
-    /// Sends pressed before that, one per draft. They go out once it is known.
-    held: Vec<HeldSend>,
     schedule_due: bool,
     extensions_due: bool,
     /// Where the stored sign-in is read from, until it is.
@@ -84,9 +70,6 @@ impl StagedStart {
         Self {
             order,
             models_due: staged,
-            models_known: !staged,
-            models_asked: false,
-            held: Vec::new(),
             schedule_due: staged,
             extensions_due: staged,
             account_due: staged.then_some(credentials),
@@ -129,68 +112,19 @@ impl StagedStart {
         self.account_due = Some(credentials);
     }
 
-    /// Whether the models of the last run are still to be read; the question is kept until they are.
-    pub(super) const fn waits_for_models(&mut self) -> bool {
-        self.models_asked |= !self.models_known;
-        !self.models_known
-    }
-
-    /// Keeps `send` until the models of the last run are read. A second press on the same draft is
-    /// the same send. Hands it back when they are.
-    pub(super) fn hold(&mut self, send: HeldSend) -> Result<(), HeldSend> {
-        if self.models_known {
-            return Err(send);
-        }
-        self.held.retain(|held| held.key != send.key);
-        self.held.push(send);
-        Ok(())
-    }
-
-    /// The models are read. Returns whether somebody asked for them before, and the sends that wait.
-    pub(super) fn models_restored(&mut self) -> (bool, Vec<HeldSend>) {
-        self.models_known = true;
-        (std::mem::replace(&mut self.models_asked, false), std::mem::take(&mut self.held))
-    }
-
     pub(super) const fn account_restored(&mut self) {
         self.account_known = true;
-    }
-}
-
-/// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
-/// its first frame, or an engine that asks about the installed packages before that.
-pub(super) struct ExtensionsRestore {
-    pub(super) due: Mutex<bool>,
-    pub(super) source: PackagesLedgerSource,
-    pub(super) snapshot: ExtensionRuntimeSnapshotStore,
-    pub(super) generation: EngineGeneration,
-    pub(super) clock: Arc<dyn ClockPort>,
-}
-
-impl ExtensionsRestore {
-    /// Opens, recovers and publishes the ledger into `host` unless that was done. Whoever comes
-    /// meanwhile waits for it.
-    pub(super) fn run(&self, host: &Mutex<ExtensionsHost>) {
-        let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
-        if !std::mem::replace(&mut *due, false) {
-            return;
-        }
-        let ledger = self.source.open();
-        let mut opened = ExtensionsHost::open(ledger, self.snapshot.clone(), self.generation, self.clock.as_ref());
-        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
-        opened.take_over(&mut held);
-        *held = opened;
     }
 }
 
 impl HostCore {
     /// Notes that `part` of L2 is being restored, and why.
     pub(super) fn note_restore(&self, part: &'static str) {
-        self.diagnostics.enter_phase(StartupPhase::L2);
+        self.kernel.diagnostics.enter_phase(StartupPhase::L2);
         let (policy, reason) = self.start.trigger;
-        let Ok(trigger) = self.ids.mint_request_id() else { return };
+        let Ok(trigger) = self.kernel.ids.mint_request_id() else { return };
         if let Ok(record) = ActivationRecord::new(policy, reason, LifecycleScope::Application, trigger, part) {
-            self.diagnostics.record_service(record);
+            self.kernel.diagnostics.record_service(record);
         }
     }
 
@@ -218,11 +152,7 @@ impl HostCore {
         if !self.start.models_due {
             return Ok(());
         }
-        let (registration, custom) = (Arc::clone(&self.registration), self.custom.store.clone());
-        self.queue_job(None, HostJob::Models, move || HostOutcome::Models {
-            engine: registration.snapshot(),
-            custom: custom.read_document(),
-        })?;
+        self.read_stored_models()?;
         self.start.models_due = false;
         self.note_restore("model-catalog");
         Ok(())
@@ -231,8 +161,8 @@ impl HostCore {
     /// Waits until what is stored about models is known. Off the frame only.
     pub(super) fn finish_models(&mut self) -> Result<(), TaskSubmitError> {
         self.restore_models()?;
-        if !self.start.models_known {
-            let ended = self.tasks.finish();
+        if !self.models.is_known() {
+            let ended = self.kernel.lanes.host.finish();
             self.absorb_jobs(ended);
         }
         Ok(())
@@ -240,7 +170,7 @@ impl HostCore {
 
     /// The proof that this process is the one of the data root; `None` for a host that only looks at it.
     pub(super) fn root_ownership(&self) -> Option<RootOwnership> {
-        self.instance.as_ref().map(|instance| instance.ownership().clone())
+        self.kernel.instance.as_ref().map(|instance| instance.ownership().clone())
     }
 
     /// Reads the automations and reconciles unfinished runs read-only, on the automation lane.
@@ -248,21 +178,10 @@ impl HostCore {
         if !self.start.schedule_due {
             return Ok(());
         }
-        let work = self.schedule_restore();
-        self.queue_job(None, HostJob::Automation, move || HostOutcome::Automation { result: Ok(()), view: work() })?;
+        self.open_stored_automations()?;
         self.start.schedule_due = false;
         self.note_restore("scheduler");
         Ok(())
-    }
-
-    fn schedule_restore(&self) -> impl FnOnce() -> AutomationView + Send + use<> {
-        let host = Arc::clone(&self.automation.host);
-        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
-        move || {
-            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
-            host.restore(ids.as_ref(), clock.as_ref());
-            host.view()
-        }
     }
 
     /// Opens the extensions ledger, recovers it and publishes the runtime snapshot, on the host lane.
@@ -270,23 +189,10 @@ impl HostCore {
         if !self.start.extensions_due {
             return Ok(());
         }
-        let work = self.extensions_restore();
-        self.queue_job(None, HostJob::Extensions, move || HostOutcome::Extensions {
-            result: Ok(()),
-            removed: None,
-            view: work(),
-        })?;
+        self.open_stored_extensions()?;
         self.start.extensions_due = false;
         self.note_restore("sqlite");
         Ok(())
-    }
-
-    fn extensions_restore(&self) -> impl FnOnce() -> ExtensionsView + Send + use<> {
-        let (host, restore) = (Arc::clone(&self.extensions.host), Arc::clone(&self.extensions.restore));
-        move || {
-            restore.run(&host);
-            host.lock().unwrap_or_else(PoisonError::into_inner).view()
-        }
     }
 
     /// Reads the pending cloud runs once the account they belong to is known.
@@ -294,14 +200,8 @@ impl HostCore {
         if !self.start.cloud_due || !self.start.account_known {
             return;
         }
-        let epoch = self.account.published_epoch;
-        let restore = self.cloud.restore(epoch);
-        let queued = self.queue_job(None, HostJob::Cloud, move || {
-            let (service, recovery) = restore();
-            HostOutcome::Cloud { service: Box::new(service), recovery, epoch }
-        });
         // A lane that cannot take it now is offered it again on the next poll.
-        if queued.is_ok() {
+        if self.read_cloud_runs().is_ok() {
             self.start.cloud_due = false;
             self.note_restore("cloud-runs");
         }
@@ -309,7 +209,7 @@ impl HostCore {
 
     /// Queues every part that is still to be restored, once a frame was drawn.
     pub(super) fn restore_after_frame(&mut self) {
-        if self.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_none() {
+        if self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_none() {
             return;
         }
         if self.start.is_due() {
@@ -328,42 +228,46 @@ impl HostCore {
         self.restore_extensions().ok();
         if self.start.schedule_due {
             self.start.schedule_due = false;
-            self.automation.view = self.schedule_restore()();
+            self.open_automations_here();
         }
         if self.start.extensions_due {
             self.start.extensions_due = false;
-            let view = self.extensions_restore()();
-            self.show_extensions(view);
+            self.open_extensions_here();
         }
     }
 
-    /// Applies what every lane finishes by `deadline`. Returns how much of their work is not
-    /// confirmed then.
-    fn finish_lanes(&mut self, deadline: Instant) -> usize {
-        let settings = self.settings_writer.finish_until(deadline);
-        self.absorb(settings.ended);
-        let memory = self.app.memory.finish_until(deadline);
-        self.absorb_memory(memory.ended);
-        let mut unconfirmed = settings.unconfirmed + memory.unconfirmed;
+    /// Applies what every lane finishes by `deadline`.
+    fn finish_lanes(&mut self, deadline: Instant) {
+        self.finish_settings_until(deadline);
         for lane in LaneName::ALL {
-            let jobs = self.lane(lane).finish_until(deadline);
-            self.absorb_jobs(jobs.ended);
-            unconfirmed += jobs.unconfirmed;
+            let ended = self.lane(lane).finish_until(deadline);
+            self.absorb_jobs(ended);
         }
-        unconfirmed
+    }
+
+    /// Settles what the stopped lanes have left, each job by the rule of its use case: what was begun and
+    /// did not come back as unknown, what was not as not carried out. No job is without an end after this.
+    fn end_lanes(&mut self) -> LeftWork {
+        self.kernel.has_ended = true;
+        let mut left = LeftWork::default();
+        self.end_settings(&mut left);
+        for lane in LaneName::ALL {
+            let ended = self.lane(lane).end();
+            left.count(&ended);
+            self.absorb_jobs(ended);
+        }
+        left
     }
 
     /// Ends every background worker, all of them by `deadline`. One that does not return is left
     /// behind.
     fn stop_lanes(&mut self, deadline: Instant) {
         // None accepts anything more before the first is waited for, so they end side by side.
-        self.settings_writer.close();
-        self.app.memory.close();
+        self.settings.close();
         for lane in LaneName::ALL {
             self.lane(lane).close();
         }
-        self.settings_writer.stop_until(deadline);
-        self.app.memory.stop_until(deadline);
+        self.settings.stop_until(deadline);
         for lane in LaneName::ALL {
             self.lane(lane).stop_until(deadline);
         }
@@ -377,10 +281,10 @@ impl HostCore {
         self.finish_models().ok();
         self.finish_jobs();
         self.restore_account().ok();
-        let ended = self.accounts.finish();
+        let ended = self.kernel.lanes.account.finish();
         self.absorb_jobs(ended);
         self.restore_cloud();
-        let ended = self.clouds.finish();
+        let ended = self.kernel.lanes.cloud.finish();
         self.absorb_jobs(ended);
     }
 }
@@ -413,9 +317,9 @@ impl DesktopHost {
         }
         let drawn = std::mem::replace(&mut core.start.trigger, (ActivationPolicy::OnEvent, ActivationReason::Recovery));
         core.restore_schedule().ok();
-        let ended = core.automation_jobs.finish();
+        let ended = core.kernel.lanes.automation.finish();
         core.absorb_jobs(ended);
-        let scheduled = core.automations().has_enabled_schedule();
+        let scheduled = core.has_schedule();
         if scheduled {
             core.finish_jobs();
             core.start.resumed.insert(plan.id.clone(), plan.revision);
@@ -446,46 +350,45 @@ impl DesktopHost {
     /// Has this host take the launches that reach `instance`, the place of this process on its data root.
     /// It keeps that place until it has gone.
     pub fn answer_launches(&self, instance: RunningInstance) {
-        self.core.borrow_mut().instance = Some(instance);
+        self.core.borrow_mut().kernel.instance = Some(instance);
     }
 
     /// Has `wake` called, on any thread, when a later launch has arrived.
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
-        if let Some(instance) = &self.core.borrow().instance {
+        if let Some(instance) = &self.core.borrow().kernel.instance {
             instance.on_launch(wake);
         }
     }
 
     /// The later launches that arrived since the last look, in order.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
-        let launches = self.core.borrow().instance.as_ref().map(RunningInstance::take_launches);
+        let launches = self.core.borrow().kernel.instance.as_ref().map(RunningInstance::take_launches);
         launches.unwrap_or_default().into_iter().map(LaterLaunch::from).collect()
     }
 
     /// Ends the host's background work: later launches are not taken any more, waiting requests are told,
     /// engines and terminals this process started stop and other engines are only disconnected, settings
     /// and memory writes land and the lanes finish what they hold. All of it shares the one deadline
-    /// `within` from now. What is not done by then is left behind and counted in the report, never waited
-    /// for.
+    /// `within` from now. What is not done by then is never waited for: work that was not begun never is,
+    /// what was begun is left behind, and either has its end where its use case keeps it.
     pub fn shutdown(&self, within: Duration) -> ShutdownReport {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         // A launch from now on waits for the end of this process and runs after it.
-        if let Some(instance) = &core.instance {
+        if let Some(instance) = &core.kernel.instance {
             instance.close();
         }
         // Nothing due starts any more.
-        core.ticker = None;
-        core.server.starting.clear();
+        core.kernel.ticker = None;
+        core.conversation.drop_starting();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core
             .server
-            .engine
-            .as_ref()
+            .engine()
             .map_or_else(ShutdownReport::default, |engine| engine.registry().shutdown_and_drain(left));
-        let terminals = core.workspace.pty.clone();
+        let terminals = core.workspace.terminals().cloned();
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
@@ -493,27 +396,23 @@ impl DesktopHost {
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.
         let terminals = end_terminals();
+        let left = core.end_lanes();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
-            // Asked again: what landed while another lane was waited for is confirmed too.
-            unconfirmed_work: core.finish_lanes(deadline) + usize::from(unwiped),
+            unconfirmed_work: left.unconfirmed + usize::from(unwiped),
+            work_not_begun: left.not_begun,
             ..engines
         }
     }
 
     /// The runtime's redacted diagnostics.
     pub fn runtime_diagnostics(&self) -> Arc<RuntimeDiagnostics> {
-        Arc::clone(&self.core.borrow().diagnostics)
+        Arc::clone(&self.core.borrow().kernel.diagnostics)
     }
 
     /// The states of every instance of `kind`; empty while nothing ever asked for one.
     pub fn resource_states(&self, kind: ResourceKind) -> Vec<RuntimeState> {
-        self.core.borrow().server.engine.as_ref().map(|engine| engine.registry().states(kind)).unwrap_or_default()
-    }
-
-    /// What reading and reusing the capability snapshot cost so far.
-    pub fn capability_counters(&self) -> CacheCounters {
-        self.core.borrow().capabilities.counters()
+        self.core.borrow().server.engine().map(|engine| engine.registry().states(kind)).unwrap_or_default()
     }
 }
 
@@ -549,7 +448,7 @@ mod tests {
         let host = runtime.state.host();
         assert_eq!(host.pending_deep_links(), 2, "a refused link takes no other with it");
         let project = CanonicalDirectory::new(project.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(host.core.borrow().workspace.default_directory, Some(project));
+        assert_eq!(host.core.borrow().workspace.default_directory(), Some(&project));
         drop(runtime);
         // The place stays taken until the process has ended.
         assert!(claim_root(&root).unwrap().is_none());

@@ -17,7 +17,7 @@ use feature_workspace::{
 };
 
 use crate::application::WorkspaceFacts;
-use crate::windows::WorkspaceWindow;
+use crate::application::WorkspaceWindow;
 
 /// Why something of an open folder did not work, in words that name what to do next.
 pub const fn error_message(error: &DomainError) -> Message {

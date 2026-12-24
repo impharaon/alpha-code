@@ -919,7 +919,7 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(500), "quitting took {took:?}");
     assert!(!gate.rescued(), "quitting waited for the disk");
-    assert_eq!(report.unconfirmed_work, 3, "none of it is said to have landed");
+    assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1), "none of it is said to have landed");
     gate.open();
     prompts.open();
 }

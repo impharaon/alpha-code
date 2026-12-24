@@ -11,10 +11,189 @@ use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 use feature_settings::SavedRuleView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, EgressDesk};
-use super::background::HostApply;
 use super::*;
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
-use crate::windows::SavedRules;
+
+/// What the approval desk held after its last change.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ApprovalsView {
+    pub(super) pending: Vec<PendingApproval>,
+    pub(super) snapshot: codepuppy_permissions::Snapshot,
+}
+
+impl ApprovalsView {
+    pub(super) fn of(desk: &ApprovalDesk) -> Self {
+        Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
+    }
+
+    /// The card a window shows: the oldest request of its chat that it has not collapsed.
+    pub(super) fn shown_in(&self, state: &WindowState) -> Option<&PendingApproval> {
+        let session = state.chat.as_ref()?.session.as_ref()?;
+        let mut waiting = self.pending.iter().filter(|pending| &pending.session == session);
+        waiting.find(|pending| !state.parts.approvals().collapsed.contains(&pending.request))
+    }
+}
+
+/// The approval desk of the permissions domain and the stores its decisions write.
+pub(super) struct ApprovalHost {
+    /// Its decisions run on the background lane.
+    desk: Arc<Mutex<ApprovalDesk>>,
+    /// What the desk held after its last change, for pages and readers.
+    view: ApprovalsView,
+    journal: ApprovalDecisionJournalStore,
+    replies: Option<Arc<dyn ApprovalReplyPort>>,
+    policy: codepuppy_storage::PolicyJsonStores,
+    /// Names the locations no directory-write approval may reach, as they are when one is decided.
+    protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
+    /// The identity everything is asked and decided under now.
+    fence: EpochFence,
+    /// An advance to it the background lane has not accepted yet; offered again on the next poll.
+    fence_due: bool,
+}
+
+/// What a window keeps of the approvals.
+#[derive(Default)]
+pub(crate) struct ApprovalsWindow {
+    /// The saved rules its settings page lists; `None` until it asked for them.
+    saved_rules: Option<SavedRules>,
+    /// The waiting requests whose card this window collapsed.
+    collapsed: BTreeSet<ApprovalRequestId>,
+    /// What the window's last background decision ended in, until read.
+    outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
+}
+
+impl WindowPart for ApprovalsWindow {}
+
+/// What the user allowed for good, as a window last read it: by the account signed in then, in the
+/// workspace the window was in.
+struct SavedRules {
+    account_epoch: AccountEpoch,
+    workspace: Option<WorkspaceId>,
+    rules: Vec<SavedRuleView>,
+}
+
+/// What the approvals do for their own receipts.
+pub(super) enum ApprovalsEffect {
+    /// A rule was taken back: every window that lists the rules reads them again.
+    RulesChanged,
+    /// The desk is shown as it is: a decision did not say how it ended.
+    ReadDesk,
+}
+
+/// A change of the desk.
+pub(super) type DeskWork = Box<dyn FnOnce(&mut ApprovalDesk) -> Result<(), ApprovalError> + Send>;
+
+impl ApprovalHost {
+    pub(super) fn start(
+        fence: EpochFence,
+        journal: ApprovalDecisionJournalStore,
+        replies: Option<Arc<dyn ApprovalReplyPort>>,
+        policy: codepuppy_storage::PolicyJsonStores,
+        protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
+    ) -> Self {
+        let desk = ApprovalDesk::new(fence.clone(), Some(journal.clone()));
+        let view = ApprovalsView::of(&desk);
+        Self { view, desk: Arc::new(Mutex::new(desk)), journal, replies, policy, protected, fence, fence_due: false }
+    }
+
+    /// What waits for the user, and the receipts.
+    pub(super) const fn view(&self) -> &ApprovalsView {
+        &self.view
+    }
+
+    pub(super) const fn journal(&self) -> &ApprovalDecisionJournalStore {
+        &self.journal
+    }
+
+    pub(super) const fn policy(&self) -> &codepuppy_storage::PolicyJsonStores {
+        &self.policy
+    }
+
+    pub(super) const fn protected(&self) -> &Arc<dyn Fn() -> ProtectedRoots + Send + Sync> {
+        &self.protected
+    }
+
+    /// Whether the desk still has to move on to the current identity. It takes nothing before that.
+    pub(super) const fn is_behind(&self) -> bool {
+        self.fence_due
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, ApprovalDesk> {
+        self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publishes what the desk holds now.
+    fn publish(&mut self) {
+        let view = ApprovalsView::of(&self.lock());
+        self.view = view;
+    }
+
+    /// `work` on the desk for the decision lane, asked for in `window`. It decides `card`, which waits for
+    /// the user again when nobody hears how that ended.
+    fn desk_job(
+        &self,
+        window: Option<WindowId>,
+        card: Option<PendingApproval>,
+        work: impl FnOnce(&mut ApprovalDesk) -> Result<Option<ApprovalReceipt>, ApprovalError> + Send + 'static,
+    ) -> Job<Self> {
+        let desk = Arc::clone(&self.desk);
+        let work = move || -> Settle<Self> {
+            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = work(&mut desk);
+            let view = Box::new(ApprovalsView::of(&desk));
+            Box::new(move |own, standing, _| {
+                // Until the desk itself is under the current fence, nothing it says is the current
+                // identity's.
+                if !standing.is_current() || own.fence_due {
+                    return None;
+                }
+                own.view = *view;
+                let failure = result.as_ref().err().cloned().map(HostError::from);
+                if let Some(part) = window.and_then(|window| own.window(window)) {
+                    part.outcome = Some(result);
+                }
+                failure
+            })
+        };
+        Job::on(LaneName::Decision, work).asked_in(window).if_lost(move |own, standing, effects| {
+            if standing.is_current() && !own.fence_due {
+                own.view.pending.extend(card);
+                effects.look_again(ApprovalsEffect::ReadDesk);
+            }
+        })
+    }
+
+    /// The pending fence advance as work: the desk moves on to the current fence and is read again.
+    fn fence_advance(&self, clock: Arc<dyn ClockPort>) -> impl FnOnce() -> ApprovalsView + Send + use<> {
+        let (desk, fence) = (Arc::clone(&self.desk), self.fence.clone());
+        move || {
+            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            desk.fence_advanced(fence, clock.as_ref());
+            ApprovalsView::of(&desk)
+        }
+    }
+}
+
+/// The saved rules a window lists are those of its account and of the folder it is in.
+const RULES: &[Scope] = &[Scope::Account, Scope::Window, Scope::Workspace];
+
+impl Own<'_, ApprovalHost> {
+    /// The rules `window` asked for are here, `of` this account and project. Those of an account or a
+    /// project it has left are dropped.
+    fn rules_read(
+        &mut self,
+        window: WindowId,
+        standing: Standing,
+        (account_epoch, workspace): (AccountEpoch, Option<WorkspaceId>),
+        rules: Vec<SavedRuleView>,
+    ) {
+        if standing.is_current()
+            && let Some(part) = self.window(window)
+        {
+            part.saved_rules = Some(SavedRules { account_epoch, workspace, rules });
+        }
+    }
+}
 
 /// What `document` allows in any of `partitions`, as the settings page lists it.
 fn listed_rules(document: &CapabilityRulesDocument, partitions: &[PolicyPartition]) -> Vec<SavedRuleView> {
@@ -24,14 +203,32 @@ fn listed_rules(document: &CapabilityRulesDocument, partitions: &[PolicyPartitio
 }
 
 impl HostCore {
-    pub(super) fn desk(&self) -> MutexGuard<'_, ApprovalDesk> {
-        self.approvals.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn approvals_effect(&mut self, effect: ApprovalsEffect) -> Result<(), HostError> {
+        match effect {
+            ApprovalsEffect::RulesChanged => self.follow_saved_rules(true),
+            ApprovalsEffect::ReadDesk => self.approvals.publish(),
+        }
+        Ok(())
     }
 
-    /// Publishes what the desk holds now. The worker is idle whenever this runs on the UI thread.
-    pub(super) fn publish_approvals(&mut self) {
-        let view = ApprovalsView::of(&self.desk());
-        self.approvals.view = view;
+    /// The data root was emptied: no pending request or receipt survives, and `desk` takes over.
+    pub(super) fn approvals_cleared(&mut self, desk: ApprovalDesk) {
+        self.approvals.view = ApprovalsView::of(&desk);
+        self.approvals.desk = Arc::new(Mutex::new(desk));
+        self.approvals.fence_due = false;
+    }
+
+    /// `window` shows the requests it collapsed again.
+    pub(super) fn unfold_approvals(&mut self, window: WindowId) {
+        if let Some(part) = self.own::<ApprovalHost>().window(window) {
+            part.collapsed.clear();
+        }
+    }
+
+    /// Has the desk do `work`, after every decision queued before it.
+    pub(super) fn submit_desk_work(&mut self, work: DeskWork) -> Result<(), TaskSubmitError> {
+        let work = self.approvals.desk_job(None, None, move |desk| work(desk).map(|()| None));
+        self.submit(work)
     }
 
     /// Advances the desk's fence on the decision lane, after every decision queued before it, and has the
@@ -45,20 +242,19 @@ impl HostCore {
             desk.computer_use().fence_changed(&fence);
         }
         self.approvals.view.pending.clear();
-        self.approvals.fence_due = Some(fence);
+        self.approvals.fence = fence;
+        self.approvals.fence_due = true;
         self.submit_due_fence();
         self.outdate_ledgers();
     }
 
-    /// The pending fence advance as work: the desk moves on to the current fence and is read again.
-    pub(super) fn fence_advance(&self) -> Box<dyn FnOnce() -> ApprovalsView + Send> {
-        let fence = self.approvals.fence_due.clone().unwrap_or_else(|| self.fence());
-        let (desk, clock) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.clock));
-        Box::new(move || {
-            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
-            desk.fence_advanced(fence, clock.as_ref());
-            ApprovalsView::of(&desk)
-        })
+    /// Moves the desk on here when no lane took that. Off the frame only.
+    pub(super) fn advance_fence_here(&mut self) {
+        if self.approvals.fence_due {
+            let view = self.approvals.fence_advance(Arc::clone(&self.kernel.clock))();
+            self.approvals.fence_due = false;
+            self.approvals.view = view;
+        }
     }
 
     /// Hands the pending fence advance to the decision lane, if there is one and the lane takes it.
@@ -68,14 +264,25 @@ impl HostCore {
         self.note_sends();
         self.follow_transcripts();
         self.follow_saved_rules(false);
-        if self.approvals.fence_due.is_none() {
+        if !self.approvals.fence_due {
             return self.follow_desk();
         }
-        let advance = self.fence_advance();
-        // The job is tagged with the fence it advances to, which is the current one.
-        let work = move || HostOutcome::FenceAdvanced(Box::new(advance()));
-        if self.submit_job(None, HostJob::FenceAdvance, work).is_ok() {
-            self.approvals.fence_due = None;
+        let advance = self.approvals.fence_advance(Arc::clone(&self.kernel.clock));
+        let work = move || -> Settle<ApprovalHost> {
+            let view = Box::new(advance());
+            Box::new(move |own, standing, _| {
+                if standing.is_current() && !own.fence_due {
+                    // Every decision queued before it has landed, so this holds what receipts of the
+                    // earlier fence were not allowed to publish.
+                    own.view = *view;
+                }
+                None
+            })
+        };
+        // A desk that did not move on still has to; the next poll or off-frame caller sees to it.
+        let work = Job::on(LaneName::Decision, work).if_lost(|own, _, _| own.fence_due = true).lost_untold();
+        if self.submit(work).is_ok() {
+            self.approvals.fence_due = false;
         }
     }
 
@@ -83,19 +290,19 @@ impl HostCore {
     /// of those that no longer wait, and answers what the user allowed for longer already. While a decision
     /// is on its way the desk is its own: the next poll looks again.
     fn follow_desk(&mut self) {
-        if self.decisions.pending() > 0 {
+        if self.kernel.lanes.decision.pending() > 0 {
             return;
         }
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
-        let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
+        let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let (changed, answered) = {
-            let mut desk = self.desk();
+            let mut desk = self.approvals.lock();
             (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(clock.as_ref()))
         };
         if changed {
-            self.publish_approvals();
-            self.generation += 1;
+            self.approvals.publish();
+            self.kernel.redraw();
         }
         if let Some((target, choice)) = answered {
             // A lane that cannot take it now leaves the card, and the next poll tries again.
@@ -106,8 +313,8 @@ impl HostCore {
     /// Where the rules `window` lists and takes back are saved: under both names of the project its chat is
     /// in, and those for every project. The lookup may ask the engine or git, so it runs off the frame.
     fn rule_partitions(&self, window: WindowId) -> impl FnOnce() -> Vec<PolicyPartition> + Send + 'static {
-        let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
-        let (project, projects) = (self.chat_project(window), EngineProjects::new(self.server.engine.clone()));
+        let account = self.account.signed_in();
+        let (project, projects) = (self.chat_project(window), EngineProjects::new(self.server.engine().cloned()));
         move || {
             let of_project = project.map(|(project_id, workspace, directory)| {
                 let workspace_key = workspace.as_str().to_owned();
@@ -127,7 +334,7 @@ impl HostCore {
     /// project is not shown.
     pub(super) fn saved_rules_of(&self, state: &WindowState) -> Vec<SavedRuleView> {
         let (account_epoch, workspace) = self.rules_wanted(state);
-        let current = state.saved_rules.as_ref();
+        let current = state.parts.approvals().saved_rules.as_ref();
         let current = current.filter(|saved| (saved.account_epoch, &saved.workspace) == (account_epoch, &workspace));
         current.map(|saved| saved.rules.clone()).unwrap_or_default()
     }
@@ -137,29 +344,21 @@ impl HostCore {
     pub(super) fn observe_saved_rules(&mut self, window: WindowId) {
         let Some(state) = self.windows.get(&window) else { return };
         let (account_epoch, workspace) = self.rules_wanted(state);
-        let shown = self.saved_rules_of(state);
-        let asked = (account_epoch, workspace.clone());
+        let shown = SavedRules { account_epoch, workspace, rules: self.saved_rules_of(state) };
+        let of = (shown.account_epoch, shown.workspace.clone());
         let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
-        let read = move || -> HostApply {
+        let read = move || -> Settle<ApprovalHost> {
             let rules = policy.rules().map(|document| listed_rules(&document, &partitions()));
-            Box::new(move |core, _, _| {
-                core.rules_read(window, &asked, rules.unwrap_or_default());
+            Box::new(move |own, standing, _| {
+                own.rules_read(window, standing, of, rules.unwrap_or_default());
                 None
             })
         };
-        if self.submit_lane_work(None, LaneName::Decision, read).is_ok()
-            && let Some(state) = self.windows.get_mut(&window)
+        let read = Job::on(LaneName::Decision, read).asked_in(window).within(RULES).lost_untold();
+        if self.submit(read).is_ok()
+            && let Some(part) = self.own::<ApprovalHost>().window(window)
         {
-            state.saved_rules = Some(SavedRules { account_epoch, workspace, rules: shown });
-        }
-    }
-
-    /// The rules `window` asked for are here. Those of an account or a project it has left are dropped.
-    fn rules_read(&mut self, window: WindowId, of: &(AccountEpoch, Option<WorkspaceId>), rules: Vec<SavedRuleView>) {
-        let saved = self.windows.get_mut(&window).and_then(|state| state.saved_rules.as_mut());
-        if let Some(saved) = saved.filter(|saved| (saved.account_epoch, &saved.workspace) == (of.0, &of.1)) {
-            saved.rules = rules;
-            self.generation += 1;
+            part.saved_rules = Some(shown);
         }
     }
 
@@ -167,14 +366,16 @@ impl HostCore {
     /// account or project than it is of now.
     fn follow_saved_rules(&mut self, changed: bool) {
         let lists = |state: &WindowState| {
-            state.summary.surface == Surface::Settings && state.section == SettingsSectionTab::Permissions
+            state.summary.surface == Surface::Settings
+                && state.parts.settings().section() == SettingsSectionTab::Permissions
         };
-        let due = |core: &HostCore, state: &WindowState| {
-            let read = state.saved_rules.as_ref().map(|saved| (saved.account_epoch, saved.workspace.clone()));
-            lists(state) && (changed || read != Some(core.rules_wanted(state)))
+        let due = |state: &WindowState| {
+            let read = state.parts.approvals().saved_rules.as_ref();
+            let read = read.map(|saved| (saved.account_epoch, saved.workspace.clone()));
+            lists(state) && (changed || read != Some(self.rules_wanted(state)))
         };
         let mut windows = self.windows.ids();
-        windows.retain(|window| self.windows.get(window).is_some_and(|state| due(self, state)));
+        windows.retain(|window| self.windows.get(window).is_some_and(due));
         windows.into_iter().for_each(|window| self.observe_saved_rules(window));
     }
 
@@ -183,14 +384,14 @@ impl HostCore {
     pub(super) fn revoke_rule(&mut self, window: WindowId, rule: SavedRuleView) -> Result<(), HostError> {
         let asked = self.rules_wanted(self.windows.get(&window).ok_or(HostError::UnknownWindow)?);
         let (partitions, policy) = (self.rule_partitions(window), self.approvals.policy.clone());
-        let work = move || -> HostApply {
+        let work = move || -> Settle<ApprovalHost> {
             let partitions = partitions();
             let left = policy.take_back_rule(&partitions, &rule.action, &rule.resource);
             let left = left.map(|document| listed_rules(&document, &partitions));
-            Box::new(move |core, _, _| match left {
+            Box::new(move |own, standing, effects| match left {
                 Ok(rules) => {
-                    core.rules_read(window, &asked, rules);
-                    core.follow_saved_rules(true);
+                    own.rules_read(window, standing, asked, rules);
+                    effects.look_again(ApprovalsEffect::RulesChanged);
                     None
                 }
                 // It is not known to be gone.
@@ -200,7 +401,7 @@ impl HostCore {
                 }
             })
         };
-        Ok(self.submit_lane_work(Some(window), LaneName::Decision, work)?)
+        Ok(self.submit(Job::on(LaneName::Decision, work).asked_in(window).within(RULES))?)
     }
 
     /// The card `window` drew, or the oldest request of its chat when it never drew one, and the chat.
@@ -244,17 +445,21 @@ impl HostCore {
             self.answer_upload(&video, false);
             return Ok(());
         }
-        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        let view = &self.approvals.view;
-        state.collapsed_approvals.retain(|request| view.pending.iter().any(|pending| &pending.request == request));
-        match view.shown_in(state).map(|card| card.request.clone()) {
+        let card = self.windows.get(&window).and_then(|state| self.approvals.view.shown_in(state));
+        let shown = card.map(|card| card.request.clone());
+        let mut own = self.own::<ApprovalHost>();
+        let (approvals, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
+        let waits =
+            |request: &ApprovalRequestId| approvals.view.pending.iter().any(|pending| &pending.request == request);
+        part.collapsed.retain(waits);
+        match shown {
             Some(shown) => {
-                state.collapsed_approvals.insert(shown);
+                part.collapsed.insert(shown);
             }
-            None if state.collapsed_approvals.is_empty() => return Err(ApprovalError::Unknown.into()),
-            None => state.collapsed_approvals.clear(),
+            None if part.collapsed.is_empty() => return Err(ApprovalError::Unknown.into()),
+            None => part.collapsed.clear(),
         }
-        self.generation += 1;
+        self.kernel.redraw();
         Ok(())
     }
 
@@ -272,9 +477,8 @@ impl HostCore {
         if let Ok(desk) = self.approvals.desk.try_lock() {
             desk.computer_use().stop();
         }
-        if self.decisions.pending() > 0 {
-            self.server.news.computer_stopped();
-            self.tell_desk();
+        if self.kernel.lanes.decision.pending() > 0 {
+            self.computer_stopped();
         }
     }
 
@@ -293,21 +497,20 @@ impl HostCore {
         target: PresentedApproval,
         choice: ApprovalChoice,
     ) -> Result<(), HostError> {
-        let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
-        let desk = Arc::clone(&self.approvals.desk);
+        let account = self.account.signed_in();
         let policy = self.approvals.policy.clone();
         let replies = self.approvals.replies.clone();
         let protected = Arc::clone(&self.approvals.protected);
-        let (clock, ids) = (Arc::clone(&self.clock), Arc::clone(&self.ids));
+        let (clock, ids) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.ids));
         let request = target.request.clone();
         let remembers = matches!(choice, ApprovalChoice::Always { .. } | ApprovalChoice::AlwaysEverywhere);
-        let (cloud, epoch) = (Arc::clone(&self.cloud), target.fence.account_epoch);
+        let (cloud, epoch) = (Arc::clone(self.cloud.host()), target.fence.account_epoch);
         let agrees = choice != ApprovalChoice::Deny;
         let agreed = self.dispatched_project(&target).filter(|_| agrees);
-        let engine = self.server.engine.clone();
-        self.submit_job(window, HostJob::Approval, move || {
+        let engine = self.server.engine().cloned();
+        let card = self.approvals.view.pending.iter().find(|pending| pending.request == request).cloned();
+        let decision = self.approvals.desk_job(window, card, move |desk| {
             let protected = protected_for_user(protected());
-            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },
                 project: target.origin.as_ref().map(|origin| origin.directory.clone()),
@@ -326,26 +529,29 @@ impl HostCore {
             if let (Ok(_), Some(project)) = (&result, agreed) {
                 cloud.allow_project(epoch, project);
             }
-            HostOutcome::Approval { result, view: Box::new(ApprovalsView::of(&desk)) }
-        })?;
+            result
+        });
+        self.submit(decision)?;
         if remembers {
             self.follow_saved_rules(true);
         }
         // Accepted: the card goes at once and the lane's view replaces this one when the decision
         // settled. A refused press keeps the card, so the user can answer it again.
         self.approvals.view.pending.retain(|pending| pending.request != request);
-        if let Some(state) = window.and_then(|window| self.windows.get_mut(&window)) {
-            state.approval_outcome = None;
+        if let Some(window) = window
+            && let Some(part) = self.own::<ApprovalHost>().window(window)
+        {
+            part.outcome = None;
         }
-        self.generation += 1;
+        self.kernel.redraw();
         Ok(())
     }
 
     /// Whether a request with `facts` from the engine of `source` can be decided here: that engine is
     /// the current one and the workspace the request names is open.
     pub(super) fn admit_request(&self, source: EngineGeneration, facts: &ApprovalFacts) -> Result<(), HostError> {
-        let elsewhere = |directory| !self.workspace.roots.is_open(directory);
-        if source != self.server.engine_generation || facts.workspace_directory.as_ref().is_some_and(elsewhere) {
+        let elsewhere = |directory| !self.workspace.is_root_open(directory);
+        if source != self.server.generation() || facts.workspace_directory.as_ref().is_some_and(elsewhere) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
         Ok(())
@@ -358,7 +564,7 @@ impl HostCore {
         session: &SessionId,
         directory: Option<&CanonicalDirectory>,
     ) -> Option<ApprovalOrigin> {
-        let open = self.workspace.service.snapshot().open;
+        let open = self.workspace.snapshot().open;
         let from = match directory {
             Some(directory) => open.into_iter().find(|open| &open.directory == directory),
             None => {
@@ -395,7 +601,7 @@ impl HostCore {
             let (project, workspace, _) = self.chat_project(window).ok_or(HostError::NoWorkspace)?;
             return Ok((project, workspace));
         };
-        let open = self.workspace.service.snapshot().open;
+        let open = self.workspace.snapshot().open;
         let still_open = open.iter().any(|open| open.id == origin.workspace && open.project == origin.project);
         if !still_open {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
@@ -419,7 +625,7 @@ impl DesktopHost {
         let state = core.windows.get_mut(&window).ok_or(ApprovalError::Unknown)?;
         // The caller is told how the decision ended; the window has nothing left to show.
         let failure = state.job_error.take();
-        match state.approval_outcome.take() {
+        match core.own::<ApprovalHost>().window(window).and_then(|part| part.outcome.take()) {
             Some(result) => Ok(result?),
             None => Err(failure.unwrap_or_else(|| ApprovalError::Unknown.into())),
         }
@@ -482,12 +688,12 @@ impl DesktopHost {
     /// What the user allowed the computer-use driver. The driver asks it before every call, and
     /// stopping it takes effect at once. Take the handle once: it waits for no decision.
     pub fn computer_use(&self) -> ComputerUse {
-        self.core.borrow().desk().computer_use().clone()
+        self.core.borrow().approvals.lock().computer_use().clone()
     }
 
     /// Asks about the connections `egress` holds in the chats on screen.
     pub fn serve_egress(&self, egress: Arc<EgressDesk>) {
-        self.core.borrow().desk().serve_egress(egress);
+        self.core.borrow().approvals.lock().serve_egress(egress);
     }
 
     /// The engine asked for approval of a tool call in `session`. The card shows these facts, in a
@@ -499,7 +705,7 @@ impl DesktopHost {
         facts: ApprovalFacts,
         title: &str,
     ) -> Result<(), HostError> {
-        let generation = self.core.borrow().server.engine_generation;
+        let generation = self.core.borrow().server.generation();
         self.approval_asked_from(generation, request, session, facts, title)
     }
 
@@ -519,15 +725,15 @@ impl DesktopHost {
         // Every queued decision lands before the desk takes a new request.
         core.finish_decisions();
         let fence = core.fence();
-        let clock = Arc::clone(&core.clock);
+        let clock = Arc::clone(&core.kernel.clock);
         let origin = core.approval_origin(&session, facts.workspace_directory.as_ref());
         {
-            let mut desk = core.desk();
+            let mut desk = core.approvals.lock();
             desk.ask(request.clone(), session, facts, title.to_owned(), fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
         }
-        core.publish_approvals();
-        core.generation += 1;
+        core.approvals.publish();
+        core.kernel.redraw();
         Ok(())
     }
 

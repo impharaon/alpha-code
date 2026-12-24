@@ -271,6 +271,13 @@ pub struct RequestedView {
     pub directory: Option<CanonicalDirectory>,
 }
 
+/// What [`ExtensionsHost::look`] found. A later look has a higher number.
+#[derive(Default)]
+pub(super) struct ExtensionsLook {
+    pub(super) number: u64,
+    pub(super) view: ExtensionsView,
+}
+
 /// A copy of the extensions state for reading: pages read it while a change may be running on the
 /// host's background worker. A ledger that cannot be read shows the rows last read, or none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1149,6 +1156,8 @@ pub struct ExtensionsHost {
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
     recovery: LedgerRecovery,
+    /// How often [`Self::look`] was asked.
+    looks: u64,
 }
 
 /// Committed package rows, the trust decisions of their projects and the runtime snapshot the
@@ -1373,6 +1382,7 @@ impl ExtensionsHost {
             roots,
             supervisor,
             unsaved: Vec::new(),
+            looks: 0,
             last_seen: now,
             loaded: HashMap::new(),
             connectors: BTreeMap::new(),
@@ -1742,6 +1752,13 @@ impl ExtensionsHost {
         project_runtime(&rows.collect::<Vec<_>>())
     }
 
+    /// [`Self::view`] with its place among all of them: looks reach the pages over lanes and may arrive in
+    /// another order than they were taken in.
+    pub(super) fn look(&mut self) -> ExtensionsLook {
+        self.looks += 1;
+        ExtensionsLook { number: self.looks, view: self.view() }
+    }
+
     /// A copy of the committed packages and their states for reading.
     pub fn view(&self) -> ExtensionsView {
         let projection = self.projection();
@@ -2041,6 +2058,7 @@ impl ExtensionsHost {
     /// Takes over what `previous` was connected to. Its connector instances worked for the ledger
     /// that closes with it, so they end.
     pub(super) fn take_over(&mut self, previous: &mut Self) {
+        self.looks = previous.looks;
         self.services = previous.services.clone();
         self.shelf = std::mem::take(&mut previous.shelf);
         self.runtime = previous.runtime.take();

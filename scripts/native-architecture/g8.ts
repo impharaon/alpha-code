@@ -703,7 +703,7 @@ export function collectG8Violations(
       for (const probe of unfollowed) report("input-route", target, place(one), "what " + target + " does with the text " + probe + " finds cannot be followed")
       for (const [probe, bodies] of routes) {
         for (const [type, event] of events) {
-          if (!takesText(bodies, type!, event!)) report("input-route", type + "::" + event, place(one), target + " does nothing with " + type + "::" + event + " in the text " + probe + " finds")
+          if (!takesText(bodies, type!, event!, appFunctions)) report("input-route", type + "::" + event, place(one), target + " does nothing with " + type + "::" + event + " in the text " + probe + " finds")
         }
       }
       places.set(target, new Set(routes.keys()))
@@ -845,9 +845,24 @@ function typingRoutes(handler: Func, known: Func[]) {
   }
   return { routes, unfollowed: [...probesIn(body, focus)].filter(probe => !routes.has(probe)) }
 }
+/** Whether `part` is a call that hands a value to a method which writes that parameter to a field: the use case that keeps
+ *  the text does so in its own file. Every method of the name has to. */
+function isKept(part: Expr, known: Func[]) {
+  if (part.kind !== "method") return false
+  const owners = known.filter(one => one.name === part.name && one.owner)
+  return owners.length > 0 && owners.every(one => {
+    const params = paramsOf(one).filter(name => name !== "self")
+    return !!one.body && [...below(one.body)].some(inner => {
+      if (inner.kind !== "assign" || inner.target.kind !== "field") return false
+      const from = params.findIndex(name => isName(inner.value, name))
+      const handed = part.args[from]
+      return handed?.kind === "path" && handed.segments.length === 1 && /^[a-z]/.test(handed.segments[0]!)
+    })
+  })
+}
 /** Whether an arm for the event binds its text and does something with it, and the text is kept: written to a field or
  *  handed to a method of the host. */
-function takesText(bodies: Expr[], type: string, event: string) {
+function takesText(bodies: Expr[], type: string, event: string, known: Func[]) {
   const uses = (expr: Expr, names: string[]) => [...below(expr)].some(part => names.some(name => isName(part, name)))
   const arms = bodies.flatMap(armsOf).flatMap(arm => variantsIn(arm.pattern)
     .flatMap(({ segments, items }) => segments.at(-2) === type && segments.at(-1) === event && items[0] ? [{ body: arm.body, names: bindsOf(items[0]) }] : []))
@@ -856,7 +871,7 @@ function takesText(bodies: Expr[], type: string, event: string) {
   // An open composition is state of the window until it ends; text that is meant is handed on to be edited in.
   const isWritten = (part: Expr) => part.kind === "assign" && part.target.kind === "field" && !(part.value.kind === "opaque" && part.value.text === "+=")
   const isHanded = (part: Expr) => part.kind === "method" && isName(part.receiver, "self") && part.args.length > 1
-  return taken && (bodies.some(body => [...below(body)].some(part => isWritten(part) || (event !== "Preedit" && isHanded(part)))) || direct)
+  return taken && (bodies.some(body => [...below(body)].some(part => isWritten(part) || isKept(part, known) || (event !== "Preedit" && isHanded(part)))) || direct)
 }
 function variantsIn(pattern: Pattern): Array<{ segments: string[]; items: Pattern[] }> {
   if (pattern.kind === "variant") return [pattern, ...pattern.items.flatMap(variantsIn)]

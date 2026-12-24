@@ -71,7 +71,8 @@ fn save_own_key(host: &DesktopHost) {
     host.account_changed();
 }
 
-/// A signed-in host over `root`, whose engine registers the platform model once it runs.
+/// A signed-in host over `root` whose engine registers the platform model once it runs. The one it warmed up
+/// is gone again.
 fn signed_in_host(root: &TempRoot, outside: &Outside) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
     signed_in_host_with(root, outside, &[(PLATFORM, "fable")])
 }
@@ -85,10 +86,11 @@ fn signed_in_host_with(
     outside.engine.registers(models);
     let host = outside.start(root);
     let (window, rt) = open_drawn(&host, Surface::Models);
+    after_the_warm_up(&host, outside);
     sign_in(&host, outside, window, SUBJECT);
     pick_platform_model(&host, window);
     assert_eq!(outside.engine.start_count(), 0, "signing in and drawing a window start no engine");
-    assert_eq!(host.resource_states(ResourceKind::Engine), [], "the engine is dormant");
+    assert!(engine_states(&host).iter().all(|state| *state == RuntimeState::Dormant));
     (host, window, rt)
 }
 
@@ -354,12 +356,14 @@ fn unknown_registrations_are_discovered_by_starting_the_engine_and_counted_as_th
     let outside = Outside::new(CountingEngine::managed());
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let host = outside.start(&root);
+    let starting = outside.engine.hold_starts();
     let (window, _rt) = open_drawn(&host, Surface::Models);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    assert_eq!(outside.engine.start_count(), 0, "not knowing the models is no reason to start by itself");
     save_own_key(&host);
 
+    // The engine that is warmed up does not run yet: the press waits for the same one.
     press_send(&host, window, "which model?");
+    poll_until(&host, "the start", |_| starting.entered() == 1);
+    starting.open();
     poll_until(&host, "the registrations", |host| {
         host.models_snapshot().engine.facts != codepuppy_contracts::models::EngineModelFacts::NotReady
     });
@@ -379,11 +383,10 @@ fn a_picker_that_waits_for_the_models_gets_them_although_the_account_changes_mea
     let outside = Outside::new(CountingEngine::managed());
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
-    let (window, _rt) = open_drawn(&host, Surface::Models);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     let gate = outside.engine.hold_starts();
+    let (window, _rt) = open_drawn(&host, Surface::Models);
     host.models_action(window, ModelsAction::TogglePicker).unwrap();
-    gate.wait_entered(1);
+    poll_until(&host, "the start for nobody signed in", |_| gate.entered() == 1);
     sign_in(&host, &outside, window, "acct_c4");
     gate.open();
     poll_until(

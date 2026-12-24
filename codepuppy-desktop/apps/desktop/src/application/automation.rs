@@ -1701,6 +1701,19 @@ mod tests {
         (window, rt)
     }
 
+    /// [`open`] while the engine that is warmed up for it still starts, and goes on starting until it is let go.
+    fn open_as_it_starts(world: &World, host: &DesktopHost) -> (WindowId, Runtime<crate::WindowShell>) {
+        world.engines.hold(true);
+        let shell = host.open_window(Surface::Automations);
+        let window = shell.window();
+        let mut rt = shell.headless((960.0, 2000.0), Env::new(false, 2.0));
+        assert_eq!(world.engines.starts(), [], "nothing starts before the first frame");
+        rt.frame(0.0);
+        drive(host, "the start", |_| world.engines.starts().len() == 1);
+        redraw(&mut rt);
+        (window, rt)
+    }
+
     fn redraw(rt: &mut Runtime<crate::WindowShell>) {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -1914,17 +1927,19 @@ mod tests {
         let host = world.start();
         let (window, _rt) = open(&host);
         let elsewhere = host.open_window(Surface::Settings).window();
+        let warmed_up = world.engines.starts().len();
         world.engines.fail_next();
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", |host| host.job_error(window).is_some());
         assert_eq!(host.job_error(window), Some(AutomationError::EngineOffline.into()));
         assert_eq!(host.job_error(elsewhere), None);
         rest(&host);
-        assert_eq!((runs(&host).len(), world.engines.starts().len()), (0, 1), "nothing is recorded or asked again yet");
+        let asked = || world.engines.starts().len() - warmed_up;
+        assert_eq!((runs(&host).len(), asked()), (0, 1), "nothing is recorded or asked again yet");
 
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);
-        assert_eq!((world.inbox().counts(), world.engines.starts().len()), ((1, 1, 1), 2));
+        assert_eq!((world.inbox().counts(), asked()), ((1, 1, 1), 2));
     }
 
     // ── one engine for the runs and the conversations ───────────────────────────────────────
@@ -2165,6 +2180,7 @@ mod tests {
         asks_to_run_as(&world, "codepuppy-unsandboxed");
         let host = world.start();
         let (window, mut rt) = open(&host);
+        let warmed_up = world.engines.starts();
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", has_ended);
         rest(&host);
@@ -2172,7 +2188,7 @@ mod tests {
         assert_eq!(phase, RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused });
         let recorded = serde_json::to_value(phase).unwrap();
         assert_eq!(recorded, serde_json::json!({ "kind": "failed", "reason": "unsandboxed-refused" }));
-        assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
+        assert_eq!((world.inbox().counts(), &world.engines.starts()), ((0, 0, 0), &warmed_up));
         assert_eq!(host.job_error(window), None);
         // The page has a note for this reason and for no other.
         assert!(drawn(&mut rt, "automation/last-run-note").is_some_and(|said| !said.is_empty()));
@@ -2182,7 +2198,7 @@ mod tests {
         press(&mut rt, "automation/run-now");
         drive(&host, "the second refusal", |host| runs(host).len() == 2);
         rest(&host);
-        assert_eq!((world.inbox().counts(), world.engines.starts()), ((0, 0, 0), Vec::new()));
+        assert_eq!((world.inbox().counts(), &world.engines.starts()), ((0, 0, 0), &warmed_up));
     }
 
     #[test]
@@ -2205,11 +2221,9 @@ mod tests {
         for while_starting in [true, false] {
             let world = World::new(if while_starting { "close-starting" } else { "close-running" }).with_hourly();
             let host = world.start();
-            let (window, mut rt) = open(&host);
-            world.engines.hold(while_starting);
+            let (window, mut rt) = if while_starting { open_as_it_starts(&world, &host) } else { open(&host) };
             press(&mut rt, "automation/run-now");
             assert_eq!(host.job_error(window), None);
-            drive(&host, "the start", |_| world.engines.starts().len() == 1);
             if !while_starting {
                 drive(&host, "the run", runs_now);
             }
@@ -2234,10 +2248,8 @@ mod tests {
     fn an_engine_that_starts_slowly_holds_up_neither_the_page_nor_any_lane() {
         let world = World::new("slow-start").with_hourly();
         let host = world.start();
-        let (window, mut rt) = open(&host);
-        world.engines.hold(true);
+        let (window, mut rt) = open_as_it_starts(&world, &host);
         press(&mut rt, "automation/run-now");
-        drive(&host, "the start", |_| world.engines.starts().len() == 1);
 
         // The ledger takes a change, and the engine lane reads for the conversations.
         press(&mut rt, "automation/enabled");
@@ -2258,7 +2270,7 @@ mod tests {
         for ready in [false, true] {
             let world = World::new(&format!("account-{ready}")).with_hourly();
             let host = world.start();
-            let (window, _rt) = open(&host);
+            let (window, _rt) = if ready { open(&host) } else { open_as_it_starts(&world, &host) };
             let run_now = || host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
             let engine = host.core.borrow().server.engine().cloned().unwrap();
             if ready {
@@ -2270,13 +2282,10 @@ mod tests {
                 rest(&host);
             }
             let before = (runs(&host), world.inbox().counts());
-            world.engines.hold(!ready);
             run_now();
             let key = engine.key(EnginePurpose::Interactive).unwrap();
             let deadline = Instant::now() + PATIENCE;
-            while world.engines.starts().is_empty()
-                || ready && engine.registry().view(&key).unwrap().occupancy.leases == 0
-            {
+            while ready && engine.registry().view(&key).unwrap().occupancy.leases == 0 {
                 assert!(Instant::now() < deadline, "the engine was not asked for");
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -73,6 +73,12 @@ impl HostCore {
         LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
     }
 
+    /// Whether anything of the account is on its way, or what came of it is not kept yet.
+    pub(super) fn is_fetching(&self) -> bool {
+        let lanes = &self.kernel.lanes;
+        [&lanes.account, &lanes.cloud, &lanes.host].into_iter().any(|lane| lane.pending() > 0)
+    }
+
     /// Waits for every prompt on its way, then for every other queued job and for what the start
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
@@ -81,6 +87,7 @@ impl HostCore {
         // Sends that wait for the stored models go out before the ones on their way are waited for.
         self.finish_models().ok();
         self.finish_starting_sends();
+        self.finish_warm_up();
         for lane in [LaneName::Prompt, LaneName::Control] {
             let ended = self.lane(lane).finish();
             self.absorb_jobs(ended);
@@ -234,7 +241,8 @@ impl DesktopHost {
             &core.kernel.lanes.extension_io,
         ];
         let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
-        queued + core.conversation.starting() + core.server.waiting()
+        let starting = core.conversation.starting() + usize::from(core.start.is_warming_up());
+        queued + starting + core.server.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

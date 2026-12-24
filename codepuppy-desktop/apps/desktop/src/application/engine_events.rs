@@ -174,6 +174,11 @@ impl ServerScope {
         self.news.chats_wanted = true;
     }
 
+    /// The projects and chats are asked for from the engine that starts now, whatever became of them before.
+    pub(super) const fn chats_are_due(&mut self) {
+        (self.news.chats_wanted, self.news.chats_failed) = (true, false);
+    }
+
     /// The folders the engine has opened that its connectors are not in yet.
     pub(super) const fn folders_opened(&self) -> &BTreeSet<CanonicalDirectory> {
         &self.news.folders_opened
@@ -270,6 +275,7 @@ impl HostCore {
             self.kernel.timeline.mark(milestone, at, None).ok();
         }
         self.follow_starting_sends(&engine);
+        self.follow_warm_up(&engine);
         self.take_over_engine();
         self.follow_events(&engine);
         self.report_viewed_folders(&engine);
@@ -582,7 +588,7 @@ impl HostCore {
     }
 
     /// The projects and chats could not be read, for no engine unless there is another `reason`.
-    fn chats_unlisted(&mut self, reason: Option<ControlFailure>) {
+    pub(super) fn chats_unlisted(&mut self, reason: Option<ControlFailure>) {
         self.server.news.chats_failed = true;
         // An engine that is not there does not list what changed meanwhile either; the next one lists it all.
         self.server.news.chats_wanted &= reason.is_some();

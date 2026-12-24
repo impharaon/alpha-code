@@ -17,7 +17,7 @@ pub mod service;
 pub mod timeline;
 pub mod tool_display;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
@@ -181,6 +181,8 @@ pub struct Snapshot {
     pub media: MediaPrefetchCoordinator,
     /// The chats this host sent to or opened, whichever window did, and those the engine keeps.
     pub chats: BTreeMap<SessionId, KnownChat>,
+    /// Chats that were here and are not any more. One that comes back is not among them.
+    pub gone: BTreeSet<SessionId>,
     /// The projects those chats stand in.
     pub projects: Projects,
     /// The questions that wait for the user, oldest first, and those that waited too long.

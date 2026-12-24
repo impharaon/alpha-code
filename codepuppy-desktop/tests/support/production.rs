@@ -18,12 +18,13 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
+use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineStart,
 };
-use codepuppy_desktop::runtime::{StartFailure, StopReport};
+use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
 use codepuppy_desktop::{
     ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, Surface, compose_for_profile,
 };
@@ -34,7 +35,7 @@ use codepuppy_platform::{
     BrowserError, BrowserOpener, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, InMemoryMasterKeyStore,
     KeyStoreLabel, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsSecretSource, SecretSource, TransportFailure,
 };
-use codepuppy_session::HistorySnapshot;
+use codepuppy_session::{ChatListing, HistorySnapshot};
 use codepuppy_storage::SealError;
 use codepuppy_ui::host::Env;
 use codepuppy_ui::host::Runtime;
@@ -95,6 +96,8 @@ pub struct ScriptedLive {
     pub histories: Mutex<BTreeMap<SessionId, HistorySnapshot>>,
     pub approvals: Mutex<Vec<EngineApproval>>,
     pub read: Mutex<Vec<SessionId>>,
+    /// The projects and chats it keeps.
+    pub chats: Mutex<ChatListing>,
     /// The folders it was told a window has open.
     pub viewed: Mutex<Vec<CanonicalDirectory>>,
     /// While set, every history waits its turn here before it is read.
@@ -133,6 +136,10 @@ impl EngineLivePort for ScriptedLive {
         Ok(approvals.iter().filter(|asked| &asked.session == session).cloned().collect())
     }
 
+    fn chats(&self) -> Result<ChatListing, EngineReadError> {
+        Ok(self.chats.lock().unwrap().clone())
+    }
+
     fn folder_viewed(&self, directory: &CanonicalDirectory) -> bool {
         self.viewed.lock().unwrap().push(directory.clone());
         true
@@ -163,6 +170,8 @@ pub struct CountingEngine {
     access: AtomicUsize,
     /// What that count was as each engine was started.
     started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
+    /// The starts, stops and disconnects of the engine that was warmed up, which are not counted.
+    warm_up: Mutex<[usize; 3]>,
 }
 
 impl CountingEngine {
@@ -193,6 +202,7 @@ impl CountingEngine {
             account: OnceLock::new(),
             access: AtomicUsize::new(0),
             started_with: Mutex::default(),
+            warm_up: Mutex::default(),
         })
     }
 
@@ -223,15 +233,15 @@ impl CountingEngine {
     }
 
     pub fn start_count(&self) -> usize {
-        self.starts.lock().unwrap().len()
+        self.starts.lock().unwrap().len() - self.warm_up.lock().unwrap()[0]
     }
 
     pub fn stop_count(&self) -> usize {
-        self.stops.load(Ordering::SeqCst)
+        self.stops.load(Ordering::SeqCst) - self.warm_up.lock().unwrap()[1]
     }
 
     pub fn disconnect_count(&self) -> usize {
-        self.disconnects.load(Ordering::SeqCst)
+        self.disconnects.load(Ordering::SeqCst) - self.warm_up.lock().unwrap()[2]
     }
 }
 
@@ -538,6 +548,34 @@ pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) ->
         host.poll_background();
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Waits for the engine that is warmed up after the first frame and until it is gone again, as nobody wanted
+/// anything of it. What `outside` counts from then on is what somebody asked for. A host that has no engine
+/// warms none up.
+pub fn after_the_warm_up(host: &DesktopHost, outside: &Outside) {
+    let engine = &outside.engine;
+    poll_until(host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let states = host.resource_states(ResourceKind::Engine);
+    assert_eq!(engine.start_count(), states.len(), "one engine is warmed up");
+    if states.is_empty() {
+        return;
+    }
+    assert_eq!(states, [RuntimeState::Ready]);
+    engine_idles_out(host, outside);
+    let gone = [engine.start_count(), engine.stop_count(), engine.disconnect_count()];
+    *engine.warm_up.lock().unwrap() = gone;
+}
+
+/// Waits until the engine of `host` is gone again, as nobody wants anything of it: just past its limit, so
+/// that an account signed in before still is.
+pub fn engine_idles_out(host: &DesktopHost, outside: &Outside) {
+    poll_until(host, "what was begun", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    outside.clock.advance_millis(11 * 60_000);
+    poll_until(host, "the end of the engine nobody uses", |host| {
+        host.resource_states(ResourceKind::Engine).iter().all(|state| *state == RuntimeState::Dormant)
+    });
+    host.flush_background();
 }
 
 /// Picks the platform model in `window`. An account whose credit is not known yet has no default.

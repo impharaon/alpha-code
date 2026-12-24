@@ -138,6 +138,8 @@ impl ConversationScope {
     /// written for new chats stays when it was `written_since`: it is of no chat that goes.
     pub(super) fn cleared(&mut self, written_since: bool) {
         let before = std::mem::replace(&mut self.session, SessionService::new());
+        // There are none left, which nobody has to be asked for.
+        self.session.apply(codepuppy_session::Command::ChatsListed(codepuppy_session::ChatListing::default())).ok();
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
         }
@@ -787,6 +789,8 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
         EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => (LaneName::Prompt, false),
         EngineControl::Interrupt { .. } => (LaneName::Control, true),
         EngineControl::SetDelivery { .. } | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
+        // They may start the engine first, which no stop waits for.
+        EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
     };
     let unheard = control.clone();
     let ask = move || -> Settle<ConversationScope> {

@@ -112,7 +112,7 @@ fn start(outside: &Outside, root: &TempRoot, terminals: &Arc<Terminals>) -> (Des
     composed.environment.pty = Some(terminals.clone());
     let host = composed.desktop_host(outside.config());
     let (window, rt) = open_drawn(&host, Surface::Settings);
-    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    after_the_warm_up(&host, outside);
     (host, window, rt)
 }
 

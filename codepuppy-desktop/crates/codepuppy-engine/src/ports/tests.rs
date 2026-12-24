@@ -482,10 +482,12 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
     let item = InboxItemId::new("msg_1").unwrap();
     let steer =
         EngineControl::SetDelivery { session: session.clone(), item: item.clone(), delivery: PromptDelivery::Steer };
-    let cancel = EngineControl::CancelQueued { session, item };
+    let cancel = EngineControl::CancelQueued { session: session.clone(), item };
+    let rename = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
+    let delete = EngineControl::Delete { session };
     let server = LoopbackServer::start(|_| no_content());
     let engine = external(&server);
-    for control in [&interrupt(), &steer, &cancel] {
+    for control in [&interrupt(), &steer, &cancel, &rename, &delete] {
         assert_eq!(engine.control(control), Ok(()));
     }
     assert_eq!(
@@ -494,9 +496,12 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
             "POST /api/session/ses_1/interrupt",
             "PATCH /api/session/ses_1/inbox/msg_1",
             "DELETE /api/session/ses_1/inbox/msg_1",
+            "PATCH /api/session/ses_1",
+            "DELETE /api/session/ses_1",
         ]
     );
     assert_eq!(server.requests()[1].json(), json!({ "delivery": "steer" }));
+    assert_eq!(server.requests()[3].json(), json!({ "title": "周报" }));
 
     let outcome = |control: &EngineControl, reply: fn() -> Reply| {
         let server = LoopbackServer::start(move |_| reply());
@@ -509,6 +514,8 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
     assert_eq!(outcome(&steer, conflict), Err(ControlFailure::Refused), "no longer queued");
     assert_eq!(outcome(&steer, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, gone), Ok(()), "nothing is queued in a session that is gone");
+    assert_eq!(outcome(&delete, gone), Ok(()), "somebody else deleted it");
+    assert_eq!(outcome(&rename, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&interrupt(), gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, || Reply::Drop), Err(ControlFailure::Unconfirmed));
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));

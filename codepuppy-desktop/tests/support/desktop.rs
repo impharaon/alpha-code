@@ -14,8 +14,10 @@ use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
@@ -666,6 +668,13 @@ pub fn rendered(rt: &Runtime<WindowShell>) -> Vec<Drawn> {
             disabled: info.disabled,
         })
         .collect()
+}
+
+/// Why the engines of `host` were started or asked for, in order.
+pub fn engine_asked_for(host: &DesktopHost) -> Vec<ActivationReason> {
+    let activations = host.runtime_diagnostics().activations();
+    let engines = activations.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine));
+    engines.map(|entry| entry.record.reason).collect()
 }
 
 pub fn host_of(rt: &Runtime<WindowShell>) -> &DesktopHost {

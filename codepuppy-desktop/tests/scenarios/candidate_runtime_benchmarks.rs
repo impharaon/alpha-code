@@ -42,7 +42,7 @@ use codepuppy_contracts::entities::{EnginePurpose, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeInvariantReport, ZeroPerRun};
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -463,6 +463,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let since = |at: Instant| clock.since(spawned, at);
     let machine = machine(order, &clock);
     let stand_ins = Instant::now();
+    let earlier = Earlier::look().unwrap();
     let (host, activator) = machine.start();
     let mut rt = host.open_window(Surface::Models).headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
@@ -473,8 +474,13 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     press_only(&mut rt, Surface::Settings.tab_key());
     let input_ready = Instant::now();
     assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Settings);
-    until(&mut rt, "the restore", |rt| host_of(rt).schedule_l2_restore() && host_of(rt).pending_background_jobs() == 0);
+    // The engine is asked for as soon as that is read, and nobody waits for it either.
+    until(&mut rt, "the restore", |rt| host_of(rt).schedule_l2_restore());
     let restored = Instant::now();
+    until_within(&mut rt, ENGINE_PATIENCE, "the engine", |_| {
+        activator.process(EnginePurpose::Interactive).is_some_and(|process| process.connection().is_some())
+    });
+    until(&mut rt, "what it is asked first", |rt| host_of(rt).pending_background_jobs() == 0);
 
     let mut counted = Counted { report: RuntimeInvariantReport::default(), seen: Map::new() };
     let watched = Instant::now();
@@ -486,20 +492,15 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     let signed_in = account(&host);
     assert_eq!(signed_in.0.as_deref(), Some(SUBJECT), "the start brought the sign-in back");
 
-    // The picker is what needs the engine first: it shows the catalog the last engine left at once, and has
-    // the next one started to say which models there are now.
-    assert_eq!(host.resource_states(ResourceKind::Engine), [], "nothing so far needed an engine");
+    // The picker shows the catalog the last engine left at once.
+    assert_eq!(engine_asked_for(&host), [ActivationReason::Prewarm], "nothing so far needed an engine");
     go(&mut rt, Surface::Models);
-    let earlier = Earlier::look().unwrap();
     let picker = Instant::now();
     press_only(&mut rt, "models/picker");
     until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });
     let offered = Instant::now();
-    until_within(&mut rt, ENGINE_PATIENCE, "the engine", |_| {
-        activator.process(EnginePurpose::Interactive).is_some_and(|process| process.connection().is_some())
-    });
     let process = activator.process(EnginePurpose::Interactive).unwrap();
     assert!(tree().iter().any(|one| one.pid == process.pid()), "the engine is a child of the application");
     let port = port_of(&process);
@@ -580,8 +581,8 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     // Nobody uses the engine for longer than its limit.
     let asked_keys = machine.world.keys.asked();
     let [http, extension, admitted] = [
-        (picker, StartupMilestone::EngineHttpReady),
-        (picker, StartupMilestone::ExtensionActivated),
+        (restored, StartupMilestone::EngineHttpReady),
+        (restored, StartupMilestone::ExtensionActivated),
         (first.pressed, StartupMilestone::FirstMessageAdmitted),
     ]
     .map(|(from, milestone)| {

@@ -149,7 +149,7 @@ impl Run {
         }
         let host = composed.desktop_host(outside.config());
         let (window, rt) = open_drawn(&host, Surface::Models);
-        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        after_the_warm_up(&host, &outside);
         Run { root, outside, host, window, rt: RefCell::new(rt) }
     }
 
@@ -990,7 +990,7 @@ fn a_host_is_made_only_on_the_data_root_its_process_has() {
 }
 
 #[test]
-fn no_profile_starts_anything_on_demand_by_starting() {
+fn no_profile_starts_anything_but_the_engine_by_starting() {
     let profiles = [
         CompositionProfile::Production,
         CompositionProfile::Offline,
@@ -1003,26 +1003,31 @@ fn no_profile_starts_anything_on_demand_by_starting() {
         let composed = outside.compose(&root, profile).unwrap();
         assert_eq!(composed.profile, profile);
         let host = composed.desktop_host(outside.config());
-        let idle = |when: &str| {
+        let idle = |when: &str, engine: &[RuntimeState]| {
             // The engine and its models, plug-ins, connectors, Docker, Office, media and computer
             // use, terminals and pages are each a category of their own.
             for kind in ResourceKind::ALL {
-                assert_eq!(host.resource_states(kind), [], "{profile:?}: {kind:?} {when}");
+                let there = if kind == ResourceKind::Engine { engine } else { &[] };
+                assert_eq!(host.resource_states(kind), there, "{profile:?}: {kind:?} {when}");
             }
-            assert_eq!(outside.engine.start_count(), 0, "{profile:?} {when}");
+            assert_eq!(outside.engine.start_count(), engine.len(), "{profile:?} {when}");
+            assert!(outside.engine.prompts.submitted().is_empty(), "{profile:?} {when}: no model is asked");
             assert_eq!(outside.http.sent(), [], "{profile:?} {when}");
             assert!(outside.browser.opened().is_empty() && outside.keys.asked() == 0, "{profile:?} {when}");
         };
-        idle("before a window");
+        idle("before a window", &[]);
         let shell = host.open_window(Surface::Conversation);
-        idle("with a window");
+        idle("with a window", &[]);
         let _rt = runtime(shell, false);
         assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
         poll_until(&host, "the restore", |host| {
             host.poll_background();
             host.pending_background_jobs() == 0
         });
-        idle("after its first frame");
+        // The engine is warmed up, which signs nobody in, reads no key and asks nobody outside. The profile of
+        // the tests has everything before its first frame, and warms nothing up.
+        let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
+        idle("after its first frame", warm);
         assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
     }
 }

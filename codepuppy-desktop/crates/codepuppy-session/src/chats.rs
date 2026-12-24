@@ -142,6 +142,11 @@ impl Snapshot {
         self.projects.arrange(&self.chats);
     }
 
+    /// Whether the chat `session` was here and is not any more: it was deleted or put away.
+    pub fn is_gone(&self, session: &SessionId) -> bool {
+        self.gone.contains(session)
+    }
+
     /// `listing` is everything the engine keeps. A chat it had and does not have any more is gone; one it never
     /// named stays when it was used here: the engine may have taken it since it was asked.
     pub(crate) fn chats_listed(&mut self, listing: ChatListing) {
@@ -149,10 +154,17 @@ impl Snapshot {
         let mut before = std::mem::take(&mut self.chats);
         for chat in chats {
             let (session, directory) = (chat.session.clone(), chat.directory.clone());
+            self.gone.remove(&session);
             let (sent, used) = before.remove(&session).map_or((None, None), |known| (known.sent, known.used));
             self.chats.insert(session, KnownChat { directory, sent, used, listed: Some(chat) });
         }
-        self.chats.extend(before.into_iter().filter(|(_, chat)| chat.was_used() && chat.listed.is_none()));
+        for (session, chat) in before {
+            if chat.listed.is_some() {
+                self.gone.insert(session);
+            } else if chat.was_used() {
+                self.chats.insert(session, chat);
+            }
+        }
         self.projects.listed(projects, default_folder);
         self.projects.arrange(&self.chats);
     }
@@ -166,6 +178,7 @@ impl Snapshot {
 
     /// The engine does not have the chat `session` any more, or the user put it away.
     pub(crate) fn chat_gone(&mut self, session: &SessionId) {
+        self.gone.insert(session.clone());
         if self.chats.remove(session).is_some() {
             self.projects.arrange(&self.chats);
         }

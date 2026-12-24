@@ -705,6 +705,14 @@ pub struct EngineDemand {
 }
 
 impl EngineDemand {
+    /// Nobody asked yet: the engine is there for whoever does, and nothing else is done on it.
+    pub const PREWARM: Self = Self {
+        purpose: EnginePurpose::Interactive,
+        policy: ActivationPolicy::AfterFirstFrame,
+        reason: ActivationReason::Prewarm,
+        subject: "conversation.engine",
+    };
+
     /// The user asked for something in a conversation.
     pub const fn user(subject: &'static str) -> Self {
         Self {
@@ -1299,6 +1307,12 @@ impl LazyEngine {
         self.try_using(held, call).ok()
     }
 
+    /// The stored history of `session`, for the user, starting the engine if none runs. Never on the UI thread.
+    pub fn history_of(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        let demand = EngineDemand::user("conversation.chats");
+        self.with_engine(demand, |engine| engine.live.history(session)).unwrap_or(Err(EngineReadError::Refused))
+    }
+
     /// The projects and conversations the engine of `generation` keeps; `None` once that engine is gone. Never
     /// on the UI thread.
     pub fn chats(&self, generation: EngineGeneration) -> Option<Result<ChatListing, EngineReadError>> {
@@ -1567,9 +1581,9 @@ impl PromptReconcilePort for LazyEngine {
 }
 
 impl EngineControlPort for LazyEngine {
-    /// A transcript of an attached file starts the engine. Everything else addresses work of an
-    /// engine that already runs: with none running there is nothing to stop or steer, and none is
-    /// started for it.
+    /// A transcript of an attached file starts the engine, and so does a change of a chat it keeps.
+    /// Everything else addresses work of an engine that already runs: with none running there is nothing
+    /// to stop or steer, and none is started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
         let answer = match request {
@@ -1580,6 +1594,9 @@ impl EngineControlPort for LazyEngine {
                     ..EngineDemand::user("conversation.attachment")
                 };
                 self.with_engine(demand, ask).ok()
+            }
+            EngineControl::Rename { .. } | EngineControl::Delete { .. } => {
+                self.with_engine(EngineDemand::user("conversation.chats"), ask).ok()
             }
             EngineControl::Interrupt { .. }
             | EngineControl::SetDelivery { .. }

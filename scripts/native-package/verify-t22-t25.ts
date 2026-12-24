@@ -47,7 +47,7 @@ const FIRST_START = [
   "shutdown",
 ]
 const NEXT_START = [
-  "restored without an engine",
+  "restored without asking an engine",
   "a chat of the last start",
   "a prompt after the restart",
   "a new command after the restart",
@@ -78,7 +78,7 @@ function followed(trace: Step[]) {
   }
   const at = (step: string) => trace.find((one) => one.step === step)?.ids
   expect(at("first frame")?.engineProcesses === 0 && at("first frame")?.keyStoreReads === 0 && at("first frame")?.requests === 0, "the first frame needed something")
-  expect(at("restored without an engine")?.engineProcesses === 0, "what is restored needed an engine")
+  expect(Bun.deepEquals(at("restored without asking an engine")?.engineAskedFor, ["Prewarm"]), "what is restored needed an engine")
   const [left, found] = [at("a custom model"), at("a chat of the last start")]
   const same = !!left && Bun.deepEquals(found?.submission, left.submission) && found?.engine.prompts === left.engine.prompts
   expect(same, "the next start found another chat than the first one left")

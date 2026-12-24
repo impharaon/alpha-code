@@ -231,6 +231,30 @@ pub struct HistorySnapshot {
     pub last_model: Option<LastModel>,
 }
 
+impl HistorySnapshot {
+    /// What was said in the session, for another program: each message under who said it, `user` or
+    /// `assistant`, and what still waits to be sent at the end. `None` when nobody said anything.
+    pub fn said(&self, user: &str, assistant: &str) -> Option<String> {
+        let delivered = self.messages.iter().map(|message| {
+            let texts = message.parts.iter().filter_map(|part| match &part.payload {
+                PartPayload::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            });
+            (message.role, texts.collect::<Vec<_>>().join("\n"))
+        });
+        let waiting = self.inbox.iter().map(|item| (MessageRole::User, item.text.clone()));
+        let blocks: Vec<String> = delivered
+            .chain(waiting)
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(role, text)| {
+                let name = if role == MessageRole::User { user } else { assistant };
+                format!("## {name}\n{}", text.trim())
+            })
+            .collect();
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    }
+}
+
 /// What happened to one live event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveOutcome {

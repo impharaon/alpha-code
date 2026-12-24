@@ -55,7 +55,7 @@ use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, EpochFence, MutationFailure, Redacted, RevisionToken, Sha256Digest,
 };
-use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_desktop::application::SidecarAnswers;
@@ -821,11 +821,10 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     let (host, activator) = machine.start();
     let settings_file = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
     let mut desk = Desk::new(host, &machine);
+    // An engine is warmed up once the start is over; nothing here asks for one.
     let quiet = |desk: &Desk| {
         assert_eq!(desk.frame_waits(), (0, 0));
-        assert_eq!(desk.host.resource_states(ResourceKind::Engine), []);
-        assert!(activator.process(EnginePurpose::Interactive).is_none());
-        assert_eq!(machine.engine_processes(), 0);
+        assert!(engine_asked_for(&desk.host).iter().all(|reason| *reason == ActivationReason::Prewarm));
     };
 
     // L0, L1: a first frame, and one of a second window. No file, network or engine is behind them.
@@ -834,6 +833,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L1);
     let chat = desk.open_in(Surface::Conversation, (1280.0, 720.0));
     quiet(&desk);
+    assert_eq!((engine_asked_for(&desk.host), machine.engine_processes()), (Vec::new(), 0));
     desk.settle();
     let before = shown_settings(&desk, settings);
     assert_eq!((before.1, before.2), (PromptDelivery::Queue, 14));
@@ -898,16 +898,14 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
     drop(desk);
     drop(activator);
-    let (host, activator) = machine.start();
+    let (host, _activator) = machine.start();
     let mut desk = Desk::new(host, &machine);
     let window = desk.open(Surface::Settings);
     desk.settle();
     assert_eq!(shown_settings(&desk, window), (committed.clone(), PromptDelivery::Steer, 17));
     assert_eq!(preference_pages(&mut desk, window), pages, "the controls are drawn as they were left");
-    assert_eq!(desk.frame_waits(), (0, 0));
-    assert!(activator.process(EnginePurpose::Interactive).is_none());
-    assert_eq!(machine.engine_processes(), 0);
-    println!("path A: settings.json ui revision {:?} -> {committed:?}, engine processes 0, frame waits 0", before.0);
+    quiet(&desk);
+    println!("path A: settings.json ui revision {:?} -> {committed:?}, no engine asked, frame waits 0", before.0);
 }
 
 // ── path B: a conversation ──────────────────────────────────────────────────────────────────

@@ -1762,7 +1762,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "不能把命令行工具装到 `PATH`。原生只解析自己的启动参数：`--workspace`、`--data-root`、`--headless-smoke`、`--engine-smoke` 和链接。",
+      "gap": "不能把命令行工具装到 `PATH`：`system/command_line.rs` 能安装、修复和移除，没有页面调用。原生只解析自己的启动参数：`--workspace`、`--data-root`、`--headless-smoke`、`--engine-smoke` 和链接。",
       "nativeCounterpart": "none",
       "absentInNative": ["install_cli", "cli_installer"]
     }
@@ -2365,7 +2365,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有命令行工具安装器。旧端的 `install-cli` 会把命令装到 `PATH`，原生没有对应代码、菜单或页面。",
+      "gap": "没有命令行工具安装器。旧端的 `install-cli` 会把命令装到 `PATH`，原生有平台层代码 `system/command_line.rs`，没有菜单或页面。",
       "nativeCounterpart": "none",
       "absentInNative": ["install_cli", "cli_installer"]
     },

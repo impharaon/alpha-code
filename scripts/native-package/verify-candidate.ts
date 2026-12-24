@@ -189,7 +189,6 @@ async function main() {
   const opened = openCandidate(values.bundle)
   const { bundle, candidate, files, runtime, manifest, documents, archive, cargoLock, cargoLockSha256, trusted } = opened
   const { channel } = candidate
-  const made = madeFrom(candidate)
   const developer = developerFolders()
   run("codesign", ["--verify", "--deep", "--strict", bundle])
   const links = linked(files, bundle)
@@ -275,7 +274,7 @@ async function main() {
       status: problems.length === 0 ? "verified-detached-candidate" : "failed",
       checkedAt: new Date().toISOString(),
       host: { platform: process.platform, arch: process.arch, release: release() },
-      candidate: { ...candidate, ...made },
+      candidate: { ...candidate, ...madeFrom(candidate) },
       bundle: {
         files: files.length,
         machO: links.programs.length,

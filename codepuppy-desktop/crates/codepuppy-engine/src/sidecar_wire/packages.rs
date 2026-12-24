@@ -3,6 +3,8 @@
 //! `packages/ext/host/shared/video-understanding.ts`).
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
+pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
+use codepuppy_platform::{PackageLease, PlannedCommand};
 use serde::{Deserialize, Serialize};
 
 use super::{CloudCallContext, CreatedPluginDraft, InstallSubjectScope, JsonDocument, WireError, kind};
@@ -328,16 +330,8 @@ pub struct PackageManagerAuthorization {
     pub fenced: bool,
     /// The words of every single command the user was asked about.
     pub approved_commands: Vec<Vec<String>>,
-}
-
-/// Why a prepared execution is given up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PackageManagerCancelReason {
-    Cancelled,
-    Timeout,
-    EngineDisconnected,
-    AppQuitting,
+    /// What of the command may leave the fence, as the engine reads it: this process reads no shell.
+    pub plan: Vec<PlannedCommand>,
 }
 
 /// `PackageManagerControl`: the engine asks before every shell command in its fence whether the host
@@ -378,6 +372,9 @@ impl PackageManagerBody {
                         .iter()
                         .all(|text| !text.is_empty())
                     && input.approved_commands.iter().all(|words| !words.is_empty())
+                    && input.plan.iter().all(|command| {
+                        !command.node_id.is_empty() && !command.program.is_empty() && command.cwd.is_absolute()
+                    })
             }
             PackageManagerControl::Bind { execution_id, pid } => !execution_id.is_empty() && *pid > 0,
             PackageManagerControl::Finish { execution_id } | PackageManagerControl::Cancel { execution_id, .. } => {
@@ -390,14 +387,14 @@ impl PackageManagerBody {
 
 /// One package manager the host runs for a command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct PackageManagerNode {
+struct PackageManagerNode {
     #[serde(rename = "nodeID")]
-    pub node_id: String,
+    node_id: String,
 }
 
 /// What the shell reads from a descriptor of its own and no other process sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShellPrivateInput {
+struct ShellPrivateInput {
     /// 3 to 9.
     fd: u8,
     /// Hexadecimal digits.
@@ -405,7 +402,7 @@ pub struct ShellPrivateInput {
 }
 
 impl ShellPrivateInput {
-    pub fn new(fd: u8, data: &[u8]) -> Result<Self, WireError> {
+    fn new(fd: u8, data: &[u8]) -> Result<Self, WireError> {
         if !(3..=9).contains(&fd) {
             return Err(WireError::InvalidField("private input descriptor"));
         }
@@ -424,16 +421,16 @@ impl Serialize for ShellPrivateInput {
     }
 }
 
-/// What the engine runs instead of the command it asked about (`PackageManagerExecutionLease`).
+/// What the engine writes the command it asked about anew with (`PackageManagerHelperLease`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PackageManagerLease {
+struct PackageManagerLease {
     #[serde(rename = "executionID")]
-    pub execution_id: String,
-    pub nodes: Vec<PackageManagerNode>,
-    pub helper_service: String,
-    pub execution_source: String,
-    pub shell_private_input: ShellPrivateInput,
+    execution_id: String,
+    nodes: Vec<PackageManagerNode>,
+    helper_service: String,
+    helper: String,
+    shell_private_input: ShellPrivateInput,
 }
 
 /// Reply to a [`PackageManagerControl`]. The engine waits twenty seconds for a host that says nothing;
@@ -463,8 +460,18 @@ impl PackageManagerReply {
     pub const NOTED: Self = Self { result: PackageManagerResult::Served { ok: true, lease: None } };
 
     /// The host runs the package managers of the command that was asked about.
-    pub fn leased(lease: PackageManagerLease) -> Self {
-        Self { result: PackageManagerResult::Served { ok: true, lease: Some(Box::new(lease)) } }
+    pub fn leased(lease: PackageLease) -> Result<Self, WireError> {
+        /// The descriptor a shell reads the proofs from (`packageManagerExecutionSource`).
+        const PROOFS: u8 = 3;
+        let PackageLease { execution_id, nodes, helper_service, helper, proofs } = lease;
+        let lease = PackageManagerLease {
+            execution_id,
+            nodes: nodes.into_iter().map(|node_id| PackageManagerNode { node_id }).collect(),
+            helper_service,
+            helper: helper.into_os_string().into_string().map_err(|_| WireError::InvalidField("helper"))?,
+            shell_private_input: ShellPrivateInput::new(PROOFS, proofs.expose_secret().as_bytes())?,
+        };
+        Ok(Self { result: PackageManagerResult::Served { ok: true, lease: Some(Box::new(lease)) } })
     }
 }
 

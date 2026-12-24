@@ -45,8 +45,6 @@ pub const IMPORT_INPUT_KEY: &str = "customization/import-path";
 pub const IMPORT_KEY: &str = "customization/import-start";
 /// Command id of the button that imports the file whose path was typed (ADR-023#import).
 pub const IMPORT_COMMAND: &str = "customization.import";
-/// Command id of the button that puts away the word about a command that was not run as approved.
-pub const DISMISS_UNSERVED_COMMAND: &str = "customization.unserved.dismiss";
 
 const INSTALL_BUTTONS: [ActionListButton; 1] =
     [ActionListButton { part: "install", message: Message::CustomizationInstall.key() }];
@@ -258,8 +256,6 @@ pub struct ViewProps {
     /// The first of the installs engines asked for.
     pub requested: Option<InstallPrompt>,
     pub skills: Vec<SkillPrompt>,
-    /// A command the user approved that this app could not run as approved, one line for each.
-    pub unserved_shell: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,7 +292,6 @@ pub enum FeatureAction {
     AllowSkill(SkillRef),
     /// Not now: asked again when something changes about the skill.
     PutOffSkill(SkillRef),
-    DismissUnserved,
 }
 
 /// What the detail pane needs of an installed entry, whichever channel it comes from.
@@ -454,19 +449,6 @@ fn skill_prompts(skills: &[SkillPrompt]) -> Option<Node> {
     })
 }
 
-/// What the user approved and this app did not do, by name.
-fn unserved(command: &str) -> Node {
-    Node::Section {
-        key: "customization/unserved",
-        title_message: Message::ApprovalDeny.key(),
-        children: vec![
-            Node::Alert { key: "customization/unserved-notice", message: Message::AutomationRunFailed.key() },
-            Node::Text { key: "customization/unserved-command", text: command.to_owned() },
-            button("customization/unserved-dismiss", Message::ApprovalDismiss, DISMISS_UNSERVED_COMMAND),
-        ],
-    }
-}
-
 fn installed_section(props: &ViewProps) -> Node {
     let entries = installed(props);
     let child = if entries.is_empty() {
@@ -605,7 +587,6 @@ pub fn view(props: &ViewProps) -> Node {
     children.extend(props.consent.as_ref().map(consent_prompt));
     children.extend(props.requested.as_ref().map(install_prompt));
     children.extend(skill_prompts(&props.skills));
-    children.extend(props.unserved_shell.as_deref().map(unserved));
     children.push(installed_section(props));
     if let Some(entry) = selected(props) {
         children.push(detail(props.channel, &entry));
@@ -650,9 +631,6 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         UiIntent::Command(ALLOW_CONSENT_COMMAND) => {
             props.consent.as_ref().map(|prompt| FeatureAction::AllowConsent(prompt.item.clone()))
-        }
-        UiIntent::Command(DISMISS_UNSERVED_COMMAND) => {
-            props.unserved_shell.as_ref().map(|_| FeatureAction::DismissUnserved)
         }
         UiIntent::Command(DISMISS_CONSENT_COMMAND) => props.consent.as_ref().map(|_| FeatureAction::DismissConsent),
         UiIntent::Command(id) if Command::from_id_str(id) == Some(Command::CustomizationRefresh) => {

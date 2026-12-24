@@ -596,7 +596,7 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::PendingReload));",
       ],
     },
-    seen: ["customization/", "PackagesDb", "unserved_shell", "PackageManagerReply"],
+    seen: ["customization/", "PackagesDb", "authorize(vec![command])", "lease.nodes"],
     absent: ["residuals_check", "list_generations"],
     says: { gap: "代次回滚", justification: "ext-factory-skill-ids" },
     published:

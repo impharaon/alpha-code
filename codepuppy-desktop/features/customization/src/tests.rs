@@ -92,7 +92,6 @@ fn asked() -> ViewProps {
             runs_code: true,
         }),
         skills: vec![skill("skill://a", "a"), skill("skill://b", "b")],
-        unserved_shell: Some(String::from("npm install -g typescript")),
         ..skills()
     }
 }
@@ -530,18 +529,6 @@ fn each_skill_that_waits_is_allowed_as_shown_or_put_off() {
     let past = UiIntent::Choose { listbox: "customization/skill-consents", index: 4 };
     assert_eq!(intent_action(&props, past), None);
     assert!(view(&skills()).find("customization/skill-consent").is_none());
-}
-
-#[test]
-fn a_command_that_was_approved_and_not_run_as_approved_is_named_in_an_alert() {
-    let mut rt = runtime(asked(), Locale::ZhCn);
-    assert_eq!(a11y(&rt, "customization/unserved-notice").role(), A11yRole::Alert);
-    let tree = view(&asked());
-    let command = tree.find("customization/unserved-command");
-    assert!(matches!(command, Some(Node::Text { text, .. }) if text == "npm install -g typescript"));
-    assert_eq!(press(&mut rt, "customization/unserved-dismiss"), Some(FeatureAction::DismissUnserved));
-    assert!(view(&skills()).find("customization/unserved").is_none());
-    assert_eq!(intent_action(&skills(), UiIntent::Command(DISMISS_UNSERVED_COMMAND)), None);
 }
 
 #[test]

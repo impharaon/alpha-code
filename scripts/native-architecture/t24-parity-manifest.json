@@ -1312,7 +1312,8 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-storage/src/packages_db.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
-        "codepuppy-desktop/features/customization/src/lib.rs"
+        "codepuppy-desktop/features/customization/src/lib.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers.rs"
       ],
       "requiredSymbols": [
         "PackageView",
@@ -1323,20 +1324,20 @@
         "PackagesDb",
         "HostCodeSupervisor",
         "PackageRuntimeState",
-        "unserved_shell",
-        "PackageManagerReply::UNAVAILABLE"
+        "EnginePackageManagers",
+        "PackageLease"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_packages_ledger_admits_installs_enables_tombstones_and_recovers",
-        "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs::a_shell_command_keeps_its_fence_and_one_the_user_approved_for_outside_is_named"
+        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "安装状态、开关、卸载、选项、信任、宿主代码授权和隔离可用。不能只开关包里的一个组件，也不显示组件清单、版本和发布者。没有内置能力开关、代次回滚、残留清理、占用查看、运行时安装和诊断导出。撤下的包如果已安装，页面不会提示。项目信任给出后不能在页面上收回。模型要在围栏外运行包管理器命令时，`package_manager` 的 `Authorize` 总是回答 `UNAVAILABLE`：命令留在围栏里运行，页面用 `unserved_shell` 提示写出没有照批准执行的命令。",
+      "gap": "安装状态、开关、卸载、选项、信任、宿主代码授权和隔离可用。不能只开关包里的一个组件，也不显示组件清单、版本和发布者。没有内置能力开关、代次回滚、残留清理、占用查看、运行时安装和诊断导出。撤下的包如果已安装，页面不会提示。项目信任给出后不能在页面上收回。扩展声明的 `uvx`、`npx` 安装命令留在围栏里运行，因为应用不带这两个程序。",
       "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。",
       "absentInNative": ["residuals_check", "list_generations"]
     },

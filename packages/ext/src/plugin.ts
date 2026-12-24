@@ -1,4 +1,5 @@
 import { NEUTRALIZED_MCP_SERVER } from "../host/main/mcp-default-deny"
+import { declaredAddonCommands } from "../host/shared/extension-runtime-snapshot"
 import { readRuntimeSnapshot, runtimeSnapshotCache } from "../host/shared/extension-runtime-snapshot-read"
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
@@ -197,7 +198,20 @@ export const CodePuppyExt: Plugin.Plugin = {
       // The prepared-Shell seam exists only in the engine build (scripts/build-engine.ts, drift fails that build);
       // an engine loaded from source keeps its original Shell spawn.
       const shell = context.shell as typeof context.shell & Partial<Parameters<typeof delegatePackageManagerShell>[0]>
-      if (process.platform === "darwin" && processParentPort() && typeof shell.delegatePreparedShell === "function") await delegatePackageManagerShell(shell as Parameters<typeof delegatePackageManagerShell>[0], hubBridge)
+      if (process.platform === "darwin" && processParentPort() && typeof shell.delegatePreparedShell === "function") {
+        const { planPackageManagerExecution, packageManagerExecutionSource } = await import("../engine/package-manager-plan")
+        await delegatePackageManagerShell(shell as Parameters<typeof delegatePackageManagerShell>[0], hubBridge, {
+          plan: (input) => planPackageManagerExecution({
+            ...input,
+            manager: "homebrew",
+            // The shell starts with its physical working directory as PWD (design §10 C-2).
+            cwd: canonicalRoots(input.cwd).at(-1)!,
+            env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+            addons: declaredAddonCommands(readRuntimeSnapshot(codepuppyBootstrap().paths.globalRoot)),
+          }),
+          source: packageManagerExecutionSource,
+        })
+      }
       const projectRootFor = (target: string): ProjectRoot | null => {
         const identity = projectDirectoryIdentity(target)
         return identity.status === "project" ? identity : null

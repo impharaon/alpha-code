@@ -156,7 +156,6 @@ pub fn props(
         Some(SkillPrompt { skill: skill_ref(asked)?, name, server_name, description })
     };
     props.skills = view.skills.iter().filter_map(prompt).collect();
-    props.unserved_shell.clone_from(&view.unserved_shell);
     props.quarantine = QuarantineBannerView {
         entries: view
             .packages

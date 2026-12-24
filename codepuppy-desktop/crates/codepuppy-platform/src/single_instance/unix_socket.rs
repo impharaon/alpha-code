@@ -1,13 +1,13 @@
 //! The door of a data root on systems with sockets in the file system.
 
-use std::fs::{DirBuilder, File, TryLockError};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::{Door, LOOK_AGAIN_AT_MOST};
+use super::Door;
 use crate::hardening::restrict_directory_to_owner;
 
 /// Where the sockets of every user are. A socket's path has about a hundred bytes, which the temporary
@@ -60,15 +60,12 @@ impl Door for UnixSocketDoor {
         File::open(&self.root).map(Some)
     }
 
-    /// The lock is on the folder, for as long as this takes.
-    fn alone(&self) -> Option<File> {
+    /// It stays there: whoever took it away would let two processes lock one of their own each.
+    fn stand_in(&self) -> Option<File> {
         self.ready().ok()?;
-        let folder = File::open(&self.folder).ok()?;
-        let deadline = Instant::now() + LOOK_AGAIN_AT_MOST;
-        while matches!(folder.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        Some(folder)
+        let mut kept = OpenOptions::new();
+        kept.read(true).write(true).create(true).truncate(false).mode(0o600);
+        kept.open(self.socket.with_extension("lock")).ok()
     }
 
     fn open(&self) -> io::Result<(UnixListener, Vec<u8>)> {

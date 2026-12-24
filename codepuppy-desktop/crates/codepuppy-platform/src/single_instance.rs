@@ -4,7 +4,8 @@
 //! when the process ends, so what a process that died left behind is never taken for a running one. Only
 //! that process has a [`RootOwnership`], which everything that writes the root or starts something on it
 //! asks for. The lock is free once the last copy of it has gone. Where the file system of the root knows no
-//! locks the open door is what tells the place is taken, for a process with a window as for one without.
+//! locks there is one beside the door, for a process with a window as for one without. Only where none can be
+//! kept there either is the open door what tells that the place is taken.
 //!
 //! A later process finds the lock held, brings its launch through a door only this user can open, and
 //! waits until the first has acted on it. A launch that arrives while the first one quits is not lost with
@@ -151,9 +152,8 @@ trait Door: Send + Sync + 'static {
     /// What the first process locks. `None`: there is nowhere to keep a lock, as on a file system
     /// without any.
     fn lock_target(&self) -> io::Result<Option<File>>;
-    /// Held by the one that looks whether somebody is behind the door and opens it otherwise, so that of two
-    /// that start at once only one finds it free.
-    fn alone(&self) -> Option<File> {
+    /// What it locks beside the door for a root that cannot be locked.
+    fn stand_in(&self) -> Option<File> {
         None
     }
     /// Opens the door, in the place of one that a process that died left. Returns what a launch has to
@@ -181,28 +181,46 @@ enum Place {
 
 /// What tells every other process that a place is taken.
 enum Hold {
-    /// The system lets go of it with the process.
     #[allow(dead_code)]
-    Lock(File),
-    /// The file system of the root knows no locks.
-    Door(Arc<OpenDoor>),
-    /// Here is no door either. The application runs all the same.
-    Nothing,
+    Lock(Locked),
+    /// The file system of the root knows no locks. Without a lock and a door here the application runs all
+    /// the same.
+    Beside { door: Option<Arc<OpenDoor>>, _lock: Option<Locked> },
+}
+
+/// A lock this process has. The system lets go of it with the process, and it goes with this: a program that
+/// is just being started has a copy of the file until it runs, and would keep it that long.
+struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.0.unlock().ok();
+    }
+}
+
+/// Locks `file`; `None` when another process has.
+fn locked(file: File) -> io::Result<Option<Locked>> {
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Locked(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn place<D: Door>(door: &Arc<D>) -> io::Result<Place> {
-    if let Some(target) = door.lock_target()? {
-        match target.try_lock() {
-            Ok(()) => return Ok(Place::Free(Hold::Lock(target))),
-            Err(TryLockError::WouldBlock) => return Ok(Place::Held),
-            Err(TryLockError::Error(_)) => {}
-        }
+    if let Some(Ok(lock)) = door.lock_target()?.map(locked) {
+        return Ok(lock.map_or(Place::Held, |lock| Place::Free(Hold::Lock(lock))));
     }
-    let _alone = door.alone();
+    let lock = match door.stand_in().map(locked) {
+        Some(Ok(None)) => return Ok(Place::Held),
+        Some(Ok(lock)) => lock,
+        Some(Err(_)) | None => None,
+    };
     if door.knock().is_ok() {
         return Ok(Place::Held);
     }
-    Ok(Place::Free(OpenDoor::new(door).map_or(Hold::Nothing, |open| Hold::Door(Arc::new(open)))))
+    let door = OpenDoor::new(door).ok().map(Arc::new);
+    Ok(Place::Free(Hold::Beside { door, _lock: lock }))
 }
 
 // ── what only the first process has ─────────────────────────────────────────────────────────────
@@ -264,26 +282,38 @@ impl RootOwnership {
     }
 
     /// Ends what a process that had this place before left running: each is asked to, and killed after
-    /// `grace`. `false` when one may still run.
+    /// `grace`. `false` when one may still run, also because the system did not say so within that time:
+    /// it is asked again then.
     pub fn end_left_behind(&self, grace: Duration) -> bool {
+        self.end_those_of(grace, || started_with(&self.mark()))
+    }
+
+    /// The same, where `look` finds those that carry the mark, or does not say.
+    fn end_those_of(&self, grace: Duration, mut look: impl FnMut() -> Option<Vec<StartedProcess>>) -> bool {
         // Whoever asks meanwhile waits: until they have gone nothing may start in their place.
         let mut children = lock(&self.0.children);
         let Children { left, asked, .. } = &mut *children;
+        let until = Instant::now() + grace;
         // Once: whatever is started from now on is this process's.
-        if !*asked && let Some(mut found) = started_with(&self.mark()) {
-            *asked = true;
-            left.retain(|noted| found.iter().all(|found| found.pid() != noted.pid()));
-            left.append(&mut found);
+        while !*asked {
+            if let Some(mut found) = look() {
+                *asked = true;
+                left.retain(|noted| found.iter().all(|found| found.pid() != noted.pid()));
+                left.append(&mut found);
+            } else if Instant::now() >= until {
+                break;
+            } else {
+                std::thread::sleep(LOOK_AGAIN);
+            }
         }
-        if left.is_empty() {
-            return true;
+        if !children.left.is_empty() {
+            if !end_left_behind(&children.left, grace) {
+                return false;
+            }
+            children.left.clear();
+            self.note(&children);
         }
-        if !end_left_behind(&children.left, grace) {
-            return false;
-        }
-        children.left.clear();
-        self.note(&children);
-        true
+        children.asked
     }
 
     /// Without the note the next process finds a child by its mark.
@@ -443,8 +473,7 @@ impl RunningInstance {
     fn open<D: Door>(door: &Arc<D>, root: &DirectoryIdentity, hold: Hold) -> Self {
         let open = match &hold {
             Hold::Lock(_) => OpenDoor::new(door).ok().map(Arc::new),
-            Hold::Door(open) => Some(Arc::clone(open)),
-            Hold::Nothing => None,
+            Hold::Beside { door, .. } => door.clone(),
         };
         let inbox = open.as_ref().map_or_else(Arc::default, |open| Arc::clone(&open.inbox));
         Self { ownership: RootOwnership::new(door.as_ref(), root, hold), inbox, door: Mutex::new(open) }

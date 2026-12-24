@@ -305,8 +305,8 @@ impl<D: Door> Door for Lockless<D> {
     fn lock_target(&self) -> io::Result<Option<File>> {
         Ok(None)
     }
-    fn alone(&self) -> Option<File> {
-        self.0.alone()
+    fn stand_in(&self) -> Option<File> {
+        self.0.stand_in()
     }
     fn open(&self) -> io::Result<(Self::Listener, Vec<u8>)> {
         self.0.open()
@@ -378,6 +378,24 @@ fn a_root_is_held_until_the_last_proof_of_it_has_gone() {
     assert!(held(claim_root(&root)), "what the process still runs keeps the root");
     drop(copy);
     assert!(claim_root(&root).unwrap().is_some());
+}
+
+/// Another thread may be starting a program at that very moment. Until that has become the program it has a
+/// copy of all this process has open.
+#[cfg(unix)]
+#[test]
+fn a_root_is_free_with_the_end_of_its_last_proof_whatever_is_being_started() {
+    let scratch = Scratch::new("starting");
+    let root = scratch.root();
+    let owner = claim_root(&root).unwrap().expect("nobody else is here");
+    let Hold::Lock(lock) = &owner.0._hold else { panic!("nothing is locked here") };
+    let copy = std::process::Stdio::from(lock.0.try_clone().unwrap());
+    let mut starting = std::process::Command::new("/bin/sleep").arg("600").stdin(copy).spawn().unwrap();
+    drop(owner);
+    let is_free = claim_root(&root).unwrap().is_some();
+    starting.kill().unwrap();
+    starting.wait().unwrap();
+    assert!(is_free, "a program that is being started keeps the root");
 }
 
 /// Tells this test binary, by a data root, to be the process of it.
@@ -473,6 +491,31 @@ fn a_root_without_locks_has_one_process_until_that_gives_it_up() {
     drop(still_runs);
     drop(first(next.go_on(LONG).unwrap()));
     assert!(!held(&root), "it lets go of it with its end");
+}
+
+/// The door is only how a launch gets in. Without it, or once somebody tidied the folder it is in, the root
+/// still has its one process.
+#[cfg(unix)]
+#[test]
+fn a_root_without_locks_has_one_process_though_its_door_cannot_open_or_is_gone() {
+    let scratch = Scratch::new("no-door");
+    let root = directory_identity(&scratch.root()).unwrap();
+    let door = door_of(&root.canonical).unwrap().1;
+    let starts = || own(&Arc::new(Lockless(door_of(&root.canonical).unwrap().1)), &root).unwrap();
+    door.ready().unwrap();
+    // No socket is made where a directory is.
+    std::fs::create_dir(door.socket()).unwrap();
+    let owner = starts();
+    let second = starts();
+    std::fs::remove_dir(door.socket()).unwrap();
+    assert!(owner.is_some(), "the application runs without a door as well");
+    assert!(second.is_none(), "two processes have one data root");
+    drop(owner);
+    let owner = starts().expect("the one before gave it up");
+    std::fs::remove_file(door.socket()).unwrap();
+    assert!(starts().is_none(), "two processes have one data root once the socket is gone");
+    drop(owner);
+    assert!(starts().is_some());
 }
 
 /// Of those that start at the same moment, beside the door of one that died, one has the root.
@@ -611,4 +654,22 @@ fn a_process_that_died_leaves_the_root_and_nothing_that_runs() {
     ownership.child_started(child);
     drop(ownership);
     assert!(claim_root(&root).unwrap().unwrap().end_left_behind(Duration::ZERO), "it has gone");
+}
+
+/// A look that failed has not found that nothing runs.
+#[cfg(unix)]
+#[test]
+fn what_nobody_noted_ends_though_the_system_does_not_say_at_first_what_runs() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let scratch = Scratch::new("unsaid");
+    let ownership = claim_root(&scratch.root()).unwrap().unwrap();
+    assert!(!ownership.end_those_of(Duration::ZERO, || None), "nobody knows whether one still runs");
+    let mut left = std::process::Command::new("/bin/sleep").arg("600").process_group(0).spawn().unwrap();
+    let mut says = [None, None, Some(vec![StartedProcess::now(left.id())])].into_iter();
+    let have_gone = ownership.end_those_of(LONG, || says.next().unwrap());
+    let ended = left.try_wait().unwrap();
+    left.kill().ok();
+    left.wait().unwrap();
+    assert!(have_gone && ended.is_some_and(|ended| ended.signal().is_some()), "it still ran: {ended:?}");
+    assert!(ownership.end_those_of(Duration::ZERO, || panic!("it was said")), "there is nothing left");
 }

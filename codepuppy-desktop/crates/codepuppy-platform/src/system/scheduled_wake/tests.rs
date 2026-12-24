@@ -241,16 +241,13 @@ mod launchd {
     /// The jobs of `computer` on a system that refuses one with 4:18 as launchd does, whatever its reason.
     fn refusing(computer: &Computer, turned_off: bool) -> LaunchdWakes {
         let label = computer.wakes.label(&name("due"));
-        let program = computer.folder.join(format!("launchctl-{turned_off}"));
         let listed = if turned_off { format!("\t\t\"{label}\" => disabled") } else { String::new() };
-        let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n\
+        let refuses = format!(
+            "case \"$1\" in\n\
              bootstrap) if grep -q '<integer>18<' \"$3\"; then echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi;;\n\
-             print-disabled) echo '{listed}'; exit 0;;\nesac\nexec /bin/launchctl \"$@\"\n"
+             print-disabled) echo '{listed}'; exit 0;;\nesac"
         );
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        LaunchdWakes { launchctl: program, ..computer.wakes.clone() }
+        before(computer, &format!("launchctl-{turned_off}"), &refuses)
     }
 
     #[test]
@@ -280,11 +277,18 @@ mod launchd {
         assert!(system().contains("\"Minute\" => 17"), "{}", system());
     }
 
+    /// The system looks at a new program before it runs for the first time, for ten seconds and more when it
+    /// has much to do. That is no part of an answer of `launchctl`.
+    fn has_run(program: &Path) {
+        assert!(Command::new(program).arg("help").output().unwrap().status.success());
+    }
+
     /// `launchctl` in front of which the shell lines `first` run.
     fn before(computer: &Computer, name: &str, first: &str) -> LaunchdWakes {
         let program = computer.folder.join(name);
         fs::write(&program, format!("#!/bin/sh\n{first}\nexec /bin/launchctl \"$@\"\n")).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        has_run(&program);
         LaunchdWakes { launchctl: program, ..computer.wakes.clone() }
     }
 
@@ -377,27 +381,30 @@ mod launchd {
     fn a_replacement_that_fails_does_not_undo_a_later_one() {
         let computer = Computer::new("two");
         computer.wakes.register(&computer.job(at(3, 17))).unwrap();
-        let [asked, go] = ["asked", "go"].map(|name| computer.folder.join(name));
+        let given = computer.folder.join("given");
         let refuses = format!(
-            "if [ \"$1\" = bootstrap ] && grep -q '<integer>18<' \"$3\"; then\n\
-             touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; exit 5; fi",
-            asked.display(),
-            go.display()
+            "if [ \"$1\" = bootstrap ]; then\n\
+             minute=$(grep -o '<key>Minute</key><integer>[0-9]*' \"$3\"); echo \"${{minute##*>}}\" >> '{}'\n\
+             [ \"${{minute##*>}}\" = 18 ] && exit 5; fi",
+            given.display()
         );
         let wakes = before(&computer, "refuses", &refuses);
+        // What the system was given to load, each once for as often as it was tried.
+        let given = || {
+            let mut given: Vec<String> =
+                fs::read_to_string(&given).unwrap_or_default().lines().map(str::to_owned).collect();
+            given.dedup();
+            given
+        };
         thread::scope(|scope| {
             let first = scope.spawn(|| wakes.register(&computer.job(at(4, 18))));
-            computer.until("the first one is under way", |_| asked.exists());
+            // It is tried again for a while, so one that waits for nobody gets in between.
+            computer.until("the first one is under way", |_| !given().is_empty() || first.is_finished());
             let second = scope.spawn(|| wakes.register(&computer.job(at(5, 19))));
-            // Enough for one that waits for nobody.
-            let until = Instant::now() + Duration::from_secs(2);
-            while !second.is_finished() && Instant::now() < until {
-                thread::sleep(Duration::from_millis(10));
-            }
-            fs::write(&go, "").unwrap();
             assert_eq!(first.join().unwrap(), Err(SystemFailure::Unknown));
             assert_eq!(second.join().unwrap(), Ok(()));
         });
+        assert_eq!(given(), ["18", "17", "19"], "the first one undoes what it did before the second one begins");
         assert!(is_due_at(&computer, 5, 19), "the later one was undone");
     }
 

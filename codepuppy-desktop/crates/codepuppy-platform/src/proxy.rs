@@ -1095,6 +1095,9 @@ const FAREWELL: Duration = Duration::from_secs(1);
 const QUICK_CONNECT: Duration = Duration::from_millis(300);
 /// The pause after a failed accept (no free file handles), so it is not retried in a busy loop.
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// How long whoever drops a server waits for its port at most. It takes no time unless this process cannot
+/// open a socket, and what is accepted after that is closed without an answer.
+const PORT_FREE_WITHIN: Duration = Duration::from_secs(5);
 /// Headers of a forwarded request that belong to the proxy or to this one connection.
 const PROXY_HEADERS: [&str; 7] = [
     "host",
@@ -1257,7 +1260,7 @@ struct ServerState {
     ended: Condvar,
 }
 
-/// Serves an [`EgressProxyHost`] on a port of `127.0.0.1`. Dropping it stops it.
+/// Serves an [`EgressProxyHost`] on a port of `127.0.0.1`. Dropping it stops it, and the port is free by then.
 pub struct LoopbackEgressServer {
     port: u16,
     state: Arc<ServerState>,
@@ -1300,9 +1303,11 @@ impl LoopbackEgressServer {
     /// nothing.
     pub fn stop(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
-        self.begin_stop();
+        if !self.release_port(deadline) {
+            return false;
+        }
         let mut open = self.state.open();
-        while open.listening || !open.sockets.is_empty() {
+        while !open.sockets.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -1312,23 +1317,34 @@ impl LoopbackEgressServer {
         true
     }
 
-    fn begin_stop(&self) {
-        let listening = {
-            let mut open = self.state.open();
-            open.stopping = true;
-            open.sockets.values().for_each(|sockets| close_sockets(sockets));
-            open.listening
-        };
-        if listening {
-            // Wakes the blocked accept. A failure means that the listener has gone already.
-            TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), FAREWELL).ok();
+    /// Closes every connection and waits until the listener has gone. Whether it has by `deadline`.
+    fn release_port(&self, deadline: Instant) -> bool {
+        let mut open = self.state.open();
+        open.stopping = true;
+        open.sockets.values().for_each(|sockets| close_sockets(sockets));
+        while open.listening {
+            drop(open);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            // Wakes the blocked accept. It fails when the listener has gone already, and when this process
+            // cannot open another socket right now.
+            let port = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+            TcpStream::connect_timeout(&port, left.min(FAREWELL)).ok();
+            open = self.state.open();
+            if open.listening {
+                let again = left.min(ACCEPT_RETRY);
+                open = self.state.ended.wait_timeout(open, again).unwrap_or_else(PoisonError::into_inner).0;
+            }
         }
+        true
     }
 }
 
 impl Drop for LoopbackEgressServer {
     fn drop(&mut self) {
-        self.begin_stop();
+        self.release_port(Instant::now() + PORT_FREE_WITHIN);
     }
 }
 
@@ -2574,6 +2590,19 @@ mod tests {
         assert_eq!(served.dialled(), vec![(String::from("example.com:443"), DialScope::Authorized)]);
         assert!(served.server.stop(LONG));
         assert!(served.proxy.live_tunnels().is_empty(), "a tunnel that ended is forgotten");
+    }
+
+    #[test]
+    fn the_port_is_free_when_the_server_was_dropped_whatever_still_arrives() {
+        for round in 0..50 {
+            let served = Served::deciding(EgressDecision::Allow);
+            let state = Arc::clone(&served.server.state);
+            // The thread that accepts has these to begin before it looks whether it ends.
+            let arrives: Vec<_> = (0..16).map(|_| served.send(b"")).collect();
+            drop(served);
+            assert!(!state.open().listening, "round {round}: the listener is still there");
+            drop(arrives);
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ use codepuppy_platform::fence::{is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor, own_folder,
-    restat_directory, restat_within, xdg_environment,
+    restat_directory, restat_within, user_home,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
@@ -188,7 +188,7 @@ const CREDENTIAL_STORES: [LayoutKey; 4] =
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
 pub fn protected_for_user(protected: ProtectedRoots) -> ProtectedRoots {
-    let home = xdg_environment().ok().map(|user| user.home);
+    let home = user_home().ok();
     protected_for(protected, home.as_deref(), &HOMEBREW)
 }
 
@@ -238,7 +238,7 @@ pub(super) fn data_root_fence(
     data_root: CanonicalDirectory,
     scratch: CanonicalDirectory,
 ) -> Option<FencePolicySpec> {
-    let home = xdg_environment().ok().map(|user| user.home);
+    let home = user_home().ok();
     data_root_fence_of(layout, folders, data_root, scratch, home.as_deref(), None)
 }
 

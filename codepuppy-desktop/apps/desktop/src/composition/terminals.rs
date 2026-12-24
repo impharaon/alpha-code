@@ -16,7 +16,7 @@ use codepuppy_platform::proxy::proxy_variables;
 use codepuppy_platform::pty::{SessionTerms, SystemPtySupervisor};
 use codepuppy_platform::{
     FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, restat_within,
-    xdg_environment,
+    user_home,
 };
 use codepuppy_storage::PolicyJsonStores;
 
@@ -83,7 +83,7 @@ pub(super) fn terminals(
 ) -> SystemPtySupervisor {
     SystemPtySupervisor::new(move |folder| {
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
-        let home = xdg_environment().ok().map(|user| user.home);
+        let home = user_home().ok();
         terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
             let folders = policy.folders_of(&account.policy_partition());
             data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)

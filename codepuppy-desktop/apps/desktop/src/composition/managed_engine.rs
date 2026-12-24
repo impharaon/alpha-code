@@ -62,7 +62,7 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, user_proxy, xdg_environment,
+    prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
@@ -1220,7 +1220,7 @@ impl ManagedEngineActivator {
     fn prepare(&self) -> Result<Prepared, StartFailure> {
         let home = match &self.config.home {
             Some(home) => home.clone(),
-            None => xdg_environment().map_err(|_| StartFailure::clean("engine-home-unknown"))?.home,
+            None => user_home().map_err(|_| StartFailure::clean("engine-home-unknown"))?,
         };
         prepare_channel_root(self.layout.layout()).map_err(|_| StartFailure::clean("engine-data-root-refused"))?;
         let directory = |path: &Path| {

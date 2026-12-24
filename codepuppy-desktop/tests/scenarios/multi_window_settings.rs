@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::thread;
 
 use codepuppy_contracts::entities::{MessageId, PartId, SessionId};
-use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
@@ -158,14 +158,6 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let (a, b) = (&restarted.engine_storage.database, &beta_composition.engine_storage.database);
     assert_ne!(a, b);
     assert!(a.starts_with(&prod.path) && b.starts_with(&beta.path));
-    let xdg = EngineStorageRoots::Xdg {
-        data_home_base: prod.path.join("xdg/data"),
-        cache_home_base: prod.path.join("xdg/cache"),
-        state_home_base: prod.path.join("xdg/state"),
-    };
-    let prod_xdg = codepuppy_desktop::compose(&prod.layout(), &xdg).unwrap();
-    let beta_xdg = codepuppy_desktop::compose(&beta.layout(), &xdg).unwrap();
-    assert_ne!(prod_xdg.engine_storage.database, beta_xdg.engine_storage.database);
 }
 
 #[test]

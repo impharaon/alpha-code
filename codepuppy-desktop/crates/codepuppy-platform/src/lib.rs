@@ -38,7 +38,7 @@ pub use credentials::{
 pub use crypto::{OsSecretSource, SecretSource};
 pub use data_root::{
     ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, UserFolders, default_data_root, native_data_dir,
-    prepare_channel_root, user_folders, xdg_environment,
+    prepare_channel_root, user_folders, user_home,
 };
 pub use ed25519::Ed25519Verifier;
 pub use fence::{

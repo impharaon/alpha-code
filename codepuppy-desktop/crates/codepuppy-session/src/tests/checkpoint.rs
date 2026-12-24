@@ -104,7 +104,8 @@ fn the_text_of_an_edited_message_is_in_the_composer_once_the_engine_took_the_cha
 /// attached since stays, and the old message can be asked for again.
 #[test]
 fn an_answer_that_comes_late_takes_nothing_that_was_written_since() {
-    let since: [(&str, fn(&mut SessionService, &DraftKey)); 3] = [
+    type Write = fn(&mut SessionService, &DraftKey);
+    let since: [(&str, Write); 3] = [
         ("half a thought and more", |sessions, key| {
             let text = String::from("half a thought and more");
             sessions.apply(Command::EditDraft { key: key.clone(), text }).unwrap();

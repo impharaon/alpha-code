@@ -70,7 +70,12 @@ impl Own<'_, ConversationScope> {
     ) {
         if let Some(why) = receipt.held_back {
             self.session.prompt_not_sent(message_id);
-            self.say_unsent(window, Some(held_back_notice(why)));
+            match why {
+                HeldBack::CommandUnread => self.say_unsent(window, Some(SendNotice::CommandUnread)),
+                HeldBack::File(file) => {
+                    effects.raise(HostEffect::Tell { window, error: HostError::FileRefused(file) });
+                }
+            }
             return;
         }
         let taken = standing.is_current() || receipt.definitely_refused();
@@ -360,8 +365,8 @@ impl HostCore {
     }
 
     /// Hands the message of `send` to the prompt lane, which has `call` send it. The turn's capability snapshot
-    /// is taken here, under the generation of the engine it goes to and not of the one before it. What the lane
-    /// refuses is in the draft as it was.
+    /// is taken here, under the generation of the engine it goes to and not of the one before it. Its files are
+    /// looked at first. What the lane refuses is in the draft as it was.
     fn hand_over(
         &mut self,
         send: WaitingSend,
@@ -371,7 +376,11 @@ impl HostCore {
         self.kernel.redraw();
         self.capabilities_for_send(window);
         let (submission, earlier) = (prepared.submission().clone(), prepared.command().cloned());
-        let job = send_job(window, submission.message_id.clone(), move || call(&submission, earlier.as_ref()));
+        let check = self.file_check();
+        let job = send_job(window, submission.message_id.clone(), move || match check.holds_back(&submission) {
+            Some(why) => PromptReceipt::held_back(why),
+            None => call(&submission, earlier.as_ref()),
+        });
         let queued = self.submit(job);
         match queued {
             Ok(()) => self.conversation.session.begin_prompt_submission(prepared),
@@ -458,12 +467,6 @@ fn engine_notice(error: &AcquireError) -> SendNotice {
         (None, AcquireError::Quarantined | AcquireError::StopTimedOut) => SendNotice::EngineStuck,
         (None, AcquireError::StartFailed(failure)) if !failure.cleaned_up => SendNotice::EngineStuck,
         (None, _) => SendNotice::EngineOffline,
-    }
-}
-
-const fn held_back_notice(why: HeldBack) -> SendNotice {
-    match why {
-        HeldBack::CommandUnread => SendNotice::CommandUnread,
     }
 }
 

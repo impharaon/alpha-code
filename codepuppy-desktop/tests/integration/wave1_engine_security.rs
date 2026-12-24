@@ -504,7 +504,9 @@ mod conversation {
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, TextPart,
     };
-    use codepuppy_session::{ControlFailure, EngineControl, MediaKind, PrefetchKey, TranscriptPrefetchState};
+    use codepuppy_session::{
+        ControlFailure, EngineControl, FileRefusal, MediaKind, PrefetchKey, RefusedFile, TranscriptPrefetchState,
+    };
     use codepuppy_ui::host::Runtime;
     use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, UiIntent, action_list_key};
     use feature_conversation::{ATTACH, ATTACH_COMMAND, ATTACHED_FILES, ATTACHMENT_INPUT, FeatureAction};
@@ -624,7 +626,8 @@ mod conversation {
         attach(&mut rt, &missing);
         assert_eq!(badge(&host, window, "conversation/chip-0"), None, "nothing unreadable stays on the draft");
         assert_eq!(typed(&host, window), missing.to_str().unwrap());
-        assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::WorkspaceFileGone)));
+        let gone = RefusedFile { name: String::from("gone.mp3"), why: FileRefusal::Gone };
+        assert_eq!(host.job_error(window), Some(HostError::FileRefused(gone)));
         assert!(host.presented(window).unwrap().find("app/window-error").is_some(), "the window says so");
 
         // The same path works once the file is there; the engine makes no transcript of it.

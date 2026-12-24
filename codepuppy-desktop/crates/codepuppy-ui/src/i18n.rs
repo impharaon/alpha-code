@@ -1017,8 +1017,28 @@ messages! {
         en: "The previous engine hasn’t quit, so nothing was sent. Reopen the app; your text is kept."
     }
     ConversationAttachmentUnusable = "conversation.attachment.unusable" {
-        zh: "这不是可以添加的文件，请选择其他文件",
-        en: "This isn’t a file you can attach. Choose another one."
+        zh: "「{}」不是可以添加的文件，请选择其他文件",
+        en: "“{}” isn’t a file you can attach. Choose another one."
+    }
+    ConversationFileGone = "conversation.file.gone" {
+        zh: "「{}」已被删除或移走，请重新选择",
+        en: "“{}” was deleted or moved. Choose it again."
+    }
+    ConversationFileNoPermission = "conversation.file.no-permission" {
+        zh: "没有权限读取「{}」，改好权限后再试",
+        en: "You don’t have permission to read “{}”. Change its permissions and try again."
+    }
+    ConversationFileTooLarge = "conversation.file.too-large" {
+        zh: "「{}」超过 20 MB，不能随消息发送",
+        en: "“{}” is larger than 20 MB, so it can’t go with a message."
+    }
+    ConversationFileCredentials = "conversation.file.credentials" {
+        zh: "「{}」指向应用保存登录信息的地方，不能随消息发送",
+        en: "“{}” leads to where the app keeps its credentials, so it can’t go with a message."
+    }
+    ConversationFileUnread = "conversation.file.unread" {
+        zh: "没能读取「{}」，请再试一次",
+        en: "“{}” couldn’t be read. Try again."
     }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }

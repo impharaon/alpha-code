@@ -997,6 +997,11 @@ impl Engine {
     }
 
     /// Prompts with `text` that were posted, repeats included.
+    /// How many prompts came.
+    pub fn prompts(&self) -> usize {
+        self.state().posted.len()
+    }
+
     pub fn prompts_of(&self, text: &str) -> usize {
         self.state().prompts.iter().filter(|(_, _, sent)| sent == text).count()
     }

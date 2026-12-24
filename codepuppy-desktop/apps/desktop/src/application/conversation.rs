@@ -12,11 +12,13 @@ use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, UnsentTexts, classify_attachment,
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, UnsentTexts,
+    classify_attachment,
 };
 use codepuppy_ui::Message;
 
 use self::composer::ComposerList;
+use self::files::{FileCheck, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
 use self::sending::WaitingSend;
@@ -29,6 +31,7 @@ use crate::shell::DropTarget;
 use crate::windows::PageTextField;
 
 mod composer;
+mod files;
 mod inspect;
 mod sending;
 mod unsent;
@@ -142,6 +145,7 @@ struct ReadingFile {
     window: WindowId,
     key: DraftKey,
     url: String,
+    name: String,
     /// The path for the field to show again when the file cannot be read; empty for none.
     typed: String,
     /// Attaching it put the file into the draft; it was not there before.
@@ -149,21 +153,14 @@ struct ReadingFile {
 }
 
 /// Reads the file at `path`: a digest for an audio or video file, nothing more for any other file or
-/// a folder. An error when there is nothing at `path` that can be read.
-fn read_attachment(path: &Path, media: bool) -> Result<Option<Sha256Digest>, ContainmentError> {
-    if directory_identity(path).is_ok() {
+/// a folder. An error when what is there does not go along with a message.
+fn read_attachment(check: &FileCheck, path: &Path, media: bool) -> Result<Option<Sha256Digest>, FileRefusal> {
+    check.look_at(path, !media)?;
+    if !media || directory_identity(path).is_ok() {
         return Ok(None);
     }
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(ContainmentError::Missing) };
-    match resolve_contained_file(parent, Path::new(name)) {
-        // A link to a file in another folder is that file.
-        Ok(_) | Err(ContainmentError::Outside) => {}
-        Err(error) => return Err(error),
-    }
-    if !media {
-        return Ok(None);
-    }
-    Ok(Some(observe_file(path)?.digest))
+    let read = observe_file(path).map_err(|_| FileRefusal::Unread)?;
+    Ok(Some(read.digest))
 }
 
 impl ConversationScope {
@@ -318,7 +315,7 @@ impl Own<'_, ConversationScope> {
     fn attachment_read(
         &mut self,
         file: &ReadingFile,
-        read: Result<Option<Sha256Digest>, ContainmentError>,
+        read: Result<Option<Sha256Digest>, FileRefusal>,
         effects: &mut Effects,
     ) {
         match read {
@@ -329,9 +326,9 @@ impl Own<'_, ConversationScope> {
                 // The chip says when nobody makes its transcript.
                 effects.look_again(ConversationEffect::Drain);
             }
-            Err(error) => {
+            Err(why) => {
                 if self.attachment_refused(file, effects) {
-                    let error = HostError::OperationRefused(conversation_binding::not_attached(error));
+                    let error = HostError::FileRefused(RefusedFile { name: file.name.clone(), why });
                     effects.raise(HostEffect::Tell { window: file.window, error });
                 }
             }
@@ -750,18 +747,18 @@ impl HostCore {
     /// (#233). When it cannot be read, `window` says so and has `typed` in its field again.
     fn attach_file(&mut self, window: WindowId, key: DraftKey, path: PathBuf, typed: String) -> Result<(), HostError> {
         let attachment = conversation_binding::file_attachment(&path);
-        let name = attachment.filename.as_deref().unwrap_or_default();
-        let media = classify_attachment(name, &attachment.mime).media().is_some();
+        let name = name_of(&path);
+        let media = is_clip(&name, &attachment.mime);
         let url = attachment.url.clone();
         let draft = self.conversation.snapshot().drafts.get(&key);
         let added = !draft.is_some_and(|draft| draft.attachments.iter().any(|held| held.url == url));
-        let reading = ReadingFile { window, key: key.clone(), url, typed, added };
+        let reading = ReadingFile { window, key: key.clone(), url, name, typed, added };
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::AttachUnread { key, attachment })?;
 
-        let (asked, unread) = (reading.clone(), reading.clone());
+        let (asked, unread, check) = (reading.clone(), reading.clone(), self.file_check());
         let read = move || -> Settle<ConversationScope> {
-            let read = read_attachment(&path, media);
+            let read = read_attachment(&check, &path, media);
             Box::new(move |own, _, effects| {
                 own.attachment_read(&asked, read, effects);
                 None
@@ -775,6 +772,24 @@ impl HostCore {
             self.with_own::<ConversationScope, _>(|own, effects| own.attachment_refused(&reading, effects)).1.ok();
             busy.into()
         })
+    }
+
+    /// Looks at the file at `path` that was just named in `window`. One that does not go along is told at once;
+    /// its message is held back all the same as long as it names the file.
+    fn look_at_named_file(&mut self, window: WindowId, path: PathBuf) {
+        let check = self.file_check();
+        let look = move || -> Settle<ConversationScope> {
+            let refused = check.look_at(&path, true).err();
+            Box::new(move |_, _, effects| {
+                if let Some(why) = refused {
+                    let error = HostError::FileRefused(RefusedFile { name: name_of(&path), why });
+                    effects.raise(HostEffect::Tell { window, error });
+                }
+                None
+            })
+        };
+        // A lane without room for it changes nothing: the file is looked at as the message goes out.
+        self.submit(Job::on(LaneName::Folder, look).asked_in(window).within(&[Scope::Account]).lost_untold()).ok();
     }
 
     /// Takes the attachment at `index` off `window`'s draft. A transcript nothing else needs ends.

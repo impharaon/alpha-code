@@ -230,9 +230,11 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
 
     // AC-07 / #233: a video starts its transcript at once and the ready transcript is bound into
     // the send right after the file.
+    let clip = root.path.join("meeting.mp4");
+    std::fs::write(&clip, b"a clip").unwrap();
     let video = AttachmentRef {
         mime: String::new(),
-        url: String::from("file:///tmp/cp-t05-workspace/会议.mp4"),
+        url: format!("file://{}", clip.display()),
         filename: Some(String::from("会议.mp4")),
     };
     host_of(&rt).attach_to_draft(window, video.clone(), Some(digest(0x33))).unwrap();

@@ -18,7 +18,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
@@ -29,9 +29,10 @@ use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::{
-    ATTACHED_FILES, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES,
-    EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON, INFO_FIGURES, NEW_CHAT, OFFERS, OFFERS_MARKED, OFFERS_NONE,
-    REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page, offer_lines,
+    ATTACH, ATTACHED_FILES, ATTACHMENT_INPUT, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON,
+    CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON, INFO_FIGURES, NEW_CHAT,
+    OFFERS, OFFERS_MARKED, OFFERS_NONE, REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page,
+    offer_lines,
 };
 use feature_settings::FeatureAction as SettingsAction;
 use production::poll_until;
@@ -587,6 +588,9 @@ fn a_command_whose_answer_is_lost_runs_once() {
 fn what_an_at_sign_names_goes_along() {
     let world = World::new("chat-mentions");
     furnish(&world);
+    let folder = PathBuf::from(world.directory().as_str());
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/report.rs"), b"fn main() {}").unwrap();
     let host = world.start();
     let mut rt = window(&host);
     ready_to_chat(&world, &mut rt, "acct_a");
@@ -618,6 +622,155 @@ fn what_an_at_sign_names_goes_along() {
     assert_eq!(body["agents"], json!([{ "name": "general", "mention": mention }]));
     let uri = format!("file://{}/src/report.rs", world.directory().as_str());
     assert_eq!(body["files"], json!([{ "uri": uri, "name": "report.rs" }]));
+    quit(host, vec![rt]);
+}
+
+/// Makes the file at `path` as large as `bytes`, without anything in it.
+fn sized(path: &Path, bytes: u64) {
+    std::fs::File::create(path).unwrap().set_len(bytes).unwrap();
+}
+
+/// What the window says went wrong, if anything.
+fn trouble(rt: &Runtime<WindowShell>) -> String {
+    label_of(rt, WINDOW_ERROR_KEY).unwrap_or_default()
+}
+
+/// Types the path `name` and attaches the file there.
+fn attach(rt: &mut Runtime<WindowShell>, name: &str) {
+    empty(rt, ATTACHMENT_INPUT);
+    fill(rt, ATTACHMENT_INPUT, name);
+    press(rt, ATTACH);
+}
+
+/// The largest file the engine takes.
+const LARGEST_FILE: u64 = 20 * 1024 * 1024;
+
+/// A file that is gone or too large is named by the window before anything is sent, as it is chosen and as the
+/// message goes out: it may have changed since. The message stays where it was typed. What is no text goes along
+/// as it always did, and so does a clip, which nobody loads whole.
+#[test]
+fn a_file_that_cannot_go_along_is_named_before_anything_is_sent() {
+    let world = World::new("chat-files-unfit");
+    furnish(&world);
+    let folder = PathBuf::from(world.directory().as_str());
+    let report = folder.join("src/report.rs");
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(&report, b"fn main() {}").unwrap();
+    sized(&folder.join("src/main.rs"), LARGEST_FILE + 1);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    fill(&mut rt, COMPOSER, "@main");
+    until(&mut rt, "the files", |rt| picks(rt, "src/main.rs").is_some());
+    let file = picks(&rt, "src/main.rs").unwrap();
+    press(&mut rt, &file);
+    until(&mut rt, "what is wrong with it", |rt| trouble(rt).contains("main.rs"));
+    assert_eq!(value(&rt, COMPOSER), "@src/main.rs ");
+    empty(&mut rt, COMPOSER);
+
+    fill(&mut rt, COMPOSER, "about @rep");
+    until(&mut rt, "the files", |rt| picks(rt, "src/report.rs").is_some());
+    let file = picks(&rt, "src/report.rs").unwrap();
+    press(&mut rt, &file);
+    let unfit: [(&str, &dyn Fn()); 2] = [
+        ("one that is gone", &|| std::fs::remove_file(&report).unwrap()),
+        ("one that is too large", &|| sized(&report, LARGEST_FILE + 1)),
+    ];
+    for (what, make) in unfit {
+        make();
+        press(&mut rt, "conversation/send");
+        until(&mut rt, what, |rt| trouble(rt).contains("report.rs"));
+        assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.prompts()), ("about @src/report.rs ", 0), "{what}");
+        assert_eq!(world.engine.state().chats.len(), 0);
+    }
+
+    for name in ["notes.txt", "plan.pdf"] {
+        sized(&folder.join(name), LARGEST_FILE + 1);
+        attach(&mut rt, name);
+        until(&mut rt, "what is wrong with it", |rt| trouble(rt).contains(name));
+        assert_eq!((attached(&rt).len(), value(&rt, ATTACHMENT_INPUT).as_str()), (0, name));
+    }
+    sized(&folder.join("talk.mp4"), LARGEST_FILE + 1);
+    attach(&mut rt, "talk.mp4");
+    until(&mut rt, "the clip", |rt| attached(rt).len() == 1);
+
+    std::fs::write(&report, [0, 159, 146, 150]).unwrap();
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the prompt", |_| world.engine.prompts() == 1);
+    let files = last_prompt(&world)["files"].clone();
+    assert_eq!(files[1], json!({ "uri": format!("file://{}", report.display()), "name": "report.rs" }), "{files}");
+    quit(host, vec![rt]);
+}
+
+/// What the application keeps its credentials in goes along with no message, whatever link in the folder leads
+/// there and whether it was there as the file was chosen. Nothing is copied into the folder either.
+#[test]
+fn a_link_into_the_credentials_of_the_application_goes_nowhere() {
+    let world = World::new("chat-files-credentials");
+    furnish(&world);
+    world.engine.state().files.push(String::from("leak.txt"));
+    let folder = PathBuf::from(world.directory().as_str());
+    let store = world.root.compose().layout.path(LayoutKey::Credentials).join("kept.json");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(&store, b"a key of the test").unwrap();
+    let leads = |name: &str| std::os::unix::fs::symlink(&store, folder.join(name)).unwrap();
+    leads("leak.txt");
+    leads("leak.pdf");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    for name in ["leak.txt", "leak.pdf"] {
+        attach(&mut rt, name);
+        until(&mut rt, "the refusal", |rt| trouble(rt).contains(name));
+        assert_eq!(attached(&rt).len(), 0, "{name}");
+    }
+    fill(&mut rt, COMPOSER, "read @leak");
+    until(&mut rt, "the files", |rt| picks(rt, "leak.txt").is_some());
+    let file = picks(&rt, "leak.txt").unwrap();
+    press(&mut rt, &file);
+    until(&mut rt, "the refusal", |rt| trouble(rt).contains("leak.txt"));
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the refusal", |rt| trouble(rt).contains("leak.txt"));
+    assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.prompts()), ("read @leak.txt ", 0));
+
+    // It was a document as it was attached, and became a link since.
+    empty(&mut rt, COMPOSER);
+    let plan = folder.join("plan.pdf");
+    std::fs::write(&plan, b"%PDF-1.4 plan").unwrap();
+    attach(&mut rt, "plan.pdf");
+    until(&mut rt, "the document", |rt| attached(rt).len() == 1);
+    std::fs::remove_file(&plan).unwrap();
+    leads("plan.pdf");
+    fill(&mut rt, COMPOSER, "read it");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the refusal", |rt| trouble(rt).contains("plan.pdf"));
+    assert_eq!((value(&rt, COMPOSER).as_str(), world.engine.prompts()), ("read it", 0));
+    assert!(!folder.join(".codepuppy").exists(), "no copy is made");
+    quit(host, vec![rt]);
+}
+
+/// A document is copied into the folder the application has in the chat's, which keeps itself out of the version
+/// control with a file of its own. Nothing is written where a link in the place of that file leads.
+#[test]
+fn the_copy_of_a_document_writes_nothing_where_a_link_leads() {
+    let world = World::new("chat-files-ignored");
+    let folder = PathBuf::from(world.directory().as_str());
+    let (own, outside) = (folder.join(".codepuppy"), folder.join("outside"));
+    std::fs::create_dir_all(&own).unwrap();
+    std::os::unix::fs::symlink(&outside, own.join(".gitignore")).unwrap();
+    std::fs::write(folder.join("plan.pdf"), b"%PDF-1.4 plan").unwrap();
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    attach(&mut rt, "plan.pdf");
+    until(&mut rt, "the document", |rt| attached(rt).len() == 1);
+    fill(&mut rt, COMPOSER, "read it");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the prompt", |_| world.engine.prompts() == 1);
+    assert_eq!(last_prompt(&world)["files"][0]["name"], "codepuppy-attachment.json");
+    assert!(own.join("attachments").is_dir() && !outside.exists());
     quit(host, vec![rt]);
 }
 

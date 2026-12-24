@@ -102,10 +102,31 @@ impl PreparedPrompt {
 }
 
 /// Why a submission was not handed to the engine after all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeldBack {
     /// The engine did not say whether it calls something, or what its chat has.
     CommandUnread,
+    File(RefusedFile),
+}
+
+/// A file a message names or carries that does not go along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedFile {
+    pub name: String,
+    pub why: FileRefusal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRefusal {
+    Gone,
+    NoPermission,
+    /// Larger than [`crate::MAX_ATTACHMENT_BYTES`].
+    TooLarge,
+    /// It really is where the application keeps its credentials.
+    Credentials,
+    /// Neither a file nor a folder.
+    Unusable,
+    Unread,
 }
 
 /// What sending one submission came back with.
@@ -560,7 +581,14 @@ impl SessionService {
         let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
         match record.unconfirmed {
             Some(cause) => record.state = SubmissionState::Unconfirmed { cause },
-            None => drop(self.snapshot.submissions.remove(message_id)),
+            None => {
+                let held = self.snapshot.submissions.remove(message_id);
+                if let Some(session) =
+                    held.and_then(|held| held.submission.session_id).filter(|_| key.session.is_none())
+                {
+                    self.snapshot.chat_not_begun(&session);
+                }
+            }
         }
         self.keep_unsent_again(&key, &text, typed);
     }

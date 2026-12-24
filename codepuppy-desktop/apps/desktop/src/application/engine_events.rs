@@ -1593,22 +1593,25 @@ mod tests {
         let engine = Arc::<Engine>::default();
         let host = application("review-turns", &engine);
         let window = host.open_window(Surface::Conversation).window();
+        let folder = folder_beside(&host, "changes");
+        let address = |name: &str| format!("file://{folder}/{name}");
         let file = |name: &str| AttachmentRef {
             mime: String::from("text/x-diff"),
-            url: format!("file:///{name}"),
+            url: address(name),
             filename: Some(name.to_owned()),
         };
         pick(&host, window, PermissionTier::ReadOnly);
         for (turn, (text, name)) in
             [("审阅这份改动", "第一轮.diff"), ("再看修改后的", "第二轮.diff")].into_iter().enumerate()
         {
+            shell(r#": > "$1""#, &format!("{folder}/{name}"));
             host.attach_to_draft(window, file(name), None).unwrap();
             assert_eq!(send(&host, &engine, window, text).as_deref(), Some(READONLY_AGENT), "{text}");
             let prompts = engine.prompts.lock().unwrap();
             let sent = &prompts[turn];
             let files = vec![codepuppy_contracts::session::PromptPartSnapshotV1::File {
                 mime: String::from("text/x-diff"),
-                url: format!("file:///{name}"),
+                url: address(name),
                 filename: Some(name.to_owned()),
             }];
             assert_eq!((&sent.parts, sent.model.as_ref()), (&files, Some(&model())), "{text}");

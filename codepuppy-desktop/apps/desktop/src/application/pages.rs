@@ -53,7 +53,8 @@ impl HostCore {
                 let state = drawing.state;
                 let failure = state.job_error.clone().or_else(|| unsent(state, drawing.models));
                 let told = || state.parts.shell().notice().map(status_binding::done);
-                failure.map(|failure| status_binding::view(&failure)).or_else(told)
+                let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+                failure.map(|failure| status_binding::view(&failure, &catalog)).or_else(told)
             }
             Place::Dialog => {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);

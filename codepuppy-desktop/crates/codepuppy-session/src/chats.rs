@@ -142,6 +142,17 @@ impl Snapshot {
         self.projects.arrange(&self.chats);
     }
 
+    /// The first message of the new chat `session` did not go out, and no other of it did.
+    pub(crate) fn chat_not_begun(&mut self, session: &SessionId) {
+        let is_sent = self.submissions.values().any(|sent| sent.submission.session_id.as_ref() == Some(session));
+        if !is_sent && self.chats.get(session).is_some_and(|chat| chat.listed.is_none()) {
+            self.chats.remove(session);
+            self.last_agents.remove(session);
+            self.last_models.remove(session);
+            self.projects.arrange(&self.chats);
+        }
+    }
+
     /// Whether the chat `session` was here and is not any more: it was deleted or put away.
     pub fn is_gone(&self, session: &SessionId) -> bool {
         self.gone.contains(session)

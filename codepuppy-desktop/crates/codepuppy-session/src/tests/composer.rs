@@ -349,6 +349,24 @@ fn holding_a_prompt_back_forgets_nothing_of_it() {
     assert_eq!((hold_back(&mut sessions), hold_back(&mut sessions)), (unknown, unknown));
 }
 
+/// The first message of a new chat that is held back starts none: there is no chat yet for anybody to see.
+#[test]
+fn a_first_prompt_that_is_held_back_starts_no_chat() {
+    let (engine, ids) = (ScriptedEngine::new([], ReconcileOutcome::Absent), SequentialIdMint::default());
+    let mut sessions = SessionService::new();
+    let slot = key(1, None);
+    sessions.apply(Command::EditDraft { key: slot.clone(), text: String::from("read it") }).unwrap();
+    let sent = sessions.prepare_prompt_submission(&slot, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let message = sent.submission().message_id.clone();
+    sessions.begin_prompt_submission(sent);
+    let chats = |sessions: &SessionService| sessions.snapshot().chats_in(&dir(), "").len();
+    assert_eq!(chats(&sessions), 1);
+    sessions.prompt_not_sent(&message);
+    assert_eq!((chats(&sessions), sessions.snapshot().last_agents.len()), (0, 0));
+    sessions.submit_prompt(&slot, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    assert_eq!(chats(&sessions), 1);
+}
+
 /// What was picked goes along with the message while its text still says it, once, and with the next message
 /// only what is picked for that.
 #[test]

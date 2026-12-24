@@ -60,6 +60,11 @@ fn extension_of(name: &str) -> Option<String> {
     file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())
 }
 
+/// The largest file that goes along whole. The engine refuses the message with a larger one
+/// (`packages/core/src/session/prompt.ts`), and the released client took none
+/// (`packages/ext/host/shared/attachment-path.ts`). A clip is read where it is, however long.
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
 /// Classifies an attachment by its file name, then its MIME type (`mediaKindOf`). A `.ts` file is
 /// TypeScript even when labelled `video/mp2t`.
 pub fn classify_attachment(name: &str, mime: &str) -> AttachmentClass {

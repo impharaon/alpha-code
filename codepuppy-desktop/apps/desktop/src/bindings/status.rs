@@ -59,7 +59,9 @@ fn window_error(error: &HostError) -> Message {
         }
         HostError::Busy(TaskSubmitError::WorkerStopped) => Message::AppWorkerStopped,
         // It was accepted, and nobody can say what became of it.
-        HostError::Interrupted | HostError::Control(ControlFailure::Unconfirmed) => Message::AppOperationUnconfirmed,
+        HostError::Interrupted
+        | HostError::Busy(TaskSubmitError::Superseded)
+        | HostError::Control(ControlFailure::Unconfirmed) => Message::AppOperationUnconfirmed,
         HostError::CustomProvidersNotSaved(_) | HostError::Customization(_) => Message::SettingsErrorWriteFailed,
         HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
         HostError::Settings(SettingsError::DocumentCorrupt) | HostError::CustomProvidersUnreadable => {

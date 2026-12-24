@@ -23,8 +23,6 @@ pub(super) trait UseCase: Sized + 'static {
 
     fn receipt(settle: Settle<Self>) -> HostReceipt;
 
-    fn part(parts: &WindowParts) -> &Self::Window;
-
     /// Only for [`Own`].
     fn part_mut(parts: &mut WindowParts, only: OwnOnly) -> &mut Self::Window;
 }
@@ -74,6 +72,11 @@ impl<S: UseCase> Own<'_, S> {
         self.windows.contains_key(&window)
     }
 
+    /// Whether `window` says why something it asked for failed.
+    pub(super) fn is_told(&self, window: WindowId) -> bool {
+        self.windows.get(&window).is_some_and(|state| state.job_error.is_some())
+    }
+
     pub(super) fn surface(&self, window: WindowId) -> Option<Surface> {
         self.windows.get(&window).map(|state| state.summary.surface)
     }
@@ -90,8 +93,6 @@ macro_rules! use_cases {
 
         /// Something a use case is asked to do.
         pub(super) enum HostEffect {
-            /// `window` goes to the page `surface`.
-            Show { window: WindowId, surface: Surface },
             /// `window` says why something failed that it did not ask for itself just now.
             Tell { window: WindowId, error: HostError },
             /// Every window on the page `surface` says it.
@@ -105,7 +106,10 @@ macro_rules! use_cases {
         pub(crate) struct WindowParts { $($state: $window,)+ }
 
         impl WindowParts {
-            $(pub(crate) const fn $state(&self) -> &$window { &self.$state })+
+            $(
+                #[allow(dead_code, reason = "nobody reads the part of a use case that keeps nothing in a window")]
+                pub(crate) const fn $state(&self) -> &$window { &self.$state }
+            )+
 
             /// The data root was emptied.
             pub(crate) fn forget(&mut self) { $(self.$state.forget();)+ }
@@ -120,8 +124,6 @@ macro_rules! use_cases {
                 }
 
                 fn receipt(settle: Settle<Self>) -> HostReceipt { HostReceipt::$case(settle) }
-
-                fn part(parts: &WindowParts) -> &$window { &parts.$state }
 
                 fn part_mut(parts: &mut WindowParts, _: OwnOnly) -> &mut $window { &mut parts.$state }
             }
@@ -145,7 +147,6 @@ macro_rules! use_cases {
             /// Has the use case of `effect` do it.
             pub(super) fn carry(&mut self, effect: HostEffect) -> Result<(), HostError> {
                 match effect {
-                    HostEffect::Show { window, surface } => self.switch_surface(window, surface),
                     HostEffect::Tell { window, error } => self.windows.tell(window, error),
                     HostEffect::TellPage { surface, error } => {
                         for window in self.windows.on_page(surface) {
@@ -162,4 +163,14 @@ macro_rules! use_cases {
 
 use_cases! {
     Settings(SettingsScope, SettingsWindow, SettingsEffect): settings, settings_effect;
+    Account(AccountScope, (), AccountEffect): account, account_effect;
+    Engine(ServerScope, (), EngineEffect): server, engine_effect;
+    Models(ModelsScope, ModelsWindow, ModelsEffect): models, models_effect;
+    Conversation(ConversationScope, ConversationWindow, ConversationEffect): conversation, conversation_effect;
+    Approvals(ApprovalHost, ApprovalsWindow, ApprovalsEffect): approvals, approvals_effect;
+    Extensions(ExtensionsScope, CustomizationWindow, ExtensionsEffect): extensions, extensions_effect;
+    Automation(AutomationScope, AutomationWindow, AutomationEffect): automation, automation_effect;
+    Cloud(CloudScope, (), CloudEffect): cloud, cloud_effect;
+    Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
+    DataClear(ClearScope, (), ClearDone): data_clear, clear_effect;
 }

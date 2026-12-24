@@ -3,9 +3,13 @@
 //! A receipt gets three things: the state of its own use case ([`Own`]), its [`Standing`] and a list to
 //! raise [`Effects`] on. Everything else is out of its reach by type. The host captures the [`Origin`] of a
 //! job as it is submitted and works out the standing once, when the job ended; no receipt compares epochs,
-//! windows or folders itself. A receipt that something else took the place of may still end what its job
-//! began, give back what it held or have the engine asked again ([`Effects::settle`]). What it raises
-//! besides is dropped, and the window hears of no failure of it.
+//! windows or folders itself.
+//!
+//! What a receipt may have done after it says which of three it is. The next step of what the user began is
+//! [`Effects::raise`] or [`Effects::go_on`]: once something else took the place of what it was for, there is
+//! none. What ends the job is [`Effects::settle`]: done in any case, and no lane takes work for it once the
+//! account or the data root it was for is gone. What has things looked at again, for whoever is there now,
+//! is [`Effects::look_again`]. The window hears of no failure of a receipt that is not current any more.
 //!
 //! A job that was accepted always ends: with its receipt, or as lost when its worker ended first. What
 //! being lost means is the use case's to say ([`Job::if_lost`]).
@@ -97,7 +101,7 @@ impl<S: UseCase> Job<S> {
     }
 
     /// The answer to the last `what` its window asks for; a later one takes its place.
-    pub(super) const fn as_latest(mut self, what: &'static str) -> Self {
+    pub(super) const fn the_latest(mut self, what: &'static str) -> Self {
         self.request = Some(what);
         self
     }
@@ -183,7 +187,11 @@ pub(super) struct Effects {
 }
 
 enum Raised {
-    Effect(HostEffect),
+    Effect {
+        effect: Box<HostEffect>,
+        /// What it hands to a lane is for whoever is there now, not for what the job was asked for.
+        is_look: bool,
+    },
     Next(HostWork),
 }
 
@@ -199,15 +207,22 @@ impl Effects {
         }
     }
 
-    /// Ends what the job began, gives back what it held or has it looked up: done whatever happened
-    /// since. It changes no chat, window or account that came later.
-    pub(super) fn settle(&mut self, effect: impl Into<HostEffect>) {
-        self.raised.push(Raised::Effect(effect.into()));
-    }
-
-    /// Goes on with `job`. When nothing is to go on, or no lane takes it, the job is lost.
+    /// Goes on with `job`, the next step of what this one began. When something else took the place of what
+    /// it is for, by now or before its lane gets to it, or when no lane takes it, the job is lost.
     pub(super) fn go_on<S: UseCase>(&mut self, job: Job<S>) {
         self.raised.push(Raised::Next(job.into()));
+    }
+
+    /// Ends what the job began or gives back what it held: done whatever happened since. It changes no
+    /// chat, window or account that came later, and no lane takes work for one that has gone.
+    pub(super) fn settle(&mut self, effect: impl Into<HostEffect>) {
+        self.raised.push(Raised::Effect { effect: Box::new(effect.into()), is_look: false });
+    }
+
+    /// Has what the job may have changed, or what waited for its end, looked at again for whoever is there
+    /// now: done whatever happened since, with the work that takes.
+    pub(super) fn look_again(&mut self, effect: impl Into<HostEffect>) {
+        self.raised.push(Raised::Effect { effect: Box::new(effect.into()), is_look: true });
     }
 }
 
@@ -215,28 +230,41 @@ impl HostCore {
     /// Hands `job` to its lane, after whatever the start still has to restore on that lane. Refused at
     /// once, with nothing run, by a lane that is full or stopped: the work never runs on this thread.
     pub(super) fn submit<S: UseCase>(&mut self, job: Job<S>) -> Result<(), TaskSubmitError> {
+        if self.kernel.is_over {
+            return Err(TaskSubmitError::Superseded);
+        }
         self.restore_before(job.lane)?;
         self.queue(job)
     }
 
     /// Hands `job` to its lane as it is.
     pub(super) fn queue<S: UseCase>(&mut self, job: Job<S>) -> Result<(), TaskSubmitError> {
-        self.queue_work(job.into()).map_err(|(reason, _)| reason)
+        self.queue_work(job.into(), false).map_err(|(reason, _)| reason)
     }
 
-    /// Refused work comes back with its reason and what settles it as lost.
-    fn queue_work(&mut self, job: HostWork) -> Result<(), (TaskSubmitError, Ticket)> {
+    /// Goes on with `job` as the next step of the receipt whose effect is being done
+    /// ([`Effects::go_on`]).
+    pub(super) fn go_on<S: UseCase>(&mut self, job: Job<S>) -> Result<(), HostError> {
+        let standing = if self.kernel.is_over { Standing::Superseded(Scope::Account) } else { Standing::Current };
+        self.next(job.into(), standing)
+    }
+
+    /// Refused work comes back with its reason and what settles it as lost. The next step of something is not
+    /// run any more once its account has gone from the account domain, which this thread may not know yet.
+    fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
         let HostWork { lane, window, within, request, work, lost, is_told, has_kept_place } = job;
         let ticket = Ticket { origin: self.origin(window, within, request), lost, is_told };
-        let tag = ReceiptTag { window, fence: self.fence() };
-        self.kernel.submitted += 1;
+        let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
+        let account = self.account.service().filter(|_| is_bound).cloned();
+        let epoch = ticket.origin.account;
+        let work = move || {
+            let is_over = account.is_some_and(|account| account.current_epoch() != epoch);
+            (!is_over).then(work)
+        };
+        self.kernel.count_work();
         let to = self.lane(lane);
-        let (meta, work) = ((tag, HostJob::Settled(lane, Box::new(ticket))), move || HostOutcome::Settled(work()));
-        let queued = if has_kept_place { to.submit_kept(meta, work) } else { to.submit(meta, work) };
-        queued.map_err(|refused| match refused.meta.1 {
-            HostJob::Settled(_, ticket) => (refused.reason, *ticket),
-            _ => unreachable!(),
-        })
+        let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
+        queued.map_err(|refused| (refused.reason, refused.meta.lost))
     }
 
     fn origin(&mut self, window: Option<WindowId>, within: &'static [Scope], what: Option<&'static str>) -> Origin {
@@ -245,8 +273,8 @@ impl HostCore {
             window,
             within,
             root: self.kernel.root(),
-            account: self.account.published_epoch,
-            engine: self.server.engine_generation,
+            account: self.account.epoch(),
+            engine: self.server.generation(),
             chat: chat.map(|chat| (chat.workspace.clone(), chat.session.clone())),
             request: what.map(|what| (what, self.kernel.asked(window, what))),
         }
@@ -257,8 +285,8 @@ impl HostCore {
         let chat = || self.windows.get(&origin.window?)?.chat.as_ref();
         let is_gone = |scope: &Scope| match scope {
             Scope::Root => origin.root != self.kernel.root(),
-            Scope::Account => origin.account != self.account.published_epoch,
-            Scope::Engine => origin.engine != self.server.engine_generation,
+            Scope::Account => !self.account.is_still(origin.account),
+            Scope::Engine => origin.engine != self.server.generation(),
             Scope::Window => origin.window.is_some_and(|window| !self.windows.contains_key(&window)),
             Scope::Workspace => chat().map(|chat| &chat.workspace) != origin.chat.as_ref().map(|(folder, _)| folder),
             Scope::Session => chat().map(|chat| &chat.session) != origin.chat.as_ref().map(|(_, session)| session),
@@ -271,24 +299,32 @@ impl HostCore {
         of.filter(is_gone).min().map_or(Standing::Current, Standing::Superseded)
     }
 
-    pub(super) fn settle_receipt(&mut self, ticket: &Ticket, receipt: HostReceipt) {
-        self.settle(&ticket.origin, Some(receipt), None);
+    /// Settles the jobs of a lane that ended, in the order they were submitted. Returns whether any did.
+    pub(super) fn absorb_jobs(&mut self, ended: Vec<LaneOutcome<Option<HostReceipt>, Ticket>>) -> bool {
+        if ended.is_empty() {
+            return false;
+        }
+        for outcome in ended {
+            match outcome {
+                LaneOutcome::Completed { meta, result: Some(receipt) } => self.end(&meta.origin, Some(receipt), None),
+                LaneOutcome::Completed { meta, result: None } => self.end(&meta.origin, meta.lost, None),
+                // Nobody heard how it ended, or it never began. What it changed is read back from where it
+                // writes; nothing is run again.
+                LaneOutcome::Aborted { meta: Ticket { origin, lost, is_told } } => {
+                    self.end(&origin, lost, is_told.then_some(HostError::Interrupted));
+                }
+            }
+        }
+        self.kernel.redraw();
+        true
     }
 
-    /// Nobody heard how the job of `ticket` ended, or it never began. What it changed is read back from
-    /// where it writes; nothing is run again.
-    pub(super) fn lost(&mut self, ticket: Ticket, why: HostError) {
-        let Ticket { origin, lost, is_told } = ticket;
-        self.settle(&origin, lost, is_told.then_some(why));
-    }
-
-    fn settle(&mut self, origin: &Origin, receipt: Option<HostReceipt>, why: Option<HostError>) {
+    /// Settles the job of `origin` by `receipt`. `why` is what its window is told of it besides.
+    fn end(&mut self, origin: &Origin, receipt: Option<HostReceipt>, why: Option<HostError>) {
         let standing = self.standing(origin);
         // An identity that has gone reports nothing, whatever the job was within.
-        let is_same = (origin.account, origin.engine) == (self.account.published_epoch, self.server.engine_generation);
-        let mut effects = Effects::new(standing);
-        let failure = receipt.and_then(|receipt| self.settle_own(receipt, standing, &mut effects)).or(why);
-        let failure = self.carry_out(effects).err().or(failure);
+        let is_same = (origin.account, origin.engine) == (self.account.epoch(), self.server.generation());
+        let failure = self.settle(receipt, standing).or(why);
         // A failure is shown until a later press of the window is accepted: older work finishing
         // well says nothing about it.
         if let (true, Standing::Current, Some(error), Some(window)) = (is_same, standing, failure, origin.window) {
@@ -296,41 +332,47 @@ impl HostCore {
         }
     }
 
+    /// Has the use case settle `receipt`, then does what that raised. Returns the first failure.
+    fn settle(&mut self, receipt: Option<HostReceipt>, standing: Standing) -> Option<HostError> {
+        let mut effects = Effects::new(standing);
+        let failure = receipt.and_then(|receipt| self.settle_own(receipt, standing, &mut effects));
+        self.carry_out(effects).err().or(failure)
+    }
+
     /// Does what was raised, in order. Returns the first failure.
     pub(super) fn carry_out(&mut self, effects: Effects) -> Result<(), HostError> {
         let Effects { raised, standing } = effects;
+        let is_gone = matches!(standing, Standing::Superseded(Scope::Root | Scope::Account));
         let mut done = Ok(());
         for raised in raised {
             let one = match raised {
-                Raised::Effect(effect) => self.carry(effect),
-                Raised::Next(work) => self.go_on(work, standing),
+                Raised::Effect { effect, is_look } => {
+                    let outer = std::mem::replace(&mut self.kernel.is_over, is_gone && !is_look);
+                    let done = self.carry(*effect);
+                    self.kernel.is_over = outer;
+                    done
+                }
+                Raised::Next(work) => self.next(work, standing),
             };
             done = done.and(one);
         }
         done
     }
 
-    fn go_on(&mut self, work: HostWork, standing: Standing) -> Result<(), HostError> {
-        if standing.is_current()
-            && let Err(reason) = self.restore_before(work.lane)
-        {
-            return self.not_begun(work, reason);
+    /// Hands `work` to its lane as the next step of a receipt of `standing`, or settles it as lost.
+    fn next(&mut self, work: HostWork, standing: Standing) -> Result<(), HostError> {
+        if !standing.is_current() {
+            self.settle(work.lost, standing);
+            return Ok(());
         }
-        if standing.is_current() {
-            return self.queue_work(work).map_err(|(reason, ticket)| {
-                self.settle(&ticket.origin, ticket.lost, None);
-                reason.into()
-            });
+        if let Err(refused) = self.restore_before(work.lane) {
+            self.settle(work.lost, standing);
+            return Err(refused.into());
         }
-        let origin = self.origin(work.window, work.within, None);
-        self.settle(&origin, work.lost, None);
-        Ok(())
-    }
-
-    fn not_begun(&mut self, work: HostWork, reason: TaskSubmitError) -> Result<(), HostError> {
-        let origin = self.origin(work.window, work.within, None);
-        self.settle(&origin, work.lost, None);
-        Err(reason.into())
+        self.queue_work(work, true).map_err(|(refused, lost)| {
+            self.settle(lost, standing);
+            refused.into()
+        })
     }
 
     /// The state of the use case `S`, for a press on it.
@@ -346,5 +388,236 @@ impl HostCore {
         let mut effects = Effects::new(Standing::Current);
         let done = act(&mut S::own(self), &mut effects);
         (done, self.carry_out(effects))
+    }
+}
+
+/// What the tests of the use cases do with the lanes.
+#[cfg(test)]
+impl HostCore {
+    /// Keeps `lane` busy until the other end is dropped or told.
+    pub(super) fn hold_lane(&mut self, lane: LaneName) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        let hold = Job::on(lane, move || {
+            held.recv().ok();
+            nothing::<ConversationScope>()
+        });
+        self.queue(hold.within(&[])).unwrap_or_else(|refused| unreachable!("{refused}"));
+        release
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_ui::Message;
+
+    use super::*;
+
+    const REFUSED: HostError = HostError::OperationRefused(Message::WorkspaceAuthorizationRequired);
+    const EVERY: &[Scope] = &[Scope::Account, Scope::Engine, Scope::Window, Scope::Workspace, Scope::Session];
+
+    /// A host over a data root that these tests never write.
+    fn host(name: &str) -> DesktopHost {
+        let root = std::env::temp_dir().join(format!("cp-receipts-{name}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        crate::desktop_host(&composition, None).unwrap()
+    }
+
+    /// What the receipts of a test said, in order.
+    #[derive(Clone, Default)]
+    struct Notes(Arc<Mutex<Vec<String>>>);
+
+    impl Notes {
+        fn note(&self, what: impl Into<String>) {
+            self.0.lock().unwrap().push(what.into());
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        /// A job that notes `what` as its lane begins it, and its standing once it ended.
+        fn job(&self, lane: LaneName, what: &'static str) -> Job<SettingsScope> {
+            let (begun, ended, lost) = (self.clone(), self.clone(), self.clone());
+            let work = move || -> Settle<SettingsScope> {
+                begun.note(what);
+                Box::new(move |_, standing, _| {
+                    ended.note(format!("{what} {standing:?}"));
+                    None
+                })
+            };
+            Job::on(lane, work).if_lost(move |_, standing, _| lost.note(format!("{what} lost {standing:?}")))
+        }
+    }
+
+    #[test]
+    fn work_runs_off_the_host_thread_and_settles_on_it_on_every_lane() {
+        for lane in LaneName::ALL {
+            let host = host("applied");
+            let open = || host.open_window(Surface::Workspace).window();
+            let (window, other, notes) = (open(), open(), Notes::default());
+            let (owner, noted) = (std::thread::current().id(), notes.clone());
+            let work = move || -> Settle<SettingsScope> {
+                let worker = std::thread::current().id();
+                Box::new(move |own, standing, _| {
+                    assert!(standing.is_current() && worker != owner && std::thread::current().id() == owner);
+                    assert!(own.is_open(window));
+                    noted.note("found");
+                    Some(REFUSED)
+                })
+            };
+            host.core.borrow_mut().submit(Job::on(lane, work).asked_in(window)).unwrap();
+            assert_eq!((host.pending_background_jobs(), notes.take()), (1, Vec::new()), "{lane:?}");
+
+            host.flush_background();
+            assert_eq!((host.pending_background_jobs(), notes.take()), (0, vec![String::from("found")]), "{lane:?}");
+            assert_eq!((host.job_error(window), host.job_error(other)), (Some(REFUSED), None), "{lane:?}");
+        }
+    }
+
+    /// A late receipt is told which of the things it was for has gone, and what it raises for them is dropped.
+    #[test]
+    fn a_late_receipt_ends_its_own_job_and_begins_nothing_whatever_has_gone_since() {
+        type Change = fn(&DesktopHost, WindowId);
+        let changes: [(Scope, Change); 7] = [
+            (Scope::Root, |host, _| host.core.borrow_mut().kernel.root_emptied()),
+            (Scope::Account, |host, _| host.core.borrow_mut().account.set_epoch(AccountEpoch::new(9))),
+            (Scope::Engine, |host, _| host.core.borrow_mut().server.set_generation(EngineGeneration::new(9))),
+            (Scope::Window, |host, window| host.close_window(window)),
+            (Scope::Workspace, |host, window| {
+                let mut core = host.core.borrow_mut();
+                let chat = core.windows.get_mut(&window).unwrap().chat.as_mut().unwrap();
+                chat.workspace = WorkspaceId::new("wsp_2").unwrap();
+            }),
+            (Scope::Session, |host, window| {
+                host.open_chat_session(window, Some(SessionId::new("ses_2").unwrap())).unwrap();
+            }),
+            (Scope::Request, |host, window| {
+                let again = Job::<SettingsScope>::on(LaneName::Files, nothing).asked_in(window).the_latest("test");
+                host.core.borrow_mut().submit(again).unwrap();
+            }),
+        ];
+        let folder = CanonicalDirectory::new(std::env::temp_dir().to_string_lossy().trim_end_matches('/')).unwrap();
+        for (gone, change) in changes {
+            let host = host("late");
+            let open = || host.open_window_in(folder.clone()).window();
+            let (window, other) = (open(), open());
+            let (notes, told, next) = (Notes::default(), Notes::default(), Notes::default());
+            let (noted, chained) = (notes.clone(), next.clone());
+            let work = move || -> Settle<SettingsScope> {
+                Box::new(move |_, standing, effects| {
+                    noted.note(format!("{standing:?}"));
+                    effects.raise(HostEffect::Tell { window: other, error: REFUSED });
+                    effects.go_on(chained.job(LaneName::Cloud, "next").within(&[]));
+                    Some(REFUSED)
+                })
+            };
+            let release = host.core.borrow_mut().hold_lane(LaneName::Files);
+            let job = Job::on(LaneName::Files, work).asked_in(window).within(EVERY).the_latest("test");
+            host.core.borrow_mut().submit(job).unwrap();
+            // A job that is not of what went is as current as before.
+            let kept = told.job(LaneName::Files, "kept").asked_in(window).within(&[]);
+            host.core.borrow_mut().submit(kept).unwrap();
+            change(&host, window);
+            drop(release);
+            host.flush_background();
+
+            let superseded = format!("{:?}", Standing::Superseded(gone));
+            assert_eq!(notes.take(), std::slice::from_ref(&superseded), "{gone:?}");
+            let kept = if gone == Scope::Root { superseded.as_str() } else { "Current" };
+            assert_eq!(told.take(), [String::from("kept"), format!("kept {kept}")], "{gone:?}");
+            assert_eq!(next.take(), [format!("next lost {superseded}")], "{gone:?}: a step was begun");
+            let said: Vec<_> = host.open_windows().iter().map(|open| host.job_error(open.window())).collect();
+            assert!(said.iter().all(Option::is_none), "{gone:?}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn what_ends_a_job_of_a_gone_account_gets_no_lane_and_what_looks_again_does() {
+        for (is_gone, is_look, taken) in [(false, false, 1), (true, false, 0), (true, true, 1)] {
+            let host = host("over");
+            let work = move || -> Settle<SettingsScope> {
+                Box::new(move |_, _, effects| {
+                    // Reads a document on the host lane.
+                    let read = SettingsEffect::ReadCapability;
+                    if is_look {
+                        effects.look_again(read)
+                    } else {
+                        effects.settle(read)
+                    }
+                    None
+                })
+            };
+            let mut core = host.core.borrow_mut();
+            core.submit(Job::on(LaneName::Files, work)).unwrap();
+            if is_gone {
+                core.account.set_epoch(AccountEpoch::new(9));
+            }
+            let ended = core.lane(LaneName::Files).finish();
+            core.absorb_jobs(ended);
+            assert_eq!(core.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
+        }
+    }
+
+    /// The account domain knows of a sign-out before this thread does: the next step waits behind it.
+    #[test]
+    fn a_next_step_does_not_begin_once_its_account_has_gone_even_when_nobody_heard_of_it_yet() {
+        let host = host("behind");
+        let account = host.account_service().unwrap();
+        let notes = Notes::default();
+        let next = notes.job(LaneName::Cloud, "next");
+        let first = Job::<SettingsScope>::on(LaneName::Files, move || {
+            Box::new(move |_, _, effects| {
+                effects.go_on(next);
+                None
+            })
+        });
+        let mut core = host.core.borrow_mut();
+        let release = core.hold_lane(LaneName::Cloud);
+        core.submit(first).unwrap();
+        let ended = core.lane(LaneName::Files).finish();
+        core.absorb_jobs(ended);
+        account.forget_all_credentials();
+        drop(release);
+        let ended = core.lane(LaneName::Cloud).finish();
+        core.absorb_jobs(ended);
+        assert_eq!(notes.take(), ["next lost Current"], "it began for an account that has gone");
+    }
+
+    #[test]
+    fn work_whose_worker_ended_first_is_settled_as_lost_and_its_window_says_so() {
+        let host = host("aborted");
+        let window = host.open_window(Surface::Workspace).window();
+        let notes = Notes::default();
+        for (is_told, said) in [(true, Some(HostError::Interrupted)), (false, None)] {
+            let lost = notes.clone();
+            let work = || -> Settle<SettingsScope> { panic!("the worker of this test ends here") };
+            let job = Job::on(LaneName::Folder, work).asked_in(window);
+            let job = job.if_lost(move |_, standing, _| lost.note(format!("{standing:?}")));
+            let job = if is_told { job } else { job.lost_untold() };
+            let host = if is_told { host.clone() } else { self::host("aborted-untold") };
+            let window = if is_told { window } else { host.open_window(Surface::Workspace).window() };
+            host.core.borrow_mut().submit(job.asked_in(window)).unwrap();
+            host.flush_background();
+            assert_eq!((notes.take(), host.job_error(window)), (vec![String::from("Current")], said));
+        }
+    }
+
+    #[test]
+    fn a_flush_also_waits_for_what_settled_work_hands_to_another_lane() {
+        let host = host("chained");
+        let notes = Notes::default();
+        let last = notes.job(LaneName::Folder, "last");
+        let first = Job::<SettingsScope>::on(LaneName::Cloud, move || {
+            Box::new(move |_, _, effects| {
+                effects.go_on(last);
+                None
+            })
+        });
+        host.core.borrow_mut().submit(first).unwrap();
+        host.flush_background();
+        assert_eq!((host.pending_background_jobs(), notes.take()), (0, vec!["last".into(), "last Current".into()]));
     }
 }

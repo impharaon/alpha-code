@@ -10,9 +10,9 @@ impl HostCore {
         state.summary.surface = surface;
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
-            state.collapsed_approvals.clear();
+            self.unfold_approvals(window);
         }
-        self.kernel.generation += 1;
+        self.kernel.redraw();
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
@@ -32,7 +32,7 @@ impl DesktopHost {
         // A new window composes in the workspace named on the command line or chosen last; without one
         // it starts with no chat (a chat link can still open one in it) and a chat action says that no
         // workspace is open. The data root is never a workspace.
-        let folder = self.core.borrow().workspace.default_directory.clone();
+        let folder = self.core.borrow().workspace.default_directory().cloned();
         self.add_window(surface, locale, theme, folder)
     }
 
@@ -63,7 +63,7 @@ impl DesktopHost {
         let mut state = WindowState::new(summary, chat);
         state.opening.extend(later.map(Opening::Folder));
         core.windows.insert(window, state);
-        core.kernel.generation += 1;
+        core.kernel.redraw();
         core.observe_memory(Some(window));
         let workspace =
             core.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone());
@@ -80,17 +80,13 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.windows.remove(window);
         core.links.window_gone(window);
+        core.kernel.window_gone(window);
         core.give_up_unconfirmed(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         core.leave_workspaces(window);
-        let keys: Vec<DraftKey> =
-            core.conversation.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
-        for key in keys {
-            // Discarding a draft cannot fail.
-            core.conversation.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
-        }
-        core.kernel.generation += 1;
+        core.discard_drafts(window);
+        core.kernel.redraw();
     }
 
     /// The chat `window` composes in.
@@ -100,7 +96,7 @@ impl DesktopHost {
 
     /// The leases `window` holds now (its terminals); they go back when it closes.
     pub fn window_leases(&self, window: WindowId) -> Vec<ResourceLease> {
-        self.core.borrow().windows.leases_of(window).into_iter().map(|held| held.lease).collect()
+        self.core.borrow().leases_of(window)
     }
 
     /// Every open window, the oldest first.
@@ -167,7 +163,7 @@ impl DesktopHost {
                 self.core.borrow_mut().switch_scheme(window)?;
             }
             CommandRoute::SignIn => {
-                let edition = self.core.borrow().account.host.as_ref().map(|account| account.edition);
+                let edition = self.core.borrow().account.edition();
                 let edition = edition.ok_or(HostError::AccountUnavailable)?;
                 return self.account_action(window, AccountAction::SignIn(edition));
             }
@@ -176,7 +172,7 @@ impl DesktopHost {
                 // account signs out nothing.
                 let epoch = {
                     let core = self.core.borrow();
-                    if core.account.host.is_none() {
+                    if core.account.service().is_none() {
                         return Err(HostError::AccountUnavailable);
                     }
                     core.shown_epoch(window)
@@ -204,12 +200,12 @@ impl DesktopHost {
         window: WindowId,
     ) -> Option<(feature_customization::CustomizationChannel, Option<feature_customization::ItemRef>)> {
         let core = self.core.borrow();
-        let state = core.windows.get(&window)?;
-        Some((state.customization.channel, state.customization.selected.clone()))
+        let page = core.windows.get(&window)?.parts.extensions();
+        Some((page.channel, page.selected.clone()))
     }
 
     /// The automation selected on `window`'s automations page.
     pub fn selected_automation(&self, window: WindowId) -> Option<codepuppy_contracts::entities::AutomationId> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.automation.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.parts.automation().selected().cloned())
     }
 }

@@ -40,6 +40,9 @@ pub enum TaskSubmitError {
     /// The lane has no worker: it never started, stopped or its worker ended.
     #[error("the background worker is not running; nothing was accepted")]
     WorkerStopped,
+    /// The account or the data root the work was for is gone.
+    #[error("what the work was for is over; nothing was accepted")]
+    Superseded,
 }
 
 /// How one accepted work item ended. `meta` is what the submitter handed over with it.

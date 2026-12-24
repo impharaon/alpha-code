@@ -23,15 +23,17 @@ use codepuppy_engine::sidecar_wire::{
     CloudFailureNext, CloudToolFailure, JsonDocument,
 };
 
+use codepuppy_platform::ContainmentError;
 use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
 use codepuppy_platform::network::cloud::clip::{duration_ms, project_clip};
 use codepuppy_platform::network::cloud::output::{OutputRefusal, ProjectFolder, ProjectOutput};
-use codepuppy_platform::{CatalogFetchError, ContainmentError};
 use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
 use feature_conversation::InlineApprovalView;
 
-use super::background::HostApply;
+use super::receipts::nothing;
+use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
+use super::use_cases::UseCase;
 use super::*;
 
 /// The pending runs as read, and what their read-only reconciliation found.
@@ -40,16 +42,16 @@ type RestoredCloud = (Result<CloudJobService, CloudError>, Option<codepuppy_clou
 /// The cloud domain of a host and its connection. The host's thread and the threads that answer
 /// engines share it.
 pub(super) struct CloudHost {
-    pub(super) storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
-    pub(super) transport: Option<Arc<dyn CloudTransportPort>>,
-    pub(super) limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
+    storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+    transport: Option<Arc<dyn CloudTransportPort>>,
+    limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
     /// Where the transport finds the files a request uploads.
-    pub(super) uploads: Arc<UploadShelf>,
+    uploads: Arc<UploadShelf>,
     /// `None` in a build without an account domain.
-    pub(super) account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
-    pub(super) ids: Arc<dyn IdMintPort>,
-    pub(super) clock: Arc<dyn ClockPort>,
-    pub(super) held: Mutex<CloudHeld>,
+    account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
+    ids: Arc<dyn IdMintPort>,
+    clock: Arc<dyn ClockPort>,
+    held: Mutex<CloudHeld>,
 }
 
 /// What the start restores and the user changes.
@@ -105,7 +107,7 @@ impl TranscriptStep {
 }
 
 /// What the cloud lane learned about a transcript.
-enum TranscriptNews {
+pub(super) enum TranscriptNews {
     /// The video was uploaded, and `job` works on it.
     Started(CloudJobId),
     Running(CloudJobId),
@@ -213,7 +215,7 @@ impl codepuppy_cloud::AccountEpochPort for LiveEpoch {
 /// Renews the credentials of `epoch` after one for `purpose` was refused in the generation `used`.
 /// Whether what was refused may be sent once more. An account that was never granted `purpose` is
 /// not granted it by asking again, so nothing is spent on that.
-fn renewed(
+pub(super) fn renewed(
     service: &AccountService,
     gateway: &dyn AccountGateway,
     epoch: AccountEpoch,
@@ -521,6 +523,18 @@ impl<T> Drop for Answer<T> {
 }
 
 impl CloudHost {
+    pub(super) fn new(
+        storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+        transport: Option<Arc<dyn CloudTransportPort>>,
+        uploads: Arc<UploadShelf>,
+        account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
+        ids: Arc<dyn IdMintPort>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        let limits = codepuppy_cloud::CheckedLimits::locked();
+        Self { storage, transport, limits, uploads, account, ids, clock, held: Mutex::default() }
+    }
+
     fn held(&self) -> MutexGuard<'_, CloudHeld> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -879,13 +893,69 @@ impl JobNews {
     }
 }
 
-/// The cloud runs, and what engines ask this host.
+/// The cloud runs and what engines were answered.
 pub(super) struct CloudScope {
-    pub(super) host: Arc<CloudHost>,
-    /// What engines were told that a page may show.
-    pub(super) answered: Arc<AnswerNotes>,
-    /// What engines are being told, which a data clear waits for.
-    pub(super) answering: Arc<AnswerGate>,
+    /// The domain and its connection, which the threads that answer engines share.
+    host: Arc<CloudHost>,
+    /// What engines were told, for the windows to show.
+    answered: Arc<AnswerNotes>,
+    /// Keeps the answers to engines out while a data clear wipes.
+    answering: Arc<AnswerGate>,
+}
+
+/// What the cloud does for others, and for its own receipts.
+pub(super) enum CloudEffect {
+    /// Read how far the unfinished runs of the account are, and its moderation keywords.
+    FollowAccount,
+    /// The file of the transcript `key` was read; `call` asks for it.
+    TranscriptRead {
+        key: PrefetchKey,
+        call: Option<CloudToolCall>,
+    },
+    TranscriptHeard {
+        key: PrefetchKey,
+        news: TranscriptNews,
+    },
+    /// The pending runs were read under `epoch`.
+    Restored {
+        runs: Box<RestoredCloud>,
+        epoch: AccountEpoch,
+    },
+}
+
+impl CloudScope {
+    /// The domain over `state`, whose runs are read later ([`HostCore::read_cloud_runs`]) or by
+    /// [`Self::read_here`].
+    pub(super) fn start(
+        state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+        transport: Option<Arc<dyn CloudTransportPort>>,
+        uploads: Arc<UploadShelf>,
+        account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
+        ids: Arc<dyn IdMintPort>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        let answering = Arc::<AnswerGate>::default();
+        let storage = Arc::new(FencedCloudState { files: state, gate: Arc::clone(&answering) });
+        let host = Arc::new(CloudHost::new(storage, transport, uploads, account, ids, clock));
+        Self { host, answered: Arc::default(), answering }
+    }
+
+    /// Reads the pending runs under `epoch` on this thread. Before the first window only.
+    pub(super) fn read_here(&self, epoch: AccountEpoch) {
+        self.host.restored(self.host.restore(epoch)());
+    }
+
+    pub(super) const fn host(&self) -> &Arc<CloudHost> {
+        &self.host
+    }
+
+    pub(super) const fn answered(&self) -> &Arc<AnswerNotes> {
+        &self.answered
+    }
+
+    pub(super) const fn answering(&self) -> &Arc<AnswerGate> {
+        &self.answering
+    }
 }
 
 /// The account epoch the cloud domain fences its runs with.
@@ -934,7 +1004,7 @@ impl HostCore {
             return;
         }
         let cloud = Arc::clone(&self.cloud.host);
-        let save = move || -> HostApply {
+        let save = move || {
             // The account may have changed again since: what counts is the one signed in now.
             let current = codepuppy_cloud::AccountEpochPort::current_epoch(&cloud.live(epoch));
             let ctx = CloudContext {
@@ -946,125 +1016,103 @@ impl HostCore {
             };
             // A write that fails leaves the ledger marked unsaved: the next one saves this too.
             service.apply(codepuppy_cloud::Command::AccountChanged(current), &ctx).ok();
-            Box::new(|_, _, _| None)
+            nothing::<CloudScope>()
         };
         // A lane that takes nothing leaves it unsaved as well, and the next start freezes them again.
-        self.submit_lane_work(None, LaneName::Cloud, save).ok();
+        self.submit(Job::on(LaneName::Cloud, save)).ok();
+    }
+
+    pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {
+        match effect {
+            CloudEffect::FollowAccount => {
+                self.follow_account_cloud(None).ok();
+            }
+            CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call),
+            CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
+            CloudEffect::Restored { runs, epoch } => {
+                self.cloud.host.restored(*runs);
+                if epoch != self.account.epoch() {
+                    // The account changed while they were read.
+                    self.fence_cloud(self.account.epoch());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the pending runs of the account that is signed in now, on the cloud lane. When its worker ends
+    /// first they stay unread, and a dispatch says that the cloud is not available.
+    pub(super) fn read_cloud_runs(&mut self) -> Result<(), TaskSubmitError> {
+        let epoch = self.account.epoch();
+        let restore = self.cloud.host.restore(epoch);
+        self.queue(Job::on(LaneName::Cloud, move || -> Settle<CloudScope> {
+            let runs = Box::new(restore());
+            Box::new(move |_, _, effects| {
+                effects.look_again(CloudEffect::Restored { runs, epoch });
+                None
+            })
+        }))
     }
 
     /// What the current account runs or ran in the cloud, for its page.
     pub(super) fn cloud_activity(&self) -> Vec<codepuppy_cloud::RunActivity> {
-        self.cloud.host.read().map(|jobs| jobs.activity(self.account.published_epoch)).unwrap_or_default()
+        self.cloud.host.read().map(|jobs| jobs.activity(self.account.epoch())).unwrap_or_default()
     }
 
     pub(super) fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
-        self.cloud.host.desk(self.account.published_epoch)
+        self.cloud.host.desk(self.account.epoch())
     }
 
-    /// A call may have renewed the credentials, or learned that the sign-in is over: subscribers
-    /// hear of it here, on the host's thread.
-    fn credentials_used(&mut self, held: Option<CredentialGeneration>) {
-        let Some(account) = &self.account.host else { return };
-        let now = account.service.snapshot();
-        if now.epoch != self.account.published_epoch || Some(now.credential_generation) != held {
-            self.publish_account();
-        }
-    }
-
-    /// Runs `work` on the cloud lane and `settle` with what it found on the host's thread.
-    pub(super) fn submit_cloud<T: Send + 'static>(
+    /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.
+    pub(super) fn submit_cloud<S: UseCase, T: Send + 'static>(
         &mut self,
         window: Option<WindowId>,
         desk: CloudDesk,
         work: impl FnOnce(&CloudDesk) -> T + Send + 'static,
-        settle: impl FnOnce(&mut Self, T) -> Option<HostError> + Send + 'static,
+        settle: impl FnOnce(&mut Own<'_, S>, &mut Effects, T) -> Option<HostError> + Send + 'static,
     ) -> Result<(), HostError> {
-        self.submit_lane_work(window, LaneName::Cloud, move || -> HostApply {
+        let work = move || -> Settle<S> {
             let found = work(&desk);
-            Box::new(move |core, _, _| {
-                core.credentials_used(desk.credentials);
-                settle(core, found)
+            Box::new(move |own, _, effects| {
+                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials));
+                settle(own, effects, found)
             })
-        })?;
-        Ok(())
+        };
+        Ok(self.submit(Job::on(LaneName::Cloud, work).asked_in(window))?)
     }
 
     /// Reads membership and balance of the signed-in account. Asked for by a press of `window`, a
     /// failure shows there; read by itself after a sign-in or a restore, it leaves the balance
     /// unknown, which the page says.
     pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
-        let epoch = self.account.published_epoch;
+        let epoch = self.account.epoch();
         // The status is free and not ledgered, so it is read even when the runs are not.
         let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)?;
-        self.submit_cloud(window, desk, CloudDesk::account_status, move |core, found| {
-            let reached = found != Err(CloudError::Unreachable);
-            let failure = core.account_status_arrived(epoch, found).err();
-            if window.is_none() {
-                // The runs were read before this on the same lane.
-                core.follow_account_cloud(None).ok();
-            }
-            if reached {
-                // A network that just gave no answer is not asked for more; the next status asks again.
-                core.fetch_platform_catalog();
-            }
-            failure.filter(|_| window.is_some())
-        })
-    }
-
-    /// Asks the platform which models it offers this account and takes the answer into use, unless the
-    /// account changed meanwhile. Without an answer the catalog that is in use stays.
-    fn fetch_platform_catalog(&mut self) {
-        let (Some(feed), Some(account)) = (self.models.catalog_feed.clone(), &self.account.host) else { return };
-        let (service, gateway) = (Arc::clone(&account.service), Arc::clone(&account.gateway));
-        let (epoch, held) = (self.account.published_epoch, service.snapshot().credential_generation);
-        let queued = self.submit_lane_work(None, LaneName::Cloud, move || -> HostApply {
-            let used = service.snapshot().credential_generation;
-            let purpose = TokenPurpose::platform(PlatformPurposeScope::AccountRead);
-            let found = match feed.fetch(epoch) {
-                Err(CatalogFetchError::Unauthorized) if renewed(&service, gateway.as_ref(), epoch, purpose, used) => {
-                    feed.fetch(epoch)
+        self.submit_cloud(
+            window,
+            desk,
+            CloudDesk::account_status,
+            move |_: &mut Own<'_, CloudScope>, effects, found| {
+                let reached = found != Err(CloudError::Unreachable);
+                effects.settle(AccountEffect::StatusFound { epoch, found, is_asked: window.is_some() });
+                if window.is_none() {
+                    // The runs were read before this on the same lane.
+                    effects.look_again(CloudEffect::FollowAccount);
                 }
-                found => found,
-            };
-            Box::new(move |core, _, _| {
-                core.credentials_used(Some(held));
-                if let Ok(bytes) = found
-                    && core.account.published_epoch == epoch
-                {
-                    // One this build does not read changes nothing.
-                    core.platform_catalog_arrived(&bytes).ok();
+                if reached {
+                    // A network that just gave no answer is not asked for more; the next status asks again.
+                    effects.look_again(ModelsEffect::FetchCatalog);
                 }
                 None
-            })
-        });
-        // The next status asks again.
-        queued.ok();
-    }
-
-    /// Hands the status to the account domain, which refuses one of an earlier account.
-    fn account_status_arrived(
-        &mut self,
-        epoch: AccountEpoch,
-        found: Result<AccountStatusV1, CloudError>,
-    ) -> Result<(), HostError> {
-        let status = match found {
-            Ok(status) => status,
-            Err(CloudError::StaleEpoch) => return Ok(()),
-            Err(_) => return Err(HostError::OperationRefused(codepuppy_ui::Message::AccountBalanceUnknown)),
-        };
-        let Some(account) = &self.account.host else { return Ok(()) };
-        let status = codepuppy_account::Command::RecordAccountStatus { expected_epoch: epoch, status };
-        if account.service.apply(status).is_ok() {
-            self.publish_account();
-        }
-        Ok(())
+            },
+        )
     }
 
     /// Whether the keywords read for the current account let the draft of `key` be sent; without a
     /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.conversation.session.snapshot(), key);
-        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.published_epoch, text, None);
+        let text = models_binding::draft_text(self.conversation.snapshot(), key);
+        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.epoch(), text, None);
         match verdict {
             ModerationVerdict::Clear => Ok(()),
             ModerationVerdict::BlockedByModeration { .. } => {
@@ -1076,7 +1124,7 @@ impl HostCore {
     /// Keeps the model of every prompt that is on its way: once the engine has it, nothing else here
     /// knows which model answers it. One that the engine refused is forgotten with its submission.
     pub(super) fn note_sends(&self) {
-        let (snapshot, epoch) = (self.conversation.session.snapshot(), self.account.published_epoch);
+        let (snapshot, epoch) = (self.conversation.snapshot(), self.account.epoch());
         let mut held = self.cloud.host.held();
         for (message, record) in &snapshot.submissions {
             if let Some(model) = &record.submission.model
@@ -1092,10 +1140,10 @@ impl HostCore {
     /// chat archive, off the frame. No failure of that shows in the conversation; a turn the archive
     /// did not take is offered again when the next one ends.
     pub(super) fn archive_turns(&mut self, session: &SessionId) {
-        let epoch = self.account.published_epoch;
+        let epoch = self.account.epoch();
         let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch);
         let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
-        let Some(timeline) = self.conversation.session.snapshot().timeline(session) else { return };
+        let Some(timeline) = self.conversation.snapshot().timeline(session) else { return };
         let completed_at = self.cloud.host.clock.now_utc();
         let mut held = self.cloud.host.held();
         let mut ended = false;
@@ -1115,14 +1163,14 @@ impl HostCore {
         if ended {
             let cloud = Arc::clone(&self.cloud.host);
             // A lane that is full leaves the turns to the next one that ends.
-            self.submit_cloud(None, desk, move |desk| desk.archive_due(&cloud), |_, ()| None).ok();
+            self.submit_cloud::<CloudScope, _>(None, desk, move |desk| desk.archive_due(&cloud), |_, _, ()| None).ok();
         }
     }
 
     /// Whether this host makes the transcripts of attached files itself. A host whose engine controls
     /// were given to it leaves them to that engine.
     pub(super) const fn makes_transcripts(&self) -> bool {
-        self.server.engine.is_some() || self.server.engine_control.is_none()
+        self.server.engine().is_some() || self.server.control().is_none()
     }
 
     /// Starts the transcript `key` of the file at `url`, off the frame. The cloud takes videos, from
@@ -1134,20 +1182,21 @@ impl HostCore {
         kind: MediaKind,
         url: &str,
     ) -> Result<(), ControlFailure> {
-        let epoch = self.account.published_epoch;
+        let epoch = self.account.epoch();
         if kind != MediaKind::Video || self.cloud.host.access(epoch).state == CloudAccessState::LoggedOut {
             return Err(ControlFailure::Refused);
         }
         let (asked, lost, file) = (key.clone(), key.clone(), url.to_owned());
-        let unread = move |core: &mut Self, _: &ReceiptTag| core.transcript_file_read(&lost, None);
-        let read = move || -> HostApply {
+        let read = move || -> Settle<CloudScope> {
             let call = transcript_call(&file, asked.digest);
-            Box::new(move |core, _, _| {
-                core.transcript_file_read(&asked, call);
+            Box::new(move |_, _, effects| {
+                effects.settle(CloudEffect::TranscriptRead { key: asked, call });
                 None
             })
         };
-        self.submit_lane_work_or(None, LaneName::Folder, unread, read).map_err(|_| ControlFailure::Refused)?;
+        let read = Job::on(LaneName::Folder, read)
+            .if_lost(move |_, _, effects| effects.settle(CloudEffect::TranscriptRead { key: lost, call: None }));
+        self.submit(read).map_err(|_| ControlFailure::Refused)?;
         let transcript = Transcript { epoch, url: url.to_owned(), step: TranscriptStep::Reading };
         self.cloud.host.held().transcripts.insert(key.clone(), transcript);
         Ok(())
@@ -1160,7 +1209,7 @@ impl HostCore {
             let reason = String::from("the cloud makes no transcript of this file");
             return self.transcript_heard(key, TranscriptNews::Failed(reason));
         };
-        let epoch = self.account.published_epoch;
+        let epoch = self.account.epoch();
         if let Some(known) = self.cloud.host.read().and_then(|jobs| jobs.answer_to(epoch, &call)) {
             return self.transcript_heard(key, TranscriptNews::Ready(known));
         }
@@ -1174,7 +1223,7 @@ impl HostCore {
             transcript.step = if allowed { TranscriptStep::Allowed(call) } else { TranscriptStep::Asked(call) };
             allowed
         };
-        self.kernel.generation += 1;
+        self.kernel.redraw();
         if allowed {
             self.follow_transcripts();
         }
@@ -1211,19 +1260,14 @@ impl HostCore {
             held.transcripts.remove(key);
         }
         drop(held);
-        // Progress of a transcript no draft holds any more changes nothing.
-        self.conversation
-            .session
-            .apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state })
-            .ok();
-        self.kernel.generation += 1;
+        self.transcript_progressed(key.clone(), state).ok();
     }
 
     /// Hands every transcript that has something to do to the cloud lane: an upload the user agreed
     /// to, and a question about a job that was left alone for a while. A lane that is full is asked
     /// again on the next poll.
     pub(super) fn follow_transcripts(&mut self) {
-        let (epoch, now) = (self.account.published_epoch, self.cloud.host.clock.monotonic());
+        let (epoch, now) = (self.account.epoch(), self.cloud.host.clock.monotonic());
         let held = self.cloud.host.held();
         let waits = held.transcripts.iter().filter(|(_, transcript)| match &transcript.step {
             _ if transcript.epoch != epoch => true,
@@ -1257,21 +1301,22 @@ impl HostCore {
         let desk = self.cloud_desk().map_err(|error| error.to_string())?;
         let shelf = Arc::clone(&self.cloud.host.uploads);
         let (asked, lost, busy) = (key.clone(), key.clone(), call.clone());
-        let aborted = move |core: &mut Self, _: &ReceiptTag| {
-            core.transcript_heard(&lost, TranscriptNews::Failed(HostError::Interrupted.to_string()));
-        };
-        let work = move || -> HostApply {
+        let work = move || -> Settle<CloudScope> {
             let news = match job {
                 None => desk.upload_video(&call, &url, &shelf),
                 Some(job) => desk.follow_transcript(&call, job),
             };
-            Box::new(move |core, _, _| {
-                core.credentials_used(desk.credentials);
-                core.transcript_heard(&asked, news);
+            Box::new(move |_, _, effects| {
+                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials));
+                effects.look_again(CloudEffect::TranscriptHeard { key: asked, news });
                 None
             })
         };
-        if self.submit_lane_work_or(None, LaneName::Cloud, aborted, work).is_ok()
+        let work = Job::on(LaneName::Cloud, work).if_lost(move |_, _, effects| {
+            let news = TranscriptNews::Failed(HostError::Interrupted.to_string());
+            effects.look_again(CloudEffect::TranscriptHeard { key: lost, news });
+        });
+        if self.submit(work).is_ok()
             && let Some(transcript) = self.cloud.host.held().transcripts.get_mut(key)
         {
             transcript.step = TranscriptStep::Busy(busy);
@@ -1290,14 +1335,14 @@ impl HostCore {
     fn cancel_transcript_job(&mut self, job: CloudJobId) {
         // Without a connection the job ends on its own, and its run is followed until then.
         let Ok(desk) = self.cloud_desk() else { return };
-        self.submit_cloud(None, desk, move |desk| desk.cancel(&job), |_, ()| None).ok();
+        self.submit_cloud::<CloudScope, _>(None, desk, move |desk| desk.cancel(&job), |_, _, ()| None).ok();
     }
 
     /// The question whether a video in the draft of `window` may be uploaded for its transcript, and
     /// which one it is about; `None` when nothing is asked.
     pub(super) fn upload_card(&self, window: WindowId) -> Option<(PrefetchKey, InlineApprovalView)> {
         let draft = self.draft_key(window)?;
-        let session = self.conversation.session.snapshot();
+        let session = self.conversation.snapshot();
         let held = self.cloud.host.held();
         let asked = held.transcripts.iter().filter(|(_, held)| matches!(held.step, TranscriptStep::Asked(_)));
         let (key, url) = asked.into_iter().find_map(|(key, _)| {
@@ -1332,8 +1377,8 @@ impl HostCore {
 
     /// Records that the user agreed to upload the file `digest` under the current account.
     fn allow_upload(&mut self, digest: Sha256Digest) {
-        self.kernel.generation += 1;
-        let epoch = self.account.published_epoch;
+        self.kernel.redraw();
+        let epoch = self.account.epoch();
         self.cloud.host.held().consents.grant(epoch, digest);
     }
 
@@ -1354,14 +1399,16 @@ impl HostCore {
                 }
                 followed
             },
-            move |core, (followed, heard)| {
+            move |own: &mut Own<'_, CloudScope>, effects, (followed, heard)| {
                 // A job that ended leaves the pending runs; a run that waits for it learns of it here.
-                core.cloud_jobs_heard(heard);
-                let shown =
-                    window.and_then(|window| core.windows.get(&window)).and_then(|state| state.job_error.as_ref());
+                effects.look_again(AutomationEffect::JobsHeard(heard));
                 match followed {
                     // A failure to read the balance, asked for by the same press, says more.
-                    Err(error) if error != CloudError::StaleEpoch && shown.is_none() => Some(HostError::Cloud(error)),
+                    Err(error)
+                        if error != CloudError::StaleEpoch && !window.is_some_and(|window| own.is_told(window)) =>
+                    {
+                        Some(HostError::Cloud(error))
+                    }
                     _ => None,
                 }
             },
@@ -1392,7 +1439,7 @@ impl DesktopHost {
             answer.give(found.map_err(HostError::Cloud));
         };
         // A lane that does not take it drops the work, and the answer says so.
-        core.submit_cloud(window, desk, worked, |_, ()| None).ok();
+        core.submit_cloud::<CloudScope, _>(window, desk, worked, |_, _, ()| None).ok();
     }
 
     /// Sends one first-party cloud tool call away from the frame. A billable call is ledgered before
@@ -1450,7 +1497,7 @@ impl DesktopHost {
     pub fn moderate_text(&self, text: &str, provider_finish: Option<&str>) -> ModerationVerdict {
         let core = self.core.borrow();
         let jobs = core.cloud.host.read().unwrap_or_default();
-        jobs.moderate(core.account.published_epoch, text, provider_finish)
+        jobs.moderate(core.account.epoch(), text, provider_finish)
     }
 
     /// Sends one first-party cloud tool call and waits for the answer, so never from a frame or a
@@ -1473,7 +1520,7 @@ impl DesktopHost {
         let found = work(&desk);
         let mut core = self.core.borrow_mut();
         core.credentials_used(desk.credentials);
-        core.kernel.generation += 1;
+        core.kernel.redraw();
         Ok(found?)
     }
 
@@ -1497,8 +1544,8 @@ impl DesktopHost {
     /// (ADR-021#data: asked at the project's first explicit dispatch).
     pub fn grant_project_consent(&self, project: ProjectId) {
         let mut core = self.core.borrow_mut();
-        core.kernel.generation += 1;
-        core.cloud.host.allow_project(core.account.published_epoch, project);
+        core.kernel.redraw();
+        core.cloud.host.allow_project(core.account.epoch(), project);
     }
 }
 
@@ -1722,6 +1769,16 @@ fn sidecar_reply(
             failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
         }
         Err(error) => failed("cloud_failed", error.to_string(), CloudFailureNext::None),
+    }
+}
+
+/// The cloud over what a test keeps in place of the files.
+#[cfg(test)]
+impl CloudScope {
+    pub(super) fn set_storage(&mut self, storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>) {
+        if let Some(host) = Arc::get_mut(&mut self.host) {
+            host.storage = storage;
+        }
     }
 }
 
@@ -2131,8 +2188,7 @@ mod tests {
             let mut core = host.core.borrow_mut();
             core.cloud.host = Arc::new(cloud);
             // The account is the one the cloud was connected with.
-            core.account.host = None;
-            core.account.published_epoch = epoch;
+            core.account.set_unconnected(epoch);
         }
         (host, engine)
     }
@@ -2735,7 +2791,7 @@ mod tests {
 
     /// How far the transcript of `key` is; `None` when nobody holds it.
     fn transcript(host: &DesktopHost, key: &PrefetchKey) -> Option<TranscriptPrefetchState> {
-        host.core.borrow().conversation.session.snapshot().media.entry(key).map(|entry| entry.state.clone())
+        host.core.borrow().conversation.snapshot().media.entry(key).map(|entry| entry.state.clone())
     }
 
     fn has_failed(host: &DesktopHost, key: &PrefetchKey) -> bool {
@@ -2864,7 +2920,7 @@ mod tests {
         };
         let agreed = |project: &ProjectId| {
             let core = host.core.borrow();
-            let epoch = core.account.published_epoch;
+            let epoch = core.account.epoch();
             core.cloud.host.held().consents.covers_project(epoch, project)
         };
         for (request, tool, said, consent) in [
@@ -2961,8 +3017,8 @@ mod tests {
                 settle(&host);
                 if case == LATER {
                     let mut core = host.core.borrow_mut();
-                    let later = core.account.published_epoch.next();
-                    core.account.published_epoch = later;
+                    let later = core.account.epoch().next();
+                    core.account.set_epoch(later);
                     core.cloud.host.retain_consents(later);
                 }
                 clock.advance_millis(5_000);
@@ -3175,7 +3231,7 @@ mod tests {
         // A turn asked for under one account is not the next one's to keep.
         send(&host, window, "look").unwrap();
         let prompt = engine.0.lock().unwrap()[0].clone();
-        let later = host.core.borrow().account.published_epoch.next();
+        let later = host.core.borrow().account.epoch().next();
         host.core.borrow().cloud.host.retain_consents(later);
         said(&host, &prompt, "msg_z1", 1, &[]);
         assert_eq!(cloud.bodies(TURNS), Vec::<String>::new());

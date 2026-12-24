@@ -80,37 +80,32 @@ use crate::composition::{
     WalletPagePort,
 };
 use crate::navigation::{self, Surface};
-use crate::runtime::{
-    CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, Receipt, ReceiptTag, RuntimeDiagnostics, SerialLane,
-    TaskSubmitError,
-};
+use crate::runtime::{CapabilityCache, DEFAULT_CAPACITY, LaneOutcome, RuntimeDiagnostics, SerialLane, TaskSubmitError};
 use crate::shell::WindowShell;
-use crate::windows::{ChatSlot, CustomizationWindow, Opening, Presented, WindowManager, WindowState, WindowSummary};
+use crate::windows::{ChatSlot, Opening, Presented, WindowManager, WindowState, WindowSummary};
 
-use self::account::{AccountDone, AccountHost, AccountScope, EpochWipe};
+use self::account::{AccountEffect, AccountScope, AccountStart};
 use self::approval_desk::{
     ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
-use self::approvals::{ApprovalHost, ApprovalsView};
-use self::automation::AutomationScope;
+use self::approvals::{ApprovalHost, ApprovalsEffect, ApprovalsWindow};
+use self::automation::{AutomationEffect, AutomationScope, AutomationWindow};
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
-use self::background::{HostAbort, HostApply, ScheduleTicker};
-use self::cloud::{CloudHost, CloudScope};
-use self::conversation::ConversationScope;
-use self::customization::ExtensionsScope;
-use self::data_clear::{ClearReceipt, ClearScope, ClearTicket, DataClear};
-use self::engine_events::{EngineNews, ServerScope};
-use self::engine_use::StartingSend;
+use self::background::ScheduleTicker;
+use self::cloud::{CloudEffect, CloudHost, CloudScope};
+use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow};
+use self::customization::{ExtensionsEffect, ExtensionsScope};
+use self::data_clear::{ClearDone, ClearScope};
+use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
-use self::models::{CustomEndpoints, ModelsScope};
-use self::receipts::{Job, Settle};
+use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
+use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
-use self::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
-use self::startup::{ExtensionsRestore, HeldSend, StagedStart};
+use self::startup::StagedStart;
 use self::use_cases::{Own, WindowPart};
-use self::workspace::{PreviewScope, WorkspaceScope};
+use self::workspace::{WorkspaceEffect, WorkspacePart, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
@@ -119,13 +114,11 @@ mod approvals;
 mod automation;
 pub mod automation_host;
 pub(crate) mod background;
-mod capabilities;
 mod cloud;
 mod conversation;
 mod customization;
 mod data_clear;
 mod engine_events;
-mod engine_use;
 pub mod extensions_host;
 mod frame;
 mod input;
@@ -143,11 +136,14 @@ mod use_cases;
 mod window;
 mod workspace;
 
+pub(crate) use customization::CustomizationWindow;
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
+pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 pub(crate) use use_cases::WindowParts;
+pub(crate) use workspace::WorkspaceWindow;
 pub use workspace::{PreviewViewsPort, WorkspaceFacts};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -256,169 +252,6 @@ pub enum HostError {
     OperationRefused(codepuppy_ui::Message),
 }
 
-/// What a background job is for. The host keeps it until the job ends, so a job whose worker ended
-/// first still settles.
-enum HostJob {
-    /// The custom endpoint document save `seq`.
-    CustomProviders {
-        seq: u64,
-    },
-    /// A window's approval decision.
-    Approval,
-    /// The approval desk moves on to the fence the job is tagged with.
-    FenceAdvance,
-    /// A window's automation change.
-    Automation,
-    /// A window's change to the extensions ledger.
-    Extensions,
-    /// The read of an authorised workspace file.
-    PreviewRead {
-        window: WindowId,
-        request: codepuppy_preview::PreviewRequestId,
-    },
-    /// The prompt `message_id`, sent from the draft of `key`.
-    Prompt {
-        key: DraftKey,
-        message_id: MessageId,
-    },
-    /// Work a session handed the engine: stop, steer, a queued follow-up or a transcript.
-    Control(EngineControl),
-    /// A sign-in, a sign-out or the restore of the stored sign-in.
-    Account,
-    /// The restore of the pending cloud runs.
-    Cloud,
-    /// The restore of the engine's last registrations and the custom endpoint document.
-    Models,
-    /// The lookup of the folder the job's window opens next.
-    Folder,
-    /// The read that catches up with a session after events of it were missed.
-    SessionRead {
-        session: SessionId,
-    },
-    /// A step of the clear a window pressed for ([`data_clear`]).
-    DataClear(ClearTicket),
-    /// Work a use case settles itself ([`HostCore::submit_lane_work`]). `on_abort` puts back what the
-    /// use case marked as on its way.
-    Work {
-        lane: LaneName,
-        on_abort: Option<HostAbort>,
-    },
-    Settled(LaneName, Box<receipts::Ticket>),
-}
-
-impl HostJob {
-    /// What talks to the engine, the browser and token endpoint, or the cloud never holds up the
-    /// local changes of the host lane, and no two of them each other.
-    const fn lane(&self) -> LaneName {
-        match self {
-            // A transcript may start the engine first, as a prompt may, and is withdrawn after it.
-            Self::Prompt { .. }
-            | Self::Control(EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. }) => {
-                LaneName::Prompt
-            }
-            Self::Control(
-                EngineControl::Interrupt { .. }
-                | EngineControl::SetDelivery { .. }
-                | EngineControl::CancelQueued { .. },
-            ) => LaneName::Control,
-            Self::Account => LaneName::Account,
-            Self::Cloud => LaneName::Cloud,
-            Self::Folder => LaneName::Folder,
-            Self::SessionRead { .. } | Self::DataClear(_) => LaneName::Engine,
-            Self::Work { lane, .. } | Self::Settled(lane, _) => *lane,
-            Self::Approval | Self::FenceAdvance => LaneName::Decision,
-            Self::Automation => LaneName::Automation,
-            Self::PreviewRead { .. } => LaneName::Files,
-            Self::CustomProviders { .. } | Self::Models | Self::Extensions => LaneName::Host,
-        }
-    }
-
-    /// Whether the job stops a turn. It gets through while the lane is full of other requests, and there is
-    /// one of it for each turn that runs.
-    const fn stops_a_turn(&self) -> bool {
-        matches!(self, Self::Control(EngineControl::Interrupt { .. }))
-    }
-}
-
-/// How a background job of the host ended.
-enum HostOutcome {
-    /// A custom endpoint document save, with the list it wrote.
-    CustomProviders {
-        seq: u64,
-        written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>>,
-    },
-    /// An approval decision (policy rule, fence grant, journal and engine reply).
-    Approval {
-        result: Result<Option<ApprovalReceipt>, ApprovalError>,
-        view: Box<ApprovalsView>,
-    },
-    /// The approval desk is under the current fence. Every decision queued before it has landed, so the
-    /// view it read holds what receipts of the earlier fence were not allowed to publish.
-    FenceAdvanced(Box<ApprovalsView>),
-    /// An automation change written to its ledger.
-    Automation {
-        result: Result<(), AutomationError>,
-        view: AutomationView,
-    },
-    /// A change written to the extensions ledger, its runtime snapshot published; `removed` is the
-    /// entry it took off the page.
-    Extensions {
-        result: Result<(), CustomizationError>,
-        removed: Option<feature_customization::ItemRef>,
-        view: ExtensionsView,
-    },
-    /// The bytes of an authorised workspace file.
-    PreviewRead {
-        window: WindowId,
-        request: codepuppy_preview::PreviewRequestId,
-        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
-    },
-    /// What sending a prompt came back with.
-    Prompt {
-        key: DraftKey,
-        message_id: MessageId,
-        receipt: PromptReceipt,
-    },
-    /// What the engine answered to a control.
-    Control {
-        control: EngineControl,
-        result: Result<(), ControlFailure>,
-    },
-    /// How a change of the sign-in ended.
-    Account(Result<AccountDone, HostError>),
-    /// The pending cloud runs as they were read and reconciled under `epoch`.
-    Cloud {
-        service: Box<Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>>,
-        recovery: Option<codepuppy_cloud::RecoveryReport>,
-        epoch: AccountEpoch,
-    },
-    /// What the last engine run registered and what the custom endpoint document holds.
-    Models {
-        engine: Result<EngineModelsSnapshot, CatalogError>,
-        custom: StoredCustomProviders,
-    },
-    /// The workspace the job's window is attached to now.
-    Folder(Result<(WorkspaceId, CanonicalDirectory), HostError>),
-    /// What the engine holds of a session; `None` when that engine was gone.
-    SessionRead {
-        session: SessionId,
-        read: Option<Box<SessionRead>>,
-    },
-    /// How the step of [`HostJob::DataClear`] ended.
-    DataClear(ClearReceipt),
-    /// What the work of [`HostJob::Work`] found, as the change it makes to the host.
-    Apply(HostApply),
-    Settled(use_cases::HostReceipt),
-    /// The worker ended before this job did: what it changed is read back, never assumed.
-    Aborted(HostJob),
-}
-
-/// Who asked for a background job, under which identity, and what for.
-type JobTicket = (ReceiptTag, HostJob);
-
-/// The custom endpoint document as it was read.
-type StoredCustomProviders = Result<Option<CustomProvidersDocumentV1>, CustomProvidersDocumentError>;
-
 fn ui_value(settings: &SettingsSnapshot) -> CodePuppySettings {
     settings.ui.as_ref().map_or_else(CodePuppySettings::default, |ui| ui.value.clone())
 }
@@ -428,7 +261,8 @@ fn followup(settings: &SettingsSnapshot) -> PromptDelivery {
 }
 
 /// The whole host. Each use case has its state here and in its own file; nobody but the kernel
-/// ([`kernel`], [`background`], [`startup`] and this file) hands the whole of it to anything.
+/// ([`kernel`], [`receipts`], [`use_cases`], [`background`], [`startup`] and this file) hands the whole of
+/// it to anything.
 struct HostCore {
     kernel: Kernel,
     /// What the start still has to restore.
@@ -514,120 +348,85 @@ impl DesktopHost {
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
-        let HostConfig { workspace: default_directory, mut account, catalog, locale } = config;
-        let configured_epoch = account.epoch;
-        let staged = order == StartOrder::AfterFirstFrame;
-        if staged {
+        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale } = config;
+        let is_staged = order == StartOrder::AfterFirstFrame;
+        if is_staged {
             // Whether someone is signed in is not known until the credential files are read.
-            account.verified = false;
+            facts.verified = false;
         }
         let (restored, unreadable) = restored.unwrap_or_default();
-        let restoring = restored.auth.is_some();
-        let pending_nonce = restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
-        // The persisted identity is restored first: every service below starts at the account epoch
-        // it settles on, so nothing is built for an account that is already gone.
-        let mut boot_epoch = configured_epoch;
-        let account_host = HostEnvironment::registry().map(|registry| {
-            let service = Arc::new(AccountService::new(
-                credentials,
-                Box::new(SharedClock(Arc::clone(&clock))),
-                registry.clone(),
-                tier,
-                configured_epoch,
-            ));
-            let snapshot = service.restore_signed_in(restored);
-            boot_epoch = snapshot.epoch;
-            if let Some(link) = account_link {
-                link.bind(AccountFactsSource {
-                    service: Arc::clone(&service),
-                    settings: Arc::clone(&settings),
-                    registry,
-                    tier,
-                    process: process_endpoints.clone(),
-                });
-            }
-            AccountHost {
-                service,
-                gateway,
-                secrets,
-                process: process_endpoints,
-                edition: snapshot.edition.map_or_else(AccountEditionChoice::default, account_binding::choice_of),
-                pending_nonce: pending_nonce.filter(|_| snapshot.sign_in_pending),
-                unreadable,
-            }
+        let is_restoring = restored.auth.is_some();
+        // The identity settles first; every scope below starts under it.
+        let account = AccountScope::start(AccountStart {
+            credentials,
+            clock: Arc::clone(&clock),
+            tier,
+            epoch: facts.epoch,
+            restored,
+            unreadable,
+            settings: Arc::clone(&settings),
+            process: process_endpoints,
+            link: account_link,
+            gateway,
+            secrets,
+            web_surfaces,
+            wallet_page,
+            egress,
         });
-        let start_epoch = boot_epoch;
-        let mut models = ModelsService::new(Box::new(SharedRegistration(Arc::clone(&registration))), start_epoch);
-        // Facts of an earlier epoch than the restored one are refused; the restored account's
-        // facts follow when the account is published.
-        models.apply(ModelsCommand::AccountFactsArrived(account.clone())).ok();
-        models.apply(ModelsCommand::CatalogChanged(catalog.clone())).ok();
-        if !staged {
-            // A catalog failure leaves the facts unknown, which the snapshot already says.
-            models.refresh().ok();
-        }
+        let fence = EpochFence { account_epoch: account.epoch(), engine_generation, workspace_id: None };
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics);
-        let account_scope = AccountScope {
-            host: account_host,
-            published_epoch: start_epoch,
-            epoch_log: Vec::new(),
-            restored_epoch: None,
-            web_surfaces,
-            wipe: EpochWipe::Settled,
-            wallet_page,
-            egress,
-        };
-        let server = ServerScope {
-            engine_generation,
-            prompts,
-            engine_control,
-            engine: engine.clone(),
-            registered: None,
-            news: EngineNews::default(),
-        };
+        let models = ModelsScope::start(
+            ModelsStart {
+                registration,
+                catalog,
+                catalog_feed,
+                account: facts,
+                endpoints: custom_providers,
+                app_state: app_state.clone(),
+                is_staged,
+            },
+            account.epoch(),
+        );
         // A staged start opens nothing here and restores the ledgers after the first frame. Otherwise
         // every ledger starts now: interrupted extension transactions are rolled back and committed
         // ones republished; unfinished automation and cloud runs are reconciled read-only, never
         // resent.
-        let extensions = ExtensionsHost::open(packages, runtime_snapshot.clone(), engine_generation, clock.as_ref());
-        let extensions_restore = ExtensionsRestore {
-            due: Mutex::new(staged),
-            source: packages_source.clone(),
-            snapshot: runtime_snapshot.clone(),
-            generation: engine_generation,
-            clock: Arc::clone(&clock),
-        };
-        let mut automations = AutomationHost::unread(automations, automation_engine, engine);
-        if !staged {
+        let extensions = ExtensionsScope::start(
+            packages,
+            packages_source,
+            runtime_snapshot,
+            engine_generation,
+            Arc::clone(&clock),
+            is_staged,
+        );
+        let mut automations = AutomationHost::unread(automations, automation_engine, engine.clone());
+        if !is_staged {
             automations.restore(ids.as_ref(), clock.as_ref());
         }
-        let automation_view = automations.view();
-        let answering = Arc::<AnswerGate>::default();
-        let cloud = Arc::new(CloudHost {
-            storage: Arc::new(FencedCloudState { files: cloud_state, gate: Arc::clone(&answering) }),
-            transport: cloud_transport,
-            limits: codepuppy_cloud::CheckedLimits::locked(),
+        let automation = AutomationScope::start(automations, Arc::clone(&ids), Arc::clone(&clock));
+        let cloud = CloudScope::start(
+            cloud_state,
+            cloud_transport,
             uploads,
-            account: account_scope.host.as_ref().map(|host| (Arc::clone(&host.service), Arc::clone(&host.gateway))),
-            ids: Arc::clone(&ids),
-            clock: Arc::clone(&clock),
-            held: Mutex::default(),
-        });
-        if !staged {
-            cloud.restored(cloud.restore(start_epoch)());
+            account.connection(),
+            Arc::clone(&ids),
+            Arc::clone(&clock),
+        );
+        if !is_staged {
+            cloud.read_here(account.epoch());
         }
-        let start_fence = EpochFence { account_epoch: start_epoch, engine_generation, workspace_id: None };
-        let desk = ApprovalDesk::new(start_fence, Some(approval_journal.clone()));
-        let approvals = ApprovalHost {
-            view: ApprovalsView::of(&desk),
-            desk: Arc::new(Mutex::new(desk)),
-            journal: approval_journal,
-            replies,
-            policy,
-            protected,
-            fence_due: None,
+        let workspace = WorkspaceStart {
+            folders: workspace_fs,
+            pty,
+            roots,
+            default_directory,
+            disk: workspace_disk,
+            app_state,
+            authority: preview_authority,
+            reader: preview_reader,
+            views: preview_views,
         };
         let mut core = HostCore {
             kernel: Kernel::start(diagnostics, clock, ids, locale, timeline),
@@ -635,82 +434,25 @@ impl DesktopHost {
             links: DeepLinkQueue::default(),
             windows: WindowManager::default(),
             settings,
-            account: account_scope,
-            server,
-            models: ModelsScope {
-                service: models,
-                registration,
-                catalog,
-                catalog_feed,
-                start_account: account,
-                published_preference: None,
-                custom: CustomEndpoints {
-                    store: custom_providers,
-                    list: CustomListState::NotRead,
-                    pending: None,
-                    seq: 0,
-                    error: None,
-                },
-                app_state: app_state.clone(),
-            },
-            conversation: ConversationScope {
-                session: SessionService::new(),
-                trusted: None,
-                controls: Vec::new(),
-                starting: Vec::new(),
-            },
-            approvals,
-            extensions: ExtensionsScope {
-                view: extensions.view(),
-                host: Arc::new(Mutex::new(extensions)),
-                restore: Arc::new(extensions_restore),
-                source: packages_source,
-                runtime_snapshot,
-                swept: None,
-                fetching: 0,
-                capabilities: CapabilityCache::default(),
-                registrations: 0,
-            },
-            automation: AutomationScope {
-                host: Arc::new(Mutex::new(automations)),
-                view: automation_view,
-                reports: Vec::new(),
-            },
-            cloud: CloudScope { host: cloud, answered: Arc::default(), answering },
-            workspace: WorkspaceScope {
-                service: Arc::new(WorkspaceService::new(
-                    HostWorkspaces { folders: workspace_fs, pty: pty.clone() },
-                    IdentityOptions::default(),
-                )),
-                roots,
-                default_directory,
-                disk: workspace_disk,
-                facts: BTreeMap::new(),
-                running_terminals: BTreeSet::new(),
-                pty,
-                app_state,
-                previews: PreviewScope {
-                    service: codepuppy_preview::PreviewService::new(start_epoch, engine_generation),
-                    authority: preview_authority,
-                    effects: Vec::new(),
-                    reader: preview_reader,
-                    views: preview_views,
-                    had_views: false,
-                },
-            },
-            data_clear: ClearScope { wiper, clear: DataClear::default() },
+            account,
+            server: ServerScope::start(engine_generation, prompts, engine_control, engine),
+            models,
+            conversation: ConversationScope::default(),
+            approvals: ApprovalHost::start(fence.clone(), approval_journal, replies, policy, protected),
+            extensions,
+            automation,
+            cloud,
+            workspace: WorkspaceScope::start(workspace, &fence),
+            data_clear: ClearScope::start(wiper),
         };
-        if let Some(views) = &core.workspace.previews.views {
-            views.serve_documents(Arc::new(core.workspace.previews.service.documents()));
-        }
-        if !staged {
+        if !is_staged {
             core.load_custom_providers();
         }
         let snapshot = core.settings.shared_snapshot();
         core.sync_preference(&snapshot);
         // A restored sign-in is the account's current state: every subscriber hears it before the
         // first frame. Without one, the configured start facts stay as they are.
-        if restoring {
+        if is_restoring {
             core.publish_account();
         }
         DesktopHost { core: Rc::new(RefCell::new(core)) }
@@ -730,22 +472,12 @@ impl HostCore {
         }
     }
 
-    /// Hands the committed new-chat preference to the models domain when it changed.
-    pub(super) fn sync_preference(&mut self, settings: &SettingsSnapshot) {
-        let preferred = settings.ui.as_ref().and_then(|ui| preferred_model_ref(&ui.value.models.new_chat));
-        if self.models.published_preference.as_ref() != Some(&preferred) {
-            // The preference command cannot fail; it only replaces an input.
-            self.models.service.apply(ModelsCommand::PreferenceChanged(preferred.clone())).ok();
-            self.models.published_preference = Some(preferred);
-        }
-    }
-
     /// The fence every approval, preview and background decision is taken under: the current account epoch and engine
     /// generation.
     pub(super) fn fence(&self) -> EpochFence {
         EpochFence {
-            account_epoch: self.account.published_epoch,
-            engine_generation: self.server.engine_generation,
+            account_epoch: self.account.epoch(),
+            engine_generation: self.server.generation(),
             workspace_id: None,
         }
     }
@@ -756,14 +488,13 @@ impl HostCore {
 
     pub(super) fn chat_project(&self, window: WindowId) -> Option<(ProjectId, WorkspaceId, CanonicalDirectory)> {
         let chat = self.windows.get(&window)?.chat.as_ref()?;
-        let open = self.workspace.service.snapshot().open.into_iter().find(|open| open.id == chat.workspace)?;
+        let open = self.workspace.snapshot().open.into_iter().find(|open| open.id == chat.workspace)?;
         Some((open.project, open.id, open.directory))
     }
 
     /// The account epoch `window` showed, or the current one before its first frame.
     pub(super) fn shown_epoch(&self, window: WindowId) -> AccountEpoch {
-        let current =
-            self.account.host.as_ref().map_or(self.account.published_epoch, |account| account.service.snapshot().epoch);
+        let current = self.account.service().map_or(self.account.epoch(), |account| account.snapshot().epoch);
         self.windows
             .get(&window)
             .and_then(|state| state.presented.as_ref())
@@ -783,7 +514,7 @@ impl DesktopHost {
 
     /// The models domain's published snapshot: what a new chat nobody picked a model for runs on.
     pub fn models_snapshot(&self) -> ModelsSnapshot {
-        self.core.borrow().models.service.snapshot().clone()
+        self.core.borrow().models.snapshot().clone()
     }
 
     /// The same facts resolved for the chat `window` shows: what its pages show and its sends run on.
@@ -792,14 +523,14 @@ impl DesktopHost {
     }
 
     pub fn session_snapshot(&self) -> SessionSnapshot {
-        self.core.borrow().conversation.session.snapshot().clone()
+        self.core.borrow().conversation.snapshot().clone()
     }
 
     /// The summary of the published snapshots: a second read-only consumer of both projections. Each
     /// window's status bar shows the summary of its own chat's model.
     pub fn status(&self) -> StatusSummary {
         let core = self.core.borrow();
-        status_binding::summary(core.models.service.snapshot(), &core.settings.shared_snapshot())
+        status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())
     }
 
     pub fn timeline(&self) -> StartupTimeline {
@@ -814,8 +545,7 @@ impl DesktopHost {
     /// The draft of `window`'s current chat, verbatim.
     pub fn draft(&self, window: WindowId) -> String {
         let core = self.core.borrow();
-        core.draft_key(window).map_or_else(String::new, |key| {
-            models_binding::draft_text(core.conversation.session.snapshot(), &key).to_owned()
-        })
+        core.draft_key(window)
+            .map_or_else(String::new, |key| models_binding::draft_text(core.conversation.snapshot(), &key).to_owned())
     }
 }

@@ -1,6 +1,8 @@
 //! The kernel of the host: its lanes, clock, ids and what counts for every use case alike. A use case
 //! keeps its own state in its own file; nothing here knows any of them.
 
+use super::receipts::Ticket;
+use super::use_cases::HostReceipt;
 use super::*;
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
@@ -68,7 +70,7 @@ impl LaneName {
     }
 
     /// Starts the lane, counted in `diagnostics` from now on.
-    fn start(self, diagnostics: &RuntimeDiagnostics) -> SerialLane<HostOutcome, JobTicket> {
+    fn start(self, diagnostics: &RuntimeDiagnostics) -> HostLane {
         let lane = SerialLane::start(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY);
         // A turn can always be stopped, however much else is asked of the engine.
         let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
@@ -113,7 +115,8 @@ pub(super) struct Lanes {
     pub(super) extension_io: HostLane,
 }
 
-type HostLane = SerialLane<HostOutcome, JobTicket>;
+/// Work a lane did not begin, because its account had gone, comes back without a receipt.
+pub(super) type HostLane = SerialLane<Option<HostReceipt>, Ticket>;
 
 impl Lanes {
     fn start(diagnostics: &RuntimeDiagnostics) -> Self {
@@ -153,6 +156,9 @@ pub(super) struct Kernel {
     pub(super) generation: u64,
     /// How often the data root was emptied.
     root: u64,
+    /// Whether what is being done settles something whose account or data root has gone: no lane takes work
+    /// for it.
+    pub(super) is_over: bool,
     /// The number of the last request of each kind a window made.
     asked: BTreeMap<(Option<WindowId>, &'static str), u64>,
 }
@@ -177,6 +183,7 @@ impl Kernel {
             timeline,
             generation: 0,
             root: 0,
+            is_over: false,
             asked: BTreeMap::new(),
         }
     }

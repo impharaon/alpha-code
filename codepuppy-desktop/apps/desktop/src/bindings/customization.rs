@@ -11,14 +11,14 @@ use codepuppy_extensions::definition::PackageDefinition;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
-use codepuppy_ui::Message;
 use feature_customization::{
     CatalogItemCard, ConnectorRowView, ConnectorTransport, ConsentPrompt, CustomizationChannel, InstallPrompt, ItemRef,
     QuarantineBannerView, QuarantinedEntry, RuntimeStatus, SkillPrompt, SkillRef, ViewProps,
 };
 
+use crate::application::CustomizationWindow;
 use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
-use crate::windows::{CustomizationWindow, dots};
+use crate::windows::dots;
 
 const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
     match state {
@@ -130,7 +130,7 @@ pub fn props(
             }
         })
         .collect();
-    props.notice = window.notice.as_deref().and_then(Message::from_key);
+    props.notice = window.notice();
     props.consent = asked.map(|asked| {
         let text = asked.definition.text(language);
         ConsentPrompt {

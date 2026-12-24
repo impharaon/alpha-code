@@ -3,6 +3,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::ClearAbortReason;
 
 use super::*;
+use crate::application::extensions_host::ExtensionsLook;
 
 const PRESSED_IN: WindowId = WindowId::new(1);
 
@@ -53,7 +54,9 @@ impl Clearing {
     /// Everything came to rest and the wipe is queued, as the host's next work and beside nothing else.
     fn begin_wipe(&mut self, ticket: ClearTicket) {
         let effects = self.settle(ticket, StepEnded::Quiesced { quiet: true });
-        assert!(matches!(&effects[..], [ClearEffect::Wipe(step)] if step.pause.is_zero()));
+        assert!(
+            matches!(&effects[..], [ClearEffect::Leave { again: false }, ClearEffect::Wipe(step)] if step.pause.is_zero())
+        );
         self.queue_wipe(ticket);
     }
 
@@ -85,7 +88,7 @@ fn wiped() -> StepEnded {
         engine: Err(CatalogError::Unavailable),
         custom: Ok(None),
         approvals: ApprovalDesk::new(fence, None),
-        extensions: ExtensionsView::default(),
+        extensions: ExtensionsLook::default(),
         automation: AutomationHost::unread(Box::new(NoLedger), None, None).view(),
     });
     StepEnded::Wiped { quiet: true, credentials_gone: true, emptied: Some(Emptied { removed: true, domains }) }
@@ -114,7 +117,9 @@ fn a_save_on_its_way_is_waited_for_and_one_beside_the_wipe_is_wiped_too() {
     for beside in beside {
         beside(&mut clearing.around);
         let effects = clearing.settle(ticket, wiped());
-        assert!(matches!(&effects[..], [ClearEffect::Wipe(step)] if step.pause == CLEAR_RECHECK));
+        assert!(
+            matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.pause == CLEAR_RECHECK)
+        );
         assert!(matches!(clearing.clear.phase(), ClearPhase::Wiping { .. }));
         (clearing.around.writing, clearing.around.terminals) = (false, false);
         clearing.queue_wipe(ticket);
@@ -189,4 +194,39 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     let effects = clearing.settle(ticket, wiped());
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
+}
+
+/// What a window keeps is in as many places as there are use cases; a data clear forgets all of it.
+#[test]
+fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use feature_models::{CustomProviderField, PickerAction};
+
+    let root = std::env::temp_dir().join("cp-clear-window");
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+    let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+    let host = crate::desktop_host(&composition, None).unwrap();
+    let window = host.open_window(Surface::Workspace).window();
+    host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+    host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
+    let mut core = host.core.borrow_mut();
+    core.type_in_form(window, CustomProviderField::ApiKey, String::from("sk-typed"));
+    core.type_in_workspace(window, String::from("/project"));
+    core.type_attachment(window, String::from("/project/a.png"));
+    core.type_chat_search(window, String::from("定价"));
+    core.type_automation(window, String::from("summarise"));
+    core.type_import(window, String::from("/project/plugin.zip"));
+    let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
+    core.select_automation(window, Some(id));
+    let summary = core.windows.get(&window).unwrap().summary;
+
+    let state = core.windows.get_mut(&window).unwrap();
+    state.reset_after_data_clear();
+
+    let parts = &state.parts;
+    assert!(parts.models().form().is_none() && parts.extensions().import_input.is_empty());
+    assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("", ""));
+    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (None, ""));
+    assert_eq!(parts.automation().selected(), None);
+    assert_eq!(state.summary, summary, "the page and theme stay");
 }

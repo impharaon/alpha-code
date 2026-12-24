@@ -6,6 +6,8 @@ use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_workspace::WipeAuthorization;
 
 use super::{CLEAR_RECHECK, ClearReceipt, ClearTicket, StepEnded, Wipe};
+use crate::application::extensions_host::ExtensionsLook;
+use crate::application::models::StoredCustomProviders;
 use crate::application::sidecar_answers::ShutAnswers;
 use crate::application::*;
 use crate::composition::PackagesLedger;
@@ -105,7 +107,7 @@ pub(super) struct ClearedDomains {
     pub(super) engine: Result<EngineModelsSnapshot, CatalogError>,
     pub(super) custom: StoredCustomProviders,
     pub(super) approvals: ApprovalDesk,
-    pub(super) extensions: ExtensionsView,
+    pub(super) extensions: ExtensionsLook,
     pub(super) automation: AutomationView,
 }
 
@@ -137,14 +139,14 @@ pub(super) struct ClearedRoot {
 
 impl ClearedRoot {
     /// Opens the extensions host over `ledger` in place of the one in use, whose ledger closes.
-    pub(super) fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsView {
+    pub(super) fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsLook {
         self.diagnostics.frame().note_blocking();
         let (snapshot, generation) = (self.runtime_snapshot.clone(), self.fence.engine_generation);
         let mut opened = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
         let mut host = self.extensions.lock().unwrap_or_else(PoisonError::into_inner);
         opened.take_over(&mut host);
         *host = opened;
-        host.view()
+        host.look()
     }
 
     /// Removes everything `authorization` allows and reads every domain from what is there then. The

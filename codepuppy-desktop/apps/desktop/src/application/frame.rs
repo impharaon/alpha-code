@@ -120,12 +120,12 @@ impl DesktopHost {
         let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
         let (page, workspace) = core.page(window, &settings, &models).unzip();
         let generation = core.kernel.generation;
-        let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);
-        let published_epoch = core.account.published_epoch;
+        let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
+        let published_epoch = core.account.epoch();
         let approval = core
             .windows
             .get(&window)
-            .and_then(|state| core.approvals.view.shown_in(state))
+            .and_then(|state| core.approvals.view().shown_in(state))
             .map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
         let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));

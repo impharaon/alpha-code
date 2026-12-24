@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_settings::CapabilityDocument;
-use codepuppy_workspace::MemoryError;
+use codepuppy_workspace::{MemoryError, MemoryProjection};
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsWriter, WriteDone, WriteJob};
@@ -13,7 +13,6 @@ use super::*;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
 use crate::runtime::LastRefusal;
-use crate::windows::WindowMemory;
 
 /// The settings of the data root, the memory and the app-shell state.
 pub(super) struct SettingsScope {
@@ -60,6 +59,75 @@ impl SettingsWindow {
 
     pub(crate) const fn unsaved_scheme(&self) -> Option<ThemeChoice> {
         self.unsaved_scheme
+    }
+}
+
+/// What one window shows of the memory projection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMemory {
+    /// The projection the window's draft is based on; `None` while it cannot be read.
+    pub base: Option<MemoryProjection>,
+    /// The window's unsaved text; `None` shows the base text.
+    pub draft: Option<String>,
+    /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
+    pub conflict: bool,
+    /// The window's own writes still with the memory worker.
+    pub writing: usize,
+    /// The last write of this window refused for a reason other than a conflict.
+    pub refused: LastRefusal<MemoryError>,
+}
+
+impl WindowMemory {
+    /// Adopts a fresh read: a window without a draft simply shows it; a window with a draft keeps
+    /// its text and is told the memory changed underneath it.
+    pub fn observe(&mut self, current: Result<MemoryProjection, MemoryError>) {
+        match current {
+            Ok(projection) => {
+                let moved = self.base.as_ref().is_some_and(|base| base.revision != projection.revision);
+                if self.draft.is_some() && moved {
+                    self.conflict = true;
+                } else if self.draft.is_none() {
+                    self.base = Some(projection);
+                    self.conflict = false;
+                }
+            }
+            Err(MemoryError::RevisionConflict { current }) => {
+                self.conflict = true;
+                if self.draft.is_none() {
+                    self.base = Some(*current);
+                }
+            }
+            Err(_) => {
+                if self.draft.is_none() {
+                    self.base = None;
+                }
+            }
+        }
+    }
+
+    /// Throws the draft away and shows `current`.
+    pub fn reload(&mut self, current: Result<MemoryProjection, MemoryError>) {
+        self.draft = None;
+        self.conflict = false;
+        self.refused.clear();
+        self.base = current.ok();
+    }
+
+    /// The result of this window's own write `seq`. A text typed while the write was in flight stays.
+    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
+        self.writing = self.writing.saturating_sub(1);
+        match result {
+            Ok(projection) => {
+                if self.draft.as_deref() == saved_text {
+                    self.draft = None;
+                }
+                self.base = Some(projection);
+                self.conflict = false;
+                self.refused.committed(seq);
+            }
+            Err(conflict @ MemoryError::RevisionConflict { .. }) => self.observe(Err(conflict)),
+            Err(error) => self.refused.refused(seq, error),
+        }
     }
 }
 
@@ -164,7 +232,7 @@ impl HostCore {
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
-            clearing: self.data_clear.clear.is_running(),
+            clearing: self.data_clear.is_running(),
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
         };
@@ -398,7 +466,7 @@ impl HostCore {
         // Whether it landed is not known when the worker ended first: the document is read again.
         let save = Job::on(LaneName::Host, save).asked_in(window).within(&[]).if_lost(move |own, _, effects| {
             own.writer.capability.save_ended(window);
-            effects.settle(SettingsEffect::ReadCapability);
+            effects.look_again(SettingsEffect::ReadCapability);
         });
         let queued = self.submit(save);
         if queued.is_err() {
@@ -451,10 +519,10 @@ impl DesktopHost {
         let core = &mut *guard;
         core.settings.writer.capability.connect(service);
         let context = Arc::new(MemoryContext::new(
-            core.data_clear.wiper.root(),
+            core.data_clear.root(),
             Arc::clone(&core.settings.store),
             core.settings.memory.service(),
-            Arc::clone(&core.workspace.service),
+            Arc::clone(core.workspace.service()),
         ));
         core.settings.writer.connect_memory(Arc::clone(&context));
         core.settings.memory.connect(context);
@@ -1059,12 +1127,11 @@ mod tests {
             tell.send(()).unwrap();
             tell = next;
         }
-        let view = host.core.borrow().automation.view.clone();
-        let late = move || {
+        let late = Job::<SettingsScope>::on(LaneName::Automation, move || {
             heard.recv().ok();
-            HostOutcome::Automation { result: Ok(()), view }
-        };
-        host.core.borrow_mut().submit_job(Some(window), HostJob::Automation, late).unwrap();
+            super::super::receipts::nothing()
+        });
+        host.core.borrow_mut().submit(late.asked_in(window)).unwrap();
         drop(tell);
         until(&|| matches!(host.clear_phase(), ClearPhase::Aborted { .. }));
         assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(false)));
@@ -1278,7 +1345,7 @@ mod tests {
             directory: directory.to_owned(),
             window,
         };
-        let open = host.core.borrow().workspace.service.handle(attach).unwrap().snapshot.open;
+        let open = host.core.borrow().workspace.service().handle(attach).unwrap().snapshot.open;
         let open = open.iter().find(|open| open.directory.as_str() == directory).unwrap();
         root.0.memory.commit_memory(&MemoryScope::Project(open.project.clone()), None, text.as_bytes()).unwrap();
         // Written outside the desktop, so it is told.
@@ -1294,7 +1361,7 @@ mod tests {
         open_with_memory(&host, &root, WindowId::new(900), "/work/closed", "- [x] of a chat still running\n");
         host.flush_background();
         let close = WorkspaceCommand::CloseWindow { window: WindowId::new(900) };
-        host.core.borrow().workspace.service.handle(close).unwrap();
+        host.core.borrow().workspace.service().handle(close).unwrap();
         host.flush_background();
 
         let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));

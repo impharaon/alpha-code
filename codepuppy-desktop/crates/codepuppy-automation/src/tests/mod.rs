@@ -39,6 +39,11 @@ impl MemoryStorage {
         *self.fail_next_write.lock().unwrap() = Some(failure);
     }
 
+    /// Whether the failure of the next write is still to come. It does not any more.
+    pub fn was_left_alone(&self) -> bool {
+        self.fail_next_write.lock().unwrap().take().is_some()
+    }
+
     pub fn put(&self, bytes: &[u8]) {
         *self.bytes.lock().unwrap() = Some(bytes.to_vec());
     }
@@ -104,6 +109,8 @@ pub(crate) struct ModelEngine {
     unconfirmed_lists: AtomicUsize,
     /// It ends before the next switch, and the one after it does not confirm that many lists.
     ends_before_steer: Mutex<Option<usize>>,
+    /// It has a permission the user took back.
+    pub has_taken_back: AtomicBool,
 }
 
 impl ModelEngine {
@@ -140,6 +147,7 @@ impl ModelEngine {
     /// Another engine takes its place: the inbox outlives it, what it was told does not.
     pub fn restart(&self) {
         self.known.lock().unwrap().clear();
+        self.has_taken_back.store(false, Ordering::SeqCst);
         self.ended.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -178,6 +186,10 @@ impl ModelEngine {
 }
 
 impl UnattendedRunsPort for ModelEngine {
+    fn takes_runs(&self) -> bool {
+        !self.has_taken_back.load(Ordering::SeqCst)
+    }
+
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
         let by = self.take_in(runs)?;
         Some(Box::new(Confirmed { engine: self, runs: runs.to_vec(), by: AtomicUsize::new(by) }))
@@ -191,6 +203,9 @@ impl UnattendedRunsPort for ModelEngine {
 impl ModelEngine {
     /// Takes `runs` in and confirms them, unless it is not to. Returns which engine did.
     fn take_in(&self, runs: &[UnattendedRun]) -> Option<usize> {
+        if !self.takes_runs() {
+            return None;
+        }
         if self.unconfirmed_lists.load(Ordering::SeqCst) > 0 {
             self.unconfirmed_lists.fetch_sub(1, Ordering::SeqCst);
             return None;

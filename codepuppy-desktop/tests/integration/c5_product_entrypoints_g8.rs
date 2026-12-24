@@ -258,7 +258,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Pro");
     let pro = model_key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
-    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
+    // Another account has another engine, which the open picker has just started.
+    until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-models");
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
@@ -327,7 +328,8 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     assert_eq!(asked.iter().filter(|(control, _)| of_film(control)).count(), 1, "{asked:?}");
     let session = send(&world, &mut rt, "整理会议记录");
     let files = world.engine.state().posted[0]["files"].clone();
-    assert_eq!(files[0]["name"], "会议.mp4", "{files}");
+    // Its bytes stay here (`packages/ext/src/staged-attachment-part.ts`).
+    assert_eq!(files[0]["name"], "codepuppy-media.json", "{files}");
     world.engine.say(&session, "第一条需求");
     until(&mut rt, "the answer", |rt| shows(rt, "第一条需求"));
 
@@ -436,35 +438,6 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
 
-/// Opens a terminal in the window and returns the process of its shell.
-fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
-    press(rt, "workspace/terminal-new");
-    until(rt, "the terminal", |rt| element(rt, "workspace/terminal-send").is_some());
-    let said = told(rt, "echo pid=$$.", |line| line.starts_with("pid=") && !line.contains('$'));
-    said.trim_start_matches("pid=").trim_end_matches('.').parse().unwrap()
-}
-
-/// Types `line` in the terminal of the window and returns the first line that `answers`.
-fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> bool) -> String {
-    fill(rt, "workspace/folder-input", line);
-    press(rt, "workspace/terminal-send");
-    let answer = |rt: &Runtime<WindowShell>| {
-        // The page draws the output from the first thing the shell wrote on.
-        node(rt, "workspace/terminal-output")?;
-        let output = value(rt, "workspace/terminal-output");
-        output.lines().map(str::trim).find(|line| answers(line)).map(str::to_owned)
-    };
-    until(rt, line, |rt| answer(rt).is_some());
-    answer(rt).unwrap()
-}
-
-/// Whether a process runs; one that ended and was not looked at yet does not.
-fn runs(process: u32) -> bool {
-    let listed = Command::new("/bin/ps").args(["-p", &process.to_string(), "-o", "stat="]).output().unwrap();
-    let state = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
-    !state.is_empty() && !state.starts_with('Z')
-}
-
 /// AC-06, AC-10: a window without a folder stays without one; the folder the user opens shows its
 /// files and what git says about them; each window has terminals of its own; and the preview of a
 /// file goes with its folder.
@@ -488,7 +461,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
 
     assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
-    press(&mut rt, "workspace/choose");
+    press(&mut rt, "workspace/open-folder");
     until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
     assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));
     choose(&mut rt, "workspace/file", "▸ src");
@@ -518,7 +491,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     // Two windows, a terminal each. The one that closes takes its own along and no other.
     let mut other = window(&host, Surface::Workspace);
     let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));
-    assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);
+    told(&mut other, &format!("test \"$PWD\" = '{folder}' && echo here=$((1+1))."), |line| line == "here=2.");
     host.close_window(id);
     drop(rt);
     until(&mut other, "the end of the closed window's shell", |_| !runs(mine));

@@ -243,7 +243,7 @@ impl Part for TextField {
         };
         let described = around.described(draw);
         let style = draw.style(TextSize::Label, Weight::Regular);
-        let font = if self.is_code { style.family(draw.theme.typography.mono) } else { style };
+        let font = if self.is_code { draw.theme.typography.as_code(style) } else { style };
         let above = draw.inset(32.0, TextSize::Label);
         let before = if self.icon.is_some() { 8.0 } else { 10.0 };
         let text = draw.host.text_box(&TextBox {
@@ -384,7 +384,7 @@ impl Part for TextArea {
         };
         let described = around.described(draw);
         let style = draw.style(TextSize::Label, Weight::Regular);
-        let font = if self.is_code { style.family(draw.theme.typography.mono) } else { style };
+        let font = if self.is_code { draw.theme.typography.as_code(style) } else { style };
         let line = font.size * leading::NORMAL;
         let text = draw.host.text_box(&TextBox {
             key: &self.key,

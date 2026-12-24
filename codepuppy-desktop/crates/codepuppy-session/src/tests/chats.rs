@@ -35,6 +35,7 @@ fn open(sessions: &mut SessionService, id: &str, directory: CanonicalDirectory, 
         }],
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };
@@ -198,6 +199,7 @@ fn a_chat_is_copied_as_what_each_side_said_with_what_still_waits() {
         }],
         last_agent: None,
         last_model: None,
+        checkpoint: None,
     };
     let said = "## 用户\n看看周报\n\n## 助手\n第一段\n第二段\n\n## 用户\n改成三段";
     assert_eq!(history.said("用户", "助手").as_deref(), Some(said));

@@ -36,8 +36,8 @@ use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WorkspaceFileStore, WriteHardening, data_root_memory_dir,
-    resolve_data_layout,
+    PolicyJsonStores, SettingsFileStore, UnavailableSealer, UnsentTextsFileStore, WorkspaceFileStore, WriteHardening,
+    data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -47,7 +47,7 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
-use crate::application::{DesktopHost, PreviewViewsPort};
+use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
@@ -150,6 +150,8 @@ pub struct Composition {
     pub automations: AutomationsFileStore,
     /// Pending cloud runs and the chat archive cursor.
     pub cloud_state: CloudStateFileStore,
+    /// What was typed in the chats and not sent.
+    pub unsent_texts: UnsentTextsFileStore,
     /// The write-ahead record of approval decisions whose engine reply is not yet confirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// How every store of this data root restricts and syncs its files; the extensions ledger
@@ -196,6 +198,7 @@ pub fn compose_with_sealer(
     let policy = PolicyJsonStores::new(&resolved, hardening.clone());
     let automations = AutomationsFileStore::new(&resolved, hardening.clone());
     let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
+    let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
     let approval_journal = ApprovalDecisionJournalStore::new(&resolved, hardening.clone());
     Ok(Composition {
         layout: resolved,
@@ -214,6 +217,7 @@ pub fn compose_with_sealer(
         policy,
         automations,
         cloud_state,
+        unsent_texts,
         approval_journal,
         hardening: Hardening(hardening),
     })
@@ -283,6 +287,7 @@ impl Composition {
             engine,
             workspace_fs,
             workspace_disk,
+            user_files,
             pty,
             customization,
             preview_reader,
@@ -333,6 +338,7 @@ impl Composition {
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(system_disk),
+            user_files,
             pty,
             account_link,
             diagnostics,
@@ -345,11 +351,22 @@ impl Composition {
             protected: Arc::new(self.protected_roots()),
             roots,
             cloud_state: Arc::new(self.cloud_state.clone()),
+            unsent_texts: self.unsent_texts.clone(),
         };
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
-            engines.answer_with(host.sidecar_answers());
+            let answers = host.sidecar_answers();
+            // Weakly: what runs the connectors holds the engines.
+            let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
+            if let Some(launcher) = launcher {
+                let answers = answers.clone();
+                engines.prepare_folders_with(move |folder| {
+                    let (Some(launcher), Some(on)) = (launcher.upgrade(), answers.connectors_on()) else { return };
+                    launcher.prepare(folder, &on);
+                });
+            }
+            engines.answer_with(answers);
         }
         if let Some(desk) = egress_desk {
             host.serve_egress(desk);
@@ -479,6 +496,8 @@ pub struct HostEnvironment {
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
     /// The files and the git of the open folders; `None` uses those of this computer.
     pub workspace_disk: Option<FolderDisk>,
+    /// What opens the user's files and where they work without a project; nothing unless given.
+    pub user_files: UserFiles,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -524,6 +543,7 @@ impl HostEnvironment {
             engine: None,
             workspace_fs: None,
             workspace_disk: None,
+            user_files: UserFiles::default(),
             pty: None,
             customization: None,
             preview_reader: None,
@@ -593,6 +613,7 @@ pub(crate) struct HostParts {
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,
+    pub user_files: UserFiles,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
@@ -602,6 +623,7 @@ pub(crate) struct HostParts {
     pub policy: PolicyJsonStores,
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
     pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+    pub unsent_texts: UnsentTextsFileStore,
     /// The write-ahead record of approval decisions whose reply is unconfirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// Names the locations no directory-write approval may reach: the data root itself.

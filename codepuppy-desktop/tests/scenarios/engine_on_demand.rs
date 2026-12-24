@@ -769,6 +769,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };
@@ -824,9 +825,18 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
     slow.wait_entered(1);
     host.conversation_action(window, ConversationAction::Stop).unwrap();
     let stop = EngineControl::Interrupt { session: session.clone(), turn: None };
+    // The engine took it before the host looks again. That look is also the first one since this engine
+    // started, so it tells the engine which folders are open: work of its own, which the stop waits for as little.
+    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while load("control").unread == 0 {
+        assert!(Instant::now() < deadline, "the stop never ended: {:?}", host.runtime_diagnostics().lane_loads());
+        std::thread::yield_now();
+    }
     poll_until(&host, "the stop", |host| engine.controls.sent() == [stop.clone()] && host.engine_controls().len() == 1);
     assert_eq!(host.engine_controls(), [(stop.clone(), Ok(()))]);
-    assert_eq!((slow.entered(), host.pending_background_jobs()), (1, 1), "the prompt is still being sent");
+    let (prompt, control) = (load("prompt"), load("control"));
+    assert_eq!((slow.entered(), prompt.running, control.held()), (1, 1, 0), "the prompt is still being sent");
     slow.open();
     host.flush_background();
 
@@ -859,6 +869,7 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
         messages: Vec::new(),
         execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };

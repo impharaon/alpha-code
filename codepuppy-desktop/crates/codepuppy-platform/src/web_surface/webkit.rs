@@ -5,7 +5,7 @@
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
 //!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],
-//!   [`remove_store`] and [`give`] run elsewhere, and they touch no view.
+//!   [`stores`], [`remove_store`] and [`give`] run elsewhere, and they touch no view.
 //! - **Messages.** Every message goes to an object of the class that documents it, with the argument and
 //!   result types of the macOS 13.3 SDK or newer. What needs a newer system is asked for in [`draws`]
 //!   first, and a missing object ends the function that needs it.
@@ -16,17 +16,18 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
+use codepuppy_preview::{OfficeFormat, PageZoom};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rune_objc::cf::NSString;
 use rune_objc::foundation::NSData;
@@ -37,14 +38,14 @@ use rune_objc::{
 };
 
 use super::page::{
-    Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge, store_id,
+    Answer, BRIDGE, CapturedImage, Order, Page, PageEvents, Place, StoreId, Verdict, bridge_script, judge,
 };
 use super::partitioned::app_origin_of;
 use super::{
     CaptureFrame, HTML_PREVIEW_SCHEME, MCP_APP_SCHEME, NetworkAccess, SessionCookie, SurfacePlacement, SurfacePolicy,
     WebSurfaceHandle,
 };
-use crate::crypto::encode_hex;
+use crate::crypto::decode_hex;
 use crate::proxy::PROXY_USER;
 
 type Object = Retained<AnyObject>;
@@ -52,9 +53,9 @@ type Object = Retained<AnyObject>;
 /// How long the removal of a storage waits for the views that used it to end, and how often it asks.
 const REMOVED_WITHIN: Duration = Duration::from_secs(2);
 const RETRY_REMOVAL: Duration = Duration::from_millis(50);
-/// What a page loaded goes to the cache on the disk up to a second later, even when its view is closed and
-/// its storage removed by then. That long after the last view nothing is written any more.
-const WRITTEN_WITHIN: Duration = Duration::from_millis(1_500);
+/// How long it waits for the processes that write to the storage to end. One does at once when its view closes,
+/// but not before it ran for two seconds, and later on a machine with much to do.
+const ENDED_WITHIN: Duration = Duration::from_secs(5);
 /// A page whose process ends again sooner than this stays empty.
 const REVIVE_EVERY: Duration = Duration::from_secs(10);
 /// The size of a view that has no place yet, in points.
@@ -95,6 +96,7 @@ unsafe extern "C" {
     fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
     fn pthread_main_np() -> c_int;
+    fn kill(process: c_int, signal: c_int) -> c_int;
 }
 
 /// A web view that is open.
@@ -103,6 +105,8 @@ struct View {
     events: Option<Arc<dyn PageEvents>>,
     view: Object,
     store: Object,
+    /// What `store` is on the disk by, if it is there.
+    stored: Option<StoreId>,
     placement: SurfacePlacement,
     page: Option<Rc<Page>>,
     /// The navigation that loads `page`. WebKit names it when it tells how one ended, which may still be
@@ -111,6 +115,14 @@ struct View {
     keyboard: Keyboard,
     /// When its page was last loaded again because its process had ended.
     revived: Option<Instant>,
+    zoom: PageZoom,
+}
+
+impl View {
+    /// Whether it is to show a document that is laid out here.
+    fn has_document(&self) -> bool {
+        self.page.as_ref().is_some_and(|page| page.format.is_some())
+    }
 }
 
 /// Whether the user types in a view. A view that leaves its window loses the keyboard, and gets it back
@@ -189,10 +201,6 @@ std::arch::global_asm!(
 /// of its own for an MCP App came with macOS 14. An MCP App also needs the switch that keeps WebRTC from
 /// going around its proxy, and every page the switches of [`switch_off`].
 pub(super) fn draws(profile: WebSurfaceProfile) -> bool {
-    let has = |name: &CStr, selector: Sel| {
-        // SAFETY: the class is registered. This looks the method up and calls nothing.
-        class(name).is_some_and(|class| unsafe { msg_send![class, instancesRespondToSelector: selector] })
-    };
     let class_has = |name: &CStr, selector: Sel| {
         // SAFETY: as above, for a method of the class itself.
         class(name).is_some_and(|class| unsafe { msg_send![class, respondsToSelector: selector] })
@@ -211,6 +219,18 @@ pub(super) fn draws(profile: WebSurfaceProfile) -> bool {
         WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => true,
     };
     own && class_has(c"WKPreferences", sel!(_features)) && has(c"WKPreferences", sel!(_setEnabled:forFeature:))
+}
+
+/// Whether objects of the system's class `name` have the method `selector`.
+fn has(name: &CStr, selector: Sel) -> bool {
+    // SAFETY: the class is registered. This looks the method up and calls nothing.
+    class(name).is_some_and(|class| unsafe { msg_send![class, instancesRespondToSelector: selector] })
+}
+
+/// Whether previews can lay out documents: the page that does runs scripts, so it needs the switch that
+/// keeps WebRTC out as well.
+pub(super) fn lays_out() -> bool {
+    draws(WebSurfaceProfile::HtmlPreviewSandbox) && has(c"WKPreferences", sel!(_setPeerConnectionEnabled:))
 }
 
 /// Whether this process is an application that runs its events: in any other nothing carries out an order,
@@ -274,12 +294,16 @@ pub(super) fn give(order: Order) {
 
 fn execute(order: Order) {
     match order {
-        Order::Create { handle, policy, events } => {
-            if let Some((view, store)) = create(&policy) {
+        Order::Create { handle, policy, store: stored, events } => {
+            if let Some((view, store)) = create(&policy, stored) {
+                if let Some(stored) = stored {
+                    writers(stored, |writers| writers.unknown += 1);
+                }
                 let placement = SurfacePlacement::Detached;
                 let (page, navigation, keyboard, revived) = (None, None, Keyboard::default(), None);
+                let (policy, zoom) = (*policy, PageZoom::default());
                 let open =
-                    View { policy: *policy, events, view, store, placement, page, navigation, keyboard, revived };
+                    View { policy, events, view, store, stored, placement, page, navigation, keyboard, revived, zoom };
                 VIEWS.with_borrow_mut(|views| views.insert(handle, open));
             }
         }
@@ -289,29 +313,93 @@ fn execute(order: Order) {
             let had_focus = matches!(before, Some(SurfacePlacement::Attached { focused: true, .. }));
             settle(handle, !had_focus);
         }
+        Order::Zoom { handle, zoom } => {
+            open(handle, |open| open.zoom = zoom);
+            size(handle);
+        }
         Order::Tell { handle, message, credit } => tell(handle, message.as_deref(), credit),
         Order::Destroy { handle } => destroy(handle),
         Order::Remove { store, done } => remove(store, done),
     }
 }
 
-/// Removes the storage `store`, whose last view closed at `closed` if this run had one, and waits until it
-/// is gone for good. Never from the main thread, which does it. Returns whether nothing is left: without an
-/// application nobody removes what another run left there.
-pub(super) fn remove_store(store: StoreId, closed: Option<Instant>) -> bool {
+/// Who may write to a storage. No view does: each has a process of the system for the network, which keeps the
+/// storage and the cache. It may still make a folder that was removed when the view is long closed: it writes what
+/// came for a page a second later, and whenever it has its turn. Only its end is the end of that.
+#[derive(Default)]
+struct Writers {
+    /// The views that are open, and those closed whose process the system has not named yet.
+    unknown: usize,
+    /// The processes of the closed ones.
+    processes: BTreeSet<c_int>,
+}
+
+/// The storages this run had a view on, until nobody writes to them any more.
+static WRITERS: Mutex<BTreeMap<StoreId, Writers>> = Mutex::new(BTreeMap::new());
+
+fn writers(store: StoreId, change: impl FnOnce(&mut Writers)) {
+    change(WRITERS.lock().unwrap_or_else(PoisonError::into_inner).entry(store).or_default());
+}
+
+/// Whether somebody may still write to `store`.
+fn is_written(store: StoreId) -> bool {
+    let mut all = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(writers) = all.get_mut(&store) else { return false };
+    // SAFETY: signal 0 is none: this only asks whether the process is there.
+    writers.processes.retain(|process| unsafe { kill(*process, 0) } == 0);
+    let is_written = writers.unknown > 0 || !writers.processes.is_empty();
+    if !is_written {
+        all.remove(&store);
+    }
+    is_written
+}
+
+/// Notes which process writes to `store`, called `stored` on the disk, for a view that is closed now. One that is
+/// just being started has no number yet: `store` is kept until it has, but not after `deadline`. One that stays
+/// without a number may always write. A system that names no process leaves it to the look at the disk.
+fn leave(stored: StoreId, store: Object, deadline: Instant) {
+    // SAFETY: the storage is asked whether it knows the private methods before it gets them. Neither starts a
+    // process.
+    let process: Option<c_int> = unsafe {
+        let known: bool = msg_send![store.as_ptr(), respondsToSelector: sel!(_networkProcessExists)];
+        let known = known && msg_send![store.as_ptr(), respondsToSelector: sel!(_networkProcessIdentifier)];
+        let exists = known && msg_send![store.as_ptr(), _networkProcessExists];
+        exists.then(|| msg_send![store.as_ptr(), _networkProcessIdentifier])
+    };
+    match process {
+        Some(..=0) if Instant::now() < deadline => {
+            between_events(RETRY_REMOVAL, move || leave(stored, store, deadline));
+        }
+        Some(..=0) => {}
+        process => writers(stored, |writers| {
+            writers.unknown -= 1;
+            writers.processes.extend(process);
+        }),
+    }
+}
+
+/// Removes the storage `store` and waits until it is gone for good: what is there by now at once, and what was
+/// written meanwhile when nobody writes any more. Never from the main thread, which does it. Returns
+/// whether the disk shows nothing of it and nobody can change that: without an application nobody removes what
+/// another run left there.
+pub(super) fn remove_store(store: StoreId) -> bool {
     match APPLICATION.load(Ordering::Acquire) {
         RUNS if is_main_thread() => return false,
         RUNS => {}
-        // Nothing this run asked for was ever drawn.
-        NONE => return !is_stored(store),
-        _ => return closed.is_none() && !is_stored(store),
+        _ => return !is_written(store) && !is_stored(store),
     }
-    let late = closed.map(|closed| (closed + WRITTEN_WITHIN).saturating_duration_since(Instant::now()));
-    is_removed(store)
-        && late.filter(|late| !late.is_zero()).is_none_or(|late| {
-            thread::sleep(late);
-            is_removed(store)
-        })
+    let is_ended = || {
+        let deadline = Instant::now() + ENDED_WITHIN;
+        while is_written(store) {
+            if Instant::now() > deadline || has_ended() {
+                return false;
+            }
+            thread::sleep(RETRY_REMOVAL);
+        }
+        true
+    };
+    // The system says that all is removed even if somebody wrote meanwhile. The disk says what is there.
+    is_removed(store) && is_ended() && (!is_stored(store) || is_removed(store) && !is_stored(store))
 }
 
 /// Has `store` removed. The system refuses while a view that used it is still closing, so it is asked
@@ -342,15 +430,23 @@ fn has_ended() -> bool {
 
 /// Whether the system has something on the disk under `store`. What cannot be looked at may be there.
 fn is_stored(store: StoreId) -> bool {
-    let Some(storage) = storage() else { return true };
-    let id = encode_hex(&store);
-    match fs::read_dir(storage.join("WebsiteDataStore")) {
-        Ok(mut stores) => stores.any(|found| match found {
-            Ok(found) => found.file_name().to_string_lossy().replace('-', "").eq_ignore_ascii_case(&id),
-            Err(_) => true,
-        }),
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
+    stores().map_or(true, |stores| stores.iter().any(|(found, _)| *found == store))
+}
+
+/// Every storage the system has on the disk for this application, and its folder there.
+pub(super) fn stores() -> io::Result<Vec<(StoreId, PathBuf)>> {
+    let storage = storage().ok_or(io::ErrorKind::NotFound)?;
+    let folders = match fs::read_dir(storage.join("WebsiteDataStore")) {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let folders = folders.map(|folder| Ok(folder?.path())).collect::<io::Result<Vec<PathBuf>>>()?;
+    let id = |folder: &Path| {
+        let name = folder.file_name()?.to_str()?.replace('-', "");
+        decode_hex(&name)?.try_into().ok()
+    };
+    Ok(folders.into_iter().filter_map(|folder| Some((id(&folder)?, folder))).collect())
 }
 
 /// The folder with every storage of this application: the system names it after the bundle or, for a program
@@ -428,12 +524,12 @@ fn address_of(request: *mut AnyObject) -> String {
     }
 }
 
-/// The storage of a page under `policy`: the wallet's own on the disk, or one in memory that is gone
-/// with the view, behind the proxy of the view if it has one.
-fn data_store(policy: &SurfacePolicy) -> Option<Object> {
+/// The storage of a page under `policy`: the wallet's own, `stored` on the disk, or one in memory that is
+/// gone with the view, behind the proxy of the view if it has one.
+fn data_store(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<Object> {
     let stores = class(c"WKWebsiteDataStore")?;
-    if policy.partition.persistent {
-        let id = uuid(store_id(&policy.partition.name))?;
+    if let Some(stored) = stored {
+        let id = uuid(stored)?;
         // SAFETY: `draws` found the method before the surface was opened.
         return unsafe { Retained::retain_raw(msg_send![stores, dataStoreForIdentifier: id.as_ptr()]) };
     }
@@ -505,16 +601,16 @@ fn switch_off(preferences: *mut AnyObject, profile: WebSurfaceProfile) -> Option
     quiet.then_some(())
 }
 
-/// A new web view under `policy`, in no window, and its storage.
-fn create(policy: &SurfacePolicy) -> Option<(Object, Object)> {
-    let (configuration, store, delegate) = (new(c"WKWebViewConfiguration")?, data_store(policy)?, delegate()?);
+/// A new web view under `policy`, in no window, and its storage, which is `stored` on the disk if it is there.
+fn create(policy: &SurfacePolicy, stored: Option<StoreId>) -> Option<(Object, Object)> {
+    let (configuration, store, delegate) = (new(c"WKWebViewConfiguration")?, data_store(policy, stored)?, delegate()?);
     let (wallet, app) = (WebSurfaceProfile::WalletSession, WebSurfaceProfile::McpAppSandbox);
     let size = match &policy.capture {
         Some(capture) => NSSize::new(f64::from(capture.css_width), f64::from(capture.css_height)),
         None => UNPLACED,
     };
     // SAFETY: the setters are WKWebViewConfiguration's and those of the objects it has; the private one was
-    // found by `draws`. The configuration is copied by the view, which keeps what it needs. The delegate
+    // found by `draws` or `lays_out`. The configuration is copied by the view, which keeps what it needs. The delegate
     // lives as long as the thread.
     unsafe {
         let (): () = msg_send![configuration.as_ptr(), setWebsiteDataStore: store.as_ptr()];
@@ -524,13 +620,16 @@ fn create(policy: &SurfacePolicy) -> Option<(Object, Object)> {
                 forURLScheme: scheme.as_objc_ptr()];
         }
         switch_off(msg_send![configuration.as_ptr(), preferences], policy.profile)?;
-        if policy.profile == app {
+        if policy.profile == app || policy.lays_out() {
             let preferences: *mut AnyObject = msg_send![configuration.as_ptr(), preferences];
             let (): () = msg_send![preferences, _setPeerConnectionEnabled: NO];
+        }
+        if policy.profile == app {
             install_bridge(msg_send![configuration.as_ptr(), userContentController], &delegate, policy)?;
         } else if policy.profile != wallet {
             let page: *mut AnyObject = msg_send![configuration.as_ptr(), defaultWebpagePreferences];
-            let (): () = msg_send![page, setAllowsContentJavaScript: NO];
+            // The page that lays out Office documents runs its own scripts, which its CSP names.
+            let (): () = msg_send![page, setAllowsContentJavaScript: BOOL::from(policy.lays_out())];
         }
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
         let allocated: *mut AnyObject = msg_send![class(c"WKWebView")?, alloc];
@@ -575,9 +674,12 @@ fn load(handle: WebSurfaceHandle, page: Page) {
         open.page = Some(Rc::clone(&page));
         // Whatever ends from here on until this page is on its way is another one.
         open.navigation = None;
-        open.store.clone()
+        (open.view.clone(), open.store.clone())
     });
-    let Some(store) = kept else { return };
+    let Some((view, store)) = kept else { return };
+    if page.format.is_some() {
+        show(&view, false);
+    }
     let Some(cookie) = &page.cookie else { return visit(handle, &page) };
     let signed_in = Rc::clone(&page);
     sign_in(&store, cookie, move || visit(handle, &signed_in));
@@ -586,16 +688,13 @@ fn load(handle: WebSurfaceHandle, page: Page) {
 /// Has the view `handle` go to `page`, if it is still the one it is to show.
 fn visit(handle: WebSurfaceHandle, page: &Rc<Page>) {
     // Another page may have been asked for since, or the view closed.
-    let still = |open: &mut View| {
-        open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, page)).then(|| (open.view.clone(), open.events.clone()))
-    };
-    let Some((view, events)) = open(handle, still).flatten() else { return };
+    let still =
+        |open: &mut View| open.page.as_ref().is_some_and(|now| Rc::ptr_eq(now, page)).then(|| open.view.clone());
+    let Some(view) = open(handle, still).flatten() else { return };
     let navigation = go(&view, &page.url);
     if navigation.is_none() {
         page.capture.take();
-        if let Some(events) = events {
-            events.failed(handle);
-        }
+        not_shown(handle);
     }
     open(handle, |open| open.navigation = navigation);
 }
@@ -719,6 +818,100 @@ fn destroy(handle: WebSurfaceHandle) {
         let (): () = msg_send![closed.view.as_ptr(), setNavigationDelegate: NIL];
         let (): () = msg_send![closed.view.as_ptr(), setUIDelegate: NIL];
         let (): () = msg_send![closed.view.as_ptr(), removeFromSuperview];
+    }
+    if let Some(stored) = closed.stored {
+        leave(stored, closed.store, Instant::now() + ENDED_WITHIN);
+    }
+}
+
+/// Lets the window behind `view` be seen or not. A view that is not seen is drawn all the same, which a
+/// hidden one is not: what is laid out in it needs that.
+fn show(view: &Object, is_seen: bool) {
+    // SAFETY: every view takes an alpha value.
+    unsafe { msg_send![view.as_ptr(), setAlphaValue: f64::from(u8::from(is_seen))] }
+}
+
+/// Shows the document of `handle` at the size it is to have. The page that lays it out fits it to the
+/// width itself, and has slides of its own size; the rest is the zoom of the view.
+fn size(handle: WebSurfaceHandle) {
+    let known = open(handle, |open| {
+        let format = open.page.as_ref().and_then(|page| page.format);
+        (open.view.clone(), open.zoom, format, open.policy.lays_out())
+    });
+    let Some((view, zoom, format, lays_out)) = known else { return };
+    let percent = match zoom {
+        PageZoom::FitWidth => None,
+        PageZoom::Percent(percent) => Some(percent),
+    };
+    if lays_out {
+        let zoom = percent.map_or_else(
+            || String::from(r#"{"kind":"fit-width"}"#),
+            |percent| format!(r#"{{"kind":"percent","value":{percent}}}"#),
+        );
+        let body = "return String(globalThis.__codepuppyOfficeZoom?.(JSON.parse(zoom)))";
+        ask_page(&view, body, Some(("zoom", &zoom)), |_| {});
+    }
+    let factor =
+        percent.filter(|_| format != Some(OfficeFormat::Pptx)).map_or(1.0, |percent| f64::from(percent) / 100.0);
+    // SAFETY: takes a factor above zero.
+    unsafe { msg_send![view.as_ptr(), setPageZoom: factor] }
+}
+
+/// Runs `body` in the page of `view`, with one named string if it needs one, and hands its answer to
+/// `answered`: a string, or nothing when there is none.
+fn ask_page(view: &Object, body: &str, given: Option<(&str, &str)>, answered: impl Fn(String) + 'static) {
+    let (Some(worlds), Some(dictionaries), Some(strings)) =
+        (class(c"WKContentWorld"), class(c"NSDictionary"), class(c"NSString"))
+    else {
+        return answered(String::new());
+    };
+    let done =
+        RcBlock::<dyn Fn(*mut AnyObject, *mut AnyObject)>::new(move |said: *mut AnyObject, _: *mut AnyObject| {
+            // SAFETY: what is asked of the answer is every object's, and messages to null answer null.
+            let is_string: BOOL = unsafe { msg_send![said, isKindOfClass: strings] };
+            answered(if is_string { read(said) } else { String::new() });
+        });
+    let body = text(body);
+    let given = given.map(|(name, value)| (text(name), text(value)));
+    // SAFETY: the dictionary keeps both strings, the call copies what it is given, and the block is kept
+    // until it was called.
+    unsafe {
+        let world: *mut AnyObject = msg_send![worlds, pageWorld];
+        let arguments: *mut AnyObject = match &given {
+            Some((name, value)) => {
+                msg_send![dictionaries, dictionaryWithObject: value.as_objc_ptr(), forKey: name.as_objc_ptr()]
+            }
+            None => NIL,
+        };
+        msg_send![view.as_ptr(), callAsyncJavaScript: body.as_objc_ptr(), arguments: arguments, inFrame: NIL,
+            inContentWorld: world, completionHandler: done.as_ptr()]
+    }
+}
+
+/// Asks the page that lays out Office documents what became of the one it was given. The page is loaded
+/// before its script runs, and one that never runs says nothing.
+const SETTLED: &str = "const end = Date.now() + 15000;
+    while (!globalThis.__codepuppyOfficeSettled && Date.now() < end) await new Promise((go) => setTimeout(go, 10));
+    return String((await globalThis.__codepuppyOfficeSettled)?.status)";
+
+/// The document of `handle` is laid out: it is shown, at the size it is to have.
+fn laid_out(handle: WebSurfaceHandle) {
+    size(handle);
+    let known = open(handle, |open| (open.view.clone(), open.events.clone()));
+    let Some((view, events)) = known else { return };
+    show(&view, true);
+    if let Some(events) = events {
+        events.loaded(handle);
+    }
+}
+
+/// The page of `handle` is not shown: a document could not be laid out and somebody else has to show it,
+/// any other page could not be loaded.
+fn not_shown(handle: WebSurfaceHandle) {
+    match open(handle, |open| (open.events.clone(), open.has_document())) {
+        Some((Some(events), true)) => events.not_laid_out(handle),
+        Some((Some(events), false)) => events.failed(handle),
+        _ => {}
     }
 }
 
@@ -951,6 +1144,23 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, n
     let Some(handle) = handle_of(view) else { return };
     let loaded = open(handle, |open| (open.view.clone(), open.events.clone(), capture_of(open, navigation)));
     let Some((view, events, capture)) = loaded else { return };
+    match open(handle, |open| open.page.as_ref().and_then(|page| page.format)).flatten() {
+        Some(OfficeFormat::Pdf) => return laid_out(handle),
+        // The page says itself when the document is there, and whether it is.
+        Some(_) => {
+            let page = open(handle, |open| open.page.clone()).flatten();
+            return ask_page(&view, SETTLED, None, move |status| {
+                let still = |open: &mut View| match (&open.page, &page) {
+                    (Some(now), Some(asked)) => Rc::ptr_eq(now, asked),
+                    _ => false,
+                };
+                if open(handle, still) == Some(true) {
+                    if status == "rendered" { laid_out(handle) } else { not_shown(handle) }
+                }
+            });
+        }
+        None => {}
+    }
     if let Some(events) = events {
         events.loaded(handle);
     }
@@ -959,7 +1169,7 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, n
     }
 }
 
-/// A page could not be loaded, so there is nothing to capture of it.
+/// A page could not be loaded, so there is nothing to capture or to lay out of it.
 extern "C-unwind" fn failed(
     _: *mut AnyObject,
     _: Sel,
@@ -968,12 +1178,15 @@ extern "C-unwind" fn failed(
     error: *mut AnyObject,
 ) {
     let Some(handle) = handle_of(view) else { return };
-    let events = open(handle, |open| {
-        capture_of(open, navigation);
-        open.events.clone()
+    let is_given_up = is_given_up(error);
+    let is_missed = open(handle, |open| {
+        drop(capture_of(open, navigation));
+        let is_own = open.navigation.as_ref().is_some_and(|own| own.as_ptr() == navigation);
+        // Whatever kept a document from being shown here, somebody else has to show it.
+        if open.has_document() { is_own } else { !is_given_up }
     });
-    if let Some(events) = events.flatten().filter(|_| !is_given_up(error)) {
-        events.failed(handle);
+    if is_missed == Some(true) {
+        not_shown(handle);
     }
 }
 
@@ -992,15 +1205,14 @@ fn is_given_up(error: *mut AnyObject) -> bool {
 extern "C-unwind" fn process_ended(_: *mut AnyObject, _: Sel, view: *mut AnyObject) {
     let now = Instant::now();
     let Some(handle) = handle_of(view) else { return };
-    let ended = open(handle, |open| {
+    let again = open(handle, |open| {
         let due = open.revived.is_none_or(|last| now.duration_since(last) > REVIVE_EVERY);
         open.revived = Some(now);
-        (open.page.clone().filter(|_| due), open.events.clone())
+        open.page.clone().filter(|_| due)
     });
-    match ended {
-        Some((Some(page), _)) => visit(handle, &page),
-        Some((None, Some(events))) => events.failed(handle),
-        _ => {}
+    match again.flatten() {
+        Some(page) => visit(handle, &page),
+        None => not_shown(handle),
     }
 }
 

@@ -10,13 +10,17 @@ mod deeplink;
 mod files;
 mod identity;
 mod layout;
+mod links;
 mod memory;
+mod produced;
 mod registry;
+mod review;
 mod sha256;
 mod terminal;
+mod terminal_input;
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine, WindowWork};
 
@@ -39,6 +43,7 @@ pub use identity::{
     WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
 };
 pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
+pub use links::{LinkTarget, link_target};
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
     MEMORY_CONTEXT_DEFAULT_ITEMS, MEMORY_CONTEXT_DIR, MEMORY_CONTEXT_LIMIT_FILE, MEMORY_INJECTION_MAX_BYTES,
@@ -46,13 +51,22 @@ pub use memory::{
     MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
     encode_memory, memory_context_limit, memory_revision,
 };
+pub use produced::{FinishedFile, ToolWrite, WriteKind};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
-pub use terminal::{TERMINAL_LINE_CELLS, TERMINAL_LINES, TerminalText};
+pub use review::{
+    REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
+    TurnPatch, block_row,
+};
+pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
+pub use terminal_input::{
+    MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,
+};
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, ResourceLease};
+use terminal::HeldTerminal;
 
 /// One open workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,8 +155,6 @@ pub enum DomainError {
     File(#[from] FileError),
     #[error("the terminal did not start")]
     TerminalNotStarted,
-    #[error("nothing runs in this terminal")]
-    TerminalEnded,
 }
 
 /// Workspace resources owned by adapters.
@@ -179,8 +191,8 @@ pub struct WorkspaceService<P> {
     ports: P,
     options: IdentityOptions,
     registry: Mutex<WorkspaceRegistry>,
-    /// What the terminals of held leases wrote; it goes with the lease.
-    terminals: Mutex<BTreeMap<LeaseId, TerminalText>>,
+    /// The terminals of held leases; one goes with its lease.
+    terminals: Mutex<BTreeMap<LeaseId, Arc<HeldTerminal>>>,
     /// What each window is in the middle of on its workspace page; it goes with the window.
     work: Mutex<BTreeMap<WindowId, WindowWork>>,
     last: Mutex<LastFolder>,
@@ -203,7 +215,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn terminals(&self) -> MutexGuard<'_, BTreeMap<LeaseId, TerminalText>> {
+    fn terminals(&self) -> MutexGuard<'_, BTreeMap<LeaseId, Arc<HeldTerminal>>> {
         self.terminals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -211,21 +223,21 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry().snapshot()
     }
 
-    /// Adds what the terminal of `lease` wrote. `false` when no workspace holds the lease any more:
-    /// late output of a closed terminal is dropped.
-    pub fn terminal_wrote(&self, lease: LeaseId, bytes: &[u8]) -> bool {
-        // The registry stays locked, so a release cannot come between the check and the text.
-        let registry = self.registry();
-        let held = registry.holds(lease);
-        if held {
-            self.terminals().entry(lease).or_default().feed(bytes);
-        }
-        held
+    /// Has `act` change the terminal of `lease`, and shows what became of it. `None`, with nothing done,
+    /// when no workspace holds the lease any more. It takes as long as `act` does and keeps nobody from
+    /// anything else: what is shown of the terminal meanwhile is what was there before.
+    pub fn with_terminal<R>(&self, lease: LeaseId, act: impl FnOnce(&mut TerminalScreen) -> R) -> Option<R> {
+        let terminal = {
+            // The registry stays locked, so a release cannot come between the check and the terminal.
+            let registry = self.registry();
+            registry.holds(lease).then(|| Arc::clone(self.terminals().entry(lease).or_default()))?
+        };
+        Some(terminal.change(act))
     }
 
-    /// The text of the terminal of `lease`; `None` while it wrote nothing or once it closed.
-    pub fn terminal_text(&self, lease: LeaseId) -> Option<String> {
-        self.terminals().get(&lease).map(TerminalText::text)
+    /// What is shown of the terminal of `lease`; `None` before anything was done with it and once it closed.
+    pub fn terminal(&self, lease: LeaseId) -> Option<TerminalShown> {
+        self.terminals().get(&lease).map(|terminal| terminal.shown())
     }
 
     fn last(&self) -> MutexGuard<'_, LastFolder> {
@@ -894,7 +906,9 @@ mod tests {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
         let id = attach(&service, "/repo", 1);
         assert_eq!(attach(&service, "/link", 2), id, "a symlinked spelling reuses the workspace");
-        assert!(!service.terminal_wrote(LeaseId::new(7), b"early"), "nothing holds the lease yet");
+        let wrote = |bytes: &[u8]| service.with_terminal(LeaseId::new(7), |screen| screen.feed(bytes)).is_some();
+        let text = || service.terminal(LeaseId::new(7)).map(|shown| shown.view.text());
+        assert!(!wrote(b"early"), "nothing holds the lease yet");
         let terminal = ResourceLease {
             lease_id: LeaseId::new(7),
             owner: LeaseOwner::Workspace { id: id.clone() },
@@ -904,14 +918,14 @@ mod tests {
         let first = service.handle(Command::CloseWindow { window: WindowId::new(1) }).unwrap();
         assert!(first.released.is_empty());
         assert!(service.ports.released.lock().unwrap().is_empty());
-        assert!(service.terminal_wrote(LeaseId::new(7), b"still here"));
-        assert_eq!(service.terminal_text(LeaseId::new(7)).as_deref(), Some("still here"));
+        assert!(wrote(b"still here"));
+        assert_eq!(text().as_deref(), Some("still here"));
         let last = service.handle(Command::CloseWindow { window: WindowId::new(2) }).unwrap();
         assert_eq!(last.released, [terminal]);
         assert_eq!(last.closed, [id]);
         assert_eq!(*service.ports.released.lock().unwrap(), [LeaseId::new(7)]);
-        assert!(!service.terminal_wrote(LeaseId::new(7), b"late"));
-        assert_eq!(service.terminal_text(LeaseId::new(7)), None, "the text goes with the lease");
+        assert!(!wrote(b"late"));
+        assert_eq!(text(), None, "the screen goes with the lease");
         assert!(last.snapshot.open.is_empty());
     }
 
@@ -979,6 +993,37 @@ mod tests {
         assert!(!changed(one));
     }
 
+    /// The folder an attach landed in is told by the attach. A window may be shown its other folder right behind it,
+    /// which parks this one, and the picture the outcome ends with names only what is open.
+    #[test]
+    fn an_attach_names_its_folder_though_the_window_is_shown_another_by_then() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let window = WindowId::new(1);
+        let first = attach(&service, "/repo", 1);
+        // An attach goes past the terminals between the registry and that picture.
+        let terminals = service.terminals();
+        let outcome = std::thread::scope(|scope| {
+            let command = Command::Attach {
+                owner: ServerOwner::Managed,
+                endpoint: None,
+                directory: String::from("/next"),
+                window,
+            };
+            let next = scope.spawn(|| service.handle(command));
+            while service.snapshot().open.len() < 2 {
+                std::thread::yield_now();
+            }
+            service.registry().switch_active(&first, window).unwrap();
+            drop(terminals);
+            next.join().unwrap().unwrap()
+        });
+        let attached = outcome.attached.unwrap();
+        assert!(outcome.snapshot.open.iter().all(|open| open.id != attached.workspace));
+        assert_eq!(attached.directory.as_str(), "/next");
+        service.handle(Command::SwitchActive { workspace: attached.workspace, window }).unwrap();
+        assert_eq!(service.snapshot().open.len(), 1);
+    }
+
     #[test]
     fn what_a_window_left_running_is_heard_until_it_leaves_the_folder_for_good() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
@@ -987,13 +1032,15 @@ mod tests {
         let lease =
             ResourceLease { lease_id, owner: LeaseOwner::Window { id: window }, generation: LeaseGeneration::new(1) };
         service.handle(Command::AcquireLease { workspace: left.clone(), lease }).unwrap();
-        assert!(service.terminal_wrote(lease_id, b"before "));
+        let wrote = |bytes: &[u8]| service.with_terminal(lease_id, |screen| screen.feed(bytes)).is_some();
+        let text = || service.terminal(lease_id).map(|shown| shown.view.text());
+        assert!(wrote(b"before "));
         let next = attach(&service, "/next", 1);
         service.handle(Command::SwitchActive { workspace: next.clone(), window }).unwrap();
         service.with_work(window, |work| work.parked.insert(left.clone(), ParkedPage::default()));
 
-        assert!(service.terminal_wrote(lease_id, b"and after"));
-        assert_eq!(service.terminal_text(lease_id).as_deref(), Some("before and after"));
+        assert!(wrote(b"and after"));
+        assert_eq!(text().as_deref(), Some("before and after"));
         assert_eq!(service.viewed_folders_due(0).len(), 1, "the engine of a folder nobody shows may rest");
         assert_eq!(attach(&service, "/repo", 1), left);
         service.handle(Command::SwitchActive { workspace: left.clone(), window }).unwrap();
@@ -1001,7 +1048,7 @@ mod tests {
 
         service.handle(Command::Detach { workspace: left.clone(), window }).unwrap();
         assert_eq!(*service.ports.released.lock().unwrap(), [lease_id]);
-        assert!(!service.terminal_wrote(lease_id, b"late") && service.terminal_text(lease_id).is_none());
+        assert!(!wrote(b"late") && text().is_none());
         assert!(service.with_work(window, |work| work.parked.is_empty()));
     }
 

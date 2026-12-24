@@ -47,25 +47,26 @@ impl Place {
 pub(super) struct Drawing<'a> {
     pub(super) window: WindowId,
     pub(super) state: &'a WindowState,
-    pub(super) settings: &'a SettingsSnapshot,
     /// The models as this window resolves them ([`HostCore::window_models`]).
     pub(super) models: &'a ModelsSnapshot,
     /// What the rail is drawn from, while it is open.
     pub(super) workspace: Option<&'a PresentedWorkspace>,
+    /// What the page in the middle is drawn from, where its presses go by it.
+    pub(super) page: Option<&'a PresentedPage>,
     /// Where the sidebar leads.
     pub(super) sidebar: &'a Sidebar,
 }
 
 impl HostCore {
-    /// What `place` shows; `None` leaves it out of the window.
-    pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>) -> Option<Node> {
+    /// What `place` shows under `settings`; `None` leaves it out of the window.
+    pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing),
+            Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
+            Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Notices => {
                 let state = drawing.state;
-                let failure = state.job_error.clone().or_else(|| unsent(state, drawing.models));
+                let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
                 failure.map(|failure| status_binding::view(&failure))
             }
             Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
@@ -79,25 +80,53 @@ impl HostCore {
     }
 
     /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
-        let Drawing { window, state, settings, models, .. } = *drawing;
+    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
+        let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => {
-                let props = self.conversation_props(window, state);
+                let props = self.conversation_props(window, state, settings);
                 let is_home = props.session.is_none()
                     && props.total_rows == 0
                     && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
                 let page = feature_conversation::view(&props);
                 if is_home { status_binding::greeted(page) } else { page }
             }
-            Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
+            Surface::Models => feature_models::view(page?.models()?),
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
-            Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
-            Surface::Automations => feature_automation::view(&self.automation_props(state)),
-            Surface::Settings => feature_settings::view(&self.settings_props(state, settings, models)),
+            Surface::Customization => feature_customization::view(page?.customization()?),
+            Surface::Automations => feature_automation::view(page?.automations()?),
+            Surface::Settings => feature_settings::view(&page?.settings()?.props),
             Surface::Account => feature_account::view(&self.account_page(window, settings)),
         })
+    }
+
+    /// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
+    /// became of a prompt that left; the models page has a notice of its own for this.
+    fn unsent(&self, drawing: &Drawing<'_>) -> Option<HostError> {
+        let key = self.draft_key(drawing.window).filter(|_| drawing.state.shows(Surface::Conversation))?;
+        let why = self.conversation.unsent(&key)?;
+        let still = matches!(why, Unsent::Refused(_)) || self.stopped_send(drawing.window, drawing.models).is_some();
+        why.notice().filter(|_| still)
+    }
+}
+
+impl Unsent {
+    /// What a window says of it beside the chat, if anything.
+    pub(super) fn notice(&self) -> Option<HostError> {
+        let stopped = match self {
+            Self::Refused(error) => return Some(error.clone()),
+            Self::Stopped(stopped) => *stopped,
+        };
+        match stopped {
+            SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
+            SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
+            SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
+            SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
+            SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
+            SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+            SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+        }
     }
 }
 
@@ -105,12 +134,19 @@ impl DesktopHost {
     /// Takes a press on `place` of `window`, which showed the page `surface`. A refused one leaves the
     /// domains as they were, and the window says why.
     pub(crate) fn take(&self, window: WindowId, place: Place, surface: Surface, intent: UiIntent) {
-        // Where the layout has the view of the operating system is no press.
-        if let UiIntent::Placed { x, y, width, height, .. } = intent {
-            if place == Place::Rail {
-                self.place_preview(window, NativeBounds { x, y, width, height });
+        // Where the layout has a region, and what happens on a terminal, is no press.
+        match intent {
+            UiIntent::Placed { region: feature_workspace::TURN_KEY, width, .. } => {
+                return self.place_changes(window, width);
             }
-            return;
+            UiIntent::Placed { x, y, width, height, .. } => {
+                if place == Place::Rail {
+                    self.place_preview(window, NativeBounds { x, y, width, height });
+                }
+                return;
+            }
+            UiIntent::Terminal { .. } => return self.terminal_act(window, intent),
+            _ => {}
         }
         let taken = match place {
             Place::Page => self.take_on_page(window, surface, intent),
@@ -139,19 +175,5 @@ impl DesktopHost {
             Surface::Settings => self.settings_intent(window, intent),
             Surface::Account => self.account_intent(window, intent),
         }
-    }
-}
-
-/// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
-/// became of a prompt that left; the models page has a notice of its own for this.
-fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
-    let stopped = state.shows(Surface::Conversation).then(|| models::stopped_send(state, models))??;
-    match stopped {
-        SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
-        SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
-        SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
-        SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
-        SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
-        SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }

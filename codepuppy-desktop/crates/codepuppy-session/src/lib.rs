@@ -6,16 +6,19 @@
 #![forbid(unsafe_code)]
 
 pub mod chats;
+pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
 pub mod media_prefetch;
 pub mod projects;
 pub mod prompt;
+pub mod record;
 pub mod recovery;
 pub mod service;
 pub mod timeline;
 pub mod tool_display;
+pub mod unsent;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +35,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
+pub use composer::{CallKind, SlashCall};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -47,6 +51,7 @@ pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
 pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use unsent::UnsentTexts;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.
@@ -74,6 +79,8 @@ pub struct Draft {
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
+    /// What was picked from the list for the text. It goes along while the text still says it.
+    pub mentions: Vec<composer::Mention>,
 }
 
 impl Draft {
@@ -153,10 +160,21 @@ pub struct StartedChat {
     pub session: SessionId,
 }
 
+/// A chat that goes back to one of its messages, or to its end again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovingChat {
+    /// The draft of the window that asked for it.
+    pub key: DraftKey,
+    /// What takes the place of that draft once the engine did it; `None` leaves it.
+    pub text: Option<String>,
+}
+
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
+    /// What was typed in each chat and is not sent, as it outlives the application.
+    pub unsent: UnsentTexts,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
@@ -187,6 +205,8 @@ pub struct Snapshot {
     pub projects: Projects,
     /// The questions that wait for the user, oldest first, and those that waited too long.
     pub elicitations: BTreeMap<ElicitationRequestId, Elicitation>,
+    /// The chats the engine is being asked to take back or forward again.
+    pub moving: BTreeMap<SessionId, MovingChat>,
 }
 
 impl Snapshot {
@@ -279,7 +299,16 @@ pub enum Command {
         key: DraftKey,
         pick: ModelPick,
     },
+    /// The window of this draft closed. Its text is still the unsent one of its chat.
     DiscardDraft {
+        key: DraftKey,
+    },
+    /// The unsent texts earlier runs kept on this computer.
+    UnsentRead {
+        texts: UnsentTexts,
+    },
+    /// A window shows the chat of this draft: what was typed there and not sent is there again.
+    ChatShown {
         key: DraftKey,
     },
     /// An admission outcome learned outside a submit call (event stream); replays are idempotent.
@@ -293,6 +322,16 @@ pub enum Command {
         key: DraftKey,
         attachment: AttachmentRef,
         content: Option<Sha256Digest>,
+    },
+    /// Something was picked from the list of the composer.
+    PickOffer {
+        key: DraftKey,
+        picked: composer::Picked,
+    },
+    /// The user took another folder for the new chat of `from`, which is that of `to` now.
+    NewChatMoved {
+        from: DraftKey,
+        to: DraftKey,
     },
     /// Adds a file to a draft while its content is still being read. [`Command::AttachmentRead`]
     /// ends the reading.
@@ -346,6 +385,11 @@ pub enum Command {
     /// Stops the running turn; a second request while stopping sends nothing.
     RequestStop {
         session: SessionId,
+    },
+    /// What became of a control of [`SessionService::edit_message`] or [`SessionService::undo_edit`].
+    CheckpointAnswered {
+        session: SessionId,
+        result: Result<(), ControlFailure>,
     },
     /// These are all the projects and chats the engine keeps.
     ChatsListed(ChatListing),
@@ -426,6 +470,15 @@ pub enum ReconcileOutcome {
 /// Sends one submission to the engine and reports its admission.
 pub trait PromptTransportPort: Send + Sync {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission;
+    /// What a message in `directory` calls by `name`. `None` when nothing there is called so, or when the
+    /// engine does not say: it is sent as it was written then.
+    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Option<CallKind> {
+        None
+    }
+    /// Sends `submission` as `call`. What became of a command cannot be looked up, so its answer is definite.
+    fn call(&self, submission: &PromptSubmissionSnapshot, _call: &SlashCall<'_>) -> PromptAdmission {
+        self.submit(submission)
+    }
 }
 
 /// Read-only check whether a message was admitted (inbox, exact message read, in-flight

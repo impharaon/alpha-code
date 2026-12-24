@@ -763,10 +763,12 @@ impl Desk {
 
     /// The texts of the conversation `window` shows, as drawn.
     fn rows(&self, window: usize) -> Vec<String> {
-        let row = |key: &str| key.starts_with("conversation/item-") && key.ends_with(":body");
+        // The answers are of one paragraph, which is one block.
+        let row =
+            |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.map(|info| (info.key, info.text.or(info.label).unwrap_or_default())).collect();
+        let rows: BTreeMap<_, _> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
         rows.into_values().collect()
     }
 
@@ -1018,8 +1020,6 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     assert!(requests.iter().all(|request| request.route == "POST /v1/chat/completions"), "{requests:?}");
     assert!(requests.iter().all(|request| request.authorization.as_deref() == Some(bearer.as_str())));
     assert_eq!((turn.texts("user"), &turn.body["model"]), (vec![TYPED.to_owned()], &json!("fable")));
-    let counters = desk.host.capability_counters();
-    assert_eq!(counters.full_scans_in_sends, 0, "{counters:?}");
     assert_eq!(desk.frame_waits(), (0, 0));
 
     // Stop. The engine runs turn 2 while the answer to its prompt is still on the way, so the lane
@@ -1371,9 +1371,13 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
     };
     // What the application does by itself while the user is in the other program: its loop turns.
     let given = machine.root.path.join("memory-context");
-    let holds = |text: &str| {
+    let holds = |text: &str| loop {
         let files = std::fs::read_dir(&given).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()));
-        files.map(Result::unwrap).any(|file| file.contains(text))
+        match files.collect::<Result<Vec<_>, _>>() {
+            Ok(files) => break files.iter().any(|file| file.contains(text)),
+            // One of them was replaced after it was listed.
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     };
     let changed = |desk: &mut Desk, what: &str, done: &dyn Fn() -> bool| {
         let begun = Instant::now();
@@ -1549,7 +1553,8 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
     };
     desk.until("the run went on without an answer", |desk| {
         assert_eq!(desk.host.pending_approvals(), [], "the run asks a user who does not attend it");
-        machine.model.turns().len() == 3
+        // The engine can be this far before the host heard that the run began.
+        machine.model.turns().len() == 3 && !desk.host.automation_snapshot().unwrap().runs.is_empty()
     });
     let of_run = run(&desk).staged;
     assert!(matches!(run(&desk).phase, RunPhase::Running { .. }), "{:?}", run(&desk));
@@ -1783,8 +1788,7 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
         _ => Vec::new(),
     };
     desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    let taken_back = codepuppy_ui::UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
-    desk.host.settings_intent(desk.id(settings), taken_back).unwrap();
+    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
     desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");

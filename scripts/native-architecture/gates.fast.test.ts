@@ -15,7 +15,7 @@ import lock from "./baseline/source.lock.json"
 import { readNativeModule, type NativeModule } from "./engine-native"
 import { checkFoundation, type FoundationInputs } from "./foundation"
 import { checkG6, collectG6Violations } from "./g6"
-import { checkG7, collectG7Violations, type RuntimeInputs } from "./g7"
+import { checkG7, collectEngineChanges, collectG7Violations, type RuntimeInputs } from "./g7"
 import { checkG8, collectG8Violations, G8_GATE } from "./g8"
 // What compares with the released client, T24 too, is a test of that client (packages/ui-mac/src/main/native-architecture.test.ts).
 // The suites of G3's wire vectors, G8, G9, G10, G11, T08 and what they stand on live beside their gates and run here, which is where the test gate looks.
@@ -30,6 +30,8 @@ import "./samples.cases"
 import "./t08-consumers.cases"
 import "../native-package/benchmarks.cases"
 import "../native-package/builds.cases"
+import "../native-package/prove-candidates.cases"
+import "../native-package/verify-cases.cases"
 import {
   analyzeModule,
   analyzePort,
@@ -54,6 +56,7 @@ import {
   verifyUpstreamInventory,
 } from "./upstream-inventory"
 import { layoutPaths } from "../../packages/ext/host/main/user-data-layout"
+import { createCatalog } from "../../packages/ext/src/policy/catalog"
 
 const rules = checkPolicy(architecture, catalog.contracts)
 const repoRoot = join(import.meta.dir, "../..")
@@ -656,7 +659,7 @@ const foundation: FoundationInputs = {
 test("§6.8: all 12 architecture and runtime inputs are locked to one merged documentation commit", () => {
   expect(snapshotNames.length).toBe(12)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("f953509f1b3ababb9ea5f3a28f184e1c5cabafdb")
+  expect(lock.commit).toBe("95b142c15431c305029c44b9dd7a16b393cc14cf")
   expect(verifySnapshot()).toBe(lock.commit)
   for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
@@ -1456,7 +1459,7 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "part.preedit.clone(), show_reasoning)", "part.preedit.clone(), false)")(tree)
+  const fixed = edit("apps/desktop/src/application/conversation.rs", "approval, preedit, show_reasoning)", "approval, preedit, false)")(tree)
   expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
@@ -1845,12 +1848,12 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
   ]) {
     expect(g6Of(apply(realSources())).map(item => item.message)).toContainEqual(expect.stringContaining("production_host composes a profile other than Production"))
   }
-  const headless = edit(BOOTSTRAP, "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;", "let host = desktop_host(&run()?, None)?;")
+  const headless = edit(BOOTSTRAP, "let host = production_host(options.workspace.as_deref(), instance)?;", "let host = desktop_host(&run()?, None)?;")
   expect(g6Of(headless(realSources())).map(item => item.message)).toEqual([expect.stringContaining("the window of the application is not opened on production_host")])
 }, 20_000)
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
-  const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;"
+  const built = "let host = production_host(options.workspace.as_deref(), instance)?;"
   const shown = "let mut window = host.open_window(FIRST_PAGE);"
   const other = "desktop_host(&run()?, None)?"
   const cases: Array<[string, Mutation]> = [
@@ -1874,7 +1877,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     expect(found[0]!.message, name).toMatch(/^G6 apps\/desktop\/src\/bootstrap\.rs:\d+: the window of the application is not opened on production_host/)
   }
   const renamed = chain(
-    edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;\n    let kept = app;`),
+    edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
     edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)
@@ -1913,7 +1916,6 @@ test.if(hasRealWorkspace)("G6: its behaviour tests stay registered, unskipped an
 const runtimeInputs: RuntimeInputs = { transitions: runtimeTransitions, resources: runtimeResources, components: runtimeComponents, benchmarks: runtimeBenchmarks }
 const RUNTIME_CONTRACT = "crates/codepuppy-contracts/src/runtime.rs"
 const REGISTRY = "apps/desktop/src/runtime/resource_registry.rs"
-const CACHE = "apps/desktop/src/runtime/capability_cache.rs"
 const DIAGNOSTICS = "apps/desktop/src/runtime/diagnostics.rs"
 // The lifecycle lives in the contract crate and the application; the mutations below need no other part of the tree.
 let lifecycleTree: Tree | undefined
@@ -1971,19 +1973,33 @@ test.if(hasRealWorkspace)("G7: a resource kind that is renamed, unlisted, unscop
   for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
 }, 20_000)
 
-test.if(hasRealWorkspace)("G7: each of the 10 invalidation axes must be named, acted on and proven", () => {
-  for (const axis of runtimeComponents.invalidateOn) {
-    const variant = pascal(axis)
-    const unnamed = rewrite(CACHE, new RegExp(`(Self::${variant}(?:\\(_\\))? => )"${axis}"`), '$1"other"')
-    expect(g7Of(unnamed(lifecycleSources())), axis).toContainEqual(expect.stringContaining(axis + " of runtime-components.json invalidateOn is missing in InvalidateReason"))
-    const unhandled = rewrite(CACHE, new RegExp(`(pub fn invalidate[\\s\\S]*?)InvalidateReason::${variant}\\b`), "$1InvalidateReason::Other")
-    expect(g7Of(unhandled(lifecycleSources())), axis).toEqual([expect.stringContaining("CapabilityCache::invalidate has no arm that acts on " + axis)])
-    const unproven = rewrite(G7_TESTS, new RegExp(`InvalidateReason::${variant}\\b`, "g"), "InvalidateReason::Other")
-    expect(g7Of(unproven(lifecycleSources())), axis).toEqual([expect.stringContaining("no test sends after a change of " + axis)])
+/** The changes of `invalidateOn` that are made in the engine; the others are made in the application. */
+const ENGINE_CHANGES = ["policyRevision", "toolIdentity", "registration"]
+test.if(hasRealWorkspace)("G7: a send after each change that is made in the application must be tried", () => {
+  for (const axis of runtimeComponents.invalidateOn.filter(axis => !ENGINE_CHANGES.includes(axis))) {
+    const untried = edit(G7_TESTS, `("${axis}", `, '("other", ')
+    expect(g7Of(untried(lifecycleSources())), axis).toEqual([expect.stringContaining("no test sends after a change of " + axis)])
   }
-  const swallowed = edit(CACHE, "InvalidateReason::PolicyRevision | InvalidateReason::CredentialEpoch => self.snapshots.clear(),", "InvalidateReason::PolicyRevision | InvalidateReason::CredentialEpoch => {}")
-  expect(g7Of(swallowed(lifecycleSources()))).toEqual(["policyRevision", "credentialEpoch"].map(axis => expect.stringContaining("no arm that acts on " + axis)))
-}, 20_000)
+  // A change nobody has yet is one of the application until the engine is asked for it.
+  const listed = { ...runtimeInputs, components: { ...runtimeComponents, invalidateOn: [...runtimeComponents.invalidateOn, "language"] } }
+  expect(collectG7Violations(lifecycleSources(), rules, listed).violations.map(item => item.subject)).toEqual(["language"])
+})
+
+test("G7: the tools of the engine follow each change made in it, and what does not is named", async () => {
+  expect(await collectEngineChanges()).toEqual([])
+  const first = <T>(ask: () => Promise<T>) => {
+    let held: Promise<T> | undefined
+    return () => (held ??= ask())
+  }
+  const cases: Array<[what: string, create: Parameters<typeof collectEngineChanges>[0], missed: string[]]> = [
+    ["the revision of the first step", deps => createCatalog({ ...deps, snapshot: first(deps.snapshot) }), ["policyRevision"]],
+    ["the tools of the first step", deps => createCatalog({ ...deps, tools: first(deps.tools) }), ["toolIdentity", "registration"]],
+    ["nobody asks", () => ({ prune: async () => "hit" }), ENGINE_CHANGES],
+    ["the rules stay", deps => createCatalog({ ...deps, reload: async () => {} }), ENGINE_CHANGES],
+    ["it begins anew at each step", deps => ({ prune: (...step) => createCatalog(deps).prune(...step) }), ENGINE_CHANGES],
+  ]
+  for (const [what, create, missed] of cases) expect((await collectEngineChanges(create)).map(item => item.subject), what).toEqual(missed)
+})
 
 test.if(hasRealWorkspace)("G7: each of the 13 per-run invariants must be named, counted and refused", () => {
   for (const invariant of runtimeBenchmarks.zeroPerRun) {
@@ -2035,7 +2051,7 @@ const races: Array<[race: string, file: string, test: string, assertion: string]
   ["account-fence-revokes-late-and-unclaimed", G7_TESTS, "a_late_result_of_the_earlier_account_changes_nothing_of_the_new_one", "assert_eq!(bench.registry.poll(waited), WaiterPoll::Failed(AcquireError::Fenced));"],
   ["window-close-scoped-lease-release", REGISTRY_TESTS, "closing_one_window_releases_its_leases_and_requests_only", "assert_eq!((view.state(), view.occupancy.leases), (RuntimeState::Ready, 1));"],
   ["external-server-disconnect-only", G7_TESTS, "quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs", "assert_eq!(bench.adapter.disconnects(), 1);"],
-  ["warm-cache-invalidation-scan-bound", G7_TESTS, "one_changed_axis_costs_its_own_partition_and_nothing_else", 'assert_eq!(cache.counters().full_scans_in_sends, 0, "{axis}: no send reads every manifest");'],
+  ["changed-send-scan-bound", G7_TESTS, "a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else", 'assert_eq!(host.manifest_scans(), scans, "a send reads no manifest");'],
 ]
 const missingRace = (race: string, file: string) => expect.stringMatching(new RegExp(`^G7 ${file.replaceAll(".", "\\.")}: no test of its own proves ${race}\\b`))
 
@@ -2140,8 +2156,8 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
       /application\/account\.rs:\d+: feature-action: FeatureAction::OpenWallet of feature-account is answered with Ok and nothing is done/],
     ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /Surface::Models => feature_models::view/, "Surface::Models => feature_account::view"), /surface-route: Surface::Models is answered with view of feature-account/],
     ["the models surface is pressed into another page", rewrite(HOST_USE_CASES + "/pages.rs", /self\.models_intent\(/, "self.settings_intent("), /surface-route: Surface::Models is answered with settings_intent of feature-settings/],
-    ["the composer drops what was chosen", rewrite(input, /if let Ime::Commit\(text\) = event \{(?=[^}]*ModelsAction::AppendDraft)/, "if let Ime::Disabled = event {"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
-    ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => Some\(\(!text\.is_empty\(\)\)\.then\(\|\| text\.clone\(\)\)\),/, "Ime::Preedit(..) => None,"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],
+    ["the composer drops what was chosen", rewrite(input, /Ime::Commit\(text\) => self\.write_composed\(window, text\),/, "Ime::Commit(_) => {}"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
+    ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => \{[^}]*compose_draft\(window, text\);\s*\}/, "Ime::Preedit(..) => {}"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],
     ["the composer takes no characters", rewrite(input, /Key::Text\(text\) => Some\(ModelsAction::AppendDraft\(text\.clone\(\)\)\),/, "Key::Text(_) => None,"), /handle_key does nothing with Key::Text in the text draft_focused finds/],
     ["a text box is drawn as a group", rewrite("crates/codepuppy-ui/src/widgets.rs", /text_input\(&edit, shown\.font\)\n/, 'col().role("group")\n'), /Node::Textbox is drawn without a keyed text_input of Rune/],
   ]

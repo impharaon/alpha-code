@@ -128,7 +128,7 @@ fn without_a_key_store_no_login_credential_is_written_and_nothing_is_restored() 
         edition: None,
         table: &table,
     });
-    assert_eq!(refused, Err(MutationFailure::definite(StorageFailure::Other)));
+    assert_eq!(refused, Err(MutationFailure::definite(StorageFailure::KeyStoreUnavailable)));
     let mut keys = ByokKeyTable::default();
     keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
     assert!(store.store(CredentialRecord::ByokKeys(&keys)).is_err(), "BYOK keys are never written in plaintext");

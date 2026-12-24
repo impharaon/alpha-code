@@ -35,14 +35,14 @@ use codepuppy_engine::managed::{PushedRevision, RevisionDelivery};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, CredentialsTable, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime,
-    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply,
-    HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
-    NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult, PlatformBootstrap, ProjectConfigSections,
-    ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
-    WriteScopeUnavailable,
+    CredentialsSnapshot, CredentialsTable, EgressProxyEnv, EngineSessionRef, ExtPluginPaths, FenceRevision,
+    FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal,
+    HubInstallReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen,
+    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult,
+    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, SkillConsentFailure, SkillConsentReply,
+    ToolPolicyWriteReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, WorkspaceWriteProbeReply,
+    WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
@@ -62,10 +62,10 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, xdg_environment,
+    prepare_channel_root, user_proxy, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -222,6 +222,15 @@ impl MissingEngine {
         let AcquireError::StartFailed(failure) = error else { return None };
         Self::ALL.into_iter().find(|missing| missing.code() == failure.code.as_str())
     }
+}
+
+/// What a start says that was not begun because an engine that ran before may still run.
+const PREDECESSOR_RUNNING: &str = "engine-predecessor-running";
+
+/// Whether the start that ended with `error` was not begun because nobody could confirm that the engine before
+/// it has gone. The next start looks for that anew, so asking again helps.
+pub fn predecessor_may_run(error: &AcquireError) -> bool {
+    matches!(error, AcquireError::StartFailed(failure) if failure.cleaned_up && failure.code.as_str() == PREDECESSOR_RUNNING)
 }
 
 /// What an activator is told about this computer.
@@ -523,6 +532,13 @@ impl KnownEngine {
         connection.session_lineage(&SessionId::new(session.session_id.as_str()).ok()?, &session.directory)
     }
 
+    /// Tells the engine the proxy of the user as it is now, for the call that is about to leave the fence.
+    fn tell_user_proxy(&self) {
+        let Some((process, _)) = self.running.get() else { return };
+        let proxy = user_proxy().and_then(|proxy| EgressProxyEnv::new(proxy.url, proxy.bypass).ok());
+        process.notify(&HostNotice::EgressProxy(proxy.unwrap_or_default())).ok();
+    }
+
     /// Takes what its extension says is running. Nothing is made of it but whether it speaks of this
     /// engine: the cards of its connections name no tool yet.
     fn confirm(&self, report: &NetworkActivityReport) -> NetworkActivityReply {
@@ -585,6 +601,9 @@ impl Question {
                 let lineage = || engine.lineage(&asked.session);
                 let sessions = || lock(&engine.sessions).clone();
                 let decided = answers.unfence(admitted, &engine.asking(), asked, lineage, sessions);
+                if decided.0.is_ok() {
+                    engine.tell_user_proxy();
+                }
                 // Later than that nobody waits for it.
                 (self.asked_at.elapsed() < UNFENCE_ANSWER).then_some(HostReply::Unfence(decided))
             }
@@ -831,13 +850,17 @@ impl FenceInputs {
     /// The Seatbelt profile of the engine: it writes its own storage, its scratch folder, the user's
     /// working folder, the folders the user granted and those of `opened`. The rest of the data root stays
     /// read-only and the credential files are out of reach (ADR-051#sandbox). With it comes what the engine
-    /// is told of where it may write.
-    fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
+    /// is told of where it may write. A folder that is open in `in_force` stays open and is not looked at:
+    /// its drive may not answer, and the others do not wait for it.
+    fn compile(&self, opened: &[CanonicalDirectory], in_force: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
         let Self { layout, folders, prepared, proxy_port } = self;
-        let folders = [folders, opened].concat();
+        let mut folders = [folders, opened].concat();
+        let open: Vec<_> = in_force.iter().filter(|open| folders.contains(open)).cloned().collect();
+        folders.retain(|folder| !open.contains(folder));
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
         let (home, data) = (Some(prepared.home.as_path()), Some(&prepared.data));
         let mut spec = data_root_fence_of(layout, &folders, data_root, scratch, home, data)?;
+        spec.writable_roots.extend(open);
         spec.writable_roots.push(prepared.workspace.clone());
         spec.engine_storage.clone_from(&prepared.storage);
         spec.loopback_egress_proxy_port = *proxy_port;
@@ -872,7 +895,8 @@ impl LiveFence {
                 directories.push(directory.clone());
             }
         }
-        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
+        let open = lock(in_force).as_ref().map_or_else(Vec::new, |fence| fence.writable.clone());
+        let Some((profile, writes)) = self.inputs.compile(&directories, &open) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
@@ -1093,7 +1117,7 @@ const fn failure_code(cause: &StartError) -> &'static str {
     match cause {
         StartError::Retired => "engine-start-superseded",
         StartError::Cancelled => "engine-start-cancelled",
-        StartError::PredecessorRunning => "engine-predecessor-running",
+        StartError::PredecessorRunning => PREDECESSOR_RUNNING,
         StartError::Command(_) => "engine-start-refused",
         StartError::Launch(_) => "engine-spawn-failed",
         StartError::Fatal(_) => "engine-startup-failed",
@@ -1116,6 +1140,11 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 }
 
 impl ManagedEngineActivator {
+    /// Whether the fence of `engine` still has a folder open the user took back.
+    fn keeps_a_folder(&self, engine: &KnownEngine) -> bool {
+        self.taken_back.load(Ordering::SeqCst) != engine.taken_back
+    }
+
     /// The activator of the installation this application was packaged with. A program that is part of no
     /// application runs the one its data root carries. The switches of the operator come from
     /// `read_variable`.
@@ -1358,7 +1387,7 @@ impl ManagedEngineActivator {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
         };
-        let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
+        let compiled = fence.as_ref().map(|fence| fence.compile(&[], &[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
         let models = self.models_of(start.account_epoch)?;
         let provider_keys = told_apart(&models);
@@ -1522,12 +1551,27 @@ struct WatchedPrompts {
     known: Arc<KnownEngine>,
 }
 
-impl PromptTransportPort for WatchedPrompts {
-    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+impl WatchedPrompts {
+    fn prompted(&self, submission: &PromptSubmissionSnapshot) {
         if let Some(session) = &submission.session_id {
             lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
         }
+    }
+}
+
+impl PromptTransportPort for WatchedPrompts {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.prompted(submission);
         self.connection.submit(submission)
+    }
+
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+        self.connection.called(directory, name)
+    }
+
+    fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        self.prompted(submission);
+        self.connection.call(submission, call)
     }
 }
 
@@ -1674,8 +1718,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
-        let has_its_folders = self.taken_back.load(Ordering::SeqCst) == engine.taken_back;
-        if !has_its_folders || sources.policy_account(engine.account_epoch) != engine.policy_account {
+        if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
             return false;
         }
         let same_keys = told_apart(&models) == engine.provider_keys;
@@ -1699,13 +1742,20 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn folder_taken_back(&self) {
         self.taken_back.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io::Read;
+
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
+    use codepuppy_platform::{ManagedChild, ProcessSpec};
 
     use super::*;
 
@@ -1738,6 +1788,7 @@ mod tests {
         // Beside this test program: the temporary folders are open in every fence.
         let root = own_executable().unwrap().with_extension("live-fence");
         let fence = fence_below(&root);
+        let parent = folder(&root, "work");
         let [one, two, three] = ["work/one", "work/two", "work/three"].map(|name| folder(&root, name));
         let in_force = Mutex::new(Some(WriteFence { revision: 0, writable: Vec::new() }));
         let sent = Mutex::new(Vec::new());
@@ -1761,7 +1812,18 @@ mod tests {
         let both = vec![one.clone(), two.clone()];
         let first: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
         assert_eq!(first, [(1, both.clone()), (2, both.clone()), (3, both)]);
-        let parent = folder(&root, "work");
+        // The drive of one that is open may be gone. The others do not ask for it: it stays open.
+        let away = format!("{}/away", parent.as_str());
+        let moved = |from: &str, to: &str| {
+            let mut mv = ManagedChild::spawn(&ProcessSpec::new("/bin/mv", &root).arg(from).arg(to)).unwrap();
+            // Its output ends once it has.
+            mv.take_stdout().unwrap().read_to_end(&mut Vec::new()).unwrap();
+        };
+        moved(one.as_str(), &away);
+        let four = folder(&root, "work/four");
+        assert_eq!(open(&[&four], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        assert!(writes(&one) && writes(&four), "a folder that is open was looked at for another one");
+        moved(&away, one.as_str());
         for (_, granted, profile) in lock(&sent).iter() {
             assert!(granted.iter().all(|folder| profile.contains(&format!("\"{}\"", folder.as_str()))), "{profile}");
             assert!(!profile.contains(&format!("\"{}\"", parent.as_str())), "never the folder they share: {profile}");
@@ -1777,7 +1839,8 @@ mod tests {
         assert_eq!(open(&[&two, &one], RevisionDelivery::Refused), DirectoryOpened::Opened);
         assert_eq!(open(&[&one, &three], RevisionDelivery::Applied), DirectoryOpened::Opened);
         let revisions: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
-        assert_eq!(revisions[3..], [(4, vec![one, two, three])]);
+        let before = vec![one, two, four];
+        assert_eq!(revisions[3..], [(4, before.clone()), (5, [before, vec![three]].concat())]);
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

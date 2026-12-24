@@ -142,15 +142,16 @@ impl Command {
     }
 
     /// Default chord text; empty binds nothing. Repairing settings rewrites the document, so it
-    /// is never one keystroke away unless the user binds it. Stopping an answer and answering an
-    /// approval are buttons: Escape already returns focus or collapses the approval bar, and an
-    /// answer is never one stray keystroke away.
+    /// is never one keystroke away unless the user binds it. Answering an approval is a button: Escape
+    /// already returns focus or collapses the approval bar, and an answer is never one stray keystroke
+    /// away.
     pub const fn default_keybind(self) -> &'static str {
         match self {
             Self::SurfaceConversation => "mod+1",
             Self::SurfaceSettings => "mod+comma",
             Self::ModelPickerToggle => "mod+shift+m",
             Self::ConversationSend => "mod+enter",
+            Self::ConversationStop => "mod+period",
             // The explicit deliveries and the read-only check are buttons; `mod+enter` follows the
             // user's follow-up preference.
             Self::ConversationSendQueue | Self::ConversationSendSteer | Self::ConversationReconcile => "",
@@ -174,7 +175,6 @@ impl Command {
             Self::SurfaceModels
             | Self::AccountSignIn
             | Self::SurfaceAccount
-            | Self::ConversationStop
             | Self::ApprovalAllowOnce
             | Self::ApprovalAllowAlways
             | Self::ApprovalDeny
@@ -505,6 +505,8 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
         Label::Copy => Some(Message::EditCopy),
         Label::Paste => Some(Message::EditPaste),
         Label::SelectAll => Some(Message::EditSelectAll),
+        Label::OpenLink => Some(Message::LinkOpen),
+        Label::CopyLink => Some(Message::LinkCopy),
         Label::Minimize => Some(Message::WindowMinimize),
         Label::Zoom => Some(Message::WindowMaximize),
         Label::BringAllToFront => Some(Message::WindowAllToFront),
@@ -616,9 +618,11 @@ mod tests {
         assert_eq!(runs('b', Mods::CMD.union(Mods::SHIFT)), Some(Command::RailToggle));
         assert_eq!(['4', '5'].map(|number| runs(number, Mods::CMD)), [None, None], "there are three modes");
         // Answers and sign-out stay buttons.
-        for command in [Command::ApprovalAllowAlways, Command::ConversationStop, Command::AccountSignOut] {
+        for command in [Command::ApprovalAllowAlways, Command::AccountSignOut] {
             assert_eq!(command.default_keybind(), "", "{command:?}");
         }
+        let period = press(Key::Command('.'), Mods::CMD);
+        assert_eq!(CommandRegistry::default().lookup(&period, KeyPlatform::Mac), Some(Command::ConversationStop));
     }
 
     #[test]
@@ -807,6 +811,7 @@ mod tests {
         assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口")]);
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
+        assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);
         let window = [Label::Minimize, Label::Zoom, Label::BringAllToFront, Label::Close].map(named);
         assert_eq!(window, [Some("最小化"), Some("最大化"), Some("前置全部窗口"), Some("关闭窗口")]);
         let app = "Code Puppy";

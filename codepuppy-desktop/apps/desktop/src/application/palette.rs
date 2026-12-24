@@ -21,7 +21,13 @@ pub(crate) struct PaletteWindow {
     open: Option<OpenPalette>,
 }
 
-impl WindowPart for PaletteWindow {}
+impl WindowPart for PaletteWindow {
+    /// The files are searched for once more: what was on its way was for nobody.
+    fn take_back(&mut self, left: Self, _: bool) {
+        let left = left.open.map(|open| OpenPalette { files: FileSearch::default(), ..open });
+        self.open = self.open.take().or(left);
+    }
+}
 
 /// The search one window has open.
 #[derive(Default)]
@@ -203,6 +209,7 @@ impl HostCore {
         for window in self.windows.ids() {
             let open = self.windows.get(&window).and_then(|state| state.parts.palette().open.as_ref());
             if open.is_some_and(|open| open.filled_at != self.kernel.generation) {
+                self.look_for_palette_files(window);
                 self.fill_palette(window);
             }
         }

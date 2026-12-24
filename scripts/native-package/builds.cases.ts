@@ -1,7 +1,7 @@
 // Which build a candidate is: chosen once, and then said alike by its manifest, by the engine that runs and by what the model gets.
 // The one place that runs it is `scripts/native-architecture/gates.fast.test.ts`.
 import { expect, test } from "bun:test"
-import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, senderOf, smokeProblems, turnProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
+import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, smokeProblems, turnProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
 import { ENGINE_DIRECTORY, RUST_SDK_MODULE, forbiddenContents, versionProblems } from "./candidate"
 import { NODE_VERSION } from "./node-runtime"
 import type { RuntimeManifest } from "./sbom"
@@ -21,8 +21,9 @@ function built(buildId: BuildId) {
     program: "node/bin/node", node: NODE_VERSION, electron: null, entry: "sidecar.js",
     mark: { buildId, sdkMode: BUILDS[buildId], engine: ENGINE_VERSION, module: "engine.mjs" },
     libraries: [SYSTEM, "codepuppy-fence/codepuppy_fence.node", ...(rust ? [NATIVE] : [])],
+    asked: rust ? 1 : null,
   }
-  const request: SeenRequest = { request: "POST /v1/chat/completions", userAgent: `opencode/latest/${ENGINE_VERSION}/desktop`, sentBy: BUILDS[buildId] }
+  const request: SeenRequest = { request: "POST /v1/chat/completions", userAgent: `opencode/latest/${ENGINE_VERSION}/desktop` }
   return { manifest, running, requests: [request] }
 }
 const [ts, rust] = [built("native267"), built("native267RustAi")]
@@ -80,17 +81,16 @@ test("what runs and what the model gets are of the build the manifest names", ()
     ["another Node", with_({ node: "22.22.3" }), /on Node 22\.22\.3/],
     ["Electron", with_({ electron: "42.3.3" }), /Electron 42\.3\.3/],
     ["a library from elsewhere", with_({ libraries: ["/opt/homebrew/lib/libuv.dylib"] }), /libuv\.dylib was loaded/],
-    ["requests of the other SDK", runningProblems(ts.manifest, ts.running, rust.requests), /was sent through rust/],
+    ["the other SDK", with_({ libraries: rust.running.libraries, asked: 1 }), /codepuppy-engine-native\.node was loaded, and the manifest names no such file[\s\S]*was loaded into a build that asks models through ts/],
     ["requests of an older engine", runningProblems(ts.manifest, ts.running, [{ ...ts.requests[0]!, userAgent: "opencode/latest/2.2.5/desktop" }]), /not from OpenCode 2\.6\.7/],
     ["no request", runningProblems(ts.manifest, ts.running, []), /no request reached the model/],
     // The Rust part taken away: neither the module nor its requests are there, and TypeScript does not stand in for it.
-    ["a Rust build without its module", runningProblems(rust.manifest, { ...rust.running, libraries: [SYSTEM] }, rust.requests), /the Rust AI SDK was not loaded/],
-    ["a Rust build that sends through TypeScript", runningProblems(rust.manifest, rust.running, ts.requests), /was sent through ts, and native267RustAi asks through rust/],
+    ["a Rust build without its module", runningProblems(rust.manifest, { ...rust.running, libraries: [SYSTEM], asked: null }, rust.requests), /the Rust AI SDK was not loaded/],
+    ["a Rust build that asks through TypeScript", runningProblems(rust.manifest, { ...rust.running, asked: 0 }, rust.requests), /the Rust AI SDK was asked for 0 requests, and the model got 1/],
+    ["a request past the module", runningProblems(rust.manifest, rust.running, [...rust.requests, ...ts.requests]), /asked for 1 requests, and the model got 2/],
   ]
-  for (const [name, problems, said] of refused) {
-    expect(problems, name).toHaveLength(1)
-    expect(problems[0], name).toMatch(said)
-  }
+  for (const [name, problems, said] of refused) expect(problems.join("\n"), name).toMatch(said)
+  for (const [name, problems] of refused) expect(problems, name).toHaveLength(name === "the other SDK" ? 2 : 1)
 })
 
 test("the program of an application runs the Node and the engine of that application", () => {
@@ -148,14 +148,8 @@ test("two builds with their engines swapped are both refused", () => {
   for (const [one, other] of [[ts, rust], [rust, ts]] as const) {
     const said = runningProblems(one.manifest, other.running, other.requests).join("\n")
     expect(said).toContain(`the manifest is of ${one.manifest.buildId} (${one.manifest.sdkMode}), and ${other.manifest.buildId} (${other.manifest.sdkMode}) was loaded`)
-    expect(said).toContain(`was sent through ${other.manifest.sdkMode}, and ${one.manifest.buildId} asks through ${one.manifest.sdkMode}`)
+    expect(said).toContain(one === rust ? "the Rust AI SDK was not loaded" : "was loaded into a build that asks models through ts")
   }
-})
-
-test("the sender of a request is known by the header only the fetch of Node writes", async () => {
-  // Taken from the request the packaged engine made on Node 24.24.0 (`driveEngine`).
-  expect(senderOf({ "user-agent": "opencode/latest/2.2.5/desktop", accept: "*/*", "accept-language": "*", "sec-fetch-mode": "cors" })).toBe("ts")
-  expect(senderOf({ "user-agent": "opencode/latest/2.6.7/desktop", accept: "text/event-stream" })).toBe("rust")
 })
 
 test("every part of a candidate says the version of the client", () => {

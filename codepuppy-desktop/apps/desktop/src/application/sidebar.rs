@@ -70,7 +70,7 @@ impl DesktopHost {
         let target = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            state.presented.as_ref().and_then(|presented| presented.sidebar.target(intent)).cloned()
+            state.pressed(|drawn| drawn.sidebar.target(intent)).cloned()
         };
         target.map_or(Ok(()), |target| self.go_to_target(window, target))
     }

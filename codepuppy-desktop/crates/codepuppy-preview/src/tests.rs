@@ -517,6 +517,117 @@ fn office_conversion_is_bounded_checked_and_cancellable() {
     assert!(outcome.effects.contains(&Effect::CancelConversion { window: WINDOW, request: job.request }));
 }
 
+#[test]
+fn a_document_is_laid_out_in_the_view_and_its_text_shown_when_that_fails() {
+    let adapter = Adapter::default();
+    let plan = artifact("job_1", "art_job_1_0_eeeeeeee");
+    let chunks = office_document(&adapter, &plan, b"PK\x03\x04docx-bytes");
+    let digest = Sha256Digest::hash_bytes(b"PK\x03\x04docx-bytes");
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(vec![OfficeFormat::Docx]);
+    let laid_out = |service: &PreviewService| match status(service) {
+        PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { profile, target }, .. }) => {
+            assert_eq!(profile, WebSurfaceProfile::HtmlPreviewSandbox);
+            Some(target)
+        }
+        _ => None,
+    };
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, plan.clone()));
+    let shown = deliver(&mut service, &adapter, request, &chunks);
+    assert!(!shown.effects.iter().any(|effect| matches!(effect, Effect::ConvertOffice(_))), "{shown:?}");
+    let target = NativeTarget::Document { resource: plan.clone(), digest, format: Some(OfficeFormat::Docx) };
+    assert_eq!(laid_out(&service), Some(target.clone()));
+    assert!(service.document(&digest).is_some(), "the view loads it");
+    service.apply(Command::ShowRegion { window: WINDOW, shown: true }, &adapter).unwrap();
+    let place = Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() };
+    service.apply(place, &adapter).unwrap();
+    assert!(service.pane(WINDOW).unwrap().native.placement.is_some());
+
+    // Another document failed: this one stays as it is.
+    let ended = |source_digest, is_drawn| Command::LayoutEnded { window: WINDOW, source_digest, is_drawn };
+    let is_laying_out = |service: &PreviewService| service.pane(WINDOW).unwrap().laying_out.is_some();
+    for is_drawn in [true, false] {
+        let other = ended(Sha256Digest::hash_bytes(b"other"), is_drawn);
+        assert_eq!(service.apply(other, &adapter).unwrap(), Outcome::default());
+        assert_eq!((laid_out(&service), is_laying_out(&service)), (Some(target.clone()), true));
+    }
+    service.apply(ended(digest, true), &adapter).unwrap();
+    assert_eq!((laid_out(&service), is_laying_out(&service)), (Some(target.clone()), false));
+
+    // A page that ended for good after it was shown has nothing to show either.
+    let failed = ended(digest, false);
+    let job = conversion_of(&service.apply(failed.clone(), &adapter).unwrap());
+    assert_eq!((job.source_digest, job.format), (digest, OfficeFormat::Docx));
+    assert!(service.document(&digest).is_some(), "the converter reads it");
+    assert_eq!(service.pane(WINDOW).unwrap().native.placement, None, "the view goes");
+    let pages = Command::OfficePagesArrived {
+        window: WINDOW,
+        request: job.request,
+        source_digest: digest,
+        pages: vec![page(0)],
+        advisories: vec![OfficeAdvisory::TextOnly],
+        finished: true,
+    };
+    service.apply(pages, &adapter).unwrap();
+    let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(rendition), .. }) = status(&service) else {
+        panic!("not ready")
+    };
+    assert_eq!(rendition.advisories, [OfficeAdvisory::LayoutFailed, OfficeAdvisory::TextOnly]);
+
+    // Opened again, it is laid out again. The text is still there if that fails once more.
+    let (request, _) = fetch_of(&open(&mut service, &adapter, plan));
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!((laid_out(&service), is_laying_out(&service)), (Some(target), true));
+    assert!(service.apply(failed, &adapter).unwrap().effects.is_empty());
+    assert!(matches!(status(&service), PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(_), .. })));
+}
+
+#[test]
+fn a_document_keeps_its_size_until_another_one_is_opened() {
+    let adapter = Adapter::default();
+    let (plan, next) = (artifact("job_1", "art_job_1_0_eeeeeeee"), artifact("job_1", "art_job_1_1_ffffffff"));
+    let chunks = [&plan, &next].map(|of| office_document(&adapter, of, b"PK\x03\x04docx-bytes"));
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(vec![OfficeFormat::Docx]);
+    let show = |service: &mut PreviewService, outcome: Outcome, chunks: &[Vec<u8>]| {
+        deliver(service, &adapter, fetch_of(&outcome).0, chunks);
+        let place = Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() };
+        service.apply(place, &adapter).unwrap();
+        let pane = service.pane(WINDOW).unwrap();
+        assert_eq!(pane.native.placement.unwrap().zoom, pane.zoom);
+        pane.zoom
+    };
+    let opened = open(&mut service, &adapter, plan.clone());
+    assert_eq!(show(&mut service, opened, &chunks[0]), PageZoom::FitWidth);
+    service.apply(Command::Zoom { window: WINDOW, zoom: PageZoom::Percent(150) }, &adapter).unwrap();
+    assert_eq!(service.pane(WINDOW).unwrap().native.placement.unwrap().zoom, PageZoom::Percent(150));
+    // It was written anew and is read again.
+    let again = open(&mut service, &adapter, plan);
+    assert_eq!(show(&mut service, again, &chunks[0]), PageZoom::Percent(150));
+    let opened = open(&mut service, &adapter, next);
+    assert_eq!(show(&mut service, opened, &chunks[1]), PageZoom::FitWidth);
+    service.apply(Command::Zoom { window: WINDOW, zoom: PageZoom::Percent(50) }, &adapter).unwrap();
+    let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(show(&mut service, back, &chunks[0]), PageZoom::FitWidth);
+}
+
+#[test]
+fn a_document_grows_and_shrinks_by_the_sizes_there_are() {
+    let mut zoom = PageZoom::default();
+    assert_eq!((zoom.larger(), zoom.smaller()), (Some(PageZoom::Percent(110)), Some(PageZoom::Percent(90))));
+    let mut seen = Vec::new();
+    while let Some(larger) = zoom.larger() {
+        zoom = larger;
+        seen.push(zoom);
+    }
+    assert_eq!(seen, [110, 125, 150, 175, 200, 250, 300].map(PageZoom::Percent));
+    while let Some(smaller) = zoom.smaller() {
+        zoom = smaller;
+    }
+    assert_eq!(zoom, PageZoom::Percent(50));
+}
+
 fn html_report(adapter: &Adapter) -> (PreviewResourceRef, Vec<Vec<u8>>) {
     let report = artifact("job_1", "art_job_1_0_12121212");
     let chunks = serve_artifact(adapter, &report, "report.html", b"<h1>report</h1>", 1);
@@ -549,7 +660,7 @@ fn covering_window_ui_hides_the_native_view_and_restores_focus() {
     assert_eq!(placement.profile, WebSurfaceProfile::HtmlPreviewSandbox);
     assert_eq!(
         placement.target,
-        NativeTarget::Document { resource: report, digest: Sha256Digest::hash_bytes(b"<h1>report</h1>") }
+        NativeTarget::Document { resource: report, digest: Sha256Digest::hash_bytes(b"<h1>report</h1>"), format: None }
     );
 
     let focus = A11yNodeKey::new("workspace/preview-surface").unwrap();
@@ -982,9 +1093,11 @@ fn each_window_holds_at_most_one_native_view() {
         target: NativeTarget::Document {
             resource: artifact("job_1", id),
             digest: Sha256Digest::hash_bytes(id.as_bytes()),
+            format: None,
         },
         mode: SurfaceMode::Chat,
         bounds: bounds(),
+        zoom: PageZoom::default(),
         fence: fence.clone(),
     };
     let mut coordinator = NativePlacementCoordinator::default();
@@ -1123,5 +1236,35 @@ fn a_file_that_cannot_be_read_is_not_one_that_is_refused() {
         assert!(matches!(status(&service), PreviewStatus::Loading { .. }), "an answer to another read");
         service.apply(failed(request), &adapter).unwrap();
         assert_eq!(status(&service), shown, "{why:?} while it was read");
+    }
+}
+
+/// The files the released client shows as text (`renderers/registry.ts`), and what of them its own
+/// "open files with" leaves to the system.
+#[test]
+fn every_text_file_of_the_released_client_is_one_here_and_opens_in_the_editor() {
+    let code = "ts tsx js jsx mjs cjs py rb go rs java kt swift c h cc cpp hpp cs php scss less vue svelte zig lua \
+                diff patch ini conf mdx json geojson txt log xml yml yaml toml css sh sql md markdown";
+    for extension in code.split_whitespace() {
+        let name = format!("src/a.{}", extension.to_uppercase());
+        assert!(kind_of_extension(&name).is_some_and(ContentKind::is_text) && opens_in_editor(&name), "{name}");
+    }
+    for table in ["a.csv", "a.tsv", "a.tab"] {
+        assert!(kind_of_extension(table).is_some_and(ContentKind::is_text) && !opens_in_editor(table), "{table}");
+    }
+    for other in ["a.svg", "a.png", "a.docx", "a.pdf", "a.html", "a.xhtml", "a.bin", "Makefile", ".env"] {
+        assert!(!opens_in_editor(other), "{other}");
+    }
+    assert_eq!(kind_of_extension("a.xhtml"), Some(ContentKind::SandboxedHtml));
+}
+
+/// What the released client lists of what a chat wrote (`local-artifacts.ts`, `isDocument`).
+#[test]
+fn a_document_is_what_is_made_to_be_read_and_no_source_or_setting() {
+    for name in "a.docx b.xlsx c.pptx d.pdf e.html f.png g.svg h.md i.csv j.TXT k.log".split_whitespace() {
+        assert!(is_document(name), "{name}");
+    }
+    for name in ["a.rs", "b.json", "c.css", "d.yaml", "e.sh", "f.bin", "Makefile", ".md", ""] {
+        assert!(!is_document(name), "{name}");
     }
 }

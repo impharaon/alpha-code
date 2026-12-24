@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 import { readNativeModule } from "./engine-native"
 import { checkFoundation } from "./foundation"
 import { checkG6 } from "./g6"
-import { checkG7 } from "./g7"
+import { checkEngineChanges, checkG7 } from "./g7"
 import { checkG8 } from "./g8"
 import { checkG9, readG9Options } from "./g9"
 import { checkG10, readG10Inputs } from "./g10"
@@ -15,7 +15,7 @@ import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readW
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
 import { checkT08 } from "./t08-consumers"
-import { T24_MUTATIONS, missedMutations, verifyT24Parity } from "./verify-t24-parity"
+import { T24_MUTATIONS, UNPROVEN, missedMutations, verifyT24Parity } from "./verify-t24-parity"
 import { checkWire, readWireInputs } from "./wire"
 
 const root = resolve(import.meta.dir, "../..")
@@ -62,6 +62,7 @@ const wire = files.size ? checkWire(files, readWireInputs(root)) : undefined
 const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
 const g6 = files.size ? checkG6(files, rules, capabilityWiring, moduleStandards) : undefined
 const g7 = files.size ? checkG7(files, rules, runtime) : undefined
+if (g7) await checkEngineChanges()
 const g8 = files.size ? checkG8(files, rules) : undefined
 const g9 = files.size ? checkG9(readG9Options(root)) : undefined
 const g10 = files.size ? checkG10(files, readG10Inputs(root)) : undefined
@@ -106,6 +107,5 @@ console.log("T08 shared packages: the kernel and the desktop on", t08.definition
   t08.reader.valid, "valid and", t08.reader.malformed, "malformed ones, of which it reads", t08.reader.loaded)
 const { surfaces, entrypoints, upstreamGroups, activeAuthorities, candidate } = t24.summary
 console.log("T24 parity:", surfaces, "surfaces,", entrypoints, "entry points,", upstreamGroups, "upstream groups and", activeAuthorities,
-  "authorities,", T24_MUTATIONS.length, "deletions, exchanges and placeholders caught. ⑥ and ⑦ are of candidate", candidate.sourceCommit.slice(0, 10) + ",",
-  "package", candidate.bundleSha256.slice(0, 10) + ",", candidate.current ? "built from these sources" : "built from other sources than these",
-  `(evidence of this code: ${candidate.codeEvidence})`)
+  "authorities,", T24_MUTATIONS.length, "deletions, exchanges and placeholders caught.", candidate.unproven, "of", candidate.entries, `entries are ${UNPROVEN}:`,
+  candidate.sourceCommit.slice(0, 10) + ", package", candidate.bundleSha256.slice(0, 10) + ", built from", candidate.current ? "what lies here" : "other inputs than lie here")

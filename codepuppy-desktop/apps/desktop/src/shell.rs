@@ -9,20 +9,22 @@
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    AboutPanel, App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods,
-    Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
+    KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
+use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
     ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
@@ -36,6 +38,27 @@ use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
+
+/// What only the window itself can have the system do. The application leaves it for its next poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemAsk {
+    /// This text goes to the clipboard. Of what was said in a chat the window says what became of it.
+    Copy { text: String, is_chat: bool },
+    /// The browser opens this address.
+    OpenLink(String),
+    /// What is keyed so gets the keyboard, as soon as it is shown.
+    Focus(&'static str),
+    /// What is keyed so is scrolled into view.
+    Reveal(String),
+    /// The window goes full screen, or comes back.
+    FullScreen,
+    /// The picture goes on the clipboard, as the PNG it is.
+    CopyPicture(Vec<u8>),
+    /// The user chooses a folder, beginning in `start`.
+    ChooseFolder { start: Option<PathBuf> },
+    /// The user says where a copy of `file` goes, which is called `name` to begin with.
+    SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
+}
 
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
@@ -287,8 +310,8 @@ pub(crate) struct DropTarget {
     /// The draft of its chat; `None` while it had no folder open.
     pub(crate) draft: Option<DraftKey>,
     pub(crate) account_epoch: AccountEpoch,
-    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
-    pub(crate) sessions: BTreeSet<SessionId>,
+    /// How many new chats had become sessions by then. One that has since may be the one of `draft`.
+    pub(crate) started: usize,
 }
 
 /// The folders and the files among dropped paths, each in the order they were dropped.
@@ -301,19 +324,6 @@ pub(crate) struct DroppedPaths {
 /// Where the application leaves the paths dropped on a window once it told them apart; the window's
 /// next poll takes them.
 pub(crate) type DropInbox = Arc<Mutex<Vec<DroppedPaths>>>;
-
-/// What only the window itself can have the system do. The host leaves it here for the window's next poll.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SystemAsk {
-    /// Puts what was said in a chat on the clipboard; the window says what became of it.
-    CopyChat(String),
-    /// Gives the keyboard to the control with this key.
-    Focus(&'static str),
-    /// Brings what has this key into view.
-    Reveal(String),
-    /// Takes the window full screen, or brings it back.
-    FullScreen,
-}
 
 /// Rune state of one window: the shared host, this window's id and the text it edits.
 #[derive(Clone)]
@@ -332,6 +342,8 @@ pub struct WindowShell {
     dropped: DropInbox,
     /// Where the views of the operating system go in the window.
     slots: NativeSlots,
+    /// A dialog for a file or a folder is open. The system has one at a time.
+    has_dialog: bool,
     /// The window was drawn.
     drawn: Cell<bool>,
     /// What runs beside it from then on, and since when it waits.
@@ -349,6 +361,7 @@ impl WindowShell {
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
             slots: NativeSlots::default(),
+            has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
         }
@@ -399,6 +412,8 @@ impl WindowShell {
         }
         let reached = screen.clone();
         self.host.wake_on_launch(move || reached.wake());
+        let worked = screen.clone();
+        self.host.wake_on_news(move || worked.wake());
         let ticked = screen.clone();
         // Without the thread the schedule still runs whenever a window draws.
         self.host.start_background_schedule_ticker(TICK_EVERY, move || ticked.wake()).ok();
@@ -730,7 +745,15 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
+            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
+                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+                    return;
+                }
+                // Everything else hears of text only.
+                let text = content.text();
+                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+                    return;
+                }
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
             })
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
@@ -743,9 +766,19 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 }
 
 impl WindowShell {
-    /// Writes a key in the text that has the focus.
+    /// Hands a key to what has the focus: a terminal, the composer or another text. It hears the key first:
+    /// Rune makes a press of the space bar and Return on what has the focus.
     fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
         let focused = tx.focused();
+        // A terminal hears every key that is not the window's own, Escape too.
+        if self.host.key_in_terminal(self.window, event, focused) {
+            return true;
+        }
+        // The list over the composer is on top of everything else a key could be for.
+        if self.host.composer_key(self.window, event, focused) {
+            self.host.edit_done(self.window, focused, EditOrigin::Typed, &mut self.editing);
+            return true;
+        }
         if self.host.edit_before_key(self.window, event, focused, &mut self.editing) {
             return true;
         }
@@ -755,14 +788,78 @@ impl WindowShell {
         taken
     }
 
+    /// Has the system do `ask` for the window. While a dialog is open another one is not asked for: the
+    /// first press is what it answers.
     fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         match ask {
-            SystemAsk::CopyChat(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+            SystemAsk::Copy { text, is_chat: false } => tx.copy(text),
+            SystemAsk::Copy { text, is_chat: true } => tx.copy_then(text, |shell: &mut Self, copied, _| {
                 shell.host.chat_copied(shell.window, copied.is_ok());
             }),
-            SystemAsk::Focus(key) => tx.focus_when_shown(key, true),
+            SystemAsk::CopyPicture(png) => {
+                let copied = |shell: &mut Self, copied: Result<(), SystemFailure>, _: &mut Tx| {
+                    if let Err(failure) = copied {
+                        shell.host.picture_not_copied(shell.window, failure);
+                    }
+                };
+                if let Err(failure) = copy_png(tx, png, copied) {
+                    self.host.picture_not_copied(self.window, failure);
+                }
+            }
+            // An address the system may not be given is none.
+            SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
+            // A terminal says by its cursor that it has the keyboard.
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
+            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}
+            SystemAsk::ChooseFolder { start } => {
+                let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, directory: start, ..FileDialogOptions::default() };
+                tx.open_folder(options, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::SaveCopy { file, name } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
+                });
+            }
+        }
+    }
+
+    /// Shows the dialogs and the page the chat of the window wants. While a dialog is open, whichever page asked
+    /// for it, another one is not asked for, as in [`Self::have_done`].
+    fn show_for_chat(&mut self, tx: &mut Tx) {
+        if let Some(target) = self.host.take_choosing(self.window).filter(|_| !self.has_dialog) {
+            self.has_dialog = true;
+            let title = self.host.choosing_title().to_owned();
+            choose_files(tx, title, move |shell: &mut Self, chosen, _| {
+                shell.has_dialog = false;
+                shell.host.files_chosen(shell.window, target, chosen, &shell.dropped);
+            });
+        }
+        match self.host.take_export(self.window) {
+            // It goes nowhere, as when its dialog is closed without a place.
+            Some((export, _)) if self.has_dialog => self.host.export_placed(self.window, export, Ok(None)),
+            Some((export, title)) => {
+                self.has_dialog = true;
+                let (directory, name) = (export.directory.clone(), export.name.clone());
+                choose_place(tx, title.to_owned(), directory, name, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.export_placed(shell.window, export, place);
+                });
+            }
+            None => {}
+        }
+        if self.host.take_page(self.window).is_some_and(|address| !open_page(tx, &address)) {
+            self.host.page_not_opened(self.window);
         }
     }
 }
@@ -777,10 +874,13 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.follow_terminal_focus(shell.window, tx.focused());
+    shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
         shell.have_done(ask, tx);
     }
+    shell.show_for_chat(tx);
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
@@ -794,6 +894,9 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
 /// Input method events for the text fields the window draws itself.
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let focused = tx.focused();
+    if shell.host.ime_in_terminal(shell.window, event, focused) {
+        return true;
+    }
     shell.host.edit_before_ime(shell.window, event, focused, &mut shell.editing);
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);

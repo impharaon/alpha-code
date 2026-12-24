@@ -287,6 +287,7 @@ pub(crate) fn text_box<S: 'static>(shown: &TextBox<'_>, send: Option<&Dispatch<S
     // A dialog starts at its first field.
     let mut edited = col()
         .key(key)
+        .label(shown.label)
         .focusable(true)
         .autofocus()
         .no_focus_ring()

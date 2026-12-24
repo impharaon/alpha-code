@@ -154,7 +154,6 @@ struct Entries {
     transitions: BTreeSet<TransitionName>,
     stops: BTreeMap<StopReason, u64>,
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
-    permission_contexts: VecDeque<u64>,
     lanes: BTreeMap<&'static str, Arc<LaneGauge>>,
     engine_permissions: VecDeque<EnginePermission>,
 }
@@ -167,7 +166,7 @@ struct EnginePermission {
     contested: bool,
 }
 
-/// The runtime's diagnostics. Shared by the registry, the capability cache and the host.
+/// The runtime's diagnostics. Shared by the registry and the host.
 #[derive(Default)]
 pub struct RuntimeDiagnostics {
     entries: Mutex<Entries>,
@@ -205,17 +204,6 @@ impl RuntimeDiagnostics {
     /// The milestones reached away from the frame, each with its first instant.
     pub fn milestones(&self) -> BTreeMap<StartupMilestone, MonotonicInstant> {
         self.lock().milestones.clone()
-    }
-
-    /// A send looked its permission context up at one instant and had it at the other.
-    pub fn record_permission_context(&self, lookup: MonotonicInstant, ready: MonotonicInstant) {
-        keep(&mut self.lock().permission_contexts, ready.saturating_elapsed_since(lookup));
-    }
-
-    /// How long the host's own lookup took for each send, in nanoseconds, oldest first (`permissionContext`
-    /// in `runtime-benchmarks.json`). What the engine took is in [`Self::engine_permissions`].
-    pub fn permission_contexts(&self) -> Vec<u64> {
-        self.lock().permission_contexts.iter().copied().collect()
     }
 
     /// Counts the background lane called `name` from now on.
@@ -579,9 +567,6 @@ mod tests {
             outcome: PermissionOutcome::Ok,
         };
         let [first, second] = [1, 2].map(EngineGeneration::new);
-        diagnostics.record_permission_context(MonotonicInstant::from_nanos(1), MonotonicInstant::from_nanos(9));
-        assert_eq!(diagnostics.engine_permissions(), [], "the host's own lookup is no word of the engine");
-
         for _ in 0..2 {
             diagnostics.record_engine_permission(first, step(1, "msg_one", 700));
         }
@@ -589,7 +574,6 @@ mod tests {
         let sound = [(first, step(1, "msg_one", 700)), (second, step(1, "msg_one", 900))];
         assert_eq!(diagnostics.engine_permissions(), sound, "another engine counts from the start again");
         assert_eq!(diagnostics.contested_engine_permissions(), 0);
-        assert_eq!(diagnostics.permission_contexts(), [8], "and the engine's word is no lookup of the host");
 
         let contradictions = [step(1, "msg_one", 701), step(1, "msg_two", 700), step(3, "msg_one", 700)];
         for contradiction in contradictions {

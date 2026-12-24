@@ -94,7 +94,7 @@ fn an_mcp_app_stays_in_the_frame_of_its_shell_and_at_its_own_origin() {
 fn a_page_has_its_own_documents_and_no_file_beside_them() {
     let answer = |url: &str| Answer { url: url.to_owned(), headers: Vec::new(), body: Arc::from(url.as_bytes()) };
     let answers = vec![answer("codepuppy-mcp-app://shell-a1/"), answer("codepuppy-mcp-app://app-a1")];
-    let page = Page { url: String::new(), answers, cookie: None, capture: Cell::default() };
+    let page = Page { url: String::new(), answers, format: None, cookie: None, capture: Cell::default() };
     let body = |url: &str| page.answer(url).map(|answer| answer.body.to_vec());
     assert_eq!(body("codepuppy-mcp-app://shell-a1/#x"), Some(b"codepuppy-mcp-app://shell-a1/".to_vec()));
     assert_eq!(body("codepuppy-mcp-app://app-a1/"), Some(b"codepuppy-mcp-app://app-a1".to_vec()));
@@ -106,8 +106,12 @@ fn a_page_has_its_own_documents_and_no_file_beside_them() {
 /// The name the storage has on the disk is what a later run finds it by.
 #[test]
 fn a_partition_has_the_same_storage_in_every_run_and_shares_it_with_no_other() {
-    let id = store_id("wallet-epoch-1-aa");
-    assert_eq!(id, store_id("wallet-epoch-1-aa"));
-    assert_ne!(id, store_id("wallet-epoch-1-ab"));
+    let (root, other) = (Path::new("/root/Partitions"), Path::new("/other/Partitions"));
+    let id = store_id(root, "wallet-epoch-1-aa");
+    assert_eq!(id, store_id(root, "wallet-epoch-1-aa"));
+    assert_ne!(id, store_id(root, "wallet-epoch-1-ab"));
     assert_eq!((id[6] >> 4, id[8] >> 6), (8, 2), "a UUID of version 8");
+    // What tells the storages of one data root from those of another.
+    assert!(id.starts_with(&store_family(root)));
+    assert!(!store_id(other, "wallet-epoch-1-aa").starts_with(&store_family(root)));
 }

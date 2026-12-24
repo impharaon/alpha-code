@@ -6,6 +6,7 @@
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
 //! kept once, as a message; one that arrives later is on the live stream.
 
+use std::collections::BTreeSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,13 +14,14 @@ use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
 use codepuppy_session::{ChatListing, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
+use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
-use crate::session_shapes::{last_prompt, project_history, queued_prompt, text};
+use crate::session_shapes::{checkpoint, last_prompt, project_history, queued_prompt, text, writes_of};
 use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
@@ -33,6 +35,8 @@ const MAX_PAGES: usize = 5_000;
 /// How long an engine may take to open a folder.
 const OPENS_WITHIN: Duration = Duration::from_secs(5);
 const OPENS_POLL: Duration = Duration::from_millis(25);
+/// How far down the subagents of subagents are followed.
+const SUBAGENT_DEPTH: usize = 16;
 
 /// Why a read has no result. Reads have no effect and can be repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -273,6 +277,7 @@ pub(super) fn fetch(
     let last = last_prompt(&stored, &inbox);
     // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
     let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
+    let checkpoint = info.as_ref().and_then(checkpoint);
     let last_model = last.as_ref().zip(info.as_ref()).and_then(|((message_id, _), info)| model_of(message_id, info));
     let last_agent = last.and_then(|(message_id, agent)| {
         let agent = match agent {
@@ -294,7 +299,8 @@ pub(super) fn fetch(
         .filter(|item| !delivered(item.id.as_str()))
         .collect();
     let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
-    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent, last_model })
+    let generation = connection.generation();
+    Ok(HistorySnapshot { generation, seq, messages, execution, inbox, checkpoint, last_agent, last_model })
 }
 
 /// The questions that wait for an answer in `directory`, those of its sessions and those of none.
@@ -307,6 +313,59 @@ pub(super) fn fetch_elicitations(
     let forms = read_list(connection, &request)?;
     let mut projector = lock(connection.projector());
     Ok(forms.iter().filter_map(|form| projector.adopt_elicitation(form, Some(&directory))).collect())
+}
+
+/// The files the last turn of `session` changed, each with the diff of the whole file. The engine compared
+/// the folder before and after it. A file without a path is none, and one it does not say what became of
+/// was modified.
+pub(super) fn turn_changes(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<TurnPatch>, EngineReadError> {
+    let changed = read_list(connection, &EngineRequest::get(&["api", "session", session.as_str(), "diff"]))?;
+    let count = |file: &Value, name| {
+        file.get(name).and_then(Value::as_u64).and_then(|count| u32::try_from(count).ok()).unwrap_or_default()
+    };
+    let patch = |file: &Value| {
+        let path = text(file, "file").filter(|path| !path.is_empty())?;
+        Some(TurnPatch {
+            path: path.to_owned(),
+            kind: match text(file, "status") {
+                Some("added") => GitChangeKind::Added,
+                Some("deleted") => GitChangeKind::Deleted,
+                _ => GitChangeKind::Modified,
+            },
+            additions: count(file, "additions"),
+            deletions: count(file, "deletions"),
+            patch: text(file, "patch").unwrap_or_default().to_owned(),
+        })
+    };
+    Ok(changed.iter().filter_map(patch).collect())
+}
+
+/// What the tools of `session` wrote, and those of the subagents it sent out, and of theirs. One session
+/// that cannot be read fails them all: half of them would say that the others wrote nothing.
+pub(super) fn tool_writes(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<ToolWrite>, EngineReadError> {
+    let (mut writes, mut known) = (Vec::new(), BTreeSet::from([session.clone()]));
+    let mut level = vec![session.clone()];
+    for _ in 0..=SUBAGENT_DEPTH {
+        let mut sent = Vec::new();
+        for session in level {
+            for message in read_all_messages(connection, &session)? {
+                let found = writes_of(&message);
+                writes.extend(found.writes);
+                sent.extend(found.children.into_iter().filter(|child| known.insert(child.clone())));
+            }
+        }
+        if sent.is_empty() {
+            break;
+        }
+        level = sent;
+    }
+    Ok(writes)
 }
 
 pub(super) fn fetch_approvals(

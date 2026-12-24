@@ -499,32 +499,33 @@ pub struct CredentialsSnapshot {
     pub credentials: CredentialsTable,
 }
 
-/// The proxy environment of an engine that leaves through the desktop's own policy proxy: a port of this
-/// computer that decides, connection by connection, where the engine may go, and that serves only those
-/// who present the credential minted for that engine. The profile of a fenced engine opens that port and
-/// no other.
-///
-/// This is never the proxy the user has set up, and carries neither its address nor its list of
-/// exceptions; those would lead a fenced engine to a port that is shut. Only macOS has such a fence.
-/// Anywhere else no engine is given one of these, and the user's own proxy settings stay in force.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// The proxy the user has set up, for what leaves the fence (`originalProxyEnvironment` of
+/// `execution-host.ts`). The fenced engine and everything else in its fence never hear of it: they leave
+/// through the desktop's own policy proxy, and the port of this one is shut for them. Without a fence no
+/// engine is given one of these, and the user's own proxy settings stay in force.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EgressProxyEnv {
-    proxy_url: String,
+    /// `None` for a user without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_url: Option<Redacted<String>>,
     bypass: Vec<String>,
 }
 
 impl EgressProxyEnv {
-    pub fn new(proxy_url: impl Into<String>, bypass: Vec<String>) -> Result<Self, WireError> {
-        let proxy_url = proxy_url.into();
-        let scheme = proxy_url.starts_with("http://") || proxy_url.starts_with("https://");
-        if !scheme || proxy_url.chars().any(char::is_whitespace) {
+    pub fn new(proxy_url: Redacted<String>, bypass: Vec<String>) -> Result<Self, WireError> {
+        let url = proxy_url.expose_secret();
+        if url.is_empty() || url.chars().any(char::is_whitespace) {
             return Err(WireError::InvalidField("proxy url"));
         }
         if bypass.iter().any(|host| host.is_empty() || host.chars().any(char::is_whitespace)) {
             return Err(WireError::InvalidField("proxy bypass"));
         }
-        Ok(Self { proxy_url, bypass })
+        Ok(Self { proxy_url: Some(proxy_url), bypass })
+    }
+
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
+        self.proxy_url.iter()
     }
 }
 
@@ -670,6 +671,7 @@ pub enum HostNotice {
     FenceRevision(FenceRevision),
     /// A credential table pushed after a renewal; the revision must be positive.
     Credentials(CredentialsSnapshot),
+    /// Holds for what leaves the fence from here on.
     EgressProxy(EgressProxyEnv),
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,

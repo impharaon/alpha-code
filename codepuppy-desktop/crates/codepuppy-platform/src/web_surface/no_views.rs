@@ -1,7 +1,8 @@
 //! A system whose web views this build has no implementation for: none is drawn, so none is opened.
 
+use std::io;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use raw_window_handle::HasWindowHandle;
@@ -10,6 +11,10 @@ use super::WebSurfaceHandle;
 use super::page::{Order, StoreId};
 
 pub(super) fn draws(_profile: WebSurfaceProfile) -> bool {
+    false
+}
+
+pub(super) fn lays_out() -> bool {
     false
 }
 
@@ -29,6 +34,10 @@ pub(super) fn storage() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn remove_store(_store: StoreId, _closed: Option<Instant>) -> bool {
+pub(super) fn stores() -> io::Result<Vec<(StoreId, PathBuf)>> {
+    Ok(Vec::new())
+}
+
+pub(super) fn remove_store(_store: StoreId) -> bool {
     true
 }

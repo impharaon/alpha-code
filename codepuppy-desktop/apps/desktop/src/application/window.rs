@@ -50,18 +50,24 @@ impl HostCore {
         }
     }
 
-    /// Closes the notice `window` shows; what waits below it was not read and is shown next. Whether there
-    /// was one.
+    /// Closes the notice that `window` showed as it was asked to, of the chat it was in then. What waits below
+    /// it was not read and is shown next, and what came since stays. Whether there was one.
     fn close_notice(&mut self, window: WindowId) -> bool {
-        let Some(state) = self.windows.get_mut(&window) else { return false };
-        let shown = state.presented.as_mut().and_then(|presented| presented.places.remove(&Place::Notices));
-        if shown.is_none() {
+        let Some(state) = self.windows.get(&window) else { return false };
+        let picture = state.pressed(|drawn| Some(drawn));
+        let Some(shown) = picture.and_then(|drawn| drawn.places.get(&Place::Notices)) else {
             return false;
-        }
-        if state.job_error.as_ref().map(status_binding::view) == shown {
-            state.job_error = None;
-        } else {
-            self.unsent_read(window);
+        };
+        let is_shown = |failure: HostError| status_binding::view(&failure) == *shown;
+        let chat = picture.and_then(|drawn| drawn.draft.clone());
+        if state.job_error.clone().is_some_and(is_shown) {
+            if let Some(state) = self.windows.get_mut(&window) {
+                state.job_error = None;
+            }
+        } else if let Some(chat) = chat
+            && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
+        {
+            self.conversation.unsent_read(&chat);
         }
         self.windows.redraw(window);
         true
@@ -112,6 +118,7 @@ impl DesktopHost {
         state.opening.extend(later.map(Opening::Folder));
         arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
+        core.show_unsent(window);
         core.kernel.redraw();
         core.observe_memory(Some(window));
         let workspace =
@@ -167,7 +174,7 @@ impl DesktopHost {
 
     /// What `window` showed in its last frame.
     pub fn presented(&self, window: WindowId) -> Option<Presented> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.presented.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.presented.as_deref().cloned())
     }
 
     /// Whether `window` has not yet shown the current state of the services, or of what is its own. Another

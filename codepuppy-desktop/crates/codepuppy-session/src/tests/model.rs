@@ -107,6 +107,7 @@ fn history(last_model: Option<LastModel>) -> HistorySnapshot {
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model,
     }

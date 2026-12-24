@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test"
 import { join, resolve } from "node:path"
 import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, forbiddenContents, missingContents } from "../native-package/candidate"
-import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, UPGRADE_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
 import { readWorkspaceSources } from "./rules"
@@ -141,6 +141,8 @@ test("a package has the identity of the released client and shares nothing else 
   expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.CodePuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
   expect(found(rust(roots, `["com.tide.codepuppy", `, `["com.tide.another", `))).toEqual(["package-layout: older client"])
   for (const service of ["Code Puppy Safe Storage", "Code Puppy Dev Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
+  // A name nobody can read is none that was checked.
+  expect(found(rust(production, "KeyStoreLabel::new(KEY_SERVICE, ", "KeyStoreLabel::new(service(), "))).toEqual(["package-layout: key store"])
   expect(found(rust(production, "fn sign_in_client()", "fn kept() { NSUserDefaults::standard(); }\nfn sign_in_client()"))).toEqual(["package-layout: preferences"])
 })
 
@@ -244,13 +246,39 @@ test("the bill names every crate and file, and depends on them alone", () => {
 test("the feed names the files of the release, and says which installed version it replaces", () => {
   const { updater, artifacts, version } = JSON.parse(inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)!.toString("utf8"))
   const feed = inputs.evidence.get(`${SAMPLES}/${updater.feeds[0].filename}`)!.toString("utf8")
-  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.0.9" })).toEqual([])
+  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([])
   // Such a client does not take this one: it has a newer version already. A release that replaces it needs a higher one.
-  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([`${version} is not newer than the installed 0.3.10`])
+  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "99.0.0" })).toEqual([`${version} is not newer than the installed 99.0.0`])
   const order = ["0.3.10", "0.4.0-alpha.1", "0.4.0-beta.1", "0.4.0-beta.2", "0.4.0-beta.10", "0.4.0", "0.4.1-beta.1", "0.10.0"]
   for (const [at, installed] of order.entries())
     for (const [than, offered] of order.entries())
       expect(feedBridgeProblems({ feed: feed.replace(version, offered), platform: "darwin", artifacts, installed }), `${offered} over ${installed}`).toEqual(than > at ? [] : [`${offered} is not newer than the installed ${installed}`])
+})
+
+test("a released client updates itself to the version of the candidate, and its data stays as it was", () => {
+  const upgraded = (edit: (seen: any) => void) => {
+    const tree = real()
+    const seen = JSON.parse(inputs.evidence.get(UPGRADE_FILE)!.toString("utf8"))
+    edit(seen)
+    tree.inputs.evidence.set(UPGRADE_FILE, Buffer.from(JSON.stringify(seen)))
+    return found(tree)
+  }
+  expect(upgraded(() => {})).toEqual([])
+  const claims: [string, (seen: any) => void, string][] = [
+    ["another application", (seen) => (seen.native.bundleId = "com.tide.codepuppy.native"), "identity"],
+    ["a client that takes another one", (seen) => (seen.released.requirement = seen.released.requirement.replace("com.tide.codepuppy", "com.example")), "identity"],
+    ["a client of no version", (seen) => delete seen.released.version, "exchange"],
+    ["another version", (seen) => (seen.update.offered = "0.0.1"), "exchange"],
+    ["a second application beside it", (seen) => (seen.update.startableApplications = 2), "exchange"],
+    ["a changed file", (seen) => (seen.data.changed = 1), "data"],
+    ["no file to compare", (seen) => (seen.data.files = 0), "data"],
+  ]
+  for (const [name, edit, subject] of claims) expect(new Set(upgraded(edit)), name).toEqual(new Set([`upgrade: ${subject}`]))
+  // A client that has the version already takes no update, whatever the record says of one.
+  expect(upgraded((seen) => (seen.released.version = seen.update.offered))).toEqual(["release: latest-mac.yml"])
+  const silent = real()
+  silent.inputs.evidence.delete(UPGRADE_FILE)
+  expect(found(silent)).toEqual(["upgrade: record"])
 })
 
 test("a platform is verified by facts of its own only, and leaves no process behind", () => {
@@ -275,7 +303,7 @@ test("a platform is verified by facts of its own only, and leaves no process beh
       const facts = windowsWords(all["macOS-arm64"])
       for (const file of facts.release.artifacts) file.filename = file.filename.replace("mac-arm64", "win-x64").replace(/dmg|zip/, "exe")
       facts.execution.installedFrom = facts.release.artifacts[1].filename
-      facts.execution.engine.entry = facts.execution.engine.entry.replace("CodePuppyNative.app/Contents/Resources", "CodePuppyNative")
+      facts.execution.engine.entry = facts.execution.engine.entry.replace(/[^/]+\.app\/Contents\/Resources/, "Code Puppy")
       all["Windows-x64"] = facts
     }],
     ["a word of its own", (all) => (all["Windows-x64"].status = "ready")],
@@ -301,10 +329,10 @@ test("a platform is verified by facts of its own only, and leaves no process beh
     ["silent about notarization", (facts) => (facts.unverified = ["a window on a screen"])],
     ["another host", (facts) => (facts.host.arch = "x64")],
     ["a candidate of another platform", (facts) => (facts.candidate.platform = "Windows-x64")],
-    ["an artifact of another platform", (facts) => (facts.release.artifacts[1].filename = "CodePuppyNative-0.1.0-win-x64.exe")],
+    ["an artifact of another platform", (facts) => (facts.release.artifacts[1].filename = "codepuppy-win-x64.exe")],
     ["an artifact nobody signed for", (facts) => (facts.release.artifacts[1].sha256 = "0".repeat(64))],
     ["no artifact", (facts) => (facts.release.artifacts = [])],
-    ["another archive than the released one", (facts) => (facts.execution.installedFrom = "CodePuppyNative.zip")],
+    ["another archive than the released one", (facts) => (facts.execution.installedFrom = "codepuppy.zip")],
     ["an engine outside an application", (facts) => (facts.execution.engine.entry = "engine/sidecar.js")],
     ["another manifest", (facts) => (facts.release.manifestSha256 = "0".repeat(64))],
     ["the published trust", (facts) => (facts.release.acceptedByPublishedTrust = true)],

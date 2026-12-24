@@ -277,6 +277,7 @@ fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_convers
         }],
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };

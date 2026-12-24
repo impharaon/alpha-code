@@ -5,11 +5,14 @@
 //! `open_folder`, `save_file`, `share`. Everything that needs no window is in `codepuppy_platform::system`,
 //! with the same kinds of failure. [`LoginItemPort`] and [`KeptAwake`] are used on a lane.
 
+use std::path::PathBuf;
+
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
 use rune::{
-    ClipboardContent, ClipboardImage, CopyError, FileDialogError, KeepAwakeError, KeepAwakeGuard, PowerEvent,
-    ShareError, Tx,
+    ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogOptions, KeepAwakeError, KeepAwakeGuard,
+    LocalTime, PowerEvent, ShareError, Tx,
 };
 
 /// The kind of what the window toolkit refused.
@@ -51,6 +54,46 @@ impl FailureKind for FileDialogError {
     fn kind(&self) -> SystemFailure {
         SystemFailure::Unknown
     }
+}
+
+/// Shows the dialog of the system that chooses files. `on_answer` gets none when it is closed without a choice.
+pub fn choose_files<S: 'static>(
+    tx: &mut Tx,
+    title: String,
+    on_answer: impl FnOnce(&mut S, Result<Vec<PathBuf>, SystemFailure>, &mut Tx) + 'static,
+) {
+    let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+    tx.open_files(options, move |state, chosen, tx| {
+        on_answer(state, chosen.map(Option::unwrap_or_default).map_err(|refused| refused.kind()), tx);
+    });
+}
+
+/// Shows the dialog of the system that asks where a file named `name` goes, beginning in `directory`.
+/// `on_answer` gets none when it is closed without a place.
+pub fn choose_place<S: 'static>(
+    tx: &mut Tx,
+    title: String,
+    directory: PathBuf,
+    name: String,
+    on_answer: impl FnOnce(&mut S, Result<Option<PathBuf>, SystemFailure>, &mut Tx) + 'static,
+) {
+    let (directory, file_name) = (Some(directory), Some(name));
+    let options = FileDialogOptions { title, directory, file_name, ..FileDialogOptions::default() };
+    tx.save_file(options, move |state, place, tx| on_answer(state, place.map_err(|refused| refused.kind()), tx));
+}
+
+/// Opens `address` where the user reads such pages, or writes such letters. Says whether it is one: an address may
+/// as well name a file or a program, and the system would run it.
+pub fn open_page(tx: &mut Tx, address: &str) -> bool {
+    let begins = |scheme: &&str| address.get(..scheme.len()).is_some_and(|begin| begin.eq_ignore_ascii_case(scheme));
+    ["https://", "http://", "mailto:"].iter().any(begins) && tx.open_url(address).is_ok()
+}
+
+/// The date and time the clock of the user showed at `at`. The system is asked for its time zone: never on the
+/// thread that draws.
+pub fn local_time(at: UtcTimestamp) -> String {
+    let LocalTime { year, month, day, hour, minute, second, .. } = LocalTime::at(at.epoch_millis());
+    format!("{year}/{month}/{day} {hour:02}:{minute:02}:{second:02}")
 }
 
 /// Whether the application starts when the user logs in.
@@ -133,6 +176,13 @@ pub fn power_change(event: PowerEvent) -> Option<PowerChange> {
         PowerEvent::ScreenUnlocked | PowerEvent::SessionActive => Some(PowerChange::UserIsBack),
         _ => None,
     }
+}
+
+/// The PNG with these pixels, four bytes each; `None` when they are not as many as `width` and `height` say, or
+/// more than a clipboard takes: 64 megapixels, or 32 MB as a PNG.
+/// A large picture takes its time, so this is not for the thread that draws.
+pub fn png_of(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    ClipboardImage::from_rgba(width, height, rgba).map(|picture| picture.png().to_vec())
 }
 
 /// Puts a picture on the clipboard. `done` hears on a later frame whether the system took it.

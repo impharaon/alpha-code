@@ -8,6 +8,8 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf, absolute};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::SystemFailure;
@@ -35,6 +37,8 @@ pub trait SystemFilesPort: Send + Sync {
     /// Opens `handed` with the application of the identifier `with`, or with the one the system has for it.
     /// `Gone`: the file or that application is not there. `Unsupported`: no application opens such a file.
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure>;
+    /// Shows what `handed` holds in the quick look of the system, in the place of the file before it.
+    fn look(&self, handed: Handed<'_>) -> Result<(), SystemFailure>;
     /// Shows `handed` selected in its folder.
     fn reveal(&self, handed: Handed<'_>) -> Result<(), SystemFailure>;
     /// Copies the file `from` to `to`, in the place of what is there: the dialog of the system has asked.
@@ -67,10 +71,14 @@ fn file_of(workspace: &Path, file: &str) -> Result<PathBuf, SystemFailure> {
 }
 
 /// The file manager and the applications of this system. The Windows side has not run yet.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SystemFiles {
     /// `None`: this system has none.
     opener: Option<PathBuf>,
+    /// The quick look of macOS.
+    looker: Option<PathBuf>,
+    /// The quick look that is open.
+    shown: Mutex<Option<Child>>,
 }
 
 impl Default for SystemFiles {
@@ -80,7 +88,8 @@ impl Default for SystemFiles {
             HostTarget::Windows => Some(windows_system_tool("..\\explorer.exe")),
             HostTarget::Linux | HostTarget::Other => None,
         };
-        Self { opener }
+        let looker = (host_target() == HostTarget::MacOs).then(|| PathBuf::from("/usr/bin/qlmanage"));
+        Self { opener, looker, shown: Mutex::default() }
     }
 }
 
@@ -106,6 +115,21 @@ impl SystemFiles {
     }
 }
 
+impl Drop for SystemFiles {
+    /// It closes with the application.
+    fn drop(&mut self) {
+        end_look(&mut self.shown.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+/// Closes the quick look that is open, unless the user did.
+fn end_look(look: &mut Option<Child>) {
+    if let Some(mut open) = look.take() {
+        open.kill().ok();
+        open.wait().ok();
+    }
+}
+
 impl SystemFilesPort for SystemFiles {
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
         let path = &handed.path()?;
@@ -119,6 +143,19 @@ impl SystemFilesPort for SystemFiles {
         if taken { Ok(()) } else { Err(SystemFailure::Unsupported) }
     }
 
+    fn look(&self, handed: Handed<'_>) -> Result<(), SystemFailure> {
+        let path = handed.path()?;
+        fs::symlink_metadata(&path)?;
+        let looker = self.looker.as_deref().ok_or(SystemFailure::Unsupported)?;
+        let mut look = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        end_look(&mut look);
+        // It runs until the user closes it.
+        let mut show = Command::new(looker);
+        show.arg("-p").arg(absolute(path)?);
+        *look = Some(show.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?);
+        Ok(())
+    }
+
     fn reveal(&self, handed: Handed<'_>) -> Result<(), SystemFailure> {
         let option = if host_target() == HostTarget::Windows { "/select," } else { "-R" };
         if self.hand_over(&handed.path()?, &[option])? { Ok(()) } else { Err(SystemFailure::Unknown) }
@@ -127,6 +164,12 @@ impl SystemFilesPort for SystemFiles {
     fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure> {
         Ok(copy_to(&from.path()?, to)?)
     }
+}
+
+/// Makes the folder at `path`, with those above it. One that is there stays as it is; anything else in its
+/// place is refused.
+pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
+    Ok(fs::create_dir_all(path)?)
 }
 
 /// Beside `to` first, so that what is there stays until the copy is whole. A link in that place stays one:
@@ -231,6 +274,19 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    #[test]
+    fn a_folder_is_made_once_and_never_in_the_place_of_a_file() {
+        let folder = folder("made");
+        let made = folder.join("home/code-puppy");
+        make_folder(&made).unwrap();
+        fs::write(made.join("kept"), "x").unwrap();
+        make_folder(&made).unwrap();
+        assert_eq!(fs::read_to_string(made.join("kept")).unwrap(), "x");
+        assert!(make_folder(&made.join("kept")).is_err());
+        assert_eq!(fs::read_to_string(made.join("kept")).unwrap(), "x");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// `native_system` lets an application of its own open a file; what the file manager shows would come
     /// before the windows of whoever sits here.
     #[cfg(target_os = "macos")]
@@ -248,14 +304,37 @@ mod tests {
         );
         assert_eq!(files.open(Handed::Own(&folder.join("missing")), None), Err(SystemFailure::Gone));
         assert_eq!(files.reveal(Handed::Own(&folder.join("missing"))), Err(SystemFailure::Gone));
-        assert_eq!(SystemFiles { opener: None }.reveal(Handed::Own(&file)), Err(SystemFailure::Unsupported));
+        assert_eq!(files.look(Handed::Own(&folder.join("missing"))), Err(SystemFailure::Gone));
+        let none = SystemFiles { opener: None, looker: None, shown: Mutex::default() };
+        assert_eq!(none.reveal(Handed::Own(&file)), Err(SystemFailure::Unsupported));
+        assert_eq!(none.look(Handed::Own(&file)), Err(SystemFailure::Unsupported));
 
         let said = folder.join("said");
         let opener = folder.join("open");
         fs::write(&opener, format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", said.display())).unwrap();
         fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
-        SystemFiles { opener: Some(opener) }.reveal(Handed::Own(&file)).unwrap();
+        let files = SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default() };
+        files.reveal(Handed::Own(&file)).unwrap();
         assert_eq!(fs::read_to_string(&said).unwrap(), format!("-R {} ", file.display()));
+
+        // One quick look at a time, which ends with the application if the user does not end it.
+        let looker = folder.join("look");
+        fs::write(&looker, "#!/bin/sh\nprintf '%s ' \"$@\" > \"$2.seen\"\nexec /bin/sleep 60\n").unwrap();
+        fs::set_permissions(&looker, fs::Permissions::from_mode(0o700)).unwrap();
+        let files = SystemFiles { opener: None, looker: Some(looker), shown: Mutex::default() };
+        let open = || files.shown.lock().unwrap().as_ref().map(Child::id).unwrap();
+        let runs = |id: u32| Command::new("/bin/ps").args(["-p", &id.to_string()]).output().unwrap().status.success();
+        files.look(Handed::Own(&file)).unwrap();
+        let (first, seen) = (open(), folder.join("a.codepuppy-opened-by-nothing.seen"));
+        while fs::read_to_string(&seen).unwrap_or_default().is_empty() {
+            assert!(runs(first));
+        }
+        assert_eq!(fs::read_to_string(&seen).unwrap(), format!("-p {} ", file.display()));
+        files.look(Handed::Own(&file)).unwrap();
+        let second = open();
+        assert!(!runs(first) && runs(second));
+        drop(files);
+        assert!(!runs(second));
         fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -281,12 +360,14 @@ mod tests {
         let opener = folder.join("open");
         fs::write(&opener, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", said.display())).unwrap();
         fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
-        let files = SystemFiles { opener: Some(opener) };
+        let files = SystemFiles { opener: Some(opener), looker: None, shown: Mutex::default() };
         let to = folder.join("copy.md");
         let three = |file: &str| {
             let file = Handed::OfWorkspace { workspace: &workspace, file };
             [files.open(file, None), files.reveal(file), files.save_copy(file, &to)]
         };
+        // Without a quick look of its own this one says so of every file it would show.
+        let look = |file: &str| files.look(Handed::OfWorkspace { workspace: &workspace, file });
 
         let absolute = folder.join("outside/secret.md");
         for refused in [
@@ -306,6 +387,7 @@ mod tests {
             "",
         ] {
             assert_eq!(three(refused), [Err(SystemFailure::NotPermitted); 3], "{refused:?}");
+            assert_eq!(look(refused), Err(SystemFailure::NotPermitted), "{refused:?}");
         }
         assert_eq!(three("missing.md"), [Err(SystemFailure::Gone); 3]);
         assert!(!said.exists() && !to.exists(), "nothing of that reached the system");
@@ -313,6 +395,7 @@ mod tests {
         let handed = ["notes/报告 1.md", "in/报告 1.md", "run.command"];
         for file in handed {
             assert_eq!(three(file), [Ok(()); 3], "{file}");
+            assert_eq!(look(file), Err(SystemFailure::Unsupported), "{file}");
         }
         let said = fs::read_to_string(&said).unwrap();
         let expected: String = handed

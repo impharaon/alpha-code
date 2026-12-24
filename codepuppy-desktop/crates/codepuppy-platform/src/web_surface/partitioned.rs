@@ -23,19 +23,20 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, io};
 
 use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+use codepuppy_preview::{OfficeFormat, PageZoom};
 
-use super::page::{Answer, Order, Page, store_id};
+use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
 use super::{
     BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope,
-    NetworkAccess, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie, SurfacePlacement, SurfacePolicy,
-    ViewContainer, WebOrigin, WebSurfaceHandle, native, preview_document_digest,
+    NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie, SurfacePlacement,
+    SurfacePolicy, ViewContainer, WebOrigin, WebSurfaceHandle, native, previewed_document,
 };
 use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
 use crate::crypto::{OsSecretSource, sha256};
@@ -57,6 +58,35 @@ impl PreviewDocumentSource for codepuppy_preview::PreviewDocuments {
     fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
         Self::document(self, digest)
     }
+}
+
+/// The page of the application that lays out Office documents: its files, as their scheme answers for them.
+type OfficePage = Vec<Answer>;
+
+/// The files of [`OfficePage`] and their types (`packages/ui-mac/src/shared/office-preview.ts`). Nothing
+/// else there is ever served.
+const OFFICE_FILES: [(&str, &str); 4] = [
+    ("host.html", "text/html; charset=utf-8"),
+    ("app.js", "text/javascript; charset=utf-8"),
+    ("pptx.worker.js", "text/javascript; charset=utf-8"),
+    ("sheet.worker.js", "text/javascript; charset=utf-8"),
+];
+
+/// Reads the page from `folder`; `None` when a file of it is missing.
+fn read_office_page(folder: &Path) -> Option<OfficePage> {
+    let of = |(name, media_type): (&str, &str)| {
+        let mut headers = html_headers(Some(&OFFICE_LAYOUT_CSP.to_owned()));
+        headers.retain(|(name, _)| *name != "content-type");
+        headers.push(("content-type", media_type.to_owned()));
+        let body = Arc::from(fs::read(folder.join(name)).ok()?);
+        Some(Answer { url: office_url(name), headers, body })
+    };
+    OFFICE_FILES.into_iter().map(of).collect()
+}
+
+/// Where that page finds its file `name`.
+fn office_url(name: &str) -> String {
+    format!("{}://{}/{}/{name}", super::HTML_PREVIEW_SCHEME, super::DOCUMENT_HOST, super::OFFICE_PAGE)
 }
 
 /// The native container of one on-screen surface. The shell reserves the container and the operating
@@ -123,8 +153,6 @@ struct Open {
     surfaces: BTreeMap<WebSurfaceHandle, WebSurfaceState>,
     /// The partitions being removed from the disk now: no surface may open one.
     wiping: BTreeSet<String>,
-    /// When the last view on a persistent partition closed.
-    closed: BTreeMap<String, Instant>,
     /// Where the pixels of the last document of a capture arrive, and until when. They are taken once.
     captures: BTreeMap<WebSurfaceHandle, (Instant, mpsc::Receiver<CapturedImage>)>,
 }
@@ -138,6 +166,8 @@ pub struct PlatformWebSurfaceBackend {
     disk: Mutex<Option<DiskWatch>>,
     documents: Mutex<Option<Arc<dyn PreviewDocumentSource>>>,
     events: Mutex<Option<Arc<dyn PageEvents>>>,
+    /// The folder of the page that lays out Office documents, and that page once it was read.
+    office_page: OnceLock<(PathBuf, Arc<OnceLock<Option<OfficePage>>>)>,
     /// Its key was made in this process and is written nowhere. What an earlier run sealed stays sealed:
     /// its wallet is signed in anew.
     sealer: Option<PlatformCredentialSealer>,
@@ -165,6 +195,7 @@ impl PlatformWebSurfaceBackend {
             disk: Mutex::default(),
             documents: Mutex::default(),
             events: Mutex::default(),
+            office_page: OnceLock::new(),
             sealer,
             open: Mutex::default(),
         }
@@ -173,6 +204,43 @@ impl PlatformWebSurfaceBackend {
     /// Has the pages opened from now on ask `events`.
     pub fn report_to(&self, events: Arc<dyn PageEvents>) {
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// Lays out Office documents with the page in `folder`. It is read when the first one is opened.
+    pub fn lay_out_with(&self, folder: PathBuf) {
+        self.office_page.set((folder, Arc::default())).ok();
+    }
+
+    /// Whether previews show documents of `format` as they are laid out. The system does that for a PDF.
+    pub fn lays_out(&self, format: OfficeFormat) -> bool {
+        match format {
+            OfficeFormat::Pdf => native::draws(WebSurfaceProfile::HtmlPreviewSandbox),
+            OfficeFormat::Docx | OfficeFormat::Xlsx | OfficeFormat::Pptx => {
+                self.office_page.get().is_some() && native::lays_out()
+            }
+        }
+    }
+
+    /// Loads `page` into the view `handle` with the files of the page that lays it out. They come from the
+    /// disk the first time, so another thread does it.
+    fn load_office(&self, handle: WebSurfaceHandle, mut page: Page) -> Result<(), BackendFailure> {
+        let (folder, known) = self.office_page.get().cloned().ok_or(BackendFailure)?;
+        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let load = move || match known.get_or_init(|| read_office_page(&folder)) {
+            Some(files) => {
+                let host = files.iter().find(|file| file.url == office_url("host.html"));
+                page.answers.extend(host.map(|host| Answer { url: page.url.clone(), ..host.clone() }));
+                page.answers.extend(files.iter().cloned());
+                native::give(Order::Load { handle, page });
+            }
+            None => {
+                if let Some(events) = events {
+                    events.not_laid_out(handle);
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name(String::from("office-page"));
+        thread.spawn(load).map(drop).map_err(|_| BackendFailure)
     }
 
     /// The pixels of the document the capture `handle` loaded last, in its [`CaptureFrame`]. Waits for
@@ -204,7 +272,7 @@ impl PlatformWebSurfaceBackend {
     /// holds it: one that was withdrawn is gone from here at once, before its surface is closed.
     pub fn surface(&self, handle: WebSurfaceHandle) -> Option<WebSurfaceState> {
         let mut state = self.open().surfaces.get(&handle).cloned()?;
-        let shown = state.document.as_ref().and_then(|document| preview_document_digest(&document.url));
+        let shown = state.document.as_ref().and_then(|document| previewed_document(&document.url)).map(|(of, _)| of);
         if let Some(digest) = shown
             && self.held_document(&digest).is_none()
         {
@@ -255,6 +323,11 @@ impl PlatformWebSurfaceBackend {
         source.document(digest)
     }
 
+    /// What the web view knows the storage of the partition `name` by.
+    fn store_of(&self, name: &str) -> StoreId {
+        store_id(&self.partitions, name)
+    }
+
     /// The directory of the partition `name`. A name is one plain path segment, so no name leaves
     /// `Partitions/`.
     fn storage_of(&self, name: &str) -> io::Result<PathBuf> {
@@ -292,6 +365,13 @@ impl PlatformWebSurfaceBackend {
         }
         sync_directory(&self.partitions)
     }
+}
+
+/// The storages the system's web view has on the disk for the partitions in the folder `partitions`, whether
+/// their directories are still there or not.
+pub(super) fn stores(partitions: &Path) -> io::Result<Vec<(StoreId, PathBuf)>> {
+    let family = store_family(partitions);
+    Ok(native::stores()?.into_iter().filter(|(store, _)| store.starts_with(&family)).collect())
 }
 
 /// What is at `path`, without following a link there.
@@ -348,7 +428,9 @@ fn is_closed_profile(policy: &SurfacePolicy) -> bool {
                 && policy.frame_csp.is_some()
         }
         WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
-            policy.network == NetworkAccess::None && policy.document_csp.as_deref() == Some(HTML_PREVIEW_CSP)
+            let csp = policy.document_csp.as_deref();
+            let is_layout = policy.profile == WebSurfaceProfile::HtmlPreviewSandbox && policy.lays_out();
+            policy.network == NetworkAccess::None && (csp == Some(HTML_PREVIEW_CSP) || is_layout)
         }
     };
     let offscreen = policy.profile == WebSurfaceProfile::OffscreenHtmlCapture;
@@ -385,6 +467,16 @@ fn html_headers(csp: Option<&String>) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Response headers of a document that is no HTML. A PDF runs nothing, and the system's own view of it takes
+/// no part in a CSP.
+fn document_headers(format: OfficeFormat) -> Vec<(&'static str, String)> {
+    let media_type = match format {
+        OfficeFormat::Pdf => "application/pdf",
+        OfficeFormat::Docx | OfficeFormat::Xlsx | OfficeFormat::Pptx => "application/octet-stream",
+    };
+    vec![("content-type", media_type.to_owned()), ("referrer-policy", String::from("no-referrer"))]
+}
+
 /// Whether `url` names the root document of its origin, the only one an MCP App shell has.
 fn is_origin_root(url: &str) -> bool {
     let after_scheme = url.split_once("://").map_or("", |(_, rest)| rest);
@@ -403,8 +495,13 @@ fn page(policy: &SurfacePolicy, document: &LoadedDocument, cookie: Option<Sessio
         answer(&document.url, &document.headers, &document.body),
         answer(&app, &document.frame_headers, &document.frame),
     ];
-    let answers = answers.into_iter().flatten().collect();
-    Page { url: document.url.clone(), answers, cookie, capture: Cell::default() }
+    let mut answers: Vec<Answer> = answers.into_iter().flatten().collect();
+    let format = previewed_document(&document.url).and_then(|(_, format)| format);
+    if policy.lays_out() {
+        // The page is the application's own. It gets the document as data, wherever that came from.
+        answers.iter_mut().for_each(|answer| answer.url = office_url("document"));
+    }
+    Page { url: document.url.clone(), answers, format, cookie, capture: Cell::default() }
 }
 
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
@@ -414,6 +511,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
 
     fn host(&self, handle: WebSurfaceHandle, container: &dyn ViewContainer) {
         native::host(handle, container);
+    }
+
+    fn zoom(&self, handle: WebSurfaceHandle, zoom: PageZoom) {
+        native::give(Order::Zoom { handle, zoom });
     }
 
     fn tell_app(&self, handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
@@ -451,7 +552,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        native::give(Order::Create { handle, policy: Box::new(policy.clone()), events });
+        let store = persistent.then(|| self.store_of(name));
+        native::give(Order::Create { handle, policy: Box::new(policy.clone()), store, events });
         Ok(())
     }
 
@@ -461,6 +563,7 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         let mut capture = None;
+        let mut headers = html_headers(policy.document_csp.as_ref());
         let body = match policy.profile {
             WebSurfaceProfile::WalletSession => None,
             WebSurfaceProfile::McpAppSandbox => {
@@ -468,7 +571,15 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
                 Some(Arc::from(mcp_app_shell(&origin).into_bytes()))
             }
             WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
-                let digest = preview_document_digest(url).ok_or(BackendFailure)?;
+                let (digest, format) = previewed_document(url).ok_or(BackendFailure)?;
+                // Scripts run in the page that lays out Office documents and in no other one.
+                let is_office = format.is_some_and(|format| format != OfficeFormat::Pdf);
+                if is_office != policy.lays_out() {
+                    return Err(BackendFailure);
+                }
+                if let Some(format) = format {
+                    headers = document_headers(format);
+                }
                 let bytes = self.verified_document(&digest).ok_or(BackendFailure)?;
                 capture = policy.capture.as_ref().map(|spec| CaptureFrame::of(digest, spec));
                 Some(bytes)
@@ -477,7 +588,7 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         let document = LoadedDocument {
             url: url.to_owned(),
             body,
-            headers: html_headers(policy.document_csp.as_ref()),
+            headers,
             frame: policy.frame.clone(),
             frame_headers: html_headers(policy.frame_csp.as_ref()),
         };
@@ -492,6 +603,10 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             page.capture.set(Some((frame, taken)));
             let deadline = Instant::now() + Duration::from_millis(frame.timeout_ms.into());
             open.captures.insert(handle, (deadline, pixels));
+        }
+        drop(open);
+        if policy.lays_out() {
+            return self.load_office(handle, page);
         }
         native::give(Order::Load { handle, page });
         Ok(())
@@ -511,11 +626,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
         let mut open = self.open();
         open.captures.remove(&handle);
-        let partition = open.surfaces.remove(&handle).ok_or(BackendFailure)?.policy.partition;
+        open.surfaces.remove(&handle).ok_or(BackendFailure)?;
         native::give(Order::Destroy { handle });
-        if partition.persistent {
-            open.closed.insert(partition.name, Instant::now());
-        }
         Ok(())
     }
 
@@ -523,26 +635,31 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
         if !partition.persistent {
             return Ok(());
         }
-        let closed = {
+        {
             let mut open = self.open();
             // Storage a surface still writes to would be back after the wipe.
             let used = open.surfaces.values().any(|state| state.policy.partition.name == partition.name);
             if used || !open.wiping.insert(partition.name.clone()) {
                 return Err(BackendFailure);
             }
-            open.closed.get(&partition.name).copied()
-        };
+        }
         // The disk may take its time: no other surface waits for it. The directory goes last: as long as
         // it is there, the next wipe knows that the web view may still have storage of the partition.
-        let released = native::remove_store(store_id(&partition.name), closed);
+        let released = native::remove_store(self.store_of(&partition.name));
         let removed = released && self.remove_storage(&partition.name).is_ok();
-        let mut open = self.open();
-        open.wiping.remove(&partition.name);
-        if !removed {
-            return Err(BackendFailure);
-        }
-        open.closed.remove(&partition.name);
-        Ok(())
+        self.open().wiping.remove(&partition.name);
+        removed.then_some(()).ok_or(BackendFailure)
+    }
+
+    fn wipe_unnamed(&self) -> Result<(), BackendFailure> {
+        self.note_disk();
+        // The storages first: a partition has its directory before the web view has anything of it.
+        let stored = stores(&self.partitions).map_err(|_| BackendFailure)?;
+        let named: BTreeSet<_> = self.stored_partitions()?.iter().map(|found| self.store_of(&found.name)).collect();
+        let unnamed = stored.into_iter().filter(|(store, _)| !named.contains(store));
+        // Each is tried, whatever became of the one before.
+        let left = unnamed.filter(|(store, _)| !native::remove_store(*store)).count();
+        if left == 0 { Ok(()) } else { Err(BackendFailure) }
     }
 
     fn store_cookie(&self, handle: WebSurfaceHandle, cookie: &SessionCookie) -> Result<(), BackendFailure> {

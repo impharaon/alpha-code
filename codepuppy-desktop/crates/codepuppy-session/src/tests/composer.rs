@@ -1,0 +1,303 @@
+//! What the composer offers for a `/` or an `@`, and what a pick puts into the message that is sent.
+
+use std::sync::Mutex;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::session::{PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot};
+
+use super::{ScriptedEngine, dir, key};
+use crate::composer::*;
+use crate::prompt::PromptOrigin;
+use crate::service::SessionService;
+use crate::{Command, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+
+fn named(names: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+    let some = |text: &str| Some(text.to_owned()).filter(|text| !text.is_empty());
+    names.iter().map(|(name, description)| ((*name).to_owned(), some(description))).collect()
+}
+
+fn folder() -> FolderOffers {
+    let commands = named(&[("init", ""), ("deploy", "Ship the site"), ("my_server:ask", ""), ("other:ask", "")]);
+    let skills = named(&[("pdf", "Reads a document"), ("agent-creator", "")]);
+    let agent = |name: &str, role| FolderAgent { name: name.to_owned(), description: None, role };
+    let resource = |name: &str, uri: &str| FolderResource {
+        server: String::from("docs"),
+        name: name.to_owned(),
+        uri: uri.to_owned(),
+    };
+    FolderOffers {
+        commands: FolderOffers::commands_of(commands, skills, &[String::from("my server")]),
+        agents: vec![
+            agent("build", AgentRole::Primary),
+            agent("plan", AgentRole::Primary),
+            agent(PermissionTier::Ask.agent_name().unwrap(), AgentRole::Primary),
+            agent("writer", AgentRole::Primary),
+            agent("general", AgentRole::Subagent),
+            agent("helper", AgentRole::Both),
+        ],
+        resources: vec![resource("Guide", "docs://guide"), resource("Issue", "docs://issue/{id}")],
+        changed_files: (0..12).map(|index| format!("src/changed-{index}.rs")).collect(),
+    }
+}
+
+/// An offer in one word.
+fn word(offer: &Offer) -> String {
+    match offer {
+        Offer::Command(command) => format!("/{}", command.name),
+        Offer::ManageAgents => String::from("/agents →"),
+        Offer::Attach => String::from("attach"),
+        Offer::OpenTerminal => String::from("terminal"),
+        Offer::Plan { on, enabled } => format!("plan on={on} enabled={enabled}"),
+        Offer::Agent { name, on } => format!("as {name} on={on}"),
+        Offer::Subagent { name, .. } => format!("@{name}"),
+        Offer::File { path } => path.clone(),
+        Offer::Resource(resource) => resource.uri.clone(),
+        Offer::Extensions => String::from("extensions"),
+    }
+}
+
+fn words(groups: &[OfferGroup]) -> Vec<(Option<OfferSection>, Vec<String>)> {
+    groups.iter().map(|group| (group.section, group.offers.iter().map(word).collect())).collect()
+}
+
+fn owned(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| (*word).to_owned()).collect()
+}
+
+const BUILD: MentioningChat = MentioningChat { agent: ENGINE_AGENT, is_of_tier: false, is_begun: true };
+
+#[test]
+fn the_end_of_the_text_opens_the_list() {
+    let command = |query| Some(Asked::Command { query });
+    let mention = |query, start| Some(Asked::Mention { query, start });
+    let cases = [
+        ("", None),
+        ("/", command("")),
+        ("/dep", command("dep")),
+        ("/deploy now", None),
+        ("a / b", None),
+        ("@", mention("", 0)),
+        ("看 @src/a", mention("src/a", 4)),
+        ("第一行\n@计划", mention("计划", 10)),
+        ("\u{3000}@a", mention("a", 3)),
+        ("me@example.test", None),
+        ("@general ", None),
+    ];
+    for (text, asked) in cases {
+        assert_eq!(Asked::of(text), asked, "{text:?}");
+    }
+}
+
+#[test]
+fn commands_stand_by_where_they_are_from_and_a_search_puts_the_best_first() {
+    let says = |command: &FolderCommand| match command.name.as_str() {
+        "init" => String::from("初始化项目说明"),
+        _ => String::new(),
+    };
+    let all = commands_for(&folder(), "", says);
+    let expected = [
+        (Some(OfferSection::BuiltinCommands), owned(&["/agents →", "/init"])),
+        (Some(OfferSection::Skills), owned(&["/agent-creator", "/pdf"])),
+        (Some(OfferSection::ProjectCommands), owned(&["/deploy", "/other:ask"])),
+        (Some(OfferSection::ConnectorCommands), owned(&["/my_server:ask"])),
+    ];
+    assert_eq!(words(&all), expected);
+    let found = |query: &str| words(&commands_for(&folder(), query, says));
+    assert_eq!(found("AGENT"), [(None, owned(&["/agent-creator", "/agents →"]))]);
+    assert_eq!(found("ask"), [(None, owned(&["/my_server:ask", "/other:ask"]))]);
+    assert_eq!(found("初始化"), [(None, owned(&["/init"]))], "what the page says of it counts");
+    assert_eq!(found("ship"), [(None, owned(&["/deploy"]))]);
+    assert_eq!(found("nothing"), []);
+
+    // A command of the folder takes the place of the way to the agents.
+    let mut own = folder();
+    own.commands.push(FolderCommand {
+        name: String::from("agents"),
+        description: None,
+        origin: CommandOrigin::Project,
+    });
+    let listed: Vec<String> = commands_for(&own, "agents", says)[0].offers.iter().map(word).collect();
+    assert_eq!(listed, ["/agents"]);
+}
+
+#[test]
+fn an_at_sign_offers_what_a_message_can_name() {
+    let all = mentions_for(&folder(), BUILD, "", &[], word);
+    let changed: Vec<String> = (0..CHANGED_FILES_LISTED).map(|index| format!("src/changed-{index}.rs")).collect();
+    let expected = [
+        (Some(OfferSection::Add), owned(&["attach", "terminal", "plan on=false enabled=true", "as writer on=false"])),
+        (Some(OfferSection::Subagents), owned(&["@general", "@helper"])),
+        (Some(OfferSection::Files), changed),
+        (Some(OfferSection::Resources), owned(&["docs://guide", "docs://issue/{id}"])),
+        (Some(OfferSection::Extensions), owned(&["extensions"])),
+    ];
+    assert_eq!(words(&all), expected);
+
+    let found = owned(&["src/general.rs", "stale/other.rs"]);
+    let search = mentions_for(&folder(), BUILD, "GENERAL", &found, word);
+    let expected = [
+        (Some(OfferSection::Subagents), owned(&["@general"])),
+        (Some(OfferSection::Files), owned(&["src/general.rs"])),
+    ];
+    assert_eq!(words(&search), expected, "what was found for an earlier search is not listed for this one");
+
+    // Nothing was sent yet, and the tier has an agent of its own.
+    let fresh = MentioningChat { agent: "cp-ask", is_of_tier: true, is_begun: false };
+    let add = &mentions_for(&FolderOffers::default(), fresh, "", &[], word);
+    let expected = [
+        (Some(OfferSection::Add), owned(&["attach", "plan on=false enabled=false"])),
+        (Some(OfferSection::Files), Vec::new()),
+        (Some(OfferSection::Extensions), owned(&["extensions"])),
+    ];
+    assert_eq!(words(add), expected, "without a change it still says how to find a file");
+    assert_eq!(pick("@", &add[0].offers[1], str::to_owned), None);
+}
+
+#[test]
+fn a_pick_replaces_the_word_that_asked_for_it() {
+    let address = |path: &str| format!("file:///work/{path}");
+    let picks = |text: &str, offer: &Offer| pick(text, offer, address).unwrap();
+    let command = &folder().commands[1];
+    let picked = picks("/dep", &Offer::Command(command.clone()));
+    assert_eq!((picked.text.as_str(), picked.mention, picked.then), ("/deploy ", None, Then::Type));
+
+    let file = Offer::File { path: String::from("src/a b.rs") };
+    let picked = picks("看 @src", &file);
+    let url = String::from("file:///work/src/a b.rs");
+    let of = Mentioned::File { url, name: String::from("a b.rs") };
+    assert_eq!(picked.text, "看 @src/a b.rs ");
+    assert_eq!(picked.mention, Some(Mention { written: String::from("@src/a b.rs"), of }));
+
+    let resource = Offer::Resource(folder().resources[0].clone());
+    let picked = picks("读 @gui", &resource);
+    assert_eq!((picked.text.as_str(), picked.mention), ("读 @docs:docs://guide ", None));
+
+    for (offer, then) in [
+        (Offer::Attach, Then::Attach),
+        (Offer::Plan { on: false, enabled: true }, Then::WorkAs(String::from("plan"))),
+        (Offer::Plan { on: true, enabled: true }, Then::WorkAs(String::from("build"))),
+        (Offer::Agent { name: String::from("writer"), on: false }, Then::WorkAs(String::from("writer"))),
+        (Offer::Extensions, Then::ManageExtensions),
+    ] {
+        let picked = picks("写完 @x", &offer);
+        assert_eq!((picked.text.as_str(), picked.then), ("写完 ", then), "{offer:?}");
+    }
+    let picked = picks("/agents", &Offer::ManageAgents);
+    assert_eq!((picked.text.as_str(), picked.then), ("", Then::ManageAgents));
+}
+
+/// An engine whose folder has a skill `pdf` and a command `deploy`, and which writes down how it was asked.
+#[derive(Default)]
+struct Naming {
+    heard: Mutex<Vec<String>>,
+}
+
+impl PromptTransportPort for Naming {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.heard.lock().unwrap().push(submission.text.clone());
+        PromptAdmission::Admitted
+    }
+
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+        assert_eq!(directory, &dir());
+        match name {
+            "pdf" => Some(CallKind::Skill),
+            "deploy" => Some(CallKind::Command),
+            _ => None,
+        }
+    }
+
+    fn call(&self, _: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        self.heard.lock().unwrap().push(format!("{:?} {}({})", call.kind, call.name, call.said));
+        PromptAdmission::Admitted
+    }
+}
+
+impl PromptReconcilePort for Naming {
+    fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+        ReconcileOutcome::Absent
+    }
+}
+
+#[test]
+fn a_name_the_folder_has_is_called_and_any_other_text_is_sent_as_it_is() {
+    let (engine, ids) = (Naming::default(), SequentialIdMint::default());
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    for text in ["/deploy to staging  now", "/pdf", "/etc/hosts is empty", "/ deploy", "say /deploy"] {
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    }
+    let heard = engine.heard.lock().unwrap().clone();
+    let expected = ["Command deploy(to staging  now)", "Skill pdf()", "/etc/hosts is empty", "/ deploy", "say /deploy"];
+    assert_eq!(heard, expected);
+}
+
+/// What was picked goes along with the message while its text still says it, once, and with the next message
+/// only what is picked for that.
+#[test]
+fn what_was_picked_goes_along_with_the_text_that_says_it() {
+    let (engine, ids) = (ScriptedEngine::new([], ReconcileOutcome::Absent), SequentialIdMint::default());
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    let picks = |sessions: &mut SessionService, more: &str, offer: &Offer| {
+        let text = sessions.snapshot().drafts.get(&chat).map(|draft| draft.text.clone()).unwrap_or_default() + more;
+        sessions.apply(Command::EditDraft { key: chat.clone(), text: text.clone() }).unwrap();
+        let picked = pick(&text, offer, |path| format!("file:///work/{path}")).unwrap();
+        sessions.apply(Command::PickOffer { key: chat.clone(), picked }).unwrap();
+    };
+    let general = Offer::Subagent { name: String::from("general"), description: None };
+    let file = |path: &str| Offer::File { path: path.to_owned() };
+    picks(&mut sessions, "请 🚀 @gen", &general);
+    picks(&mut sessions, "看 @a", &file("src/a.rs"));
+    picks(&mut sessions, "和 @a", &file("src/a.rs"));
+    picks(&mut sessions, "不看 @b", &file("b.rs"));
+    let text = sessions.snapshot().drafts[&chat].text.clone();
+    assert_eq!(text, "请 🚀 @general 看 @src/a.rs 和 @src/a.rs 不看 @b.rs ");
+    let text = text.replace("不看 @b.rs ", "吧");
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: text.clone() }).unwrap();
+    // Said again by hand, it is a word.
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: text + " @b.rs" }).unwrap();
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("@general again") }).unwrap();
+    sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+
+    let sent = engine.sent.lock().unwrap().clone();
+    let agent = PromptPartSnapshotV1::Agent {
+        name: String::from("general"),
+        start: 5,
+        end: 13,
+        text: String::from("@general"),
+    };
+    let file = PromptPartSnapshotV1::File {
+        mime: String::from("text/plain"),
+        url: String::from("file:///work/src/a.rs"),
+        filename: Some(String::from("a.rs")),
+    };
+    assert_eq!((sent[0].parts.clone(), sent[1].parts.clone()), (vec![agent, file], Vec::new()));
+}
+
+/// The chat works as the agent that was picked for it, in every message from then on.
+#[test]
+fn a_picked_agent_gets_the_messages() {
+    let (engine, ids) = (ScriptedEngine::new([], ReconcileOutcome::Absent), SequentialIdMint::default());
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    assert_eq!(sessions.works_as(&chat), ENGINE_AGENT);
+    let mut turns = |on: bool| {
+        let picked = pick("@", &Offer::Plan { on, enabled: true }, str::to_owned).unwrap();
+        sessions.apply(Command::PickOffer { key: chat.clone(), picked }).unwrap();
+        for text in ["one", "two"] {
+            sessions.apply(Command::EditDraft { key: chat.clone(), text: text.to_owned() }).unwrap();
+            sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        }
+        sessions.works_as(&chat)
+    };
+    assert_eq!((turns(false), turns(true)), (String::from(PLAN_AGENT), String::from(ENGINE_AGENT)));
+    let sent = engine.sent.lock().unwrap();
+    let agents: Vec<Option<&str>> = sent.iter().map(|sent| sent.agent.as_deref()).collect();
+    assert_eq!(agents[..2], [Some(PLAN_AGENT); 2]);
+    assert!(agents[2..].iter().all(|agent| agent.is_none_or(|agent| agent == ENGINE_AGENT)), "{agents:?}");
+}

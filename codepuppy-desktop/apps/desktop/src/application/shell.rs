@@ -59,7 +59,25 @@ pub(crate) struct ShellWindow {
     missing: Option<SessionId>,
 }
 
-impl WindowPart for ShellWindow {}
+impl WindowPart for ShellWindow {
+    /// The questions are counted on: an answer to one that is gone is for none that comes.
+    fn forget(&mut self) -> Self {
+        let kept = Self { asked: self.asked, ..Self::default() };
+        std::mem::replace(self, kept)
+    }
+
+    /// What a dialog had asked of the engine went on without it.
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.expanded.extend(left.expanded);
+        self.revealed = self.revealed.take().or(left.revealed);
+        self.dialog = self.dialog.take().or(left.dialog.filter(|dialog| !dialog.is_busy));
+        self.toast = self.toast.or(left.toast);
+        self.before_settings = self.before_settings.or(left.before_settings);
+        // Where the window is now is taken up from there with the next look at it.
+        self.trail = left.trail;
+        self.missing = self.missing.take().or(left.missing);
+    }
+}
 
 impl ShellWindow {
     pub(crate) const fn expanded(&self) -> &BTreeSet<CanonicalDirectory> {
@@ -173,7 +191,9 @@ impl HostCore {
                 // The row that had the focus is gone with it.
                 self.windows.ask_system(window, SystemAsk::Focus(feature_conversation::COMPOSER));
             }
-            ShellEffect::Copy { window, text } => self.windows.ask_system(window, SystemAsk::CopyChat(text)),
+            ShellEffect::Copy { window, text } => {
+                self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: true })
+            }
             ShellEffect::Arranged => {
                 for state in self.windows.values_mut() {
                     arrange_columns(&self.shell.layout, &mut state.columns);
@@ -271,9 +291,10 @@ impl HostCore {
     }
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
-    /// again on the next poll.
+    /// again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
     fn write_arrangement(&mut self) {
-        if !self.shell.is_known || self.shell.is_writing || self.shell.unwritten.is_empty() {
+        let is_due = self.shell.is_known && !self.shell.is_writing && !self.shell.unwritten.is_empty();
+        if !is_due || self.data_clear.is_running() {
             return;
         }
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());

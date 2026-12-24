@@ -12,10 +12,12 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 use crate::commands::Command;
 use crate::components::{
     ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    listbox_option,
+    diff_rows, listbox_option,
 };
+use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
+use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
     BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
@@ -54,7 +56,12 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
-    /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
+    /// What became of the terminal keyed `terminal`.
+    Terminal { terminal: &'static str, act: TerminalAct },
+    /// What was pressed on row `row` of the diff keyed `diff`.
+    Diff { diff: &'static str, row: usize, press: DiffPress },
+    /// No press: the layout has the native region or the diff keyed `region` here, in logical pixels of
+    /// the window.
     Placed { region: &'static str, x: i32, y: i32, width: u32, height: u32 },
 }
 
@@ -63,7 +70,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } | Self::Placed { .. } => None,
+            Self::Choose { .. } | Self::Placed { .. } | Self::Terminal { .. } | Self::Diff { .. } => None,
         }
     }
 }
@@ -288,13 +295,33 @@ where
             })
             .color(palette.text_primary.color())
             .wrap(),
-        Node::RasterImage { key, alt, width, height, rgba } => el()
-            .key(*key)
-            .role(Role::Img.aria())
-            .label(alt.clone())
-            .w_full()
-            .max_w(*width as f32)
-            .pixels(&raster_pixels(*width, *height, rgba)),
+        Node::Diff { key, label_message, rows } => {
+            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows))
+        }
+        Node::RasterImage { key, alt, width, height, rgba, open } => {
+            let picture = el()
+                .key(*key)
+                .role(Role::Img.aria())
+                .label(alt.clone())
+                .w_full()
+                .max_w(*width as f32)
+                .pixels(&raster_pixels(*width, *height, rgba));
+            let Some(command) = *open else { return picture };
+            let dispatch = Rc::clone(dispatch);
+            picture.on_double_press(move |state: &mut S| dispatch(state, UiIntent::Command(command)))
+        }
+        Node::Terminal { key, label, view, preedit, has_focus, foot } => {
+            let foot: Vec<&str> = foot
+                .iter()
+                .map(|part| match part {
+                    ChoiceLabel::Message(message) => say(message),
+                    ChoiceLabel::Text(text) => text,
+                })
+                .collect();
+            let shown =
+                TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot: foot.join(" · ") };
+            terminal_screen(key, view, &shown, theme, dispatch)
+        }
         Node::NativeRegion { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
             let place = el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT);

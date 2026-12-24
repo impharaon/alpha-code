@@ -4,6 +4,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
 use codepuppy_desktop::bindings::gone::{GONE_KEY, HOME_KEY, NEW_KEY};
@@ -40,9 +41,10 @@ use codepuppy_ui::frame::{
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale};
 use entrypoints::*;
+use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
 use feature_settings::SettingsSectionTab;
-use feature_workspace::FOLDER_INPUT_KEY;
+use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
 use support::*;
 
 const END: Duration = Duration::from_secs(20);
@@ -209,6 +211,64 @@ fn closing_a_notice_leaves_the_one_below_it() {
     assert_eq!(said(&rt), None);
 }
 
+/// Another failure takes the corner while the press on the first notice still waits for its frame. It closes
+/// neither of the two that nobody has read yet: the one that came since, and the one below.
+#[test]
+fn a_press_on_a_notice_closes_none_that_came_since() {
+    let world = World::new("shell-notices-since");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let said = |rt: &Runtime<WindowShell>| label_of(rt, WINDOW_ERROR_KEY);
+    fill(&mut rt, COMPOSER, "not yet");
+    press(&mut rt, "conversation/send");
+    let unsent = said(&rt);
+    a_press_fails(&world, &mut rt);
+    let failed = said(&rt);
+    let gone = AutomationAction::RunNow(AutomationId::new("gone").unwrap());
+    host.automation_action(id_of(&rt), gone).unwrap();
+    host.flush_background();
+    assert_eq!(said(&rt), failed, "it is not drawn yet");
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    let since = said(&rt);
+    assert!(since.is_some() && since != failed && since != unsent, "{since:?}");
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    assert!(unsent.is_some() && said(&rt) == unsent, "{:?}", said(&rt));
+}
+
+/// Two chats can say the same of the last message of each. The window goes to the other one while the press on
+/// the notice still waits for its frame: the notice that was read is closed, and not the one that was not.
+#[test]
+fn a_press_on_a_notice_closes_that_of_the_chat_it_was_drawn_in() {
+    let world = World::new("shell-notices-chats");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let id = id_of(&rt);
+    let said = |rt: &Runtime<WindowShell>| label_of(rt, WINDOW_ERROR_KEY);
+    // The new chat of a folder. What it brings is there and not drawn yet.
+    let go_to = |folder: &str| {
+        let path = Path::new(world.directory().as_str()).join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        host.workspace_action(id, WorkspaceAction::OpenDirectory { path }).unwrap();
+        host.flush_background();
+    };
+    let mut unsent = None;
+    for folder in ["one", "two"] {
+        go_to(folder);
+        refresh(&mut rt);
+        fill(&mut rt, COMPOSER, "not yet");
+        press(&mut rt, "conversation/send");
+        unsent = said(&rt);
+        assert!(unsent.is_some(), "{folder}: no model to send it to");
+    }
+    go_to("one");
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    assert_eq!(said(&rt), unsent, "nobody read this one yet");
+    go_to("two");
+    refresh(&mut rt);
+    assert_eq!(said(&rt), None);
+}
+
 /// The refresh of the catalog fails without a network; the window is back at the chat then.
 fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
     world.platform.state().offline = true;
@@ -276,12 +336,14 @@ fn the_next_letter_lands_in_the_message_when_what_had_the_focus_is_gone() {
             press(&mut rt, Surface::Workspace.tab_key());
             press(&mut rt, "workspace/switch");
         }
+        // What was typed in the last window and not sent is there again.
+        let written = value(&rt, COMPOSER) + "ab";
         fill(&mut rt, COMPOSER, "a");
         tab_to(&mut rt, held);
         leave(&mut rt);
         type_text(&mut rt, "b");
         let gone = held == COMPOSER || element(&rt, held).is_none();
-        if !gone || element(&rt, NOTICES_KEY).is_some() || value(&rt, COMPOSER) != "ab" {
+        if !gone || element(&rt, NOTICES_KEY).is_some() || value(&rt, COMPOSER) != written {
             lost.push((how, value(&rt, COMPOSER), focused(&rt)));
         }
         host.close_window(id_of(&rt));
@@ -953,6 +1015,26 @@ fn a_chat_is_renamed_and_deleted_from_the_sidebar() {
     type_text(&mut rt, "next");
     assert_eq!(value(&rt, COMPOSER), "next", "what had the focus is gone with the chat");
     assert!(element(&rt, &chat("ses_shop1")).is_some());
+}
+
+/// The window whose chat is deleted goes on in a new one, with what was typed in one and not sent.
+#[test]
+fn the_window_of_a_deleted_chat_has_the_text_of_the_new_one() {
+    let (world, _, _roots) = world_with_projects("shell-chat-left", 1);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    until(&mut rt, "the chats", |rt| element(rt, &chat("ses_notes")).is_some());
+    press(&mut rt, &chat("ses_notes"));
+    until(&mut rt, "the chat of the other project", |rt| shows(rt, "About Minutes of Monday"));
+    let mut other = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    fill(&mut other, COMPOSER, "a new idea");
+    host.close_window(id_of(&other));
+    assert_eq!(value(&rt, COMPOSER), "", "that is of the new chat");
+
+    choose(&mut rt, &actions("ses_notes"), "Delete");
+    press(&mut rt, CONFIRM_KEY);
+    assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
+    assert_eq!(value(&rt, COMPOSER), "a new idea");
 }
 
 /// What was said in a chat goes on the clipboard without opening it.

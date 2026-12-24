@@ -32,7 +32,7 @@ use codepuppy_desktop::composition::engine::{
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
     ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, PlatformWriteHardening, Surface,
-    WindowShell, compose_for_profile,
+    UserFiles, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument};
 use codepuppy_engine::{
@@ -50,6 +50,7 @@ use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
+use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
 
 use crate::fixtures::CountingSecrets;
@@ -94,6 +95,8 @@ pub fn sample(fixture: &str) -> Value {
 pub struct Asked {
     /// `POST /v1/cloud/jobs`, without the query.
     pub line: String,
+    /// What stood behind the `?`, as it came.
+    pub query: String,
     /// By their names in lower case.
     pub headers: BTreeMap<String, String>,
     pub bearer: Option<String>,
@@ -147,9 +150,9 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     let mut bytes = vec![0; headers.get("content-length").and_then(|length| length.parse().ok()).unwrap_or(0)];
     reader.read_exact(&mut bytes)?;
     let line = line.trim_end().trim_end_matches(" HTTP/1.1");
-    let line = line.split('?').next().unwrap();
+    let (line, query) = line.split_once('?').unwrap_or((line, ""));
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let asked = Asked { line: line.to_owned(), headers, bearer, body, bytes };
+    let asked = Asked { line: line.to_owned(), query: query.to_owned(), headers, bearer, body, bytes };
     let mut stream = stream;
     let (status, headers, body) = match answer(&asked) {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
@@ -184,6 +187,8 @@ pub struct PlatformState {
     pub uploaded: Vec<Vec<u8>>,
     /// The finished turns the website keeps, in order.
     pub archived: Vec<Value>,
+    /// The forms they came in, with their files.
+    pub archive_forms: Vec<Vec<u8>>,
     /// Who the browser signs in next. Empty: whoever the code it brings back names.
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
@@ -352,6 +357,7 @@ impl Platform {
                 let form = String::from_utf8_lossy(&asked.bytes);
                 let turn = form.split("name=\"turn\"\r\n\r\n").nth(1).unwrap().split("\r\n--").next().unwrap();
                 state.archived.push(serde_json::from_str(turn).unwrap());
+                state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -473,6 +479,12 @@ pub struct Chat {
     pub title: Option<String>,
     pub project: Option<String>,
     pub updated: Option<u64>,
+    /// The files its last turn changed so far, each as `GET /api/session/{id}/diff` says it.
+    pub changed: Vec<Value>,
+    /// Where it was taken back to, as the engine says it.
+    pub revert: Value,
+    /// Who its turns go to, as the engine was told last.
+    pub agent: Value,
 }
 
 #[derive(Default)]
@@ -486,6 +498,19 @@ pub struct EngineState {
     pub prompts: Vec<(String, String, String)>,
     /// The bodies of the prompts, as they came.
     pub posted: Vec<Value>,
+    /// The bodies of the commands, as they came.
+    pub commanded: Vec<Value>,
+    /// What every folder has, by where it is asked for: `command`, `skill`, `agent`, `mcp/resource` and
+    /// `vcs/status`.
+    pub has: BTreeMap<&'static str, Value>,
+    /// How full every chat is, as `context/usage` says it. `Null`: it cannot say, and sums up none.
+    pub context: Value,
+    /// The chats it was asked to sum up.
+    pub compacted: Vec<String>,
+    /// The files of every folder, by their paths in it.
+    pub files: Vec<String>,
+    /// This command is gone the next time it is called.
+    pub vanishing: Option<&'static str>,
     pub chats: BTreeMap<String, Chat>,
     /// Permission requests that wait for an answer.
     pub asking: Vec<Value>,
@@ -503,6 +528,8 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
+    /// It cannot say what a turn changed.
+    pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
     pub lose_next_answer: bool,
     /// Its connectors by name, with the state each is in.
@@ -515,8 +542,6 @@ pub struct EngineState {
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
     pub unlisted: bool,
-    /// What it finds in a folder, whatever is searched for.
-    pub files: Vec<String>,
     /// It cannot search a folder.
     pub unsearched: bool,
     /// It neither renames nor deletes a chat.
@@ -537,10 +562,21 @@ pub struct Engine {
     pub watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
 }
 
+/// An attached file as the engine keeps it: one that came with its bytes is there as those
+/// (`packages/core/src/session/prompt.ts`).
+fn taken_in(file: &Value) -> Value {
+    let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
+    inline.map_or_else(
+        || file.clone(),
+        |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
+    )
+}
+
 impl EngineState {
+    /// Ids that sort in the order they were given out, as those of the engine do.
     pub fn mint(&mut self, prefix: &str) -> String {
         self.minted += 1;
-        format!("{prefix}_{}", self.minted)
+        format!("{prefix}_{:06}", self.minted)
     }
 
     pub fn publish(&mut self, kind: &str, data: &Value, session: &str) {
@@ -561,6 +597,7 @@ impl EngineState {
             "metadata": payload["metadata"], "files": payload["files"],
         }));
         chat.running = true;
+        chat.changed.clear();
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
     }
@@ -617,8 +654,13 @@ impl Engine {
             }
             ("GET", ["experimental", "job"]) => data(json!([])),
             ("GET", ["fs", "find"]) if state.unsearched => refused(500, "UnknownError"),
+            ("GET", ["command" | "skill" | "agent"] | ["mcp", "resource"] | ["vcs", "status"]) => {
+                data(state.has.get(path.join("/").as_str()).cloned().unwrap_or_else(|| json!([])))
+            }
             ("GET", ["fs", "find"]) => {
-                data(state.files.iter().map(|path| json!({ "path": path, "type": "file" })).collect())
+                let wanted = asked.query.split('&').find_map(|part| part.strip_prefix("query=")).unwrap();
+                let found = state.files.iter().filter(|path| path.contains(wanted));
+                data(found.map(|path| json!({ "path": path, "type": "file" })).collect())
             }
             ("GET", ["session", "active"]) => {
                 let running = state.chats.iter().filter(|(_, chat)| chat.running);
@@ -677,7 +719,7 @@ impl Engine {
                 state.connectors.insert((*id).to_owned(), "disabled");
                 data(json!({ "status": "complete" }))
             }
-            (_, ["session", id, rest @ ..]) => {
+            (_, ["session", id, rest @ ..]) | (_, ["experimental", "session", id, rest @ ..]) => {
                 if !state.chats.contains_key(*id) {
                     return refused(404, "SessionNotFoundError");
                 }
@@ -725,6 +767,9 @@ impl Engine {
                 if !chat.model.is_null() {
                     info["model"] = chat.model.clone();
                 }
+                if !chat.revert.is_null() {
+                    info["revert"] = chat.revert.clone();
+                }
                 data(info)
             }
             ("PATCH" | "DELETE", []) if state.obstinate => refused(500, "UnknownError"),
@@ -736,20 +781,86 @@ impl Engine {
                 state.chats.remove(id);
                 done()
             }
+            // As `packages/server/src/handlers/session.ts` answers them.
+            ("GET", ["context", "usage"]) => match &state.context {
+                Value::Null => refused(500, "UnknownError"),
+                context => data(context.clone()),
+            },
+            ("GET", ["export"]) if state.mute => refused(500, "UnknownError"),
+            ("GET", ["export"]) => {
+                let mut info =
+                    json!({ "id": id, "location": chat.location, "time": { "created": NOW, "updated": NOW } });
+                if let Some(title) = &chat.title {
+                    info["title"] = json!(title);
+                }
+                data(json!({ "info": info, "messages": chat.messages }))
+            }
+            ("POST", ["compact"]) if state.context.is_null() => refused(409, "ConflictError"),
+            ("POST", ["compact"]) => {
+                state.compacted.push(id.to_owned());
+                data(json!({ "id": state.mint("msg"), "sessionID": id, "type": "compaction" }))
+            }
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()
             }
-            ("POST", ["agent"]) => done(),
+            ("POST", ["agent"]) => {
+                chat.agent = asked.body["agent"].clone();
+                done()
+            }
+            ("POST", ["command"]) => {
+                state.commanded.push(asked.body.clone());
+                let known = state.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
+                let is_there = state.vanishing.take().is_none_or(|gone| asked.body["name"] != gone);
+                let Some(command) = known.iter().find(|known| is_there && known["name"] == asked.body["name"]) else {
+                    return refused(404, "CommandNotFoundError");
+                };
+                let said = asked.body["text"].as_str().unwrap();
+                let text = format!("{} {said}", command["template"].as_str().unwrap());
+                let item = json!({
+                    "id": state.mint("msg"), "sessionID": id, "time": { "created": NOW }, "type": "user",
+                    "payload": { "text": text }, "delivery": asked.body["delivery"],
+                });
+                let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
+                state.chats.get_mut(id).unwrap().inbox.push(item.clone());
+                state.publish("session.inbox.enqueued", &queued, id);
+                state.deliver(id, &item);
+                done()
+            }
+            (_, ["revert", ..]) if chat.running => refused(409, "SessionBusyError"),
+            ("POST", ["revert", "stage"]) => {
+                let to = asked.body["messageID"].clone();
+                if !chat.messages.iter().any(|known| known["id"] == to) {
+                    return refused(404, "MessageNotFoundError");
+                }
+                chat.revert = json!({ "messageID": to, "files": [] });
+                let staged = chat.revert.clone();
+                state.publish("session.revert.staged", &json!({ "sessionID": id, "revert": staged }), id);
+                data(staged)
+            }
+            ("DELETE", ["revert"]) => {
+                chat.revert = Value::Null;
+                state.publish("session.revert.cleared", &json!({ "sessionID": id }), id);
+                done()
+            }
             ("POST", ["prompt"]) => {
+                if let Some(to) = chat.revert.take().get("messageID") {
+                    let from = chat.messages.iter().position(|known| known["id"] == *to).unwrap();
+                    chat.messages.truncate(from);
+                    state.publish("session.revert.committed", &json!({ "sessionID": id, "to": to }), id);
+                }
+                let chat = state.chats.get_mut(id).unwrap();
                 let (message, text) = (asked.body["id"].as_str().unwrap(), asked.body["text"].as_str().unwrap());
                 state.prompts.push((id.to_owned(), message.to_owned(), text.to_owned()));
                 state.posted.push(asked.body.clone());
                 let mut payload = json!({ "text": text });
-                for field in ["metadata", "files"] {
+                for field in ["metadata", "files", "agents", "skills"] {
                     if !asked.body[field].is_null() {
                         payload[field] = asked.body[field].clone();
                     }
+                }
+                for file in payload["files"].as_array_mut().into_iter().flatten() {
+                    *file = taken_in(file);
                 }
                 let item = json!({
                     "id": message, "sessionID": id, "time": { "created": NOW }, "type": "user",
@@ -789,6 +900,8 @@ impl Engine {
                 chat.inbox.retain(|queued| queued["id"] != *item);
                 done()
             }
+            ("GET", ["diff"]) if state.compares_nothing => refused(503, "ServiceUnavailableError"),
+            ("GET", ["diff"]) => data(chat.changed.clone().into()),
             ("GET", ["message"]) if state.mute => refused(500, "UnknownError"),
             ("GET", ["message"]) => data(chat.messages.iter().rev().cloned().collect()),
             ("GET", ["message", message]) => {
@@ -1112,6 +1225,7 @@ impl World {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            user_files: UserFiles::default(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()
@@ -1171,7 +1285,12 @@ pub fn until_within(
     let deadline = Instant::now() + patience;
     while !done(rt) {
         let said = host_of(rt).job_error(id_of(rt));
-        assert!(Instant::now() < deadline, "{what} did not happen; the window says {said:?} and shows {:?}", drawn(rt));
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not happen; the window says {said:?} and shows {:?}\n{}",
+            drawn(rt),
+            screen(rt)
+        );
         host_of(rt).poll_background();
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -1364,8 +1483,20 @@ pub fn ready_to_chat(world: &World, rt: &mut Runtime<WindowShell>, subject: &str
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
     choose(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host_of(rt).window_models(id_of(rt)).send_block, None);
+    // The platform's catalog lists it. Whether it runs, the engine says, which the open picker has just started.
+    until(rt, "the models of the engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(rt, Surface::Conversation);
+}
+
+/// Whether `key` is that of the words of a message. An answer is drawn block by block, and those of the tests
+/// are of one paragraph.
+pub fn is_said(key: &str) -> bool {
+    key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body")
+}
+
+/// The texts of the chat a window shows, from the first to the last.
+pub fn rows(rt: &Runtime<WindowShell>) -> Vec<String> {
+    drawn(rt).into_iter().filter(|(key, _)| is_said(key)).map(|row| row.1).collect()
 }
 
 /// Whether a row of the timeline on screen reads `text`.
@@ -1406,7 +1537,11 @@ pub struct PlainShells(pub Arc<dyn PtySupervisor>);
 
 impl PtySupervisor for PlainShells {
     fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
-        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        // What it is told of the terminal itself stays as it is.
+        let of_terminal = ["TERM", "LANG", "LC_ALL", "LC_CTYPE"];
+        let mut env = spec.env.clone();
+        env.retain(|(name, _)| of_terminal.iter().any(|known| name == known));
+        env.push(("PATH".into(), "/usr/bin:/bin".into()));
         self.0.open(lease, &PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), env, ..spec.clone() })
     }
 
@@ -1416,6 +1551,14 @@ impl PtySupervisor for PlainShells {
 
     fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
         self.0.resize(session, size)
+    }
+
+    fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.0.wake_on_output(wake);
+    }
+
+    fn is_fenced(&self, session: PtySessionHandle) -> bool {
+        self.0.is_fenced(session)
     }
 
     fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
@@ -1429,6 +1572,41 @@ impl PtySupervisor for PlainShells {
     fn shutdown(&self, deadline: Instant) -> usize {
         self.0.shutdown(deadline)
     }
+}
+
+/// The rows of the terminal the window shows, as assistive technology reads them from the drawn page.
+pub fn screen(rt: &Runtime<WindowShell>) -> String {
+    let nodes: BTreeMap<_, _> = rt.accessibility_tree().nodes.into_iter().collect();
+    let Some(terminal) = nodes.values().find(|node| node.author_id() == Some(TERMINAL_SCREEN_KEY)) else {
+        return String::new();
+    };
+    let rows = terminal.children().iter().filter_map(|row| nodes.get(row)?.value().map(str::to_owned));
+    rows.collect::<String>().trim_end().to_owned()
+}
+
+/// Opens a terminal in the window, which has the keyboard then, and returns the process of its shell.
+pub fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
+    press(rt, "workspace/terminal-new");
+    until(rt, "the terminal", |rt| focused(rt).as_deref() == Some(TERMINAL_SCREEN_KEY) && screen(rt).ends_with('$'));
+    let said = told(rt, "echo pid=$$.", |line| line.starts_with("pid=") && !line.contains('$'));
+    said.trim_start_matches("pid=").trim_end_matches('.').parse().unwrap()
+}
+
+/// Types `line` and the return key in the terminal of the window and returns the first line that `answers`.
+pub fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> bool) -> String {
+    type_text(rt, line);
+    key(rt, Key::Enter, Mods::NONE);
+    let answer =
+        |rt: &Runtime<WindowShell>| screen(rt).lines().map(str::trim).find(|line| answers(line)).map(str::to_owned);
+    until(rt, line, |rt| answer(rt).is_some());
+    answer(rt).unwrap()
+}
+
+/// Whether a process runs; one that ended and was not looked at yet does not.
+pub fn runs(process: u32) -> bool {
+    let listed = Command::new("/bin/ps").args(["-p", &process.to_string(), "-o", "stat="]).output().unwrap();
+    let state = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 /// Files with everything staged, which is what later changes are compared with.

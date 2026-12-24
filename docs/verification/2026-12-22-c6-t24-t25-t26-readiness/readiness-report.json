@@ -1,20 +1,22 @@
 {
  "schemaVersion": 1,
- "date": "2026-12-23",
+ "date": "2026-12-24",
  "specification": "alpha-work@ff38dc1",
  "productBaseline": "alpha-code@939bd1ecc0",
  "candidate": {
-  "sourceCommit": "a0cf8108e1d1896d9e807f34909636d17e817032",
+  "sourceCommit": "821279b55533d52a64907972f0fa37097672556f",
   "productTrees": {
-   "codepuppy-desktop": "745c34e02f6aff03c5c5b186c1e2da52ee726998",
-   "packages": "7f88762aadc9a7afb2f9f33996c9c31f386eb2ae"
+   "codepuppy-desktop": "dc4e2ab2278b517f698617d202e1992bc1c1b0d2",
+   "packages": "9697c59d936bb510498ba6e6199a36082c22ee6e"
   },
-  "bundleSha256": "b00780870487989adbab8a631bfc2edb1f4e28b0b9202e827ff0e521f3e780e9",
+  "bundleSha256": "80691f87fb677ea0b7e344e33f83702916927f90f13a5e614da494d56a355aeb",
   "platform": "macOS-arm64",
-  "version": "0.1.0",
-  "channel": "dev",
-  "engine": "2.2.5",
-  "node": "22.22.3"
+  "version": "0.4.0",
+  "channel": "prod",
+  "buildId": "native267",
+  "sdkMode": "ts",
+  "engine": "2.6.7",
+  "node": "24.24.0"
  },
  "evidenceLevels": [
   {
@@ -57,13 +59,13 @@
  "acceptance": [
   {
    "id": "AC-01",
-   "macOS-arm64": "open",
+   "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
    "level": "⑦",
    "evidence": [
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
-     "shows": "随包引擎 2.2.5 完成对话、审批、停止和重开续聊，模型调用了本机连接器的工具，并在对话里请求安装扩展（⑥）"
+     "shows": "随包引擎 2.6.7 完成对话、审批、停止和重开续聊，模型调用了本机连接器的工具，并在对话里请求安装扩展（⑥）"
     },
     {
      "by": "scripts/native-package/verify-candidate.ts",
@@ -75,8 +77,6 @@
     }
    ],
    "gaps": [
-    "引擎不是 2.6.7。2.6.7 的移植在隔离分支 `spike/t06-opencode-267-port@45bff53f48`：37 个接管冲突已解决，26 项实测在 Electron 的 Node 24.15.0 上全过，在 Node 22.22.3 上过 24 项。没有合入，换代要按 ADR-037#switch 单独授权",
-    "候选包带的是 Node 22.22.3，换到 2.6.7 要先换成 Node 24 以上",
     "候选包上没有对比可信与未信任项目，也没有核对模型请求里带着身份与行为说明",
     "没有出厂命令层，`/init`、`/review` 缺失，候选包也没有随带技能"
    ]
@@ -105,7 +105,7 @@
    "id": "AC-03",
    "macOS-arm64": "open",
    "windows-x64": "unverified-on-windows-device",
-   "level": "③",
+   "level": "⑥",
    "evidence": [
     {
      "by": "scripts/native-sdk-probe/verify-t12.ts",
@@ -114,10 +114,14 @@
     {
      "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
      "shows": "平台、BYOK、自定义三路在带围栏的随包引擎上都得到完整的流式回答，各用自己的密钥（⑥，经 TypeScript SDK）"
+    },
+    {
+     "by": "scripts/native-package/prove-candidates.ts",
+     "shows": "同一提交只把引擎换成 `native267RustAi` 的候选包走过同一条旅程和同一次升级，校验脚本里的 3 次模型请求都由 Rust 模块发出（⑥）"
     }
    ],
    "gaps": [
-    "生产仍用 TypeScript AI SDK。Rust SDK 只有隔离的 T07、T12 探针，ADR-037#switch 六轴门禁没有通过",
+    "交付的候选包 `native267` 仍用 TypeScript AI SDK。只把引擎换成 `native267RustAi` 的候选包走过同一条旅程和同一次升级，但切换要按 ADR-037#switch 单独决定",
     "三路的模型都由测试服务器应答，没有连过真实供应商"
    ]
   },
@@ -336,10 +340,10 @@
    "id": "AC-12",
    "macOS-arm64": "partial",
    "windows-x64": "unverified-on-windows-device",
-   "level": "②",
+   "level": "⑥",
    "evidence": [
     {
-     "by": "packages/ui-mac/src/main/native-architecture.fast.test.ts",
+     "by": "scripts/native-architecture/gates.fast.test.ts",
      "shows": "改坏真实工作区的反例被 G1–G11 与 T24 指出位置"
     },
     {
@@ -349,10 +353,14 @@
     {
      "by": "scripts/native-sdk-probe/verify-t12.ts",
      "shows": "429 与 503 的分级与不自动重试（③）"
+    },
+    {
+     "by": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs",
+     "shows": "桌面与随包的 2.6.7 引擎走完握手、对话、审批、断流和重开（⑥）"
     }
    ],
    "gaps": [
-    "没有用 2.6.7 从客户端复验。Rust 桌面与 2.6.7 的握手只在 `spike/t06-opencode-267-port@45bff53f48` 上通过，那里连的是源码起的引擎"
+    "反例改坏的是仓库源码。没有在候选包上逐项改坏、再恢复，并从窗口看到原有结果"
    ]
   },
   {
@@ -416,7 +424,7 @@
    "level": "②",
    "evidence": [
     {
-     "by": "packages/ui-mac/src/main/native-architecture.fast.test.ts",
+     "by": "scripts/native-architecture/gates.fast.test.ts",
      "shows": "逐条植入违规的真实工作区被拒，恢复后通过。这一条要求的就是静态检查"
     }
    ],
@@ -439,6 +447,10 @@
     {
      "by": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs an_older_client_…",
      "shows": "两端同时到期的任务各归各（③）"
+    },
+    {
+     "by": "scripts/native-package/verify-upgrade.ts",
+     "shows": "真实的 0.3.10 被本候选包原地替换后，旧数据逐字节未变，原生端打不开它也照常启动"
     }
    ],
    "gaps": []
@@ -535,6 +547,10 @@
      "shows": "干净安装、重启、签名清单与物料清单校验"
     },
     {
+     "by": "scripts/native-package/verify-upgrade.ts",
+     "shows": "真实的 0.3.10 发布包经自己的更新器原地换成本候选包，连换两次。被拒和中途失败的更新之后，旧应用和旧数据都没有变"
+    },
+    {
      "by": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs",
      "shows": "在线备份与损坏拒绝（③）"
     },
@@ -545,7 +561,7 @@
    ],
    "gaps": [
     "发布清单用一次性的 ed25519 测试密钥签名，应用没有 Developer ID 签名和公证",
-    "没有验证从 0.3.x 升级：候选版本 0.1.0 更低，应用标识也不同",
+    "从 0.3.10 升级是在临时目录的副本上做的，两端都换成测试标识和临时签名",
     "Windows 没有候选包"
    ]
   },
@@ -737,7 +753,7 @@
    ]
   }
  ],
- "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。107 个证明文件里，能到达已改动产品代码（`packages/ext/src/hub-bridge.ts`）的 21 个在候选包提交上重跑通过，其余 86 个的输入没有变化，沿用在 `6692a3b5fa` 上的通过结果",
+ "authorityLevelsNote": "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。107 个证明文件上次全部核对是在引擎 2.2.5 的候选包上：`6692a3b5fa` 全部通过，`a0cf8108e1` 重跑了受影响的 21 个。本候选包没有重跑这一组",
  "authorities": [
   {
    "id": "engine-data-config-sovereignty",
@@ -2853,18 +2869,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1045.6,
+     "coldFrame": 888.3,
      "warmFrame": "notApplicable",
-     "interactive": 1051.1,
-     "admission": 31.4,
-     "permissionContext": 0.0
+     "interactive": 893.5,
+     "admission": 37.5,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 60.6,
-     "firstModelRequestToToolProcessObservedMs": 51.1,
-     "firstToolProcessToNextModelObservedMs": 23.5,
-     "repeatModelRequestToToolProcessObservedMs": 32.5,
-     "repeatToolProcessToNextModelObservedMs": 17.1
+     "sendToModelServerObservedMs": 71.1,
+     "firstModelRequestToToolProcessObservedMs": 65.2,
+     "firstToolProcessToNextModelObservedMs": 24,
+     "repeatModelRequestToToolProcessObservedMs": 37.5,
+     "repeatToolProcessToNextModelObservedMs": 17.7
     },
     "invariantsAllZero": true
    },
@@ -2880,17 +2896,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.4,
-     "interactive": 13.4,
-     "admission": 29.1,
-     "permissionContext": 0.0
+     "warmFrame": 15.1,
+     "interactive": 17.3,
+     "admission": 33.7,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 56.3,
-     "firstModelRequestToToolProcessObservedMs": 51.1,
-     "firstToolProcessToNextModelObservedMs": 23.0,
-     "repeatModelRequestToToolProcessObservedMs": 32.2,
-     "repeatToolProcessToNextModelObservedMs": 17.1
+     "sendToModelServerObservedMs": 64,
+     "firstModelRequestToToolProcessObservedMs": 59.6,
+     "firstToolProcessToNextModelObservedMs": 22.8,
+     "repeatModelRequestToToolProcessObservedMs": 36.8,
+     "repeatToolProcessToNextModelObservedMs": 18.7
     },
     "invariantsAllZero": true
    },
@@ -2905,18 +2921,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1042.1,
+     "coldFrame": 872.3,
      "warmFrame": "notApplicable",
-     "interactive": 1046.8,
-     "admission": 33.8,
-     "permissionContext": 0.0
+     "interactive": 876.2,
+     "admission": 34.7,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 64.5,
-     "firstModelRequestToToolProcessObservedMs": 49.7,
-     "firstToolProcessToNextModelObservedMs": 24.8,
-     "repeatModelRequestToToolProcessObservedMs": 33.2,
-     "repeatToolProcessToNextModelObservedMs": 18.6
+     "sendToModelServerObservedMs": 71.1,
+     "firstModelRequestToToolProcessObservedMs": 56.1,
+     "firstToolProcessToNextModelObservedMs": 26.4,
+     "repeatModelRequestToToolProcessObservedMs": 36.3,
+     "repeatToolProcessToNextModelObservedMs": 19.4
     },
     "invariantsAllZero": true
    },
@@ -2932,16 +2948,16 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.3,
-     "interactive": 13.2,
-     "admission": 32.5,
-     "permissionContext": 0.0
+     "warmFrame": 15,
+     "interactive": 17.2,
+     "admission": 34.4,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 60.7,
-     "firstModelRequestToToolProcessObservedMs": 48.6,
-     "firstToolProcessToNextModelObservedMs": 24.2,
-     "repeatModelRequestToToolProcessObservedMs": 33.1,
+     "sendToModelServerObservedMs": 63.3,
+     "firstModelRequestToToolProcessObservedMs": 54.3,
+     "firstToolProcessToNextModelObservedMs": 25.2,
+     "repeatModelRequestToToolProcessObservedMs": 35.6,
      "repeatToolProcessToNextModelObservedMs": 18.9
     },
     "invariantsAllZero": true
@@ -2957,18 +2973,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1041.2,
+     "coldFrame": 876.8,
      "warmFrame": "notApplicable",
-     "interactive": 1046.2,
-     "admission": 44.7,
-     "permissionContext": 0.0
+     "interactive": 882.2,
+     "admission": 49.8,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 80.7,
-     "firstModelRequestToToolProcessObservedMs": 51.1,
-     "firstToolProcessToNextModelObservedMs": 33.9,
-     "repeatModelRequestToToolProcessObservedMs": 35.6,
-     "repeatToolProcessToNextModelObservedMs": 28.0
+     "sendToModelServerObservedMs": 86.6,
+     "firstModelRequestToToolProcessObservedMs": 53.7,
+     "firstToolProcessToNextModelObservedMs": 33.8,
+     "repeatModelRequestToToolProcessObservedMs": 36.2,
+     "repeatToolProcessToNextModelObservedMs": 26.4
     },
     "invariantsAllZero": true
    },
@@ -2984,17 +3000,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.3,
-     "interactive": 13.1,
-     "admission": 44.7,
-     "permissionContext": 0.0
+     "warmFrame": 14.9,
+     "interactive": 16.9,
+     "admission": 47.8,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 78.6,
-     "firstModelRequestToToolProcessObservedMs": 50.5,
-     "firstToolProcessToNextModelObservedMs": 33.6,
-     "repeatModelRequestToToolProcessObservedMs": 35.5,
-     "repeatToolProcessToNextModelObservedMs": 28.2
+     "sendToModelServerObservedMs": 83.7,
+     "firstModelRequestToToolProcessObservedMs": 53.1,
+     "firstToolProcessToNextModelObservedMs": 32.9,
+     "repeatModelRequestToToolProcessObservedMs": 36.5,
+     "repeatToolProcessToNextModelObservedMs": 26.6
     },
     "invariantsAllZero": true
    },
@@ -3009,18 +3025,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1041.3,
+     "coldFrame": 877.6,
      "warmFrame": "notApplicable",
-     "interactive": 1046.4,
-     "admission": 103.7,
-     "permissionContext": 0.0
+     "interactive": 881.5,
+     "admission": 60.7,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 147.3,
-     "firstModelRequestToToolProcessObservedMs": 54.7,
-     "firstToolProcessToNextModelObservedMs": 47.1,
-     "repeatModelRequestToToolProcessObservedMs": 38.5,
-     "repeatToolProcessToNextModelObservedMs": 41.3
+     "sendToModelServerObservedMs": 105.8,
+     "firstModelRequestToToolProcessObservedMs": 56.8,
+     "firstToolProcessToNextModelObservedMs": 46.9,
+     "repeatModelRequestToToolProcessObservedMs": 40.9,
+     "repeatToolProcessToNextModelObservedMs": 39.2
     },
     "invariantsAllZero": true
    },
@@ -3036,17 +3052,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.2,
-     "interactive": 13.2,
-     "admission": 103.8,
-     "permissionContext": 0.0
+     "warmFrame": 15.2,
+     "interactive": 17.4,
+     "admission": 60,
+     "permissionContext": 0
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 144.8,
-     "firstModelRequestToToolProcessObservedMs": 55.4,
-     "firstToolProcessToNextModelObservedMs": 47.2,
-     "repeatModelRequestToToolProcessObservedMs": 38.6,
-     "repeatToolProcessToNextModelObservedMs": 41.0
+     "sendToModelServerObservedMs": 102.1,
+     "firstModelRequestToToolProcessObservedMs": 58.9,
+     "firstToolProcessToNextModelObservedMs": 47.3,
+     "repeatModelRequestToToolProcessObservedMs": 41.4,
+     "repeatToolProcessToNextModelObservedMs": 39.4
     },
     "invariantsAllZero": true
    },
@@ -3061,18 +3077,18 @@
     "failures": 0,
     "timeouts": 0,
     "p50Ms": {
-     "coldFrame": 1542.9,
+     "coldFrame": 838.1,
      "warmFrame": "notApplicable",
-     "interactive": 1548.1,
-     "admission": 69.2,
-     "permissionContext": 0.0
+     "interactive": 843.8,
+     "admission": 66.7,
+     "permissionContext": 0.1
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 158.3,
-     "firstModelRequestToToolProcessObservedMs": 60.5,
-     "firstToolProcessToNextModelObservedMs": 56.5,
-     "repeatModelRequestToToolProcessObservedMs": 42.7,
-     "repeatToolProcessToNextModelObservedMs": 50.0
+     "sendToModelServerObservedMs": 153.8,
+     "firstModelRequestToToolProcessObservedMs": 63.1,
+     "firstToolProcessToNextModelObservedMs": 54.1,
+     "repeatModelRequestToToolProcessObservedMs": 44.7,
+     "repeatToolProcessToNextModelObservedMs": 46.9
     },
     "invariantsAllZero": true
    },
@@ -3088,17 +3104,17 @@
     "timeouts": 0,
     "p50Ms": {
      "coldFrame": "notApplicable",
-     "warmFrame": 11.2,
-     "interactive": 14.0,
-     "admission": 69.7,
-     "permissionContext": 0.0
+     "warmFrame": 14.8,
+     "interactive": 17.1,
+     "admission": 66.2,
+     "permissionContext": 0.1
     },
     "loopbackObservedP50Ms": {
-     "sendToModelServerObservedMs": 155.2,
-     "firstModelRequestToToolProcessObservedMs": 60.4,
-     "firstToolProcessToNextModelObservedMs": 55.9,
-     "repeatModelRequestToToolProcessObservedMs": 43.6,
-     "repeatToolProcessToNextModelObservedMs": 49.8
+     "sendToModelServerObservedMs": 148.6,
+     "firstModelRequestToToolProcessObservedMs": 61.5,
+     "firstToolProcessToNextModelObservedMs": 54.1,
+     "repeatModelRequestToToolProcessObservedMs": 44.5,
+     "repeatToolProcessToNextModelObservedMs": 46.8
     },
     "invariantsAllZero": true
    }
@@ -3120,11 +3136,10 @@
    "invariants": "13 项在 30 次运行里逐次为 0",
    "gates": "G1–G11 与 T24 全部通过",
    "open": [
-    "AC-01、AC-12：引擎是 2.2.5。2.6.7 的移植在 `spike/t06-opencode-267-port@45bff53f48`，没有合入，等换代授权",
-    "AC-03：生产没有切换到 Rust AI SDK，需要 ADR-037#switch 要求的独立决策与门禁",
+    "AC-03：交付的候选包没有换成 Rust AI SDK，需要 ADR-037#switch 要求的独立决策与门禁",
     "用户会直接遇到的能力缺口，见 `openForUsers` 与 `t24-parity-manifest.json`",
     "候选包没有在真实窗口、VoiceOver、真实钥匙串弹窗和真实账号上走过旅程。旅程的桌面一侧是测试程序里的同一份发布库",
-    "没有验证从旧版本升级。版本 0.1.0 低于已发布的 0.3.10，应用标识也不同",
+    "从 0.3.10 升级只在副本上用测试标识和临时签名验证过，没有用正式签名走过",
     "没有 Apple Developer ID 签名、公证和负责人的发布授权，发布清单用的是一次性测试密钥",
     "#2056、#2058、#2060、#2062、#2063 和本批各做了一轮独立审查，审查后的修复没有再审"
    ],

@@ -103,6 +103,7 @@ fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: Some(LastAgent { message_id: MessageId::new(id).unwrap(), agent: agent.map(str::to_owned) }),
         last_model: None,
     };

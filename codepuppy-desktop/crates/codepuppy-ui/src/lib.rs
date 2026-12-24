@@ -22,6 +22,7 @@
 pub mod columns;
 pub mod commands;
 pub mod components;
+mod diff;
 pub mod frame;
 pub mod i18n;
 pub mod icons;
@@ -29,6 +30,7 @@ pub mod native_slot;
 pub mod render;
 pub mod sidebar;
 pub mod system;
+pub mod terminal;
 pub mod theme;
 pub mod timeline;
 pub mod tokens;
@@ -39,7 +41,10 @@ pub mod widgets;
 /// re-exports and never names Rune itself.
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
-    pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+    pub use rune::{
+        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, Runtime, Tx,
+        WheelEvent,
+    };
     // Windows, links, later launches and menus of the operating system.
     /// The first statement of a `main` that may run a window: the helper of an update that opened this
     /// process hears that it runs, and with its first frame that it is up.
@@ -50,8 +55,11 @@ pub mod host {
     };
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
-    // Dialogs, the share sheet and the events `system` puts into words.
-    pub use rune::{AboutPanel, FileDialogOptions, PowerEvent, Share};
+    // The clipboard, dialogs, the share sheet and the events `system` puts into words.
+    pub use rune::{
+        AboutPanel, ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions,
+        PowerEvent, Share,
+    };
     // What the frame of a window is put together from.
     pub use rune::{Titlebar, col};
 }
@@ -61,6 +69,7 @@ pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
 pub use frame::{ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageSlot, RailToggle, WindowFrame, window_frame};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use icons::{BrandName, IconName, ProviderMark};
@@ -70,6 +79,7 @@ pub use render::{
     render_node, render_node_in, section_title_key,
 };
 pub use sidebar::{ContextualSidebar, SideButton, SideLevel, SideMark, SidePart, SideRow, SideSearch, SideSection};
+pub use terminal::{HeldKeys, TerminalAct, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key};
 pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use theme::{dress_app, risk_tone};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
@@ -119,8 +129,11 @@ pub enum Role {
     Meter,
     Progressbar,
     Separator,
+    Tree,
+    TreeItem,
     /// Only room or a line: not read.
     Presentation,
+    Terminal,
 }
 
 impl Role {
@@ -160,7 +173,10 @@ impl Role {
             Self::Meter => "meter",
             Self::Progressbar => "progressbar",
             Self::Separator => "separator",
+            Self::Tree => "tree",
+            Self::TreeItem => "treeitem",
             Self::Presentation => "presentation",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -342,15 +358,39 @@ pub enum Node {
         face: CodeFace,
         text: String,
     },
+    /// Changed files with their lines (`role="list"`), of any length: only the rows in view are drawn, as
+    /// the page around them scrolls. A press on a row arrives as [`UiIntent::Diff`] with this node's key,
+    /// and the room the rows have as [`UiIntent::Placed`].
+    Diff {
+        key: &'static str,
+        label_message: &'static str,
+        rows: std::sync::Arc<[DiffRow]>,
+    },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
     /// while the picture stays the same: its bytes then go to the graphics card once, not every frame.
+    /// `open` is what a double press asks for.
     RasterImage {
+        open: Option<&'static str>,
         key: &'static str,
         alt: String,
         width: u32,
         height: u32,
         rgba: std::sync::Arc<[u8]>,
+    },
+    /// The screen of a terminal, on a stage of its own that fills the room it has. Its keys arrive at the
+    /// window under this node's key, and what the pointer does as [`UiIntent::Terminal`].
+    Terminal {
+        key: &'static str,
+        /// What the terminal is called.
+        label: String,
+        view: std::sync::Arc<codepuppy_contracts::terminal::TerminalView>,
+        /// What the input method composes and has not written.
+        preedit: Option<String>,
+        /// Whether it has the keyboard.
+        has_focus: bool,
+        /// What the line under the screen says.
+        foot: Vec<ChoiceLabel>,
     },
     /// The place of a view the operating system draws: as wide as there is room, and empty here. Where the
     /// layout has it arrives as [`UiIntent::Placed`], again whenever it moved.
@@ -404,7 +444,9 @@ impl Node {
             | Self::VirtualList { key, .. }
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
+            | Self::Diff { key, .. }
             | Self::RasterImage { key, .. }
+            | Self::Terminal { key, .. }
             | Self::NativeRegion { key } => key,
             Self::Sidebar(sidebar) => sidebar.key,
             Self::Component(component) => component.part().key(),
@@ -430,9 +472,10 @@ impl Node {
             | Self::NativeRegion { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
-            Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
+            Self::VirtualList { .. } | Self::ActionList { .. } | Self::Diff { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
             Self::Component(component) => component.part().role(),
+            Self::Terminal { .. } => Role::Terminal,
         }
     }
 
@@ -484,7 +527,7 @@ impl Node {
             return self.children_mut().iter_mut().for_each(|child| child.show_composition(field, composition));
         }
         match self {
-            Self::Textbox { preedit, .. } => *preedit = Some(composition.to_owned()),
+            Self::Textbox { preedit, .. } | Self::Terminal { preedit, .. } => *preedit = Some(composition.to_owned()),
             // A field that shows a placeholder has no place for a composition, so it is drawn as the text box
             // it is while something is typed.
             Self::TextInput { key, label_message, value, editable: true, .. } => {
@@ -577,11 +620,15 @@ impl Node {
                 check_message(label_message)?;
                 buttons.iter().try_for_each(|button| check_message(button.message))
             }
+            Self::Diff { label_message, rows, .. } => {
+                check_message(label_message)?;
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
+            }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
             }
-            Self::NativeRegion { .. } => Ok(()),
+            Self::NativeRegion { .. } | Self::Terminal { .. } => Ok(()),
             Self::Component(component) => {
                 let mut checked = Ok(());
                 component.part().facts(&mut |fact| {
@@ -591,7 +638,9 @@ impl Node {
                         Fact::Sends(Some(UiIntent::Choose { listbox, .. })) => {
                             A11yNodeKey::new(listbox).map(|_| ()).map_err(|error| invalid(listbox, error))
                         }
-                        Fact::Sends(Some(UiIntent::Placed { .. }) | None) => Ok(()),
+                        Fact::Sends(
+                            Some(UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. }) | None,
+                        ) => Ok(()),
                     };
                     if checked.is_ok() {
                         checked = next;

@@ -25,7 +25,7 @@ use codepuppy_engine::{
 };
 use codepuppy_extensions::definition::{LoginNeed, connector_definitions};
 use codepuppy_platform::BrowserError;
-use codepuppy_session::HistorySnapshot;
+use codepuppy_session::{HistorySnapshot, PromptTransportPort};
 use codepuppy_storage::runtime_snapshot::{RuntimeEntry, RuntimePackage};
 use serde_json::json;
 
@@ -101,6 +101,11 @@ impl Runs {
         }
         if path == "GET /api/debug/location" {
             return Some(self.folders.iter().map(|folder| json!({ "directory": folder })).collect());
+        }
+        // A prompt begins with a look at its session.
+        if path.starts_with("GET /api/session/") {
+            done.push("prompt".to_owned());
+            return None;
         }
         let plugins = |is_open: bool| json!({ "data": if is_open { vec![json!({ "id": "codepuppy.ext" })] } else { Vec::new() } });
         if line == "GET /api/plugin" {
@@ -336,6 +341,7 @@ impl BrowserOpener for Engine {
 /// The connectors of `engine` over a data root whose one package has the connector `notes`.
 struct Desk {
     connectors: Arc<EngineConnectors>,
+    engine: Arc<LazyEngine>,
     root: PathBuf,
 }
 
@@ -369,8 +375,8 @@ fn desk(name: &str, engine: &Arc<Engine>) -> Desk {
     let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)));
     let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
     let lazy = Arc::new(LazyEngine::new(engine.clone(), site, clock, ids, diagnostics));
-    let connectors = EngineConnectors::new(lazy, engine.clone(), composition.runtime_snapshot.clone());
-    Desk { connectors: Arc::new(connectors), root }
+    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), composition.runtime_snapshot.clone());
+    Desk { connectors: Arc::new(connectors), engine: lazy, root }
 }
 
 fn request() -> AuthorizationRequest {
@@ -793,6 +799,70 @@ fn a_connector_of_the_users_own_stays_in_a_folder_the_engine_cannot_say_it_has_o
             (Some(json!("FAKE-package")), Some(json!("own")))
         );
     }
+}
+
+/// A step takes the tools its engine knows when it begins. So whatever the page shows as switched on the engine
+/// has before a prompt gets there, whether it only just started, never had the folder open, or was still to hear
+/// of a change that is on its way; and what is gone it does not have.
+#[test]
+fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
+    let runs = Runs { folders: vec!["/work/site", "/other"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("prompts", &engine);
+    let on = Arc::new(Mutex::new(Vec::new()));
+    let (launcher, is_on) = (EngineConnectorLauncher(Arc::clone(&desk.connectors)), Arc::clone(&on));
+    desk.engine.prepare_folders_with(move |folder| launcher.prepare(folder, &is_on.lock().unwrap()));
+    let prompt = |folder: &str| {
+        let submission = json!({ "messageId": "msg_1", "sessionId": "ses_1", "directory": folder,
+            "delivery": "queue", "text": "ask it", "parts": [] });
+        desk.engine.submit(&serde_json::from_value(submission).unwrap());
+        engine.done()
+    };
+    let notes = |root: &str| {
+        let mut launch = process("local:1", "notes", RuntimeScope::Global, Some("FAKE"));
+        launch.package.package_root = root.into();
+        launch
+    };
+    let told = |folder: &str| vec![format!("PUT notes in {folder}"), "prompt".to_owned()];
+    assert_eq!(prompt("/work/site"), ["prompt"], "nothing is on");
+
+    // Imported a moment ago; the engine is told of it on a lane of its own, which has not got to it.
+    *on.lock().unwrap() = vec![notes("/packages/one")];
+    assert_eq!(prompt("/work/site"), told("/work/site"));
+    assert_eq!(prompt("/work/site"), ["prompt"], "it has it");
+    assert_eq!(prompt("/other"), told("/other"), "another project");
+    // Set to something else, and forgotten because the engine opened the folder anew.
+    *on.lock().unwrap() = vec![notes("/packages/two")];
+    assert_eq!(prompt("/work/site"), told("/work/site"));
+    engine.said.lock().unwrap().runs.as_mut().unwrap().held.clear();
+    assert_eq!(prompt("/work/site"), told("/work/site"));
+    // One of the user's own under that name stays, and so does one that broke: nobody asked for it.
+    let own = json!({ "type": "local", "command": ["my-tracker"] });
+    let tracker = process("local:2", "tracker", RuntimeScope::Global, Some("FAKE"));
+    {
+        let mut said = engine.said.lock().unwrap();
+        let held = &mut said.runs.as_mut().unwrap().held;
+        held.insert(("/work/site".into(), "tracker".into()), (own, "connected"));
+        held.get_mut(&("/work/site".into(), "notes".into())).unwrap().1 = "failed";
+    }
+    on.lock().unwrap().push(tracker);
+    assert_eq!(prompt("/work/site"), ["prompt"]);
+
+    // Another account has an engine of its own, which knows nothing yet.
+    let runs = Runs { folders: vec!["/work/site", "/other"], ..Runs::default() };
+    engine.said.lock().unwrap().runs = Some(runs);
+    desk.engine.account_changed(AccountEpoch::new(2));
+    let both = ["PUT notes in /work/site", "PUT tracker in /work/site", "prompt"];
+    assert_eq!(prompt("/work/site"), both);
+
+    // Removed: the step must not be offered what is gone.
+    on.lock().unwrap().remove(0);
+    assert_eq!(prompt("/work/site"), ["disconnect notes in /work/site", "DELETE notes in /work/site", "prompt"]);
+
+    // An engine that cannot say what a folder has gets the prompt all the same.
+    let other = Runs { opening: BTreeMap::from([("/other", usize::MAX)]), fails: true, ..Runs::default() };
+    engine.said.lock().unwrap().runs = Some(Runs { folders: vec!["/work/site", "/other"], ..other });
+    assert_eq!(prompt("/other"), ["prompt"]);
 }
 
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.

@@ -18,6 +18,8 @@ import { expect, foreign, problems, watch } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
 const TRACE = "T22-TRACE "
+/** The one walk through the program that STEPS describes; its other test looks at the connectors alone. */
+const WALK = "one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
 const EVIDENCE_FILE = "t22-evidence.json"
 
 /** What the first start of the application goes through, in order, and what the next one does. */
@@ -104,7 +106,7 @@ async function main() {
     const environment = { ...detachedEnvironment(folder), CODEPUPPY_CANDIDATE_APP: app }
     const watched = watch(folder)
     const began = performance.now()
-    const child = Bun.spawn([program.path, "--nocapture"], { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+    const child = Bun.spawn([program.path, WALK, "--exact", "--nocapture"], { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
     const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
     const seconds = Math.round((performance.now() - began) / 100) / 10
     const seen = foreign("the journey", await watched.end(), folder, developerFolders())

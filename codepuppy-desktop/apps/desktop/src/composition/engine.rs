@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -654,7 +654,11 @@ pub struct LazyEngine {
     taken_back: Mutex<BTreeSet<UnattendedQuestion>>,
     /// Whose keys, and which data root, tell the models without an engine.
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
+    /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
+    folders: OnceLock<Box<PrepareFolder>>,
 }
+
+type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
 
 /// A question of a run nobody attends: the engine that asks, the session it asks for and its id.
 type UnattendedQuestion = (EngineGeneration, SessionId, ElicitationRequestId);
@@ -760,6 +764,7 @@ impl LazyEngine {
             unattended: Mutex::new(BTreeMap::new()),
             taken_back: Mutex::new(BTreeSet::new()),
             at_rest: None,
+            folders: OnceLock::new(),
         }
     }
 
@@ -774,6 +779,22 @@ impl LazyEngine {
     /// files, so it is never called from a frame, and only once the stored credentials were restored.
     pub fn stored_models(&self) -> StoredModels {
         self.at_rest.as_ref().map(|(account, layout)| account.stored_models(layout)).unwrap_or_default()
+    }
+
+    /// Has `prepare` called for a folder before a prompt or a run goes there, once the engine runs. A step the
+    /// engine begins takes the tools it knows at that moment, and what is switched on it knows only once it was
+    /// told: whatever goes out later than that finds it. It runs off the frame and may wait for the engine.
+    pub fn prepare_folders_with(&self, prepare: impl Fn(&CanonicalDirectory) + Send + Sync + 'static) {
+        // The composition hands it over once.
+        self.folders.set(Box::new(prepare)).ok();
+    }
+
+    /// Work is about to begin in `folder`, or in the engine's own.
+    pub(crate) fn prepare(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) {
+        let own = || engine.live.connection()?.default_directory();
+        if let (Some(prepare), Some(folder)) = (self.folders.get(), folder.or_else(own)) {
+            prepare(folder);
+        }
     }
 
     /// Hands `answers` to what starts the engines, before the first of them is started.
@@ -1080,6 +1101,7 @@ impl LazyEngine {
     /// the current one, and the receipt then says that no answer came.
     pub fn send(&self, held: HeldEngine, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
         self.try_using(held, |engine| {
+            self.prepare(engine, Some(&submission.directory));
             // Held before the prompt is sent: an engine may report the end of a short turn before it
             // answers the prompt that started it.
             let message = &submission.message_id;
@@ -1531,8 +1553,11 @@ fn unanswered<E>() -> MutationFailure<E> {
 impl PromptTransportPort for LazyEngine {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         let demand = EngineDemand::user("conversation.send");
-        self.with_engine(demand, |engine| engine.prompts.submit(submission))
-            .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
+        let submit = |engine: &EngineRuntimePorts| {
+            self.prepare(engine, Some(&submission.directory));
+            engine.prompts.submit(submission)
+        };
+        self.with_engine(demand, submit).unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
 }
 
@@ -1657,6 +1682,7 @@ impl LazyAutomation {
 impl AutomationEnginePort for LazyAutomation {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         self.call(|engine| {
+            self.engine.prepare(engine, request.workspace_directory.as_ref());
             let staged = engine.automation.stage(request);
             if !matches!(staged, Err(MutationFailure::Definite { .. })) {
                 self.engine.turn_started_in(&request.staged.session_id, engine.generation);

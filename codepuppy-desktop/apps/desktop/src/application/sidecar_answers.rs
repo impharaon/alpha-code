@@ -36,7 +36,7 @@ use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::background::HostApply;
 use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
-use super::extensions_host::{PackageCredential, PackageCredentials};
+use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
 use super::startup::ExtensionsRestore;
 use super::*;
 use crate::composition::PlatformWriteHardening;
@@ -408,6 +408,12 @@ impl SidecarAnswers {
             Err(TryLockError::WouldBlock) => true,
         };
         (!due).then(|| self.credentials.held())
+    }
+
+    /// The connectors that are on, with what each is started from. Waits for a staged start to read them.
+    /// `None` when there is no data root any more.
+    pub(crate) fn connectors_on(&self) -> Option<Vec<ConnectorLaunch>> {
+        self.packages.ask(|host| host.launches())
     }
 
     /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not

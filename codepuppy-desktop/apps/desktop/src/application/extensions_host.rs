@@ -435,6 +435,11 @@ pub trait ConnectorLauncher: Send + Sync {
     fn opened(&self, _folders: &[CanonicalDirectory], _on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
         Vec::new()
     }
+
+    /// Work is about to begin in `folder`, where whatever runs connectors by itself may have been told of `on`
+    /// or not: it has only just started, opened the folder or still to hear of a change. Returns when it was, or
+    /// when it could not be; the work begins either way, and [`Self::follow`] and [`Self::opened`] come as ever.
+    fn prepare(&self, _folder: &CanonicalDirectory, _on: &[ConnectorLaunch]) {}
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -1419,7 +1424,7 @@ impl ExtensionsHost {
     }
 
     /// The connectors that are on, with what each is started from.
-    fn launches(&self) -> Vec<ConnectorLaunch> {
+    pub fn launches(&self) -> Vec<ConnectorLaunch> {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
     }
 

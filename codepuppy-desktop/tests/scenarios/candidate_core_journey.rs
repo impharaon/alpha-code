@@ -41,7 +41,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use candidate::*;
@@ -553,9 +553,8 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     run.follow("an extension from the chat", Some(&asked), "call_install");
 }
 
-/// A connector of another tool is taken over from its file. Its tool asks the user for something in the
-/// chat, and gets what the user typed there.
-fn a_connector_asks_the_user(run: &mut Run, shared: &Shared) {
+/// A connector of another tool is taken over from its file.
+fn a_connector_is_imported(run: &mut Run, shared: &Shared) {
     let program = shared.folder.join("calendar.mjs");
     write(&program, connector_program("calendar", &shared.started()).as_bytes());
     let runtime = runtime_of(&run.machine.install);
@@ -571,18 +570,32 @@ fn a_connector_asks_the_user(run: &mut Run, shared: &Shared) {
     run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
     let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
     trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
-    go(&mut run.rt, Surface::Conversation);
+}
 
-    let code = "return await tools.calendar.ask_day({})";
-    run.asks_for("ask me for a day", ("call_day", "execute", json!({ "code": code })), "answer to the day");
+/// The tool of the connector asks the user for something in the chat, and gets what the user typed there.
+fn a_connector_asks_the_user(run: &mut Run, call: &str) {
+    go(&mut run.rt, Surface::Conversation);
+    if run.tier() != Some(Message::permission_tier(PermissionTier::Ask).key()) {
+        run.choose_tier(PermissionTier::Ask);
+    }
+    let (code, reply) = ("return await tools.calendar.ask_day({})", format!("answer to {call}"));
+    run.asks_for("ask me for a day", (call, "execute", json!({ "code": code })), &reply);
     let asked = run.card();
     press(&mut run.rt, &card("allow-once"));
     run.wait("the question", |rt| element(rt, elicitation_input(0)).is_some());
     fill(&mut run.rt, elicitation_input(0), "friday");
     press(&mut run.rt, ELICITATION_SUBMIT);
-    run.answered("answer to the day");
+    run.answered(&reply);
     assert!(run.told().contains("the user said friday"), "{}", run.told());
-    run.follow("a question of a connector", Some(&asked), "call_day");
+    run.follow("a question of a connector", Some(&asked), call);
+}
+
+/// Opens the connector on its page and presses `control` there.
+fn on_the_page_of_the_connector(run: &mut Run, control: &str) {
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "customization/tab-connectors");
+    press(&mut run.rt, "customization/installed-item");
+    press(&mut run.rt, control);
 }
 
 /// EP-04 and EP-09. A folder outside the project is the user's to open, for the engine that runs: it goes
@@ -772,7 +785,8 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     a_command_is_allowed_for_good(&mut run);
     what_is_planted_in_the_engine_allows_nothing(&mut run);
     an_extension_is_installed_from_the_chat(&mut run);
-    a_connector_asks_the_user(&mut run, shared);
+    a_connector_is_imported(&mut run, shared);
+    a_connector_asks_the_user(&mut run, "call_day");
     folders_outside_the_project(&mut run, shared);
     a_stream_is_shown_and_stopped(&mut run);
     a_broken_stream_is_caught_up(&mut run);
@@ -868,6 +882,64 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     the_application_ends(run);
 }
 
+/// The page says that a connector is there, and the next prompt asks for it at once: just imported, switched off
+/// and on again, in a project the engine never had open.
+fn a_connector_is_there_as_soon_as_the_page_says_so(machine: &Machine, shared: &Shared) {
+    let (host, activator) = machine.start();
+    let rt = window(&host, Surface::Settings);
+    let mut run = Run { machine, host, activator, rt };
+    an_account_and_models(&mut run);
+    a_project_is_opened_and_looked_at(&mut run);
+    // The engine runs and has the folder open.
+    run.machine.gateway.says_next("answer one");
+    run.send("hello");
+    run.answered("answer one");
+    a_connector_is_imported(&mut run, shared);
+    a_connector_asks_the_user(&mut run, "call_imported");
+
+    for _ in ["off", "on"] {
+        on_the_page_of_the_connector(&mut run, "customization/detail-enabled");
+    }
+    a_connector_asks_the_user(&mut run, "call_restarted");
+
+    let second = shared.folder.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    go(&mut run.rt, Surface::Workspace);
+    press(&mut run.rt, "workspace/switch");
+    fill(&mut run.rt, "workspace/folder-input", second.to_str().unwrap());
+    press(&mut run.rt, "workspace/open-folder");
+    let second = CanonicalDirectory::new(second.canonicalize().unwrap().to_str().unwrap()).unwrap();
+    let (host, id) = (run.host.clone(), id_of(&run.rt));
+    run.wait("the second project", |_| host.chat(id).is_some_and(|chat| chat.directory == second));
+    a_connector_asks_the_user(&mut run, "call_second");
+    the_application_ends(run);
+}
+
+/// The next start has an engine that was told of nothing yet. Its first prompt, sent as soon as there is a model
+/// for it, finds the connector all the same. Removed, the model is not offered it any more.
+fn a_connector_is_there_for_the_first_prompt_of_a_start(machine: &Machine) {
+    let (host, activator) = machine.start();
+    let rt = window(&host, Surface::Settings);
+    let mut run = Run { machine, host, activator, rt };
+    // The list of the models starts the engine.
+    go(&mut run.rt, Surface::Models);
+    press(&mut run.rt, "models/picker");
+    let host = run.host.clone();
+    run.wait("the model", |_| host.models_snapshot().send_block.is_none());
+    a_connector_asks_the_user(&mut run, "call_first");
+
+    on_the_page_of_the_connector(&mut run, "customization/detail-uninstall");
+    run.wait("the end of the connector", |rt| element(rt, "customization/installed-item").is_none());
+    go(&mut run.rt, Surface::Conversation);
+    run.machine.gateway.says_next("answer without it");
+    run.send("and now?");
+    run.answered("answer without it");
+    let said = machine.gateway.turns().pop().unwrap().texts("user");
+    let gone = |text: &String| text.contains("no longer available") && text.contains("`calendar`");
+    assert!(said.iter().any(gone), "{said:?}");
+    the_application_ends(run);
+}
+
 /// Whether a process of the group `id` is there.
 fn lives(id: u32) -> bool {
     Command::new("/bin/kill").args(["-0", "--", &format!("-{id}")]).output().unwrap().status.success()
@@ -905,8 +977,11 @@ fn started(name: &str, shared: &Shared, phase: u32, certificate: &Path) -> Value
     last["ids"].take()
 }
 
-/// The world around the two starts.
-fn the_world_around(name: &str) {
+/// The world around the two starts, whose last steps come back. The engines of a second one on this computer
+/// would be taken for what is left of these.
+fn the_world_around(name: &str) -> [Value; 2] {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = TempRoot::new("t22", BuildChannel::Dev);
     for part in ["data", "project"] {
         std::fs::create_dir_all(folder.path.join(part)).unwrap();
@@ -952,20 +1027,41 @@ fn the_world_around(name: &str) {
         assert_ne!(ends[0][id], ends[1][id], "{id}");
     }
     assert_ne!(ends[0]["desktopPid"], json!(std::process::id()));
-    assert_eq!(ends[0]["sessionId"], ends[1]["sessionId"], "it is the same chat");
     assert_eq!(opencode_folders(&place), before, "nobody made a folder of settings");
+    ends
+}
+
+/// The world and the number of the start this process is, unless it is the world around them.
+fn this_start(name: &str) -> Result<(Shared, u32), [Value; 2]> {
+    let Some(phase) = std::env::var_os(CHILD_PHASE) else { return Err(the_world_around(name)) };
+    let shared = serde_json::from_str(&std::env::var(SHARED).unwrap()).unwrap();
+    Ok((shared, phase.to_str().unwrap().parse().unwrap()))
 }
 
 #[test]
 fn one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one() {
     const NAME: &str = "one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one";
-    let Some(phase) = std::env::var_os(CHILD_PHASE) else { return the_world_around(NAME) };
-    let shared: Shared = serde_json::from_str(&std::env::var(SHARED).unwrap()).unwrap();
-    let phase = phase.to_str().unwrap().parse().unwrap();
+    let (shared, phase) = match this_start(NAME) {
+        Ok(start) => start,
+        Err(ends) => return assert_eq!(ends[0]["sessionId"], ends[1]["sessionId"], "it is the same chat"),
+    };
     let machine = shared.machine(phase);
     match phase {
         1 => the_first_start(&machine, &shared),
         2 => the_next_start(&machine, &shared),
+        other => panic!("nobody starts the application a {other}th time"),
+    }
+}
+
+/// AC-09, AC-14: what the page shows as installed the engine offers in the very next step.
+#[test]
+fn a_prompt_finds_every_connector_the_page_shows() {
+    const NAME: &str = "a_prompt_finds_every_connector_the_page_shows";
+    let Ok((shared, phase)) = this_start(NAME) else { return };
+    let machine = shared.machine(phase);
+    match phase {
+        1 => a_connector_is_there_as_soon_as_the_page_says_so(&machine, &shared),
+        2 => a_connector_is_there_for_the_first_prompt_of_a_start(&machine),
         other => panic!("nobody starts the application a {other}th time"),
     }
 }

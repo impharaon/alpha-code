@@ -86,7 +86,6 @@ fn window_error(error: &HostError) -> Message {
         HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Invalid(_))) => {
             Message::SettingsErrorInvalidInput
         }
-        HostError::CustomProvidersUnreadable => Message::ModelsCustomUnreadable,
         HostError::Customization(error) => customization_error(error),
         HostError::Approval(error) => approval_error(error),
         HostError::Models(error) => models_error(error),
@@ -452,7 +451,7 @@ mod tests {
                     StorageFailure::StorageFull,
                 ))),
                 HostError::CustomProvidersNotSaved(Some(CustomProvidersDocumentError::Storage(StorageFailure::Other))),
-                HostError::CustomProvidersUnreadable,
+                ModelsError::CustomProvider(CustomProviderError::Unreadable).into(),
                 ModelsError::CustomProvider(CustomProviderError::Damaged).into(),
                 ModelsError::CustomProvider(CustomProviderError::NotLoaded).into(),
                 ModelsError::CustomProvider(CustomProviderError::NoModels).into(),

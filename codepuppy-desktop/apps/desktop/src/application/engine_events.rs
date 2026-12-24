@@ -41,11 +41,21 @@ pub(super) struct ServerScope {
 }
 
 /// What an engine is started for.
+#[derive(Clone)]
 pub(super) enum Wanted {
     /// The history of a session a window opened.
     History(SessionId),
     /// The past chats of a folder.
     Chats(CanonicalDirectory),
+}
+
+impl Wanted {
+    const fn history(&self) -> Option<&SessionId> {
+        match self {
+            Self::History(session) => Some(session),
+            Self::Chats(_) => None,
+        }
+    }
 }
 
 /// What follows from the engine for others, and for its own receipts.
@@ -76,6 +86,8 @@ pub(super) struct EngineNews {
     /// when something was missed after its read began.
     wanted: BTreeSet<SessionId>,
     reading: BTreeSet<SessionId>,
+    /// Sessions an engine is started for to read their history.
+    starting: BTreeSet<SessionId>,
     /// The windows that opened a session whose history has not arrived yet, with what each was told
     /// about a read that failed.
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
@@ -162,6 +174,12 @@ impl ServerScope {
         self.news.opened.contains_key(session)
     }
 
+    /// Whether the history of `session` is on its way, or the engine that has it starts.
+    pub(super) fn is_history_due(&self, session: &SessionId) -> bool {
+        let news = &self.news;
+        [&news.starting, &news.wanted, &news.reading].into_iter().any(|due| due.contains(session))
+    }
+
     /// Whether the past chats of `directory` are on their way.
     pub(super) fn lists_chats_of(&self, directory: &CanonicalDirectory) -> bool {
         self.news.chats_wanted.contains(directory) || self.news.chats_reading.contains(directory)
@@ -196,6 +214,9 @@ impl HostCore {
                 self.server.news.questions_wanted.extend(folder);
             }
             EngineEffect::Started { window, wanted, runs } => {
+                if let Wanted::History(session) = &wanted {
+                    self.server.news.starting.remove(session);
+                }
                 match wanted {
                     Wanted::History(session) if runs => self.read_for(window, session),
                     Wanted::Chats(directory) if !runs => drop(self.server.news.chats_wanted.remove(&directory)),
@@ -212,7 +233,7 @@ impl HostCore {
             EngineEffect::ChatsListed { directory, listed } => self.chats_listed(directory, listed),
             EngineEffect::Registered => {
                 self.server.registrations += 1;
-                self.models.engine_registered();
+                self.engine_registered();
             }
         }
         Ok(())
@@ -239,6 +260,7 @@ impl HostCore {
             Wanted::History(_) => &[Scope::Account, Scope::Session],
             Wanted::Chats(_) => &[Scope::Account],
         };
+        let (history, unheard) = (wanted.history().cloned(), wanted.clone());
         let start = move || -> Settle<ServerScope> {
             let started = engine.request_blocking(owner, EngineDemand::user(subject));
             let runs = started.map(|held| drop(EngineHold::new(engine, held))).is_ok();
@@ -247,7 +269,12 @@ impl HostCore {
                 (!runs).then(|| ControlFailure::EngineOffline.into())
             })
         };
-        Ok(self.submit(Job::on(LaneName::Engine, start).asked_in(window).within(within))?)
+        let start = Job::on(LaneName::Engine, start).asked_in(window).within(within).if_lost(move |_, _, effects| {
+            effects.look_again(EngineEffect::Started { window, wanted: unheard, runs: false });
+        });
+        self.submit(start)?;
+        self.server.news.starting.extend(history);
+        Ok(())
     }
 
     /// Follows the engine without waiting: the milestones it reached join the timeline, prompts it
@@ -255,14 +282,17 @@ impl HostCore {
     /// reported is applied, and what is idle for long enough is stopped. Returns whether anything
     /// shown changed.
     pub(super) fn follow_engine(&mut self) -> bool {
-        let Some(engine) = self.server.engine.clone() else { return false };
-        engine.registry().tick();
         let before = (self.kernel.generation, self.windows.changes());
+        let Some(engine) = self.server.engine.clone() else {
+            self.follow_waiting_sends();
+            return (self.kernel.generation, self.windows.changes()) != before;
+        };
+        engine.registry().tick();
         for (milestone, at) in self.kernel.diagnostics.milestones() {
             // One the timeline has already stays as it is.
             self.kernel.timeline.mark(milestone, at, None).ok();
         }
-        self.follow_starting_sends(&engine);
+        self.follow_waiting_sends();
         self.take_over_engine();
         self.follow_events(&engine);
         self.report_viewed_folders(&engine);
@@ -281,7 +311,7 @@ impl HostCore {
             self.server.news.engine_replaced();
             self.advance_engine_generation(generation);
             self.server.registrations += 1;
-            self.models.engine_registered();
+            self.engine_registered();
             self.list_chats_of_windows();
             self.workspace.service().views_unknown();
         }

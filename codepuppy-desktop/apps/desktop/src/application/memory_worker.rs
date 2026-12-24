@@ -148,8 +148,9 @@ impl MemoryWorker {
 
     /// Queues a refresh of what engines read when the settings or the open projects changed, and a look
     /// at the memory files themselves every [`TICK_EVERY`]. A lane that is full or busy has jobs before
-    /// it that refresh as well. Nothing is read or written here.
-    fn follow(&mut self) {
+    /// it that refresh as well. Nothing is read or written here. The host asks for it whenever it takes the
+    /// results, but not while a clear removes what this would write.
+    pub fn follow(&mut self) {
         let Some(context) = self.context.clone() else { return };
         let due = context.take_due();
         let rested = self.lane.pending() == 0 && self.looked.is_none_or(|looked| looked.elapsed() >= TICK_EVERY);
@@ -188,7 +189,6 @@ impl MemoryWorker {
 
     /// Results that are ready now, in submission order. Never waits.
     pub fn drain(&mut self) -> Vec<MemoryDone> {
-        self.follow();
         let ended = self.lane.drain();
         self.settled(ended)
     }
@@ -196,7 +196,6 @@ impl MemoryWorker {
     /// Waits for every queued job and returns all results. Off the frame path only: tests, the
     /// headless smoke run, a data clear and shutdown.
     pub fn finish(&mut self) -> Vec<MemoryDone> {
-        self.follow();
         let ended = self.lane.finish();
         self.settled(ended)
     }

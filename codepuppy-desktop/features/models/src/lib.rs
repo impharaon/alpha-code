@@ -48,6 +48,8 @@ pub struct ModelRow {
 /// Why the last send did not go out, or what became of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendNotice {
+    /// It waits to be sent: for the engine, or until it is known which models there are.
+    Held,
     /// The send was stopped before the transport: the models domain has no executable target.
     Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
@@ -111,6 +113,7 @@ fn drawn_picker(props: &ViewProps) -> Option<&PickerProps> {
 
 fn notice_node(notice: SendNotice) -> Node {
     match notice {
+        SendNotice::Held => Node::Notice { key: "models/send-held", message: Message::ConversationHeld.key() },
         SendNotice::Blocked(reason) => {
             Node::Alert { key: "models/send-blocked", message: Message::send_block(reason).key() }
         }

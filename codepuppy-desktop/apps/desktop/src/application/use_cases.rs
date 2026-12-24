@@ -7,9 +7,10 @@ use super::*;
 
 /// What one use case keeps in a window.
 pub(super) trait WindowPart: Default + 'static {
-    /// The data root was emptied: nothing that was typed, chosen or told stays.
-    fn forget(&mut self) {
-        *self = Self::default();
+    /// The data root is emptied: nothing that was typed, chosen or told stays. Returns what was there.
+    #[must_use]
+    fn forget(&mut self) -> Self {
+        std::mem::take(self)
     }
 }
 
@@ -111,8 +112,9 @@ macro_rules! use_cases {
                 pub(crate) const fn $state(&self) -> &$window { &self.$state }
             )+
 
-            /// The data root was emptied.
-            pub(crate) fn forget(&mut self) { $(self.$state.forget();)+ }
+            /// The data root is emptied. Returns what was there.
+            #[must_use]
+            pub(crate) fn forget(&mut self) -> Self { Self { $($state: self.$state.forget(),)+ } }
         }
 
         $(

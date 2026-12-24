@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
@@ -39,8 +39,9 @@ use production::*;
 use support::*;
 
 const SUBJECT: &str = "acct_user_1";
-/// What a window shows of a clear that did not finish.
-const FAILED: HostError = HostError::OperationRefused(Message::AutomationRunFailed);
+/// What a window shows of a clear that removed nothing, and of one that left something behind.
+const NOT_STARTED: HostError = HostError::OperationRefused(Message::SettingsClearNotStarted);
+const INCOMPLETE: HostError = HostError::OperationRefused(Message::SettingsClearIncomplete);
 
 fn hourly_brief(outside: &Outside) -> AutomationTask {
     AutomationTask {
@@ -212,6 +213,7 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     sign_in(&host, &outside, window, SUBJECT);
     host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
     host.flush_settings();
+    host.conversation_action(window, ConversationAction::EditDraft(String::from("typed before"))).unwrap();
     let layout = root.compose().layout;
     let kept = || [LayoutKey::Settings, LayoutKey::Auth].map(|key| fs::read(layout.path(key)).ok());
     let before = kept();
@@ -220,13 +222,84 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     let ended = clear(&host, window);
     assert_eq!(kept(), before, "{ended:?}");
     assert!(matches!(ended, ClearPhase::Aborted { .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(FAILED));
+    assert_eq!(host.job_error(window), Some(NOT_STARTED));
     assert_eq!(account_of(&host).as_deref(), Some(SUBJECT));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
+    assert_eq!(host.draft(window), "typed before");
 
     terminals.left.store(0, Ordering::SeqCst);
     assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
     assert_eq!(account_of(&host), None);
+}
+
+/// An engine that an earlier process left on the data root. It ends with the test.
+#[cfg(unix)]
+struct LeftBehind(std::process::Child);
+
+#[cfg(unix)]
+impl LeftBehind {
+    /// One that nobody can end: it leads no tree of its own, and it is a tree that is ended.
+    fn that_stays(root: &TempRoot) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        fs::create_dir_all(&root.path).unwrap();
+        let engine = std::process::Command::new("/bin/sleep").arg("600").spawn().unwrap();
+        // The note a process keeps of what it started, for the next one on this data root.
+        let of = codepuppy_platform::directory_identity(&root.path).unwrap();
+        let name = codepuppy_platform::crypto::sha256(format!("{}:{}", of.device, of.inode).as_bytes()).to_hex();
+        let notes = PathBuf::from(format!("/tmp/codepuppy-{}", fs::metadata(&root.path).unwrap().uid()));
+        fs::create_dir_all(&notes).unwrap();
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+        let noted = format!(r#"[{{"pid":{},"startedMs":{started}}}]"#, engine.id());
+        fs::write(notes.join(format!("{}.children", &name[..32])), noted).unwrap();
+        Self(engine)
+    }
+
+    fn ends(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LeftBehind {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+/// An engine of a process that died cannot be ended. It may write whenever it likes, so nothing goes and the
+/// window says so. Once it has gone the clear can be asked for again and finishes.
+#[cfg(unix)]
+#[test]
+fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone() {
+    let root = TempRoot::new("clear-left-engine", BuildChannel::Dev);
+    let mut engine = LeftBehind::that_stays(&root);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = start(&outside, &root, &Arc::default());
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_settings();
+    let before = files(&root.path);
+
+    for level in [SettingsAction::ClearData, SettingsAction::ClearCredentials] {
+        host.settings_action(window, level).unwrap();
+        // It is given the time every engine has to end.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !is_over(&host) {
+            assert!(Instant::now() < deadline, "{:?}", host.clear_phase());
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stopped_at));
+        assert_eq!(host.job_error(window), Some(NOT_STARTED));
+        assert_eq!(files(&root.path), before);
+        assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 19);
+    }
+
+    engine.ends();
+    assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+    assert_eq!(host.job_error(window), None);
 }
 
 /// What goes on by itself in the application writes nothing while a clear removes: not what engines read of
@@ -404,7 +477,7 @@ fn a_clear_that_could_not_finish_says_so_after_an_account_change_and_finishes_th
     poll_until(&host, "the clear", is_over);
     let stuck = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason, .. } if reason == stuck));
-    assert_eq!(host.job_error(window), Some(FAILED));
+    assert_eq!(host.job_error(window), Some(NOT_STARTED));
     assert!(!is_empty(&root) && host.settings_snapshot().ui.unwrap().value.appearance.font_size == 19);
 
     terminals.left.store(0, Ordering::SeqCst);
@@ -432,7 +505,7 @@ fn a_clear_that_left_something_behind_takes_it_the_next_time() {
     let ended = clear(&host, window);
     allow(0o700);
     assert!(matches!(ended, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{ended:?}");
-    assert_eq!(host.job_error(window), Some(FAILED));
+    assert_eq!(host.job_error(window), Some(INCOMPLETE));
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 14, "what went is not shown");
     assert!(kept.join("one").exists());
 

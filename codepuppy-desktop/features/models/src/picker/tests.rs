@@ -55,6 +55,7 @@ fn props() -> PickerProps {
         custom_providers: vec![custom("lab", "实验室网关", true), custom("home-lab", "家里的节点", false)],
         byok_providers: vec![byok("deepseek", true), byok("zhipuai", false), byok("minimax", false)],
         form: None,
+        is_custom_damaged: false,
     }
 }
 
@@ -122,6 +123,7 @@ fn every_state_validates_and_every_key_resolves_in_both_locales() {
             form: Some(CustomProviderForm { problem: Some(FormProblem::Unconfirmed), ..editing_lab() }),
             ..props()
         },
+        PickerProps { is_custom_damaged: true, custom_providers: Vec::new(), ..props() },
         PickerProps { form: Some(key_of("zhipuai")), ..props() },
         PickerProps {
             form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..key_of("deepseek") }),
@@ -748,4 +750,18 @@ fn a_form_tells_a_save_that_failed_from_one_nobody_confirmed() {
         assert_ne!(unconfirmed, failed);
     }
     assert_eq!(said(editing_lab(), FormProblem::Unconfirmed), Message::ModelsCustomUnconfirmed.key());
+}
+
+/// Only the repair helps a damaged endpoint file. It is offered beside the reason, also under an open form.
+#[test]
+fn a_damaged_endpoint_file_is_named_with_its_repair_beside_it() {
+    let sound = view_picker(&props());
+    assert!(sound.find("models/custom-damaged").is_none() && sound.find("models/custom-repair").is_none());
+    for form in [None, Some(CustomProviderForm::default())] {
+        let props = PickerProps { is_custom_damaged: true, form, ..props() };
+        let mut rt = runtime(&props, Locale::ZhCn);
+        assert_eq!(element(&rt, "models/custom-damaged").role, "alert");
+        let intent = press(&mut rt, "models/custom-repair").unwrap();
+        assert_eq!(picker_intent_action(&props, intent), Some(PickerAction::RepairCustomProviders));
+    }
 }

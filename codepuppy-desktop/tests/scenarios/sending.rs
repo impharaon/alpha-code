@@ -20,7 +20,8 @@ use codepuppy_account::Command as AccountCommand;
 use codepuppy_contracts::entities::{MessageId, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::{
-    EngineModelFacts, ModelId, ModelSource, PreflightBlockReason, ProviderId, SendBlockReason,
+    EngineModelFacts, EngineModelRef, ModelId, ModelSource, PreflightBlockReason, ProviderId, SelectedInvalidReason,
+    SendBlockReason,
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::{LeaseOwner, Redacted};
@@ -347,7 +348,7 @@ fn a_draft_typed_in_a_new_chat_is_not_sent_for_the_message_that_waits() {
     let outside = computer(&[CHAT, REASONER]);
     let (run, gate) = begin_with_slow_models(&outside, &root);
     press_send(&run.host, run.window, "early");
-    gate.wait_entered(1);
+    poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
     run.converse(ConversationAction::NewChat);
     run.converse(ConversationAction::EditDraft(String::from("private")));
 
@@ -365,7 +366,7 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     run.attach("before.md");
     run.converse(ConversationAction::SelectTier(PermissionTier::ReadOnly));
     press_send(&run.host, run.window, "as it was pressed");
-    gate.wait_entered(1);
+    poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
 
     run.pick(REASONER);
     run.attach("after.md");
@@ -397,26 +398,24 @@ fn a_message_into_a_chat_whose_history_is_on_its_way_is_judged_by_the_model_of_t
         host.models_snapshot().engine.facts != EngineModelFacts::NotReady && host.pending_background_jobs() == 0
     });
     let generation = outside.engine.starts.lock().unwrap()[0].generation;
-    let history = |provider: &str, model: &str| HistorySnapshot {
+    let history = |model: Option<EngineModelRef>| HistorySnapshot {
         generation,
         seq: EventSeq::new(4),
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
-        last_model: Some(LastModel {
-            message_id: MessageId::new("msg_1").unwrap(),
-            model: model_ref(provider, model),
-            variant: None,
-        }),
+        last_model: model.map(|model| LastModel { message_id: MessageId::new("msg_1").unwrap(), model, variant: None }),
     };
     let session = |name: &str| SessionId::new(name).unwrap();
     let live = &outside.engine.live;
-    // One worked with a model of the platform, where nobody is signed in now, the other with the user's own.
-    live.histories
-        .lock()
-        .unwrap()
-        .extend([(session("ses_platform"), history(PLATFORM, "fable")), (session("ses_own"), history(BYOK, CHAT))]);
+    // One worked with a model of the platform, where nobody is signed in now, one with the user's own, and
+    // of the last one nobody knows.
+    live.histories.lock().unwrap().extend([
+        (session("ses_platform"), history(Some(model_ref(PLATFORM, "fable")))),
+        (session("ses_own"), history(Some(model_ref(BYOK, CHAT)))),
+        (session("ses_unsaid"), history(None)),
+    ]);
 
     let open_and_send = |name: &str, text: &str| {
         let held = live.hold_histories();
@@ -433,7 +432,7 @@ fn a_message_into_a_chat_whose_history_is_on_its_way_is_judged_by_the_model_of_t
     assert_eq!(outside.engine.prompts.submitted(), [], "nobody is signed in");
     held.open();
     run.stops_waiting();
-    let needs_login = SendBlockReason::Preflight(PreflightBlockReason::PlatformNeedsLogin);
+    let needs_login = SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin);
     assert_eq!(run.host.window_models(run.window).send_block, Some(needs_login));
     assert_eq!(run.draft(), "to the platform");
     assert_eq!(outside.engine.prompts.submitted(), []);
@@ -441,8 +440,8 @@ fn a_message_into_a_chat_whose_history_is_on_its_way_is_judged_by_the_model_of_t
     let held = open_and_send("ses_own", "on my own key");
     held.open();
     run.has_sent(&outside, &["on my own key"]);
-    // The engine says nothing of this one. It goes on with whatever the engine has for it, as before.
-    let held = open_and_send("ses_unread", "into the unknown");
+    // Its history does not say. It goes on with whatever the engine has for it, as before.
+    let held = open_and_send("ses_unsaid", "into the unknown");
     held.open();
     run.has_sent(&outside, &["on my own key", "into the unknown"]);
 }

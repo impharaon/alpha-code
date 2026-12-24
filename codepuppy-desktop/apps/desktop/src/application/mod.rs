@@ -29,7 +29,7 @@ use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_models::custom_providers::{CustomProviderEdit, CustomProvidersV1};
 use codepuppy_models::{
     AccountFacts, CatalogError, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError,
-    EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
+    EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{ProxyFence, PtySupervisor, RunningInstance, SecretSource};
@@ -240,8 +240,6 @@ pub enum HostError {
     Models(#[from] ModelsError),
     #[error(transparent)]
     Settings(#[from] SettingsError),
-    #[error("the stored custom endpoint document cannot be read, so it is left unchanged")]
-    CustomProvidersUnreadable,
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
@@ -522,7 +520,8 @@ impl DesktopHost {
 
     /// The same facts resolved for the chat `window` shows: what its pages show and its sends run on.
     pub fn window_models(&self, window: WindowId) -> ModelsSnapshot {
-        self.core.borrow().window_models(window)
+        let core = self.core.borrow();
+        core.window_models(window, &core.settings.shared_snapshot())
     }
 
     pub fn session_snapshot(&self) -> SessionSnapshot {

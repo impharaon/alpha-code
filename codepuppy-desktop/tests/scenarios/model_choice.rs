@@ -20,11 +20,13 @@ mod wave2;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT};
 use feature_models::FeatureAction as ModelsAction;
@@ -274,4 +276,134 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     press(&mut rt, NEW_CHAT);
     assert_eq!(shown(&host, &mut rt), PRO_NAME);
     assert_eq!(sent_on(&world, &mut rt, "on the default there is").1, PRO);
+}
+
+// ── the endpoints and keys of the user's own ────────────────────────────────────────────────
+
+/// Why the last press of the window failed, as its status line says it.
+fn failure(rt: &Runtime<WindowShell>) -> Option<&'static str> {
+    let said = label_of(rt, WINDOW_ERROR_KEY)?;
+    let is_said = |message: &&Message| Locale::ALL.iter().any(|to| I18nCatalog::new(*to).text(**message) == said);
+    Some(Message::ALL.iter().find(is_said).unwrap_or_else(|| panic!("no message reads {said:?}")).key())
+}
+
+fn type_endpoint(rt: &mut Runtime<WindowShell>, id: &str) {
+    press(rt, "models/custom-add");
+    fill(rt, "models/custom-id", id);
+    fill(rt, "models/custom-name", "Lab");
+    fill(rt, "models/custom-url", "https://lab.example.test/v1");
+    fill(rt, "models/custom-model", "lab-large");
+}
+
+/// Presses save and waits for its end: the form closes, or says why it stays.
+fn save_endpoint(rt: &mut Runtime<WindowShell>) {
+    press(rt, "models/custom-save");
+    until(rt, "the end of the save", |rt| element(rt, "models/custom-id").is_none() || failure(rt).is_some());
+}
+
+#[cfg(unix)]
+fn allow(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A damaged endpoint file is not one that cannot be read right now: only the repair helps, and it is where
+/// the endpoints are. It keeps the old file, and what was typed can be saved after it.
+#[test]
+fn a_damaged_endpoint_file_is_repaired_beside_the_reason_and_the_typed_endpoint_saved_after_it() {
+    let world = World::new("choice-damaged");
+    let layout = world.root.compose().layout;
+    let document = layout.path(LayoutKey::CustomProviders);
+    let damaged = br#"{"v":1,"providers":[],"cut":true}"#;
+    write(document, damaged);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    type_endpoint(&mut rt, "my-lab");
+    save_endpoint(&mut rt);
+    let reason = Some(Message::ModelsCustomDamaged.key());
+    assert_eq!((failure(&rt), says(&rt, "models/custom-damaged")), (reason, reason));
+    assert_eq!(std::fs::read(document).unwrap(), damaged, "it is not written over");
+
+    press(&mut rt, "models/custom-repair");
+    until(&mut rt, "the repair", |rt| element(rt, "models/custom-repair").is_none());
+    assert_eq!((failure(&rt), says(&rt, "models/custom-damaged")), (None, None));
+    let kept = std::fs::read_dir(layout.path(LayoutKey::Backups)).unwrap();
+    assert!(kept.map(|copy| std::fs::read(copy.unwrap().path()).unwrap()).any(|copy| copy == damaged));
+    assert_eq!(value(&rt, "models/custom-model"), "lab-large", "what was typed is still there");
+    save_endpoint(&mut rt);
+    assert_eq!((failure(&rt), entries(&rt, "models/custom-enabled")), (None, vec![String::from("Lab")]));
+}
+
+/// A file that was closed to the user when the app started is read again by the press that needs it.
+#[cfg(unix)]
+#[test]
+fn an_endpoint_file_that_can_be_read_again_takes_the_next_save() {
+    let world = World::new("choice-closed");
+    let document = world.root.compose().layout.path(LayoutKey::CustomProviders).to_path_buf();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    type_endpoint(&mut rt, "first");
+    save_endpoint(&mut rt);
+    host.shutdown(Duration::from_secs(5));
+    drop((rt, host));
+
+    allow(&document, 0o000);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    type_endpoint(&mut rt, "second");
+    save_endpoint(&mut rt);
+    assert_eq!(failure(&rt), Some(Message::ModelsCustomUnreadable.key()));
+    assert!(element(&rt, "models/custom-repair").is_none(), "nothing of it is damaged");
+    allow(&document, 0o600);
+    save_endpoint(&mut rt);
+    assert_eq!((failure(&rt), entries(&rt, "models/custom-enabled").len()), (None, 2));
+}
+
+/// A key that could not be stored says what stands in the way, and one nobody confirmed is not called lost.
+#[cfg(unix)]
+#[test]
+fn a_key_that_was_not_stored_says_why_and_one_nobody_confirmed_is_not_called_lost() {
+    let world = World::new("choice-keys");
+    let credentials = world.root.compose().layout.path(LayoutKey::ByokKeys).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&credentials).unwrap();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    press(&mut rt, "models/byok-missing#0:edit");
+    fill(&mut rt, "models/custom-key", "sk-typed-0001");
+    let mut save = |mode| {
+        allow(&credentials, mode);
+        press(&mut rt, "models/byok-save");
+        until(&mut rt, "the end of the save", |rt| node(rt, "models/custom-problem").is_some());
+        allow(&credentials, 0o700);
+        (failure(&rt).unwrap(), says(&rt, "models/custom-problem").unwrap())
+    };
+    let (closed, not_saved) = (Message::WorkspaceFileNoPermission.key(), Message::SettingsErrorWriteFailed.key());
+    assert_eq!(save(0o500), (closed, not_saved));
+    let unconfirmed = Message::AppOperationUnconfirmed.key();
+    assert_eq!(save(0o300), (unconfirmed, unconfirmed));
+}
+
+/// The endpoint is gone and its key could not go with it: the window says what stands in the way.
+#[cfg(unix)]
+#[test]
+fn a_key_that_could_not_go_with_its_endpoint_says_why() {
+    let world = World::new("choice-key-stays");
+    let credentials = world.root.compose().layout.path(LayoutKey::ByokKeys).parent().unwrap().to_path_buf();
+    let host = world.start();
+    let mut rt = window(&host, Surface::Models);
+    press(&mut rt, "models/picker");
+    type_endpoint(&mut rt, "my-lab");
+    fill(&mut rt, "models/custom-key", "sk-typed-0002");
+    save_endpoint(&mut rt);
+    assert_eq!((failure(&rt), entries(&rt, "models/custom-enabled").len()), (None, 1));
+    allow(&credentials, 0o500);
+    press(&mut rt, "models/custom-enabled#0:remove");
+    until(&mut rt, "the reason", |rt| failure(rt).is_some());
+    allow(&credentials, 0o700);
+    assert_eq!(failure(&rt), Some(Message::WorkspaceFileNoPermission.key()));
+    assert_eq!(entries(&rt, "models/custom-enabled"), [""; 0]);
 }

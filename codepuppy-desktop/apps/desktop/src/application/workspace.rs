@@ -115,8 +115,9 @@ pub(crate) struct WorkspacePart {
 
 impl WindowPart for WorkspacePart {
     /// The layout stays as it is.
-    fn forget(&mut self) {
-        *self = Self { region: self.region, ..Self::default() };
+    fn forget(&mut self) -> Self {
+        let region = self.region;
+        std::mem::replace(self, Self { region, ..Self::default() })
     }
 }
 
@@ -1509,8 +1510,11 @@ impl HostCore {
         for state in self.windows.values_mut() {
             state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
         }
-        self.restore_last_folder();
-        self.store_last_folder();
+        // While a clear removes what is stored this waits: nobody asked for it.
+        if !self.data_clear.is_running() {
+            self.restore_last_folder();
+            self.store_last_folder();
+        }
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
@@ -2794,7 +2798,7 @@ mod tests {
         {
             let mut core = host.core.borrow_mut();
             core.preview(codepuppy_preview::Command::Close { window }).unwrap();
-            core.windows.get_mut(&window).unwrap().reset_after_data_clear();
+            let _ = core.windows.get_mut(&window).unwrap().reset_for_data_clear();
         }
         settle(&host);
         act(WorkspaceAction::OpenFile { path: String::from("a.txt") });

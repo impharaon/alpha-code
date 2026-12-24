@@ -1375,7 +1375,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     let shell = others(&host).remove(0);
     let second = shell.window();
     assert!(host.window(first).unwrap().theme.is_some());
-    assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
+    assert_eq!(host.window(second).unwrap().theme, None, "the switch was of the first window only");
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
     host.flush_background();

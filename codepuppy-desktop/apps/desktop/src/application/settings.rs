@@ -46,9 +46,9 @@ pub(crate) struct SettingsWindow {
 
 impl WindowPart for SettingsWindow {
     /// The page stays at its section, and an edit that is on its way still ends the switch of the scheme.
-    fn forget(&mut self) {
+    fn forget(&mut self) -> Self {
         let (section, scheme_edit) = (self.section, self.scheme_edit);
-        *self = Self { section, scheme_edit, ..Self::default() };
+        std::mem::replace(self, Self { section, scheme_edit, ..Self::default() })
     }
 }
 
@@ -352,6 +352,7 @@ impl HostCore {
             let Some(part) = own.window(window) else { continue };
             // The edit that picked the scheme, if this was it.
             let picked = part.scheme_edit.take_if(|(edit, _)| *edit == seq).map(|(_, picked)| picked);
+            let mut is_saved = false;
             match effect {
                 WriteEffect::Committed { .. } => {
                     // An older edit landing after a newer one was refused does not answer for it.
@@ -362,6 +363,7 @@ impl HostCore {
                     part.text_drafts.retain(|field, draft| {
                         field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
                     });
+                    is_saved = picked.is_some();
                     // The window now shows its own commit; its next edit is based on it.
                     self.windows.settings_shown(window, &published.ui);
                 }
@@ -373,6 +375,15 @@ impl HostCore {
                     part.scheme_edit = picked.map(|picked| (seq, picked));
                     part.refused.refused(seq, code);
                     continue;
+                }
+            }
+            if is_saved {
+                // One that was not saved is over for every window: they all follow this one.
+                let mut own = self.own::<SettingsScope>();
+                for other in own.windows() {
+                    if let Some(part) = own.window(other) {
+                        part.unsaved_scheme = None;
+                    }
                 }
             }
             if picked.is_some() {
@@ -390,10 +401,20 @@ impl HostCore {
     pub(super) fn observe_memory(&mut self, only: Option<WindowId>) {
         self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
     }
+
+    /// What engines read of the memory follows the settings, the open projects and the files. While a clear
+    /// removes what is stored that waits for its end.
+    fn follow_memory(&mut self) {
+        if !self.data_clear.is_running() {
+            self.settings.memory.follow();
+        }
+    }
+
     /// Takes back the settings writes and memory jobs that ended, without waiting. Returns whether any did.
     pub(super) fn absorb_settings(&mut self) -> bool {
         let writes = self.settings.writer.drain();
         let written = self.absorb(writes);
+        self.follow_memory();
         let jobs = self.settings.memory.drain();
         self.absorb_memory(jobs) | written
     }
@@ -402,6 +423,7 @@ impl HostCore {
     pub(super) fn finish_settings(&mut self) {
         let writes = self.settings.writer.finish();
         self.absorb(writes);
+        self.follow_memory();
         let jobs = self.settings.memory.finish();
         self.absorb_memory(jobs);
     }
@@ -612,7 +634,10 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            feature_settings::intent_action(&core.settings_props(state, &settings, &core.window_models(window)), intent)
+            feature_settings::intent_action(
+                &core.settings_props(state, &settings, &core.window_models(window, &settings)),
+                intent,
+            )
         };
         match action {
             Some(action) => self.settings_action(window, action),
@@ -742,7 +767,6 @@ mod tests {
     use codepuppy_workspace::MemoryPorts;
 
     use super::*;
-    use crate::application::data_clear::CLEAR_FAILED;
     use crate::composition::engine::{
         EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart,
@@ -1096,7 +1120,8 @@ mod tests {
             host.settings_action(window, SettingsAction::ClearData).unwrap();
             host.flush_background();
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
-            assert_eq!(host.job_error(window), Some(if stays { CLEAR_FAILED } else { HostError::Interrupted }));
+            let not_started = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
+            assert_eq!(host.job_error(window), Some(if stays { not_started } else { HostError::Interrupted }));
             assert_eq!(root.is_filled(), Some(true), "nothing goes while something may still write");
             assert!(!is_off(&host, window, "settings/clear-data"), "it can be tried again");
             if !stays {

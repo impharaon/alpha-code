@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_platform::RootOwnership;
 use codepuppy_workspace::WipeAuthorization;
 
 use super::{CLEAR_RECHECK, ClearReceipt, ClearTicket, StepEnded, Wipe};
@@ -11,12 +12,15 @@ use crate::application::models::StoredCustomProviders;
 use crate::application::sidecar_answers::ShutAnswers;
 use crate::application::*;
 use crate::composition::PackagesLedger;
+use crate::composition::managed_engine::end_engines_left_behind;
 use crate::runtime::ResourceKind;
 
 /// What still runs as a clear begins and could write to the data root.
 #[derive(Default)]
 pub(super) struct Running {
     pub(super) engine: Option<Arc<LazyEngine>>,
+    /// The engines a process that died left on the data root are ended through it.
+    pub(super) ownership: Option<RootOwnership>,
     /// Only a data clear ends the terminals; signing out leaves the user's shells alone.
     pub(super) pty: Option<Arc<dyn PtySupervisor>>,
     /// Keeps the questions of engines out until a data clear ended, whichever way. What an engine asked
@@ -26,12 +30,14 @@ pub(super) struct Running {
 
 impl Running {
     /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
-    /// given, until `until`. Returns whether none is left. Off the frame only.
-    fn end(&self, until: Instant) -> bool {
+    /// given, until `until`. An engine an earlier process left has the time every engine has to end. Returns
+    /// whether none is left. Off the frame only.
+    pub(super) fn end(&self, until: Instant) -> bool {
         let engines = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, until));
+        let left_behind = self.ownership.as_ref().is_none_or(end_engines_left_behind);
         let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0);
         let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(until));
-        engines && terminals && answers
+        engines && left_behind && terminals && answers
     }
 
     /// The turns ended with their engines and hold nothing any more, and no answer of theirs may write.
@@ -83,10 +89,14 @@ impl Quiesce {
 
 impl Wipe {
     /// Ends what was started since, forgets the credentials of `account` and, for a data clear, empties
-    /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest.
+    /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes
+    /// while something still runs.
     pub(super) fn run(self, account: Option<Arc<AccountService>>, root: &ClearedRoot) -> ClearReceipt {
         std::thread::sleep(self.pause);
-        let quiet = self.running.end(self.until);
+        if !self.running.end(self.until) {
+            let domains = self.again.then(|| root.read());
+            return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { domains } };
+        }
         let credentials_gone = account.is_some_and(|account| account.forget_all_credentials().persisted.is_ok());
         let emptied = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             Some(leave) if self.level == ClearLevel::Data => {
@@ -96,7 +106,7 @@ impl Wipe {
             }
             _ => None,
         };
-        ClearReceipt { ticket: self.ticket, ended: StepEnded::Wiped { quiet, credentials_gone, emptied } }
+        ClearReceipt { ticket: self.ticket, ended: StepEnded::Wiped { credentials_gone, emptied } }
     }
 }
 
@@ -157,6 +167,12 @@ impl ClearedRoot {
             egress.reset();
         }
         let removed = self.wiper.wipe(authorization).is_ok();
+        Emptied { removed, domains: self.read() }
+    }
+
+    /// Reads every domain from what is there now.
+    pub(super) fn read(&self) -> Box<ClearedDomains> {
+        self.diagnostics.frame().note_blocking();
         // A missing document reads as the defaults; a read failure leaves it unread and says so.
         self.settings.reload().ok();
         let mut approvals = ApprovalDesk::new(self.fence.clone(), Some(self.journal.clone()));
@@ -169,13 +185,12 @@ impl ClearedRoot {
             host.view()
         };
         self.cloud.reset();
-        let domains = Box::new(ClearedDomains {
+        Box::new(ClearedDomains {
             engine: self.registration.snapshot(),
             custom: self.custom.read_document(),
             approvals,
             extensions: self.reopen_ledger(self.packages.open()),
             automation,
-        });
-        Emptied { removed, domains }
+        })
     }
 }

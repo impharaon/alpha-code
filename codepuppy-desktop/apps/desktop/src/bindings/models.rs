@@ -172,6 +172,7 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
         // Which of them have a key, and what the window typed; the shell adds both.
         byok_providers: Vec::new(),
         form: None,
+        is_custom_damaged: false,
     }
 }
 

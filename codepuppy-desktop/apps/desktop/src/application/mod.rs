@@ -576,6 +576,8 @@ struct WorkspaceScope {
     roots: WorkspaceRoots,
     /// The workspace a new window composes in; `None` until one was chosen. Never the data root.
     default_directory: Option<CanonicalDirectory>,
+    /// The files and the git of the open folders. Off the frame only.
+    disk: codepuppy_workspace::FolderDisk,
     facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
     running_terminals: BTreeSet<LeaseId>,
     /// Runs the terminals; `None` when nothing can. The registry ends a session with its lease.
@@ -789,6 +791,7 @@ impl DesktopHost {
             preview_reader,
             engine,
             workspace_fs,
+            workspace_disk,
             pty,
             account_link,
             diagnostics,
@@ -958,6 +961,7 @@ impl DesktopHost {
                 )),
                 roots,
                 default_directory,
+                disk: workspace_disk,
                 facts: BTreeMap::new(),
                 running_terminals: BTreeSet::new(),
                 pty,

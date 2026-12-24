@@ -2,14 +2,22 @@
 //! reads the published snapshots as they are, decides nothing and holds no handle that could
 //! change either domain.
 
+use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
+use codepuppy_automation::DomainError as AutomationDomainError;
+use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_models::Snapshot as ModelsSnapshot;
 use codepuppy_settings::Snapshot as SettingsSnapshot;
+use codepuppy_storage::AppStateWriteError;
 use codepuppy_ui::{Message, Node};
 
 use crate::application::HostError;
 use crate::application::automation_host::AutomationError;
+use crate::bindings::workspace;
+use crate::runtime::TaskSubmitError;
 
 pub const FOLLOWUP_KEY: &str = "app/status-followup";
 pub const MODELS_KEY: &str = "app/status-models";
@@ -34,31 +42,149 @@ pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSu
     StatusSummary { followup, models }
 }
 
-/// The catalogue message closest to why a window's press failed.
+/// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
+/// same way share theirs.
 fn window_error(error: &HostError) -> Message {
     use codepuppy_preview::DomainError as PreviewError;
-    use codepuppy_session::ControlFailure;
+    use codepuppy_session::{ControlFailure, DomainError as SessionError};
     use codepuppy_settings::DomainError as SettingsError;
-    use codepuppy_workspace::DomainError as WorkspaceError;
     match error {
         HostError::OperationRefused(message) => *message,
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
         }
-        HostError::Busy(_) | HostError::CustomProvidersNotSaved(_) | HostError::Customization(_) => {
-            Message::SettingsErrorWriteFailed
+        // Nothing was accepted; what was typed or chosen is still there.
+        HostError::Busy(TaskSubmitError::QueueFull) | HostError::Session(SessionError::SubmissionInFlight) => {
+            Message::AppBusy
         }
+        HostError::Busy(TaskSubmitError::WorkerStopped) => Message::AppWorkerStopped,
+        // It was accepted, and nobody can say what became of it.
+        HostError::Interrupted | HostError::Control(ControlFailure::Unconfirmed) => Message::AppOperationUnconfirmed,
+        HostError::CustomProvidersNotSaved(_) | HostError::Customization(_) => Message::SettingsErrorWriteFailed,
         HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
         HostError::Settings(SettingsError::DocumentCorrupt) | HostError::CustomProvidersUnreadable => {
             Message::SettingsErrorReadFailed
         }
-        // A folder that cannot be opened leaves the window where it was: another one has to be chosen.
-        HostError::NoWorkspace | HostError::Workspace(WorkspaceError::Identity(_)) => Message::WorkspaceChoose,
+        HostError::NoWorkspace => Message::WorkspaceChoose,
+        HostError::Workspace(error) => workspace::error_message(error),
+        HostError::NoChatSession => Message::ConversationNoChat,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
         HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
         HostError::Preview(PreviewError::NotAuthorised) => Message::WorkspacePreviewNotAuthorised,
-        HostError::Preview(_) => Message::WorkspacePreviewFailed,
-        _ => Message::AutomationRunFailed,
+        HostError::Preview(PreviewError::IntegrityMismatch) => Message::WorkspaceIntegrityMismatch,
+        HostError::Preview(PreviewError::TooLarge) => Message::WorkspacePreviewTooLarge,
+        HostError::Preview(PreviewError::UnsupportedProfile) => Message::WorkspacePreviewUnsupported,
+        HostError::Preview(PreviewError::NoHistory) => Message::WorkspacePreviewFailed,
+        HostError::Account(error) => account_error(error),
+        HostError::Gateway(error) => gateway_error(*error),
+        HostError::AccountUnavailable => Message::AccountUnreachable,
+        HostError::Cloud(error) => cloud_error(error),
+        HostError::CloudOffline => Message::CloudUnreachable,
+        HostError::Automation(AutomationError::LedgerUnreadable(_)) => Message::AppRecordUnreadable,
+        HostError::Automation(AutomationError::Domain(error)) => automation_error(error),
+        HostError::AppState(AppStateWriteError::Corrupt | AppStateWriteError::Read(_)) => Message::AppRecordUnreadable,
+        HostError::AppState(AppStateWriteError::Write(failure)) => write_error(failure),
+        HostError::Session(
+            SessionError::NoDraft
+            | SessionError::UnknownSubmission
+            | SessionError::UnknownSession
+            | SessionError::StaleSnapshot
+            | SessionError::Dock(_),
+        ) => Message::AppItemChanged,
+        HostError::Control(ControlFailure::Refused)
+        | HostError::Session(SessionError::IdMint(_))
+        | HostError::AppState(AppStateWriteError::Conflict)
+        | HostError::UnknownWindow
+        | HostError::RandomSource
+        | HostError::DeepLink(_)
+        | HostError::Clear(_)
+        | HostError::Approval(_)
+        | HostError::Models(_) => Message::AppOperationFailed,
+    }
+}
+
+/// Nothing was stored.
+const fn storage_error(failure: StorageFailure) -> Message {
+    match failure {
+        StorageFailure::StorageFull => Message::WorkspaceDiskFull,
+        StorageFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
+        StorageFailure::NotAFile
+        | StorageFailure::OutsideDataRoot
+        | StorageFailure::Interrupted
+        | StorageFailure::Other => Message::SettingsErrorWriteFailed,
+    }
+}
+
+const fn write_error(failure: &MutationFailure<StorageFailure>) -> Message {
+    match failure {
+        MutationFailure::Definite { error } => storage_error(*error),
+        MutationFailure::Ambiguous { .. } => Message::AppOperationUnconfirmed,
+    }
+}
+
+const fn gateway_error(error: GatewayError) -> Message {
+    match error {
+        GatewayError::BrowserFailed => Message::AccountBrowserFailed,
+        GatewayError::Refused => Message::AccountSignInIncomplete,
+        GatewayError::Unavailable | GatewayError::Unreachable => Message::AccountUnreachable,
+    }
+}
+
+const fn account_error(error: &AccountError) -> Message {
+    match error {
+        AccountError::NotSignedIn | AccountError::Credential(CredentialError::NotHeld(_)) => {
+            Message::AccountSignedOutPrompt
+        }
+        AccountError::ReauthRequired | AccountError::Credential(CredentialError::Expired(_)) => {
+            Message::AccountReauthRequired
+        }
+        AccountError::StaleEpoch | AccountError::UnknownRenewalTicket => Message::AccountChanged,
+        AccountError::RenewalFailed => Message::AccountUnreachable,
+        AccountError::Gateway(error) => gateway_error(*error),
+        AccountError::CredentialStore(failure) => write_error(failure),
+        AccountError::Endpoints(_) => Message::SettingsErrorInvalidInput,
+        AccountError::PkceMissing
+        | AccountError::PkceStateMismatch
+        | AccountError::PkceExpired
+        | AccountError::Credential(_) => Message::AccountSignInIncomplete,
+    }
+}
+
+const fn cloud_error(error: &CloudError) -> Message {
+    match error {
+        CloudError::Unreachable => Message::CloudUnreachable,
+        CloudError::Refused(CloudFailure::Unauthorized) => Message::AccountReauthRequired,
+        CloudError::Refused(CloudFailure::PaymentRequired) => Message::ModelsSelectedNeedsCredit,
+        CloudError::Refused(CloudFailure::RateLimited) => Message::CloudRateLimited,
+        CloudError::Limits(_) | CloudError::Payload(_) => Message::CloudOverLimit,
+        CloudError::StaleEpoch => Message::AccountChanged,
+        CloudError::Storage(failure) => storage_error(*failure),
+        CloudError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
+        CloudError::CorruptState => Message::AppRecordUnreadable,
+        CloudError::UploadChanged
+        | CloudError::UnknownRequest
+        | CloudError::UnknownJob
+        | CloudError::InvalidState
+        | CloudError::TicketExpired => Message::AppItemChanged,
+        _ => Message::CloudRefused,
+    }
+}
+
+const fn automation_error(error: &AutomationDomainError) -> Message {
+    match error {
+        AutomationDomainError::AlreadyRunning => Message::AutomationAlreadyRunning,
+        AutomationDomainError::UnattendedUnconfirmed => Message::AutomationNotStarted,
+        AutomationDomainError::BlankTask => Message::AutomationTaskBlank,
+        AutomationDomainError::InvalidSchedule | AutomationDomainError::InvalidIdentifier(_) => {
+            Message::SettingsErrorInvalidInput
+        }
+        AutomationDomainError::Storage(failure) => storage_error(*failure),
+        AutomationDomainError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
+        AutomationDomainError::CorruptState => Message::AppRecordUnreadable,
+        AutomationDomainError::UnknownAutomation
+        | AutomationDomainError::UnknownRun
+        | AutomationDomainError::InvalidState
+        | AutomationDomainError::NoReport => Message::AppItemChanged,
     }
 }
 
@@ -74,6 +200,7 @@ pub fn view(summary: &StatusSummary, failure: Option<&HostError>) -> Node {
 
 #[cfg(test)]
 mod tests {
+    use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
     use codepuppy_settings::DomainError as SettingsError;
 
@@ -86,5 +213,111 @@ mod tests {
         let conflict = HostError::from(SettingsError::Write(SettingsWriteError::RevisionConflict));
         assert_eq!(window_error(&conflict), Message::SettingsErrorRevisionConflict);
         assert_eq!(window_error(&SettingsError::DocumentCorrupt.into()), Message::SettingsErrorReadFailed);
+    }
+
+    /// Per domain, failures the user gets out of in different ways: each line has words of its own.
+    #[test]
+    fn failures_with_another_next_step_have_other_words_and_none_only_says_failed() {
+        use codepuppy_preview::DomainError as PreviewError;
+        use codepuppy_session::ControlFailure;
+        use codepuppy_workspace::{DomainError as WorkspaceError, FileError, FileFailure, GitError};
+        let unconfirmed = || MutationFailure::Ambiguous {
+            correlation_id: String::new(),
+            cause: AmbiguousCause::DurabilityUnconfirmed,
+        };
+        let file = |error: FileError| HostError::Workspace(error.into());
+        let git = |error: GitError| HostError::Workspace(error.into());
+        let domains: [Vec<HostError>; 7] = [
+            vec![
+                file(FileError::Protected),
+                file(FileError::NotInFolder),
+                file(FileError::NoText),
+                file(FileError::ChangedOutside),
+                file(FileError::Gone),
+                file(FileError::FolderGone),
+                file(FileError::NoPermission),
+                file(FileError::Full),
+                file(FileError::Device),
+                file(FileError::Unconfirmed),
+                WorkspaceError::NotListed(FileFailure::NoPermission).into(),
+                git(GitError::Missing),
+                git(GitError::Refused),
+                git(GitError::TimedOut),
+                git(GitError::TooLarge),
+                WorkspaceError::TerminalNotStarted.into(),
+                WorkspaceError::TerminalEnded.into(),
+                WorkspaceError::ReleaseFailed.into(),
+                HostError::NoWorkspace,
+            ],
+            vec![
+                PreviewError::NotAuthorised.into(),
+                PreviewError::IntegrityMismatch.into(),
+                PreviewError::TooLarge.into(),
+                PreviewError::UnsupportedProfile.into(),
+                PreviewError::NoHistory.into(),
+            ],
+            vec![
+                AccountError::NotSignedIn.into(),
+                AccountError::ReauthRequired.into(),
+                AccountError::RenewalFailed.into(),
+                AccountError::PkceExpired.into(),
+                AccountError::StaleEpoch.into(),
+                AccountError::CredentialStore(MutationFailure::definite(StorageFailure::StorageFull)).into(),
+                AccountError::CredentialStore(MutationFailure::definite(StorageFailure::Other)).into(),
+                AccountError::CredentialStore(unconfirmed()).into(),
+                GatewayError::BrowserFailed.into(),
+            ],
+            vec![
+                CloudError::Unreachable.into(),
+                CloudError::Refused(CloudFailure::Unauthorized).into(),
+                CloudError::Refused(CloudFailure::PaymentRequired).into(),
+                CloudError::Refused(CloudFailure::RateLimited).into(),
+                CloudError::Refused(CloudFailure::Forbidden).into(),
+                CloudError::StaleEpoch.into(),
+                CloudError::UnknownJob.into(),
+                CloudError::StorageUnconfirmed.into(),
+                CloudError::CorruptState.into(),
+            ],
+            vec![
+                AutomationError::EngineOffline.into(),
+                AutomationDomainError::AlreadyRunning.into_host(),
+                AutomationDomainError::UnattendedUnconfirmed.into_host(),
+                AutomationDomainError::BlankTask.into_host(),
+                AutomationDomainError::InvalidSchedule.into_host(),
+                AutomationDomainError::Storage(StorageFailure::Other).into_host(),
+                AutomationDomainError::StorageUnconfirmed.into_host(),
+                AutomationDomainError::CorruptState.into_host(),
+                AutomationDomainError::UnknownAutomation.into_host(),
+            ],
+            vec![
+                HostError::Busy(TaskSubmitError::QueueFull),
+                HostError::Busy(TaskSubmitError::WorkerStopped),
+                HostError::Interrupted,
+                HostError::RandomSource,
+            ],
+            vec![
+                ControlFailure::EngineOffline.into(),
+                ControlFailure::Unconfirmed.into(),
+                ControlFailure::Refused.into(),
+                HostError::NoChatSession,
+                codepuppy_session::DomainError::UnknownSession.into(),
+            ],
+        ];
+        for failures in domains {
+            let words: std::collections::BTreeSet<&str> =
+                failures.iter().map(|failure| window_error(failure).key()).collect();
+            assert_eq!(words.len(), failures.len(), "{failures:?}: {words:?}");
+            assert!(!words.contains(Message::AutomationRunFailed.key()), "{failures:?}");
+        }
+    }
+
+    trait IntoHost {
+        fn into_host(self) -> HostError;
+    }
+
+    impl IntoHost for AutomationDomainError {
+        fn into_host(self) -> HostError {
+            AutomationError::from(self).into()
+        }
     }
 }

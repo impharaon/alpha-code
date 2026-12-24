@@ -162,6 +162,7 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::NotAuthorised,
         PreviewPaneState::IntegrityMismatch,
         PreviewPaneState::Unsupported,
+        PreviewPaneState::TooLarge,
         PreviewPaneState::Failed,
     ]
 }
@@ -186,9 +187,13 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
     for tab in WorkspaceTab::ALL {
         for state in preview_states() {
             for directory in [None, Some(directory())] {
-                for auto_save in
-                    [AutoSaveStatus::Off, AutoSaveStatus::Saving, AutoSaveStatus::Saved, AutoSaveStatus::Failed]
-                {
+                for auto_save in [
+                    AutoSaveStatus::Off,
+                    AutoSaveStatus::Saving,
+                    AutoSaveStatus::Saved,
+                    AutoSaveStatus::Failed,
+                    AutoSaveStatus::Unconfirmed,
+                ] {
                     let props = ViewProps {
                         tab,
                         directory: directory.clone(),
@@ -598,6 +603,7 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
         selected: Some(3),
         changed: true,
         saving: false,
+        problem: None,
         diff: vec![
             DiffLineView { kind: DiffLineKind::Removed, text: String::from("three") },
             DiffLineView { kind: DiffLineKind::Added, text: String::from("3") },
@@ -641,6 +647,36 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
     let rt = runtime(view(&away), Locale::ZhCn);
     assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("终端"));
     assert_eq!(intent_action(&away, UiIntent::Command(EDIT_FILE_COMMAND)), Some(FeatureAction::EditFile));
+}
+
+#[test]
+fn an_edit_that_is_not_in_its_file_says_why_and_offers_the_one_way_out() {
+    use DraftStep::{LookUp, Overwrite, Recreate, Save};
+    for (step, key, label, discard, action) in [
+        (Save, "workspace/file-save", "保存文件", "放弃修改", FeatureAction::SaveFile),
+        (LookUp, "workspace/file-save", "核对保存结果", "放弃修改", FeatureAction::SaveFile),
+        (Overwrite, "workspace/file-overwrite", "覆盖保存", "使用磁盘版本", FeatureAction::OverwriteFile),
+        (Recreate, "workspace/file-overwrite", "重新创建", "放弃修改", FeatureAction::OverwriteFile),
+    ] {
+        let problem = Some(DraftProblemView { message: Message::WorkspaceDiskFull, step });
+        // What is typed may say what the disk does by now: the way out is there all the same.
+        let draft = DraftView { lines: vec![(0, String::new())], line_count: 1, problem, ..DraftView::default() };
+        let props = ViewProps { draft: Some(draft.clone()), ..page() };
+        let tree = view(&props);
+        assert_eq!((tree.validate(), I18nCatalog::new(Locale::EnUs).missing_keys(&tree)), (Ok(()), Vec::new()));
+        let mut rt = runtime(tree, Locale::ZhCn);
+        let said = a11y(&rt, "workspace/draft-problem");
+        assert_eq!((said.role(), said.label()), (A11yRole::Alert, Some("磁盘空间不足，腾出空间后再试")));
+        assert_eq!((a11y(&rt, key).label(), a11y(&rt, "workspace/file-discard").label()), (Some(label), Some(discard)));
+        let intent = press(&mut rt, key).unwrap();
+        assert_eq!(intent_action(&props, intent), Some(action), "{step:?}");
+
+        // The other command writes over something the page does not show, so nothing asks for it.
+        let other = if key == "workspace/file-save" { OVERWRITE_FILE_COMMAND } else { SAVE_FILE_COMMAND };
+        assert_eq!(intent_action(&props, UiIntent::Command(other)), None, "{step:?}");
+        let saving = ViewProps { draft: Some(DraftView { saving: true, ..draft }), ..props };
+        assert_eq!(intent_action(&saving, intent), None, "one at a time");
+    }
 }
 
 #[test]

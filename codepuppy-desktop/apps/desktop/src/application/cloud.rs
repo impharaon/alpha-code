@@ -1699,7 +1699,7 @@ mod tests {
     use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
     use codepuppy_engine::sidecar_wire::CloudCallContext;
     use codepuppy_models::{CatalogModel, EngineModelsSnapshot, ModelCatalog};
-    use codepuppy_platform::filesystem::{TreeRowKind, list_tree};
+    use codepuppy_platform::filesystem::list_tree;
     use codepuppy_platform::{
         CloudCredentialPort, CloudRouteTable, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse,
         PlatformCloudTransport, TransportFailure,
@@ -1932,8 +1932,10 @@ mod tests {
             let root = CanonicalDirectory::new(self.0.to_str().unwrap()).unwrap();
             let mut open = BTreeSet::new();
             loop {
-                let (folders, files): (Vec<_>, Vec<_>) =
-                    list_tree(&root, &open).unwrap().into_iter().partition(|row| row.kind == TreeRowKind::Folder);
+                let (folders, files): (Vec<_>, Vec<_>) = list_tree(&root, &open)
+                    .unwrap()
+                    .into_iter()
+                    .partition(|row| row.kind == codepuppy_workspace::TreeRowKind::Folder);
                 let folders = folders.into_iter().map(|row| row.path).collect();
                 if folders == open {
                     let mut files: Vec<_> =

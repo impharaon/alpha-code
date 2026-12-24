@@ -34,10 +34,11 @@ use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WriteHardening, data_root_memory_dir, resolve_data_layout,
+    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WorkspaceFileStore, WriteHardening, data_root_memory_dir,
+    resolve_data_layout,
 };
 use codepuppy_ui::Locale;
-use codepuppy_workspace::{MemoryPorts, WorkspaceFsPorts};
+use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
 
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -77,6 +78,16 @@ impl WriteHardening for PlatformWriteHardening {
 
     fn sync_directory(&self, directory: &Path) -> io::Result<()> {
         codepuppy_platform::sync_directory(directory)
+    }
+}
+
+/// The files and the git of this computer, for the folders that are open.
+pub(crate) fn system_disk() -> FolderDisk {
+    let keep_permissions = codepuppy_platform::pty::keep_permissions;
+    FolderDisk {
+        files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
+        store: Arc::new(WorkspaceFileStore::new(Arc::new(PlatformWriteHardening), keep_permissions)),
+        git: Arc::new(codepuppy_platform::PlatformFolderGit),
     }
 }
 
@@ -261,6 +272,7 @@ impl Composition {
             preview_authority,
             engine,
             workspace_fs,
+            workspace_disk,
             pty,
             customization,
             preview_reader,
@@ -310,6 +322,7 @@ impl Composition {
             preview_views,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
+            workspace_disk: workspace_disk.unwrap_or_else(system_disk),
             pty,
             account_link,
             diagnostics,
@@ -432,6 +445,8 @@ pub struct HostEnvironment {
     pub engine: Option<Arc<LazyEngine>>,
     /// How a chosen directory becomes a workspace; `None` takes its spelling as it is.
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
+    /// The files and the git of the open folders; `None` uses those of this computer.
+    pub workspace_disk: Option<FolderDisk>,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -476,6 +491,7 @@ impl HostEnvironment {
             preview_authority: None,
             engine: None,
             workspace_fs: None,
+            workspace_disk: None,
             pty: None,
             customization: None,
             preview_reader: None,
@@ -544,6 +560,7 @@ pub(crate) struct HostParts {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
+    pub workspace_disk: FolderDisk,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,

@@ -224,7 +224,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     state.reset_after_data_clear();
 
     let parts = &state.parts;
-    assert!(parts.models().form().is_none() && parts.extensions().import_input.is_empty());
+    assert!(parts.models().form().is_none() && parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("", ""));
     assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (None, ""));
     assert_eq!(parts.automation().selected(), None);

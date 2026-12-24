@@ -201,7 +201,7 @@ impl DesktopHost {
     ) -> Option<(feature_customization::CustomizationChannel, Option<feature_customization::ItemRef>)> {
         let core = self.core.borrow();
         let page = core.windows.get(&window)?.parts.extensions();
-        Some((page.channel, page.selected.clone()))
+        Some((page.channel(), page.selected().cloned()))
     }
 
     /// The automation selected on `window`'s automations page.

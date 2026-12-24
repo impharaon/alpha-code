@@ -196,7 +196,7 @@ impl WindowState {
             Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
                 .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
             Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
-                .then_some((PageTextField::Import, self.parts.extensions().import_input.as_str())),
+                .then_some((PageTextField::Import, self.parts.extensions().import_input())),
             Surface::Settings | Surface::Account => None,
         }
     }

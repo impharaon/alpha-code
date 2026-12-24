@@ -59,12 +59,12 @@ pub(super) struct ExtensionsScope {
 /// The window-local choices of the Customization Center.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomizationWindow {
-    pub channel: CustomizationChannel,
-    pub selected: Option<ItemRef>,
+    channel: CustomizationChannel,
+    selected: Option<ItemRef>,
     /// What the window typed for the options of the selected entry and has not saved, by option.
-    pub option_drafts: BTreeMap<String, Redacted<String>>,
+    option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
-    pub import_input: String,
+    import_input: String,
     /// The presses of the window that are not answered yet, by their number.
     waiting: BTreeSet<u64>,
     /// What the last of the others ended in, as the page says it.
@@ -74,6 +74,23 @@ pub struct CustomizationWindow {
 impl WindowPart for CustomizationWindow {}
 
 impl CustomizationWindow {
+    pub const fn channel(&self) -> CustomizationChannel {
+        self.channel
+    }
+
+    pub const fn selected(&self) -> Option<&ItemRef> {
+        self.selected.as_ref()
+    }
+
+    /// What the window typed for `option` of the selected entry and has not saved.
+    pub fn option_draft(&self, option: &str) -> Option<&Redacted<String>> {
+        self.option_drafts.get(option)
+    }
+
+    pub fn import_input(&self) -> &str {
+        &self.import_input
+    }
+
     /// What the page says of the presses of the window: that one is on its way, or what the last ended in.
     pub fn notice(&self) -> Option<Message> {
         if self.waiting.is_empty() { self.said } else { Some(Message::CommonLoading) }
@@ -667,15 +684,14 @@ impl HostCore {
             .submit(change.asked_in(window).if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))?)
     }
 
-    /// Runs the first step of a press of `window`, which says that it is on its way until it is answered.
-    fn begin_press(
-        &mut self,
-        window: WindowId,
-        first: impl FnOnce(&mut Self, Press) -> Result<Job<ExtensionsScope>, HostError>,
-    ) -> Result<(), HostError> {
-        let press = self.own::<ExtensionsScope>().press(window)?;
-        let step = first(self, press)?;
-        self.submit(step)?;
+    fn press_in(&mut self, window: WindowId) -> Result<Press, HostError> {
+        self.own::<ExtensionsScope>().press(window)
+    }
+
+    /// Runs `first`, the first step of `press`. Its window says that it is on its way until it is answered.
+    fn begin_press(&mut self, press: Press, first: Job<ExtensionsScope>) -> Result<(), HostError> {
+        let window = press.window;
+        self.submit(first)?;
         if let Some(page) = self.own::<ExtensionsScope>().window(window) {
             page.waiting.insert(press.number);
             page.said = None;
@@ -909,9 +925,15 @@ impl DesktopHost {
                 page.option_drafts.insert(key, Redacted::new(on.to_string()));
             }
             CustomizationAction::SaveOptions(item) => {
-                core.begin_press(window, |core, press| core.save_options(press, item))?;
+                let press = core.press_in(window)?;
+                let save = core.save_options(press, item)?;
+                core.begin_press(press, save)?;
             }
-            CustomizationAction::Import => core.begin_press(window, HostCore::import_file)?,
+            CustomizationAction::Import => {
+                let press = core.press_in(window)?;
+                let read = core.import_file(press)?;
+                core.begin_press(press, read)?;
+            }
             CustomizationAction::ToggleEnabled { item, enabled } => {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, now| host.set_enabled(&key, enabled, now))?;
@@ -929,24 +951,26 @@ impl DesktopHost {
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
             }
             CustomizationAction::RefreshCatalog => {
-                core.begin_press(window, |core, press| Ok(core.refresh_catalog(press)))?;
+                let press = core.press_in(window)?;
+                let refresh = core.refresh_catalog(press);
+                core.begin_press(press, refresh)?;
             }
             CustomizationAction::Install(item) => {
                 let open = core.windows.ids().into_iter().collect();
                 let scope = core.ledger_scope(window, item.scope)?;
-                core.begin_press(window, |core, press| {
-                    let begin = move |host: &mut ExtensionsHost| host.request_install(window, &open, &item.id, scope);
-                    Ok(core.extensions.install_job(press, begin))
-                })?;
+                let press = core.press_in(window)?;
+                let begin = move |host: &mut ExtensionsHost| host.request_install(window, &open, &item.id, scope);
+                let install = core.extensions.install_job(press, begin);
+                core.begin_press(press, install)?;
             }
             CustomizationAction::AllowConsent(item) => {
                 // What the window shows is what is agreed to, and nothing that took its place since.
                 let shown = core.extensions.view.consents.get(&window).filter(|asked| asked.key == key(item));
                 let digest = shown.map(|asked| asked.definition.digest);
                 let digest = digest.ok_or_else(|| refused(CustomizationError::ConsentChanged))?;
-                core.begin_press(window, |core, press| {
-                    Ok(core.extensions.install_job(press, move |host| host.allow_consent(window, &digest)))
-                })?;
+                let press = core.press_in(window)?;
+                let install = core.extensions.install_job(press, move |host| host.allow_consent(window, &digest));
+                core.begin_press(press, install)?;
             }
             CustomizationAction::DismissConsent => {
                 core.extensions_job(window, None, move |host, _| {
@@ -956,9 +980,9 @@ impl DesktopHost {
             }
             CustomizationAction::ConfirmInstall(request) => {
                 let scope = core.requested_scope(&request)?;
-                core.begin_press(window, |core, press| {
-                    Ok(core.extensions.install_job(press, move |host| host.confirm_request(&request, scope)))
-                })?;
+                let press = core.press_in(window)?;
+                let install = core.extensions.install_job(press, move |host| host.confirm_request(&request, scope));
+                core.begin_press(press, install)?;
             }
             CustomizationAction::DeclineInstall(request) => {
                 core.extensions_job(window, None, move |host, _| {
@@ -984,10 +1008,14 @@ impl DesktopHost {
                 })?;
             }
             CustomizationAction::AuthorizeConnector(item) => {
-                core.begin_press(window, |core, press| Ok(core.authorize_connector(press, key(item))))?;
+                let press = core.press_in(window)?;
+                let sign_in = core.authorize_connector(press, key(item));
+                core.begin_press(press, sign_in)?;
             }
             CustomizationAction::TestConnection(item) => {
-                core.begin_press(window, |core, press| Ok(core.test_connection(press, key(item))))?;
+                let press = core.press_in(window)?;
+                let test = core.test_connection(press, key(item));
+                core.begin_press(press, test)?;
             }
         }
         Ok(())
@@ -1026,11 +1054,11 @@ impl DesktopHost {
         }
         let open = core.windows.ids().into_iter().collect();
         let scope = core.ledger_scope(window, scope)?;
-        core.begin_press(window, |core, press| {
-            Ok(core.extensions.install_job(press, move |host| {
-                host.request_import(window, &open, plugin, scope).map(|()| InstallStep::AwaitsConsent)
-            }))
-        })
+        let press = core.press_in(window)?;
+        let install = core.extensions.install_job(press, move |host| {
+            host.request_import(window, &open, plugin, scope).map(|()| InstallStep::AwaitsConsent)
+        });
+        core.begin_press(press, install)
     }
 
     /// Reclaims connector instances nobody used for their idle limit; their authorization stays.

@@ -60,7 +60,7 @@ pub fn props(
 ) -> ViewProps {
     let item = |package: &LedgerPackage| ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() };
     let wanted = |package: &LedgerPackage| {
-        let kind = match window.channel {
+        let kind = match window.channel() {
             CustomizationChannel::Skills => LedgerComponentKind::Skill,
             CustomizationChannel::Agents => LedgerComponentKind::Agent,
             CustomizationChannel::Connectors => LedgerComponentKind::Mcp,
@@ -72,22 +72,22 @@ pub fn props(
         package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
     };
     let mut props = ViewProps {
-        channel: window.channel,
-        selected: window.selected.clone(),
-        import_path: window.import_input.clone(),
+        channel: window.channel(),
+        selected: window.selected().cloned(),
+        import_path: window.import_input().to_owned(),
         ..ViewProps::default()
     };
     for PackageView { package, state, connector, transport, awaits_project_trust, options, .. } in
         view.packages.iter().filter(|row| wanted(&row.package))
     {
-        if window.selected == Some(item(package)) {
+        if window.selected() == Some(&item(package)) {
             props.options.clone_from(options);
             for option in &mut props.options {
-                let draft = window.option_drafts.get(&option.key).map(Redacted::expose_secret);
+                let draft = window.option_draft(&option.key).map(Redacted::expose_secret);
                 option.draft = draft.map(|draft| if option.sensitive { dots(draft) } else { draft.clone() });
             }
         }
-        if window.channel == CustomizationChannel::Connectors {
+        if window.channel() == CustomizationChannel::Connectors {
             let reported = connector.map(|facts| facts.transport);
             let transport = transport.or(reported).unwrap_or(ConnectorTransport::Stdio);
             props.connectors.push(ConnectorRowView {
@@ -107,7 +107,7 @@ pub fn props(
         }
     }
     let offered = |definition: &PackageDefinition| {
-        let kind = match window.channel {
+        let kind = match window.channel() {
             CustomizationChannel::Skills => LedgerEntryKind::Skill,
             CustomizationChannel::Agents => LedgerEntryKind::Agent,
             CustomizationChannel::Connectors => LedgerEntryKind::Mcp,

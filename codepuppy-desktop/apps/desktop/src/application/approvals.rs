@@ -369,13 +369,13 @@ impl HostCore {
             state.summary.surface == Surface::Settings
                 && state.parts.settings().section() == SettingsSectionTab::Permissions
         };
-        let due = |core: &HostCore, state: &WindowState| {
+        let due = |state: &WindowState| {
             let read = state.parts.approvals().saved_rules.as_ref();
             let read = read.map(|saved| (saved.account_epoch, saved.workspace.clone()));
-            lists(state) && (changed || read != Some(core.rules_wanted(state)))
+            lists(state) && (changed || read != Some(self.rules_wanted(state)))
         };
         let mut windows = self.windows.ids();
-        windows.retain(|window| self.windows.get(window).is_some_and(|state| due(self, state)));
+        windows.retain(|window| self.windows.get(window).is_some_and(due));
         windows.into_iter().for_each(|window| self.observe_saved_rules(window));
     }
 

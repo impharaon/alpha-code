@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 
-use codepuppy_platform::directory_identity;
 use codepuppy_ui::EditChord;
 
 use super::*;
@@ -15,10 +14,6 @@ use crate::windows::{PageTextField, dots};
 /// Text arriving in a single-line field: it takes no line breaks.
 fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
-}
-
-fn lock(inbox: &DropInbox) -> MutexGuard<'_, Vec<DroppedPaths>> {
-    inbox.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl DesktopHost {
@@ -138,17 +133,9 @@ impl DesktopHost {
     /// Paths were dropped on `window`. Which of them are folders is looked up off the frame, and left in
     /// `inbox` for [`Self::take_dropped`], with the chat they were dropped on.
     pub(crate) fn drop_paths(&self, window: WindowId, paths: &[PathBuf], inbox: &DropInbox) {
-        let (paths, inbox) = (paths.to_vec(), Arc::clone(inbox));
         let target = self.core.borrow().drop_target(window);
-        let look_up = move || -> Settle<WorkspaceScope> {
-            let (folders, files) = paths.into_iter().partition(|path| directory_identity(path).is_ok());
-            Box::new(move |_, _, _| {
-                lock(&inbox).push(DroppedPaths { target, folders, files });
-                None
-            })
-        };
-        let queued = self.core.borrow_mut().submit(Job::on(LaneName::Folder, look_up).asked_in(window));
-        self.record_intent_result(window, queued.map_err(HostError::from));
+        let queued = self.core.borrow_mut().sort_dropped(window, target, paths.to_vec(), Arc::clone(inbox));
+        self.record_intent_result(window, queued);
     }
 
     /// Attaches the dropped files to the chat they were dropped on and opens the dropped folders: the
@@ -156,7 +143,7 @@ impl DesktopHost {
     /// The window shows where they went, or why they went nowhere. What was dropped under another
     /// account goes nowhere; an engine that started since changes nothing.
     pub(crate) fn take_dropped(&self, window: WindowId, inbox: &DropInbox) {
-        let dropped = std::mem::take(&mut *lock(inbox));
+        let dropped = std::mem::take(&mut *inbox.lock().unwrap_or_else(PoisonError::into_inner));
         for DroppedPaths { target, folders, files } in dropped {
             if target.account_epoch != self.core.borrow().fence().account_epoch {
                 continue;

@@ -5,7 +5,7 @@
 //! when the lane is drained. A window without a folder stays without one: nothing here ever names
 //! the data root, or any other folder, in its place.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
@@ -14,6 +14,7 @@ use codepuppy_platform::pty::interactive_shell;
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
 use codepuppy_platform::{
     NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize, WebSurfaceError,
+    directory_identity,
 };
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
@@ -26,6 +27,7 @@ use super::receipts::nothing;
 use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
+use crate::shell::{DropInbox, DropTarget, DroppedPaths};
 
 /// What the engine adapter reported about one workspace's files and changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -573,6 +575,25 @@ impl HostCore {
             }
         }
         Ok(())
+    }
+
+    /// Looks up which of `paths`, dropped on `window` for `target`, are folders, and leaves both in `inbox`.
+    pub(super) fn sort_dropped(
+        &mut self,
+        window: WindowId,
+        target: DropTarget,
+        paths: Vec<PathBuf>,
+        inbox: DropInbox,
+    ) -> Result<(), HostError> {
+        let look_up = move || -> Settle<WorkspaceScope> {
+            let (folders, files) = paths.into_iter().partition(|path| directory_identity(path).is_ok());
+            Box::new(move |_, _, _| {
+                let mut inbox = inbox.lock().unwrap_or_else(PoisonError::into_inner);
+                inbox.push(DroppedPaths { target, folders, files });
+                None
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Folder, look_up).asked_in(window))?)
     }
 
     /// The data root was emptied: facts, local listings and open previews go.

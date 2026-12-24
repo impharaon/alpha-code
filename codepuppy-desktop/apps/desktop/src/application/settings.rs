@@ -620,14 +620,9 @@ impl DesktopHost {
         }
     }
 
-    /// Runs `act` for an open window.
-    fn with_window(
-        &self,
-        window: WindowId,
-        act: impl FnOnce(&mut HostCore) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
-        let mut core = self.core.borrow_mut();
-        if core.windows.contains_key(&window) { act(&mut core) } else { Err(HostError::UnknownWindow) }
+    fn is_open(&self, window: WindowId) -> Result<(), HostError> {
+        let is_open = self.core.borrow().windows.contains_key(&window);
+        is_open.then_some(()).ok_or(HostError::UnknownWindow)
     }
 
     /// Forwards a settings page action: the section stays in the window, the memory
@@ -647,22 +642,25 @@ impl DesktopHost {
                 return self.write_memory(window, |expected| MemoryRequest::Dismiss { expected, id });
             }
             SettingsAction::SaveCapability(text) => {
-                return self.with_window(window, |core| core.save_capability(window, text));
+                self.is_open(window)?;
+                return self.core.borrow_mut().save_capability(window, text);
             }
             SettingsAction::RevokeRule(rule) => {
-                return self.with_window(window, |core| core.revoke_rule(window, rule));
+                self.is_open(window)?;
+                return self.core.borrow_mut().revoke_rule(window, rule);
             }
             SettingsAction::OpenAccount => {
-                return self.with_window(window, |core| {
-                    core.open_account(window);
-                    Ok(())
-                });
+                self.is_open(window)?;
+                self.core.borrow_mut().open_account(window);
+                return Ok(());
             }
             SettingsAction::ClearCredentials => {
-                return self.with_window(window, |core| core.press_clear(window, ClearLevel::Credentials));
+                self.is_open(window)?;
+                return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);
             }
             SettingsAction::ClearData => {
-                return self.with_window(window, |core| core.press_clear(window, ClearLevel::Data));
+                self.is_open(window)?;
+                return self.core.borrow_mut().press_clear(window, ClearLevel::Data);
             }
             other => other,
         };

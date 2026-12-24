@@ -493,6 +493,6 @@ pub fn start_host(composition: &Composition, config: HostConfig, world: &World) 
     environment.preview_reader = world.reader.clone();
     environment.customization = world.customization.clone();
     let host = composition.desktop_host(config, environment);
-    host.answer_launches(claim(composition.layout.root()));
+    host.answer_launches(claim(composition.layout.root())).unwrap();
     host
 }

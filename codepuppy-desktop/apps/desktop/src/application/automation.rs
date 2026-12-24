@@ -1558,7 +1558,7 @@ mod tests {
         /// The desktop, started over what is on disk. No window is open and nothing is restored yet.
         fn start(&self) -> DesktopHost {
             let host = self.assembled();
-            host.answer_launches(self.claim());
+            host.answer_launches(self.claim()).unwrap();
             host
         }
 
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!((host.tick_automations(), runs(&host).len()), (Ok(0), 0));
         assert_eq!(world.inbox().counts(), (0, 0, 0));
 
-        host.answer_launches(world.claim());
+        host.answer_launches(world.claim()).unwrap();
         drive(&host, "the run", runs_now);
         assert_eq!(runs(&host).len(), 1);
     }

@@ -22,6 +22,7 @@ use codepuppy_storage::CredentialFileStore;
 
 use super::*;
 use crate::bootstrap::LaterLaunch;
+use crate::composition::CompositionError;
 use crate::runtime::{DROP_GRACE, ResourceKind, ShutdownReport};
 
 /// How long the schedule without a window rests between two looks while work is on its way, and while
@@ -348,9 +349,15 @@ impl DesktopHost {
     }
 
     /// Has this host take the launches that reach `instance`, the place of this process on its data root.
-    /// It keeps that place until it has gone.
-    pub fn answer_launches(&self, instance: RunningInstance) {
-        self.core.borrow_mut().kernel.instance = Some(instance);
+    /// It keeps that place until it has gone. The place on another data root is no leave to write here, so
+    /// it is refused, and free again with that.
+    pub fn answer_launches(&self, instance: RunningInstance) -> Result<(), CompositionError> {
+        let mut core = self.core.borrow_mut();
+        if !instance.ownership().is_of(core.data_clear.root()) {
+            return Err(CompositionError::OtherDataRoot);
+        }
+        core.kernel.instance = Some(instance);
+        Ok(())
     }
 
     /// Has `wake` called, on any thread, when a later launch has arrived.
@@ -424,7 +431,8 @@ mod tests {
     use codepuppy_ui::host::Env;
 
     use crate::HostEnvironment;
-    use crate::bootstrap::{LaunchMode, LaunchOptions, application, claim_data_root};
+    use crate::bootstrap::{LaunchMode, LaunchOptions, application, claim_data_root, desktop_host, run_at};
+    use crate::composition::CompositionError;
     use crate::windows::WINDOW_SIZE;
 
     /// What the program makes of a data root once it has it, at its start or in the place of a process that
@@ -452,5 +460,26 @@ mod tests {
         drop(runtime);
         // The place stays taken until the process has ended.
         assert!(claim_root(&root).unwrap().is_none());
+    }
+
+    /// The proof of one data root says nothing about another: a host that took it would run automations and
+    /// clear data where a second process may do the same.
+    #[test]
+    fn a_host_takes_no_place_but_the_one_on_its_own_data_root() {
+        let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+        let [own, other] =
+            ["own", "other"].map(|which| std::env::temp_dir().join(format!("cp-place-{}-{which}", name.as_str())));
+        let claim = |root: &std::path::Path| {
+            let (mode, data_root) = (LaunchMode::Window, Some(root.to_path_buf()));
+            let options = LaunchOptions { mode, data_root, workspace: None, deep_links: Vec::new() };
+            let InstanceClaim::First(instance) = claim_data_root(&options).unwrap() else { panic!("it is taken") };
+            instance
+        };
+        let host = desktop_host(&run_at(Some(&own)).unwrap(), None).unwrap();
+        assert_eq!(host.answer_launches(claim(&other)), Err(CompositionError::OtherDataRoot));
+        assert!(host.core.borrow().root_ownership().is_none(), "it goes by the place on another data root");
+        assert!(claim_root(&other).unwrap().is_some(), "a place nobody goes by is still taken");
+        host.answer_launches(claim(&own)).unwrap();
+        assert!(host.core.borrow().root_ownership().is_some_and(|ownership| ownership.is_of(&own)));
     }
 }

@@ -1,19 +1,27 @@
 //! Approval use cases: the desk takes engine requests and decides presses on the background lane. The
 //! connections the egress proxy holds get their cards here, and what the user allowed for good is listed
 //! and taken back here (EP-11). What the engine calls the project of a page is looked up on the lane of the
-//! folders, so no decision waits for a disk that does not answer.
+//! folders, and the folders of an answered card are looked at before the desk decides it, so no decision
+//! waits for a disk that does not answer.
 
 use codepuppy_contracts::entities::ApprovalScope;
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_permissions::directory_fence::{
+    DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, FenceGrantFailure,
+};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::rules::{
-    CapabilityGrant, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition,
+    CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition,
 };
+use codepuppy_platform::restat_directory;
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 use feature_settings::SavedRuleView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, EgressDesk};
+use super::look_ups::LookUpOf;
 use super::*;
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
 
@@ -37,6 +45,9 @@ impl ApprovalsView {
     }
 }
 
+/// Looks at a folder as it is now, which may take long, or for ever where its drive has gone.
+pub(super) type LookAtFolder = Arc<dyn Fn(&str) -> Result<DirectoryStat, DirectoryStatFailure> + Send + Sync>;
+
 /// The approval desk of the permissions domain and the stores its decisions write.
 pub(super) struct ApprovalHost {
     /// Its decisions run on the background lane.
@@ -48,6 +59,9 @@ pub(super) struct ApprovalHost {
     policy: codepuppy_storage::PolicyJsonStores,
     /// Names the locations no directory-write approval may reach, as they are when one is decided.
     protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
+    look_at: LookAtFolder,
+    /// The cards the user answered whose answer is on its way. None of them comes back before that ended.
+    answered: BTreeSet<ApprovalRequestId>,
     /// The identity everything is asked and decided under now.
     fence: EpochFence,
     /// An advance to it the background lane has not accepted yet; offered again on the next poll.
@@ -91,7 +105,40 @@ pub(super) enum ApprovalsEffect {
     RulesChanged,
     /// The desk is shown as it is: a decision did not say how it ended.
     ReadDesk,
+    /// The folders of an answered card were looked at: the desk decides it.
+    Decide(Box<Answer>, FoldersFound),
 }
+
+/// What a card was answered with, by the user or by what the user allowed before.
+pub(super) struct Answer {
+    window: Option<WindowId>,
+    target: PresentedApproval,
+    choice: ApprovalChoice,
+    /// The card, unless it had gone by then.
+    card: Option<PendingApproval>,
+}
+
+impl Answer {
+    /// The folders it opens, which have to be what the card showed, and whom looking at them may keep
+    /// waiting; `None` for one that opens none.
+    fn folders(&self) -> Option<(LookUpOf, Vec<String>)> {
+        let card = self.card.as_ref().filter(|_| self.choice != ApprovalChoice::Deny)?;
+        let shown = card.facts.target_identity.as_ref()?;
+        let of = LookUpOf::origin_or(self.target.origin.as_ref(), &card.session);
+        Some((of, shown.iter().map(|target| target.requested_path.clone()).collect()))
+    }
+
+    /// The project whose task it lets run in the cloud, which is the user's consent for the project
+    /// (ADR-021#data).
+    fn dispatched_project(&self) -> Option<ProjectId> {
+        let dispatches = self.card.as_ref()?.facts.canonical_tool_id.as_str() == CLOUD_DISPATCH;
+        let agreed = dispatches && self.choice != ApprovalChoice::Deny;
+        self.target.origin.as_ref().filter(|_| agreed).map(|origin| origin.project.clone())
+    }
+}
+
+/// What each folder of an answer was, right after the answer.
+type FoldersFound = BTreeMap<String, Result<DirectoryStat, DirectoryStatFailure>>;
 
 /// A change of the desk.
 pub(super) type DeskWork = Box<dyn FnOnce(&mut ApprovalDesk) -> Result<(), ApprovalError> + Send>;
@@ -106,7 +153,18 @@ impl ApprovalHost {
     ) -> Self {
         let desk = ApprovalDesk::new(fence.clone(), Some(journal.clone()));
         let view = ApprovalsView::of(&desk);
-        Self { view, desk: Arc::new(Mutex::new(desk)), journal, replies, policy, protected, fence, fence_due: false }
+        Self {
+            view,
+            desk: Arc::new(Mutex::new(desk)),
+            journal,
+            replies,
+            policy,
+            protected,
+            look_at: Arc::new(restat_directory),
+            answered: BTreeSet::new(),
+            fence,
+            fence_due: false,
+        }
     }
 
     /// What waits for the user, and the receipts.
@@ -126,6 +184,15 @@ impl ApprovalHost {
         &self.protected
     }
 
+    pub(super) const fn look_at(&self) -> &LookAtFolder {
+        &self.look_at
+    }
+
+    /// Whether `request` has a card, or had one the user answered just now.
+    pub(super) fn has(&self, request: &ApprovalRequestId) -> bool {
+        self.answered.contains(request) || self.view.pending.iter().any(|pending| &pending.request == request)
+    }
+
     /// Whether the desk still has to move on to the current identity. It takes nothing before that.
     pub(super) const fn is_behind(&self) -> bool {
         self.fence_due
@@ -138,19 +205,27 @@ impl ApprovalHost {
     /// Publishes what the desk holds now.
     fn publish(&mut self) {
         let view = ApprovalsView::of(&self.lock());
+        self.show(view);
+    }
+
+    /// Shows what the desk held. A card whose answer is on its way stays away.
+    fn show(&mut self, mut view: ApprovalsView) {
+        view.pending.retain(|pending| !self.answered.contains(&pending.request));
         self.view = view;
     }
 
-    /// `work` on the desk for the decision lane, asked for in `window`. It decides `card`, which waits for
-    /// the user again when nobody hears how that ended, and `remembers` it when it saves a rule.
+    /// `work` on the desk for the decision lane, asked for in `window`. It decides the request `decided`, whose
+    /// card waits for the user again when nobody hears how that ended, and `remembers` it when it saves a rule.
     fn desk_job(
         &self,
         window: Option<WindowId>,
-        card: Option<PendingApproval>,
+        decided: Option<(ApprovalRequestId, Option<PendingApproval>)>,
         remembers: bool,
         work: impl FnOnce(&mut ApprovalDesk) -> Result<Option<ApprovalReceipt>, ApprovalError> + Send + 'static,
     ) -> Job<Self> {
         let desk = Arc::clone(&self.desk);
+        let (request, card) = decided.unzip();
+        let ended = request.clone();
         let work = move || -> Settle<Self> {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             let result = work(&mut desk);
@@ -159,12 +234,15 @@ impl ApprovalHost {
                 if remembers {
                     effects.look_again(ApprovalsEffect::RulesChanged);
                 }
+                if let Some(request) = ended {
+                    own.answered.remove(&request);
+                }
                 // Until the desk itself is under the current fence, nothing it says is the current
                 // identity's.
                 if !standing.is_current() || own.fence_due {
                     return None;
                 }
-                own.view = *view;
+                own.show(*view);
                 let failure = result.as_ref().err().cloned().map(HostError::from);
                 if let Some(part) = window.and_then(|window| own.window(window)) {
                     part.outcome = Some(result);
@@ -176,8 +254,11 @@ impl ApprovalHost {
             if remembers {
                 effects.look_again(ApprovalsEffect::RulesChanged);
             }
+            if let Some(request) = request {
+                own.answered.remove(&request);
+            }
             if standing.is_current() && !own.fence_due {
-                own.view.pending.extend(card);
+                own.view.pending.extend(card.flatten());
                 effects.look_again(ApprovalsEffect::ReadDesk);
             }
         })
@@ -191,6 +272,34 @@ impl ApprovalHost {
             desk.fence_advanced(fence, clock.as_ref());
             ApprovalsView::of(&desk)
         }
+    }
+}
+
+/// The ports of a decision whose folders were looked at before it: the desk itself waits for none of them.
+struct LookedAt<'a> {
+    project: ProjectDirectoryApprovals<'a>,
+    found: FoldersFound,
+}
+
+impl DirectoryApprovalPorts for LookedAt<'_> {
+    fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
+        self.found.get(requested_path).cloned().unwrap_or(Err(DirectoryStatFailure::Unreadable))
+    }
+
+    fn grant_fence_directories(
+        &self,
+        directories: &[CanonicalDirectory],
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<FenceGrantFailure>> {
+        self.project.grant_fence_directories(directories, fence)
+    }
+
+    fn persist_folder_rules(
+        &self,
+        scope: &ApprovalScope,
+        rules: &[CapabilityRule],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.project.persist_folder_rules(scope, rules)
     }
 }
 
@@ -223,6 +332,19 @@ impl HostCore {
         match effect {
             ApprovalsEffect::RulesChanged => self.follow_saved_rules(true),
             ApprovalsEffect::ReadDesk => self.approvals.publish(),
+            // The turn that asked was stopped meanwhile: nobody waits for it any more.
+            ApprovalsEffect::Decide(answer, _) if self.server.is_settled(&answer.target.request) => {
+                self.approvals.answered.remove(&answer.target.request);
+            }
+            ApprovalsEffect::Decide(answer, found) => {
+                let request = answer.target.request.clone();
+                if let Err(refused) = self.decide(*answer, found) {
+                    // The user can answer it again.
+                    self.approvals.answered.remove(&request);
+                    self.approvals.publish();
+                    return Err(refused.into());
+                }
+            }
         }
         Ok(())
     }
@@ -230,6 +352,7 @@ impl HostCore {
     /// The data root was emptied: no pending request or receipt survives, and `desk` takes over.
     pub(super) fn approvals_cleared(&mut self, desk: ApprovalDesk) {
         self.approvals.view = ApprovalsView::of(&desk);
+        self.approvals.answered.clear();
         self.approvals.desk = Arc::new(Mutex::new(desk));
         self.approvals.fence_due = false;
     }
@@ -258,6 +381,7 @@ impl HostCore {
             desk.computer_use().fence_changed(&fence);
         }
         self.approvals.view.pending.clear();
+        self.approvals.answered.clear();
         self.approvals.fence = fence;
         self.approvals.fence_due = true;
         self.submit_due_fence();
@@ -290,7 +414,7 @@ impl HostCore {
                 if standing.is_current() && !own.fence_due {
                     // Every decision queued before it has landed, so this holds what receipts of the
                     // earlier fence were not allowed to publish.
-                    own.view = *view;
+                    own.show(*view);
                 }
                 None
             })
@@ -314,7 +438,9 @@ impl HostCore {
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let (changed, answered) = {
             let mut desk = self.approvals.lock();
-            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(clock.as_ref()))
+            let changed = desk.follow_held(&shown, &fence, clock.as_ref());
+            let is_new = |(target, _): &(PresentedApproval, _)| !self.approvals.answered.contains(&target.request);
+            (changed, desk.answered_before(clock.as_ref()).find(is_new))
         };
         if changed {
             self.approvals.publish();
@@ -531,40 +657,79 @@ impl HostCore {
         }
     }
 
-    /// The project whose task `target` asks to run in the cloud. Letting that through is the user's
-    /// consent for the project (ADR-021#data).
-    fn dispatched_project(&self, target: &PresentedApproval) -> Option<ProjectId> {
-        let asked = self.approvals.view.pending.iter().find(|pending| pending.request == target.request)?;
-        let dispatches = asked.facts.canonical_tool_id.as_str() == CLOUD_DISPATCH;
-        target.origin.as_ref().filter(|_| dispatches).map(|origin| origin.project.clone())
-    }
-
-    /// Queues the decision `choice` about `target` on the background lane.
+    /// Queues the decision `choice` about `target` on the background lane. A folder it opens is looked at
+    /// first, beside whatever is decided meanwhile.
     pub(super) fn submit_decision(
         &mut self,
         window: Option<WindowId>,
         target: PresentedApproval,
         choice: ApprovalChoice,
     ) -> Result<(), HostError> {
+        let request = target.request.clone();
+        if self.approvals.answered.contains(&request) {
+            // Another window answered it since this one drew it.
+            return Err(ApprovalError::Unknown.into());
+        }
+        let card = self.approvals.view.pending.iter().find(|pending| pending.request == request).cloned();
+        let answer = Answer { window, target, choice, card };
+        match answer.folders() {
+            None => self.decide(answer, FoldersFound::new())?,
+            Some((of, folders)) => self.look_before(answer, of, folders)?,
+        }
+        // Accepted: the card goes at once and the lane's view replaces this one when the decision
+        // settled. A refused press keeps the card, so the user can answer it again.
+        self.approvals.view.pending.retain(|pending| pending.request != request);
+        self.approvals.answered.insert(request);
+        if let Some(window) = window
+            && let Some(part) = self.own::<ApprovalHost>().window(window)
+        {
+            part.outcome = None;
+        }
+        self.kernel.redraw();
+        Ok(())
+    }
+
+    /// Has the `folders` of `answer` looked at, and then the desk decide it.
+    fn look_before(&mut self, answer: Answer, of: LookUpOf, folders: Vec<String>) -> Result<(), TaskSubmitError> {
+        let (window, request, card) = (answer.window, answer.target.request.clone(), answer.card.clone());
+        let look_at = Arc::clone(&self.approvals.look_at);
+        let look = move || -> Settle<ApprovalHost> {
+            let found = folders.into_iter().map(|folder| (folder.clone(), look_at(&folder))).collect();
+            Box::new(move |_, _, effects| {
+                effects.raise(ApprovalsEffect::Decide(Box::new(answer), found));
+                None
+            })
+        };
+        // Nobody heard what they are, so the desk was not asked: the card waits for the user again.
+        let look = Job::look(look).asked_in(window).if_lost(move |own, standing, _| {
+            if own.answered.remove(&request) && standing.is_current() {
+                own.view.pending.extend(card);
+            }
+        });
+        self.look_up(of, look)
+    }
+
+    /// Hands `answer` to the desk, on the background lane. `found` is what its folders are.
+    fn decide(&mut self, answer: Answer, found: FoldersFound) -> Result<(), TaskSubmitError> {
+        let agreed = answer.dispatched_project();
+        let Answer { window, target, choice, card } = answer;
         let account = self.account.signed_in();
         let policy = self.approvals.policy.clone();
         let replies = self.approvals.replies.clone();
         let protected = Arc::clone(&self.approvals.protected);
         let (clock, ids) = (Arc::clone(&self.kernel.clock), Arc::clone(&self.kernel.ids));
-        let request = target.request.clone();
         let remembers = matches!(choice, ApprovalChoice::Always { .. } | ApprovalChoice::AlwaysEverywhere);
         let (cloud, epoch) = (Arc::clone(self.cloud.host()), target.fence.account_epoch);
-        let agrees = choice != ApprovalChoice::Deny;
-        let agreed = self.dispatched_project(&target).filter(|_| agrees);
         let engine = self.server.engine().cloned();
-        let card = self.approvals.view.pending.iter().find(|pending| pending.request == request).cloned();
-        let decision = self.approvals.desk_job(window, card, remembers, move |desk| {
+        let decided = Some((target.request.clone(), card));
+        let decision = self.approvals.desk_job(window, decided, remembers, move |desk| {
             let protected = protected_for_user(protected());
-            let directory = ProjectDirectoryApprovals {
+            let project = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &policy, account: account.clone() },
                 engines: target.origin.as_ref().and_then(|origin| origin.engines.clone()),
                 engine,
             };
+            let directory = LookedAt { project, found };
             let context = DecisionContext { account };
             let stores = DecisionStores {
                 policy: &policy,
@@ -578,17 +743,7 @@ impl HostCore {
             }
             result
         });
-        self.submit(decision)?;
-        // Accepted: the card goes at once and the lane's view replaces this one when the decision
-        // settled. A refused press keeps the card, so the user can answer it again.
-        self.approvals.view.pending.retain(|pending| pending.request != request);
-        if let Some(window) = window
-            && let Some(part) = self.own::<ApprovalHost>().window(window)
-        {
-            part.outcome = None;
-        }
-        self.kernel.redraw();
-        Ok(())
+        self.submit(decision)
     }
 
     /// Whether a request with `facts` from the engine of `source` can be decided here: that engine is
@@ -665,6 +820,7 @@ impl DesktopHost {
     ) -> Result<Option<ApprovalReceipt>, HostError> {
         self.submit_approval(window, answer)?;
         let mut core = self.core.borrow_mut();
+        core.finish_look_ups();
         core.finish_decisions();
         let state = core.windows.get_mut(&window).ok_or(ApprovalError::Unknown)?;
         // The caller is told how the decision ended; the window has nothing left to show.
@@ -791,6 +947,17 @@ impl DesktopHost {
     /// The approval receipts and pending requests of the permissions domain.
     pub fn permissions_snapshot(&self) -> codepuppy_permissions::Snapshot {
         self.core.borrow().approvals.view.snapshot.clone()
+    }
+}
+
+/// What tests make of folders that do not answer.
+#[cfg(test)]
+impl ApprovalHost {
+    pub(super) fn look_with(
+        &mut self,
+        look_at: impl Fn(&str) -> Result<DirectoryStat, DirectoryStatFailure> + Send + Sync + 'static,
+    ) {
+        self.look_at = Arc::new(look_at);
     }
 }
 

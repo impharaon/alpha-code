@@ -132,7 +132,7 @@ impl HostCore {
         self.absorb_settings();
         self.settings.pending() > 0
             || self.conversation.is_starting()
-            || self.has_work()
+            || self.has_writes()
             || self.server.engine().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
     }
 

@@ -3,8 +3,8 @@
 //! Each poll takes what the event stream of the current engine delivered and applies it on the UI
 //! thread, which waits for nothing: session events go to the timelines, and every read that follows
 //! from a report (a history after a gap, the models an engine offers now) runs on the engine lane.
-//! An approval is looked up on a lane of its own and goes to the desk on the decision lane, after the
-//! decisions queued before it.
+//! What an approval is about is looked up first ([`super::look_ups`]). Then it goes to the desk on the
+//! decision lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
 use codepuppy_contracts::session::ElicitationResolution;
@@ -13,12 +13,12 @@ use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
-use codepuppy_platform::restat_directory;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
 use codepuppy_session::{ListedChat, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::DeskWork;
+use super::look_ups::LookUpOf;
 use super::receipts::Scope;
 use super::*;
 use crate::composition::engine::{EngineDemand, EngineHold};
@@ -108,18 +108,16 @@ pub(super) struct EngineNews {
     models_reading: bool,
     /// The folders it has opened that its connectors are not in yet.
     folders_opened: BTreeSet<CanonicalDirectory>,
-    /// What the desk has not heard yet, in the order the engine said it.
+    /// What the desk has not heard yet, in the order it was heard of.
     approvals: VecDeque<ApprovalNews>,
-    /// The requests that are looked up now.
+    /// The requests that are looked up, or wait for that.
     looking_up: BTreeSet<ApprovalRequestId>,
     /// Requests this engine no longer waits for; a read that began before may still list them.
     settled: BTreeSet<ApprovalRequestId>,
 }
 
 enum ApprovalNews {
-    /// What it is about is looked up first.
-    Asked(Box<EngineApproval>),
-    LookedUp(Box<EngineApproval>, LookedUp),
+    Asked(Box<EngineApproval>, LookedUp),
     Settled(ApprovalRequestId),
     /// The user stopped computer use: no answer before this one allows it any more.
     ComputerStopped,
@@ -182,6 +180,11 @@ impl ServerScope {
     /// What the engine reported that no lane took yet.
     pub(super) fn waiting(&self) -> usize {
         self.news.wanted.len() + self.news.approvals.len() + usize::from(self.news.models_wanted)
+    }
+
+    /// Whether the engine no longer waits for the answer to `request`.
+    pub(super) fn is_settled(&self, request: &ApprovalRequestId) -> bool {
+        self.news.settled.contains(request)
     }
 
     /// Whether a window that opened `session` still waits for its history.
@@ -251,7 +254,7 @@ impl HostCore {
                 self.engine_registered();
             }
             EngineEffect::RequestLookedUp(asked, looked_up) => {
-                self.server.news.approvals.push_back(ApprovalNews::LookedUp(asked, looked_up));
+                self.server.news.approvals.push_back(ApprovalNews::Asked(asked, looked_up));
                 self.tell_desk();
             }
         }
@@ -411,9 +414,7 @@ impl HostCore {
             EngineLiveNotification::HistoryRequired { session } => {
                 self.server.news.wanted.insert(session);
             }
-            EngineLiveNotification::ApprovalAsked(asked) => {
-                self.server.news.approvals.push_back(ApprovalNews::Asked(Box::new(asked)));
-            }
+            EngineLiveNotification::ApprovalAsked(asked) => self.look_up_request(asked),
             EngineLiveNotification::ApprovalSettled { request, .. } => {
                 self.server.news.settled.insert(request.clone());
                 self.server.news.approvals.push_back(ApprovalNews::Settled(request));
@@ -672,10 +673,8 @@ impl HostCore {
             Err(failure) => self.history_unread(&session, failure),
         }
         for asked in approvals.unwrap_or_default() {
-            let shown = self.approvals.view().pending.iter().any(|pending| pending.request == asked.request);
-            let news = &self.server.news;
-            if !shown && !news.looking_up.contains(&asked.request) && !news.settled.contains(&asked.request) {
-                self.server.news.approvals.push_back(ApprovalNews::Asked(Box::new(asked)));
+            if !self.approvals.has(&asked.request) && !self.server.news.settled.contains(&asked.request) {
+                self.look_up_request(asked);
             }
         }
     }
@@ -717,20 +716,13 @@ impl HostCore {
         self.kernel.redraw();
     }
 
-    /// Hands what the engine said about approvals to the desk, in order, on the decision lane: a request once
-    /// it was looked up. The desk takes nothing while it still has to move on to the current fence.
+    /// Hands what the engine said about approvals to the desk, in order, on the decision lane. The desk takes
+    /// nothing while it still has to move on to the current fence.
     pub(super) fn tell_desk(&mut self) {
         while !self.approvals.is_behind() {
             let Some(news) = self.server.news.approvals.pop_front() else { return };
             let work = match &news {
-                ApprovalNews::Asked(asked) => {
-                    if self.look_up_request(asked).is_err() {
-                        self.server.news.approvals.push_front(news);
-                        return;
-                    }
-                    None
-                }
-                ApprovalNews::LookedUp(asked, looked_up) => self.ask_desk(asked, looked_up),
+                ApprovalNews::Asked(asked, looked_up) => self.ask_desk(asked, looked_up),
                 ApprovalNews::Settled(request) => {
                     let request = request.clone();
                     Some(Box::new(move |desk: &mut ApprovalDesk| {
@@ -759,37 +751,40 @@ impl HostCore {
     }
 
     /// Has the folders `asked` is about looked at, and the engine say what it calls the project it came from.
-    /// Either may take long, or for ever where a folder does not answer.
-    fn look_up_request(&mut self, asked: &EngineApproval) -> Result<(), TaskSubmitError> {
-        let Some((facts, _)) = self.facts_of(asked).filter(|_| !self.server.news.looking_up.contains(&asked.request))
-        else {
-            return Ok(());
-        };
-        let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
+    /// Its card comes after that. A request no window here can decide has none.
+    fn look_up_request(&mut self, asked: EngineApproval) {
+        let Some((facts, _)) = self.facts_of(&asked) else { return };
         let request = asked.request.clone();
+        if !self.server.news.looking_up.insert(request.clone()) {
+            return;
+        }
+        let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
+        let of = LookUpOf::origin_or(origin.as_ref(), &asked.session);
         let unseen = (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone() });
         let projects = EngineProjects::new(self.server.engine.clone());
-        let (asked, protected) = (Box::new(asked.clone()), Arc::clone(self.approvals.protected()));
+        let (asked, protected) = (Box::new(asked), Arc::clone(self.approvals.protected()));
+        let look_at = Arc::clone(self.approvals.look_at());
         let look = move || -> Settle<ServerScope> {
-            let target_identity = folders_to_write(&asked).and_then(|folders| {
-                DirectoryTargets::identify(&folders, &protected_for_user(protected()), restat_directory)
-            });
+            // The engine first: it has been let go by the time a folder does not answer.
             let origin = origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory), ..origin });
+            let target_identity = folders_to_write(&asked).and_then(|folders| {
+                DirectoryTargets::identify(&folders, &protected_for_user(protected()), |path| look_at(path))
+            });
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
-                effects.look_again(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin }));
+                effects.raise(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin }));
                 None
             })
         };
         // The user is asked all the same when nobody could look.
-        let look = Job::on(LaneName::Request, look).lost_untold().if_lost(move |own, _, effects| {
+        let look = Job::look(look).lost_untold().if_lost(move |own, _, effects| {
             let (asked, looked_up) = unseen;
             own.news.looking_up.remove(&asked.request);
-            effects.look_again(EngineEffect::RequestLookedUp(asked, looked_up));
+            effects.raise(EngineEffect::RequestLookedUp(asked, looked_up));
         });
-        self.submit(look)?;
-        self.server.news.looking_up.insert(request);
-        Ok(())
+        if self.look_up(of, look).is_err() {
+            self.server.news.looking_up.remove(&request);
+        }
     }
 
     /// The desk's part of taking `asked`; `None` for a request that is over, or that no window here can decide
@@ -1022,14 +1017,16 @@ mod tests {
 
     use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
     use codepuppy_contracts::entities::{
-        PartId, RiskClassification, ServerOwner, StagedPromptRef, ToolAuthority, ToolLocation,
+        PartId, RiskClassification, ServerConnectionKey, ServerEndpoint, ServerOwner, StagedPromptRef, ToolAuthority,
+        ToolLocation,
     };
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
     use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
-    use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
+    use codepuppy_engine::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
+    use codepuppy_engine::{ApprovalSource, EngineConnectionHandle, EngineReadError, ExchangeFailure};
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -1043,6 +1040,7 @@ mod tests {
     use super::*;
     use crate::application::approvals::tests::SlowRepository;
     use crate::application::input::tests::run_tool;
+    use crate::application::kernel::LOOK_UPS;
     use crate::composition::engine::{
         DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart, LazyRegistration,
@@ -1079,6 +1077,23 @@ mod tests {
         /// The folders it was told somebody looks at, which it does not take while it still opens them.
         viewed: Mutex<Vec<CanonicalDirectory>>,
         is_opening: AtomicBool,
+        /// Its connection, with what keeps that open; `None` while it is reached another way.
+        connection: Option<(EngineConnections, EngineConnectionHandle)>,
+    }
+
+    /// A connection to an engine that says nothing any more.
+    fn nobody_answers() -> (EngineConnections, EngineConnectionHandle) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let key = ServerConnectionKey {
+            endpoint: ServerEndpoint::new(format!("http://127.0.0.1:{port}")).unwrap(),
+            owner: ServerOwner::Managed,
+            generation: EngineGeneration::new(1),
+        };
+        let identity =
+            ConnectionIdentity { key, account_epoch: AccountEpoch::new(1), purpose: EnginePurpose::Interactive };
+        let connections = EngineConnections::new();
+        let handle = connections.open(ConnectionSpec::new(identity, None)).unwrap();
+        (connections, handle)
     }
 
     /// The engine as each of its ports.
@@ -1208,6 +1223,10 @@ mod tests {
         fn lineage(&self, session: &SessionId, _: &CanonicalDirectory) -> Option<Vec<SessionId>> {
             let works_for = self.0.works_for.lock().unwrap();
             Some(std::iter::successors(Some(session.clone()), |session| works_for.get(session).cloned()).collect())
+        }
+
+        fn connection(&self) -> Option<&EngineConnectionHandle> {
+            self.0.connection.as_ref().map(|(_, handle)| handle)
         }
 
         fn open_directories(&self, directories: &[CanonicalDirectory], _: Duration) -> DirectoryOpened {
@@ -2097,15 +2116,28 @@ mod tests {
         host: &DesktopHost,
         engine: &Engine,
         request: &str,
+        about: (&str, &[&str], serde_json::Value),
+        call: Option<&str>,
+    ) {
+        let directory = host.core.borrow().workspace.snapshot().open[0].directory.clone();
+        ask_from(host, engine, ("ses_1", &directory), request, about, call);
+        settle(host);
+    }
+
+    /// The same for a call of the chat `from` in the folder `directory`. Nobody has heard it yet.
+    fn ask_from(
+        host: &DesktopHost,
+        engine: &Engine,
+        (from, directory): (&str, &CanonicalDirectory),
+        request: &str,
         (action, resources, metadata): (&str, &[&str], serde_json::Value),
         call: Option<&str>,
     ) {
-        let core = host.core.borrow();
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
-            session: session("ses_1"),
-            fence: core.fence(),
-            directory: Ok(core.workspace.snapshot().open[0].directory.clone()),
+            session: session(from),
+            fence: host.core.borrow().fence(),
+            directory: Ok(directory.clone()),
             action: action.to_owned(),
             resources: resources.iter().map(|resource| (*resource).to_owned()).collect(),
             source: call
@@ -2113,8 +2145,6 @@ mod tests {
             metadata,
             message: None,
         }));
-        drop(core);
-        settle(host);
     }
 
     /// The tool of the call `call` in the running turn, as its card names it.
@@ -2253,35 +2283,71 @@ mod tests {
         }
     }
 
+    /// Another window, which shows the chat `id` of `folder`.
+    fn chat_in(host: &DesktopHost, folder: &CanonicalDirectory, id: &str) -> WindowId {
+        let window = host.open_window(Surface::Conversation).window();
+        let path = folder.as_str().to_owned();
+        host.workspace_action(window, feature_workspace::FeatureAction::OpenDirectory { path }).unwrap();
+        settle(host);
+        host.open_chat_session(window, Some(session(id))).unwrap();
+        settle(host);
+        assert_eq!(&host.chat(window).unwrap().directory, folder);
+        window
+    }
+
+    /// The requests the engine got an answer to, in order.
+    fn answered(engine: &Engine) -> Vec<String> {
+        engine.answers.lock().unwrap().iter().map(|(request, _)| request.clone()).collect()
+    }
+
+    /// The requests whose card waits for the user.
+    fn waits(host: &DesktopHost) -> Vec<String> {
+        host.pending_approvals().iter().map(|card| card.request.to_string()).collect()
+    }
+
+    /// Looks as a window does until `is_so`.
+    fn until(host: &DesktopHost, what: &str, is_so: impl Fn() -> bool) {
+        let begun = Instant::now();
+        while !is_so() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+            host.poll_background();
+        }
+    }
+
+    /// The folders below any of `silent` say nothing until what this returns is gone.
+    fn silence(host: &DesktopHost, silent: &[&CanonicalDirectory]) -> std::sync::mpsc::Sender<()> {
+        let (answers, hears) = std::sync::mpsc::channel::<()>();
+        let silent: Vec<String> = silent.iter().map(|folder| folder.as_str().to_owned()).collect();
+        let hears = Mutex::new(hears);
+        host.core.borrow_mut().approvals.look_with(move |path| {
+            if silent.iter().any(|silent| path.starts_with(silent)) {
+                hears.lock().unwrap().recv().ok();
+            }
+            codepuppy_platform::restat_directory(path)
+        });
+        answers
+    }
+
+    /// The look-ups that run now.
+    fn looks(host: &DesktopHost) -> usize {
+        let loads = host.runtime_diagnostics().lane_loads();
+        loads.iter().filter(|(lane, _)| lane.starts_with("request")).map(|(_, load)| load.running).sum()
+    }
+
     /// What a project is called is said by its disk, which may not answer. Whoever answers a request of another
     /// folder is heard all the same, also while something is allowed for good in the one that does not answer.
     #[test]
     fn a_folder_that_does_not_answer_holds_up_the_requests_that_come_from_it_and_no_others() {
         let (host, engine, window) = chat("slow-folder");
         let (folder, disk) = SlowRepository::quick("asks");
-        let other = host.open_window(Surface::Conversation).window();
-        let path = folder.as_str().to_owned();
-        host.workspace_action(other, feature_workspace::FeatureAction::OpenDirectory { path }).unwrap();
-        settle(&host);
-        host.open_chat_session(other, Some(session("ses_2"))).unwrap();
-        settle(&host);
+        let other = chat_in(&host, &folder, "ses_2");
         let asks = |request: &str| {
-            let directory = host.chat(other).unwrap().directory;
-            assert_eq!(directory, folder);
-            engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
-                request: ApprovalRequestId::new(request).unwrap(),
-                session: session("ses_2"),
-                fence: host.core.borrow().fence(),
-                directory: Ok(directory),
-                action: String::from("shell"),
-                resources: vec![String::from("cargo test")],
-                source: None,
-                metadata: serde_json::Value::Null,
-                message: None,
-            }));
+            let test = ("shell", &["cargo test"][..], serde_json::Value::Null);
+            ask_from(&host, &engine, ("ses_2", &folder), request, test, None);
         };
-        let answered = || engine.answers.lock().unwrap().iter().map(|(request, _)| request.clone()).collect::<Vec<_>>();
-        let waits = || host.pending_approvals().iter().map(|card| card.request.to_string()).collect::<Vec<_>>();
+        let answered = || answered(&engine);
+        let waits = || waits(&host);
         // Whatever was asked before `request` is on its way when it is answered.
         let is_answered = |request: &str| {
             host.run_command(window, Command::ApprovalAllowOnce).unwrap();
@@ -2319,6 +2385,162 @@ mod tests {
         asks("per_again");
         settle(&host);
         assert_eq!((answered().last().unwrap().as_str(), waits()), ("per_again", Vec::new()), "it is remembered");
+    }
+
+    /// The engine asks to write in `folder`, for a call of the chat `from` in its own folder. Nobody has heard
+    /// it yet.
+    fn ask_to_write_from(
+        host: &DesktopHost,
+        engine: &Engine,
+        from: (&str, &CanonicalDirectory),
+        request: &str,
+        folder: &CanonicalDirectory,
+    ) {
+        let folder = folder.as_str();
+        let target = serde_json::json!({ "absolute": format!("{folder}/notes.md"), "directory": folder });
+        let metadata = serde_json::json!({ "directoryAccess": { "access": "write", "targets": [target] } });
+        ask_from(host, engine, from, request, ("external_directory", &[&format!("{folder}/*")], metadata), None);
+    }
+
+    /// The drive of a folder may be gone for good. Whoever asks from there waits, in the order they came, and
+    /// nobody else does.
+    #[test]
+    fn a_folder_that_never_answers_keeps_back_the_requests_of_its_own_and_no_others() {
+        let (host, engine, window) = chat("silent-folder");
+        let [gone, sound] = ["gone", "sound"].map(|name| CanonicalDirectory::new(folder_beside(&host, name)).unwrap());
+        chat_in(&host, &gone, "ses_2");
+        let here = host.chat(window).unwrap().directory;
+        let answers = silence(&host, &[&gone]);
+        let list = || ("shell", &["ls"][..], serde_json::Value::Null);
+        ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_gone_1", &gone);
+        ask_from(&host, &engine, ("ses_2", &gone), "per_gone_2", list(), None);
+        until(&host, "nobody looks", || looks(&host) == 1);
+        ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &sound);
+        ask_from(&host, &engine, ("ses_1", &here), "per_2", list(), None);
+        until(&host, "a request waits for a folder it has nothing to do with", || waits(&host) == ["per_1", "per_2"]);
+        for request in ["per_1", "per_2"] {
+            host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+            until(&host, "an answer waits for that folder", || answered(&engine).contains(&request.to_owned()));
+        }
+        assert_eq!((looks(&host), waits(&host)), (1, Vec::new()), "nothing is known of it yet");
+
+        drop(answers);
+        until(&host, "it answers again", || waits(&host).len() == 2);
+        assert_eq!(waits(&host), ["per_gone_1", "per_gone_2"], "in the order they came");
+        assert!(host.pending_approvals()[0].facts.target_identity.is_some());
+        assert_eq!(answered(&engine), ["per_1", "per_2"]);
+    }
+
+    /// A card about a folder was drawn while its drive was there. What the user answers it with waits for that
+    /// drive alone, and holds up neither another answer nor what was allowed for good.
+    #[test]
+    fn an_answer_about_a_folder_that_never_answers_holds_up_no_other_answer() {
+        let (host, engine, window) = chat("silent-answer");
+        let [gone, sound] = ["gone", "sound"].map(|name| CanonicalDirectory::new(folder_beside(&host, name)).unwrap());
+        engine.histories.lock().unwrap().push_back(Ok(history(1)));
+        let other = chat_in(&host, &gone, "ses_2");
+        let here = host.chat(window).unwrap().directory;
+        ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_gone", &gone);
+        ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &sound);
+        settle(&host);
+        assert_eq!(waits(&host), ["per_gone", "per_1"]);
+        let answers = silence(&host, &[&gone]);
+        host.run_command(other, Command::ApprovalAllowAlways).unwrap();
+        host.poll_background();
+        assert_eq!(waits(&host), ["per_1"], "the card that was answered goes at once");
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        until(&host, "an answer waits for a folder it has nothing to do with", || answered(&engine) == ["per_1"]);
+        let list = || ("shell", &["ls"][..], serde_json::Value::Null);
+        ask_from(&host, &engine, ("ses_1", &here), "per_2", list(), None);
+        until(&host, "a request waits for that folder", || waits(&host) == ["per_2"]);
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        ask_from(&host, &engine, ("ses_1", &here), "per_3", list(), None);
+        until(&host, "what was allowed for good is asked again", || answered(&engine) == ["per_1", "per_2", "per_3"]);
+        assert_eq!((looks(&host), waits(&host)), (1, Vec::new()), "its card does not come back meanwhile");
+        assert_eq!(*engine.opened.lock().unwrap(), [[sound.as_str().to_owned()]]);
+
+        drop(answers);
+        until(&host, "it answers again", || answered(&engine).last().is_some_and(|last| last == "per_gone"));
+        settle(&host);
+        assert_eq!(engine.opened.lock().unwrap().concat(), [&sound, &gone].map(|folder| folder.as_str().to_owned()));
+        assert_eq!((waits(&host), host.job_error(other), host.job_error(window)), (Vec::new(), None, None));
+    }
+
+    /// However many drives have gone, only so many threads wait for them, and the next request of another
+    /// folder gets the first of them that comes back.
+    #[test]
+    fn the_folders_that_are_looked_at_beside_each_other_are_few() {
+        let (host, engine, _) = chat("silent-folders");
+        let folders: Vec<_> = (0..=LOOK_UPS)
+            .map(|at| CanonicalDirectory::new(folder_beside(&host, &format!("gone-{at}"))).unwrap())
+            .collect();
+        for (at, folder) in folders.iter().enumerate() {
+            chat_in(&host, folder, &format!("ses_{}", at + 2));
+        }
+        let answers = silence(&host, &folders.iter().collect::<Vec<_>>());
+        for (at, folder) in folders.iter().enumerate() {
+            ask_to_write_from(&host, &engine, (&format!("ses_{}", at + 2), folder), &format!("per_{at}"), folder);
+        }
+        until(&host, "they are looked at one after the other", || looks(&host) == LOOK_UPS);
+        host.poll_background();
+        assert_eq!((looks(&host), waits(&host)), (LOOK_UPS, Vec::new()));
+        drop(answers);
+        until(&host, "one of them is forgotten", || waits(&host).len() == folders.len());
+    }
+
+    /// Whoever stops waiting for the engine, or ends it, does not wait for a folder it asked about. What is
+    /// found out about a request of an engine that has gone is nobody's, and the next one is looked up anew.
+    #[test]
+    fn a_folder_that_never_answers_holds_no_engine() {
+        let engine = Arc::new(Engine { connection: Some(nobody_answers()), ..Engine::default() });
+        engine.histories.lock().unwrap().push_back(Ok(history(1)));
+        let host = application("silent-engine", &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+        settle(&host);
+        let (folder, disk) = SlowRepository::quick("holds");
+        chat_in(&host, &folder, "ses_2");
+        let here = host.chat(window).unwrap().directory;
+        let list = || ("shell", &["ls"][..], serde_json::Value::Null);
+        let lazy = host.core.borrow().server.engine.clone().unwrap();
+        let key = lazy.key(EnginePurpose::Interactive).unwrap();
+        let slot = || lazy.registry().view(&key).unwrap();
+        assert!(slot().occupancy.is_idle());
+        disk.waits();
+        ask_from(&host, &engine, ("ses_2", &folder), "per_1", list(), None);
+        until(&host, "nobody looks", || looks(&host) == 1);
+        until(&host, "the engine is held for as long as the folder does not answer", || slot().occupancy.is_idle());
+        assert_eq!((looks(&host), waits(&host)), (1, Vec::new()), "the folder has not answered yet");
+
+        lazy.registry().expire_idle(&key, slot().generation).unwrap();
+        let another = lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test"));
+        drop(EngineHold::new(Arc::clone(&lazy), another.unwrap()));
+        host.poll_background();
+        ask_from(&host, &engine, ("ses_1", &here), "per_2", list(), None);
+        until(&host, "the next engine is not heard", || waits(&host) == ["per_2"]);
+        assert_eq!(looks(&host), 1, "the folder has not answered yet");
+        disk.answers();
+        settle(&host);
+        assert_eq!(waits(&host), ["per_2"], "the engine that asked the other has gone");
+    }
+
+    /// A clear waits for whatever may still write. Looking at a folder writes nothing.
+    #[test]
+    fn a_folder_that_never_answers_keeps_nobody_from_clearing_the_data() {
+        let (host, engine, window) = chat("silent-clear");
+        let gone = CanonicalDirectory::new(folder_beside(&host, "gone")).unwrap();
+        chat_in(&host, &gone, "ses_2");
+        let answers = silence(&host, &[&gone]);
+        ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_1", &gone);
+        until(&host, "nobody looks", || looks(&host) == 1);
+        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        let is_running = || matches!(host.clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. });
+        until(&host, "it waits for the folder", || !is_running());
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(looks(&host), 1, "the folder has not answered yet");
+        drop(answers);
+        settle(&host);
+        assert_eq!(waits(&host), Vec::<String>::new(), "what was asked went with the data");
     }
 
     /// The engine's parser states `echo hello pwd` as one command and `echo hello && pwd` as two.

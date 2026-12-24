@@ -17,6 +17,7 @@
 
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
+use crate::runtime::LaneWork;
 
 /// What a job can be of, from the widest to the narrowest. A job is of the data root in any case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,6 +90,12 @@ impl<S: UseCase> Job<S> {
             is_told: true,
             has_kept_place: false,
         }
+    }
+
+    /// `work` that looks at a folder, for [`HostCore::look_up`]: whichever of the request lanes is free by then
+    /// takes it.
+    pub(super) fn look(work: impl FnOnce() -> Settle<S> + Send + 'static) -> Self {
+        Self::on(LaneName::REQUESTS[0], work)
     }
 
     /// Asked for in `window`, which hears why it failed.
@@ -274,7 +281,16 @@ impl HostCore {
     /// Refused work comes back with its reason and what settles it as lost. The next step of something is not
     /// run any more once its account has gone from the account domain, which this thread may not know yet.
     fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
-        let HostWork { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
+        let (lane, has_kept_place) = (job.lane, job.has_kept_place);
+        let (ticket, work) = self.ticketed(job, is_next);
+        let to = self.lane(lane);
+        let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
+        queued.map_err(|refused| (refused.reason, refused.meta.lost))
+    }
+
+    /// `job` as a lane takes it, asked for now.
+    pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
+        let HostWork { window, within, request, work, lost, not_begun, is_told, .. } = job;
         let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told };
         let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
@@ -284,9 +300,12 @@ impl HostCore {
             (!is_over).then(work)
         };
         self.kernel.count_work();
-        let to = self.lane(lane);
-        let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
-        queued.map_err(|refused| (refused.reason, refused.meta.lost))
+        (ticket, Box::new(work))
+    }
+
+    /// Whether what `ticket` was asked for is still there.
+    pub(super) fn is_wanted(&self, ticket: &Ticket) -> bool {
+        self.standing(&ticket.origin).is_current()
     }
 
     fn origin(&mut self, window: Option<WindowId>, within: &'static [Scope], what: Option<&'static str>) -> Origin {
@@ -340,6 +359,7 @@ impl HostCore {
             }
         }
         self.kernel.redraw();
+        self.begin_look_ups();
         true
     }
 

@@ -427,10 +427,10 @@ impl ApprovalDesk {
         cards(&self.pending) != before
     }
 
-    /// A request the user answered before, and how: computer use in a chat it was allowed for the
-    /// session in, or a call that was allowed for good. It is answered without asking again.
-    pub fn answered_before(&self, clock: &dyn ClockPort) -> Option<(PresentedApproval, ApprovalChoice)> {
-        self.pending.iter().find_map(|pending| {
+    /// The requests the user answered before, and how: computer use in a chat it was allowed for the
+    /// session in, or a call that was allowed for good. They are answered without asking again.
+    pub fn answered_before(&self, clock: &dyn ClockPort) -> impl Iterator<Item = (PresentedApproval, ApprovalChoice)> {
+        self.pending.iter().filter_map(|pending| {
             let choice = match pending.facts.action {
                 _ if pending.remembered => ApprovalChoice::UnderRule,
                 ApprovalAction::ComputerUse { .. } if self.computer_use.session_allowed(&pending.session, clock) => {
@@ -1700,13 +1700,13 @@ mod tests {
         assert_eq!(answer(&mut desk, &card, ApprovalChoice::Session).unwrap().unwrap().scope, ApprovalScope::Session);
         assert_eq!((driver.authorize(&own, &clock), driver.authorize(&own, &clock)), (Ok(()), Ok(())));
         let next = ask(&mut desk, "per_next");
-        assert_eq!(desk.answered_before(&clock), Some((next.clone(), ApprovalChoice::UnderSession)));
+        assert_eq!(desk.answered_before(&clock).next(), Some((next.clone(), ApprovalChoice::UnderSession)));
         answer(&mut desk, &next, ApprovalChoice::UnderSession).unwrap();
 
         // Stopped: the next call is refused, and so is an answer on its way in the user's name.
         let next = ask(&mut desk, "per_after");
         assert_eq!(driver.stop(), 1, "answering under the session gave nothing of its own");
-        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(&clock)), (NO_GRANT, None));
+        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(&clock).next()), (NO_GRANT, None));
         let sent = lock(&replies.sent).len();
         assert_eq!(answer(&mut desk, &next, ApprovalChoice::UnderSession), Err(ComputerUseError::NoGrant.into()));
         assert_eq!((lock(&replies.sent).len(), desk.pending().len()), (sent, 1), "the user is asked");
@@ -1764,23 +1764,23 @@ mod tests {
             desk.pending().last().unwrap().presented()
         };
         let card = ask(&mut desk, "per_1");
-        assert_eq!(desk.answered_before(&clock), None);
+        assert_eq!(desk.answered_before(&clock).next(), None);
         let always = ApprovalChoice::Always { project: origin.project.clone(), workspace_key: "wsp_1".to_owned() };
         decide(&mut desk, &card, always, &policy, Some(&port), &clock).unwrap();
         let card = ask(&mut desk, "per_2");
-        assert_eq!(desk.answered_before(&clock), Some((card.clone(), ApprovalChoice::UnderRule)));
+        assert_eq!(desk.answered_before(&clock).next(), Some((card.clone(), ApprovalChoice::UnderRule)));
         decide(&mut desk, &card, ApprovalChoice::UnderRule, &policy, Some(&port), &clock).unwrap();
         assert_eq!(lock(&replies.sent).len(), 2);
 
         // The user takes the rule back while the answer is on its way.
         let card = ask(&mut desk, "per_3");
-        assert_eq!(desk.answered_before(&clock), Some((card.clone(), ApprovalChoice::UnderRule)));
+        assert_eq!(desk.answered_before(&clock).next(), Some((card.clone(), ApprovalChoice::UnderRule)));
         let scope = ApprovalScope::Project { project_id: origin.project, workspace_key: "wsp_1".to_owned() };
         let partitions = partitions_of(&scope, None, origin.engines);
         policy.take_back_rule(&partitions, "shell", "cargo test").unwrap();
         let late = decide(&mut desk, &card, ApprovalChoice::UnderRule, &policy, Some(&port), &clock);
         assert_eq!((late, lock(&replies.sent).len()), (Err(ApprovalError::RuleGone), 2), "nothing is allowed");
-        assert_eq!((desk.answered_before(&clock), desk.pending().len()), (None, 1), "the user is asked");
+        assert_eq!((desk.answered_before(&clock).next(), desk.pending().len()), (None, 1), "the user is asked");
         decide(&mut desk, &card, ApprovalChoice::Deny, &policy, Some(&port), &clock).unwrap();
         assert_eq!(lock(&replies.sent).last(), Some(&"reject"));
     }

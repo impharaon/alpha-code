@@ -54,7 +54,7 @@ impl HostCore {
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
         match name {
             LaneName::Host => &mut self.kernel.lanes.host,
-            LaneName::Request => &mut self.kernel.lanes.request,
+            LaneName::Request(at) => &mut self.kernel.lanes.request[at as usize],
             LaneName::Decision => &mut self.kernel.lanes.decision,
             LaneName::Automation => &mut self.kernel.lanes.automation,
             LaneName::Prompt => &mut self.kernel.lanes.prompt,
@@ -72,6 +72,11 @@ impl HostCore {
     /// Whether a lane has work that did not end.
     pub(super) fn has_work(&mut self) -> bool {
         LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
+    }
+
+    /// Whether a lane has work that may write something. A look-up does not, however long it takes.
+    pub(super) fn has_writes(&mut self) -> bool {
+        LaneName::ALL.into_iter().any(|lane| !matches!(lane, LaneName::Request(_)) && self.lane(lane).pending() > 0)
     }
 
     /// Waits for every prompt on its way, then for every other queued job and for what the start
@@ -171,6 +176,7 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
+        core.begin_look_ups();
         changed |= core.poll_workspaces();
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
@@ -226,7 +232,6 @@ impl DesktopHost {
         let core = self.core.borrow();
         let kept = [
             &core.kernel.lanes.host,
-            &core.kernel.lanes.request,
             &core.kernel.lanes.decision,
             &core.kernel.lanes.automation,
             &core.kernel.lanes.account,
@@ -239,8 +244,9 @@ impl DesktopHost {
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
         ];
-        let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
-        queued + core.conversation.waiting() + core.server.waiting()
+        let looks = &core.kernel.lanes.request;
+        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(looks).map(SerialLane::pending).sum();
+        queued + core.kernel.look_ups.waiting() + core.conversation.waiting() + core.server.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

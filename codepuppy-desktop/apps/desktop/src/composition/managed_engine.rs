@@ -841,13 +841,17 @@ impl FenceInputs {
     /// The Seatbelt profile of the engine: it writes its own storage, its scratch folder, the user's
     /// working folder, the folders the user granted and those of `opened`. The rest of the data root stays
     /// read-only and the credential files are out of reach (ADR-051#sandbox). With it comes what the engine
-    /// is told of where it may write.
-    fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
+    /// is told of where it may write. A folder that is open in `in_force` stays open and is not looked at:
+    /// its drive may not answer, and the others do not wait for it.
+    fn compile(&self, opened: &[CanonicalDirectory], in_force: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
         let Self { layout, folders, prepared, proxy_port } = self;
-        let folders = [folders, opened].concat();
+        let mut folders = [folders, opened].concat();
+        let open: Vec<_> = in_force.iter().filter(|open| folders.contains(open)).cloned().collect();
+        folders.retain(|folder| !open.contains(folder));
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
         let (home, data) = (Some(prepared.home.as_path()), Some(&prepared.data));
         let mut spec = data_root_fence_of(layout, &folders, data_root, scratch, home, data)?;
+        spec.writable_roots.extend(open);
         spec.writable_roots.push(prepared.workspace.clone());
         spec.engine_storage.clone_from(&prepared.storage);
         spec.loopback_egress_proxy_port = *proxy_port;
@@ -882,7 +886,8 @@ impl LiveFence {
                 directories.push(directory.clone());
             }
         }
-        let Some((profile, writes)) = self.inputs.compile(&directories) else { return DirectoryOpened::Refused };
+        let open = lock(in_force).as_ref().map_or_else(Vec::new, |fence| fence.writable.clone());
+        let Some((profile, writes)) = self.inputs.compile(&directories, &open) else { return DirectoryOpened::Refused };
         if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
@@ -1373,7 +1378,7 @@ impl ManagedEngineActivator {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
         };
-        let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
+        let compiled = fence.as_ref().map(|fence| fence.compile(&[], &[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
         let models = self.models_of(start.account_epoch)?;
         let provider_keys = told_apart(&models);
@@ -1779,6 +1784,13 @@ mod tests {
         let both = vec![one.clone(), two.clone()];
         let first: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
         assert_eq!(first, [(1, both.clone()), (2, both.clone()), (3, both)]);
+        // The drive of one that is open may be gone. The others do not ask for it: it stays open.
+        let away = root.join("away");
+        std::fs::rename(one.as_str(), &away).unwrap();
+        let four = folder(&root, "work/four");
+        assert_eq!(open(&[&four], RevisionDelivery::Applied), DirectoryOpened::Opened);
+        assert!(writes(&one) && writes(&four), "a folder that is open was looked at for another one");
+        std::fs::rename(&away, one.as_str()).unwrap();
         let parent = folder(&root, "work");
         for (_, granted, profile) in lock(&sent).iter() {
             assert!(granted.iter().all(|folder| profile.contains(&format!("\"{}\"", folder.as_str()))), "{profile}");
@@ -1795,7 +1807,8 @@ mod tests {
         assert_eq!(open(&[&two, &one], RevisionDelivery::Refused), DirectoryOpened::Opened);
         assert_eq!(open(&[&one, &three], RevisionDelivery::Applied), DirectoryOpened::Opened);
         let revisions: Vec<(u64, Vec<CanonicalDirectory>)> = sent_so_far();
-        assert_eq!(revisions[3..], [(4, vec![one, two, three])]);
+        let before = vec![one, two, four];
+        assert_eq!(revisions[3..], [(4, before.clone()), (5, [before, vec![three]].concat())]);
     }
 
     /// A late word of an engine that was let go, or of one that never was, measures nothing.

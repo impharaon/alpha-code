@@ -119,6 +119,14 @@ impl WindowPart for WorkspacePart {
         let region = self.region;
         std::mem::replace(self, Self { region, ..Self::default() })
     }
+
+    /// All of it is of the folder it was opened and typed in.
+    fn take_back(&mut self, left: Self, stayed: bool) {
+        if stayed && self.view == WorkspaceWindow::default() {
+            self.view = left.view;
+            put_back(&mut self.typed, left.typed);
+        }
+    }
 }
 
 impl WorkspacePart {
@@ -237,6 +245,23 @@ pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateComma
 }
 
 impl WorkspaceScope {
+    /// The data root was emptied, and which folder the windows went to last goes with it.
+    pub(super) fn forget_last_folder(&self) {
+        self.service.take_unstored_folder();
+    }
+
+    /// Nothing was removed: `window` finds `page`, which a clear took from it, in the folder it left meanwhile.
+    pub(super) fn park_again(&self, window: WindowId, folder: &WorkspaceId, page: &WorkspacePart) {
+        self.service.with_work(window, |work| {
+            let Some(parked) = work.parked.get_mut(folder) else { return };
+            let previewed = parked.previewed.take();
+            if *parked == ParkedPage::default() {
+                *parked = park_page(page.view.clone(), None, page.typed.clone());
+            }
+            parked.previewed = previewed;
+        });
+    }
+
     pub(super) fn start(parts: WorkspaceStart, fence: &EpochFence) -> Self {
         let WorkspaceStart { folders, pty, roots, default_directory, disk, app_state, authority, reader, views } =
             parts;
@@ -723,8 +748,11 @@ impl HostCore {
     }
 
     /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll.
+    /// is asked again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
     fn store_last_folder(&mut self) {
+        if self.data_clear.is_running() {
+            return;
+        }
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || {
@@ -1509,8 +1537,8 @@ impl HostCore {
         // While a clear removes what is stored this waits: nobody asked for it.
         if !self.data_clear.is_running() {
             self.restore_last_folder();
-            self.store_last_folder();
         }
+        self.store_last_folder();
         for window in self.windows.ids() {
             self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
@@ -1700,10 +1728,8 @@ fn attach_path(
     window: WindowId,
 ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
     let command = WorkspaceCommand::Attach { owner: ServerOwner::Managed, endpoint: None, directory, window };
-    let outcome = service.handle(command)?;
-    let attached = outcome.attached.ok_or(HostError::NoWorkspace)?;
-    let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace);
-    open.map(|open| (open.id, open.directory)).ok_or(HostError::NoWorkspace)
+    let attached = service.handle(command)?.attached.ok_or(HostError::NoWorkspace)?;
+    Ok((attached.workspace, attached.directory))
 }
 
 impl Opening {

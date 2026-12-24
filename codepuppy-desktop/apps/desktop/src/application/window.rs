@@ -32,8 +32,8 @@ impl HostCore {
 }
 
 impl HostCore {
-    /// Closes the notice that `window` showed as it was asked to. What waits below it was not read and is
-    /// shown next, and what came since stays. Whether there was one.
+    /// Closes the notice that `window` showed as it was asked to, of the chat it was in then. What waits below
+    /// it was not read and is shown next, and what came since stays. Whether there was one.
     fn close_notice(&mut self, window: WindowId) -> bool {
         let Some(state) = self.windows.get(&window) else { return false };
         let picture = state.pressed(|drawn| Some(drawn));
@@ -41,13 +41,15 @@ impl HostCore {
             return false;
         };
         let is_shown = |failure: HostError| status_binding::view(&failure) == *shown;
-        let models = self.window_models(window, &self.settings.shared_snapshot());
+        let chat = picture.and_then(|drawn| drawn.draft.clone());
         if state.job_error.clone().is_some_and(is_shown) {
             if let Some(state) = self.windows.get_mut(&window) {
                 state.job_error = None;
             }
-        } else if pages::unsent(state, &models).is_some_and(is_shown) {
-            self.unsent_read(window);
+        } else if let Some(chat) = chat
+            && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
+        {
+            self.conversation.unsent_read(&chat);
         }
         self.windows.redraw(window);
         true

@@ -2,6 +2,7 @@
 //! first prompt that carries the file, cancelled when removed before any send.
 
 use codepuppy_contracts::entities::{CloudJobId, WorkspaceId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptPartSnapshotV1};
@@ -255,4 +256,41 @@ fn a_file_attached_again_with_other_content_lets_go_of_its_earlier_transcript() 
     assert_eq!(sessions.take_effects(), [cancelled, start(0x0a, &video(), MediaKind::Video)]);
     let (held, _) = sessions.snapshot().media.held_by(&a, &video().url).unwrap();
     assert_eq!(held, &prefetch(0x0a), "the transcript bound to the send is of the file as it is now");
+}
+
+/// A clear that puts the chats aside and removes nothing gives them back with what was done meanwhile.
+#[test]
+fn what_was_done_while_the_chats_were_put_aside_is_added_to_them() {
+    let (mut before, mut since) = (SessionService::new(), SessionService::new());
+    let (draft, other) = (key(1, None), key(2, None));
+    let edit = |sessions: &mut SessionService, draft: &DraftKey, text: &str| {
+        sessions.apply(Command::EditDraft { key: draft.clone(), text: text.to_owned() }).unwrap();
+    };
+    edit(&mut before, &draft, "先写的");
+    attach(&mut before, &draft, video(), 0x01);
+    attach(&mut before, &draft, audio(), 0x02);
+    let ready = TranscriptPrefetchState::Ready { transcript_summary: String::from("开场"), segment_count: 2 };
+    before.apply(Command::TranscriptProgress { prefetch: prefetch(0x02), state: ready.clone() }).unwrap();
+    before.apply(Command::SelectTier { key: draft.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+    before.take_effects();
+
+    // The clip has other words by now, the recording is the one that was heard already, and a third is new.
+    edit(&mut since, &draft, "后写的");
+    attach(&mut since, &draft, video(), 0x03);
+    attach(&mut since, &draft, audio(), 0x02);
+    since.apply(Command::AttachUnread { key: other.clone(), attachment: video() }).unwrap();
+    since.apply(Command::SelectTier { key: draft.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    let begun = since.take_effects().len();
+    assert_eq!(begun, 2);
+
+    before.go_on_after(since);
+    let now = before.snapshot();
+    assert_eq!(now.drafts[&draft].text, "先写的\n\n后写的");
+    assert_eq!(now.drafts[&draft].attachments, [video(), audio()]);
+    assert_eq!(now.media.held_by(&draft, &video().url).map(|(key, _)| key), Some(&prefetch(0x03)));
+    assert_eq!(now.media.held_by(&draft, &audio().url).map(|(_, entry)| &entry.state), Some(&ready));
+    assert!(now.media.is_reading(&other, &video().url));
+    assert_eq!(now.tier(&draft), Some(PermissionTier::ReadOnly));
+    let cancelled = SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x01), job_id: None });
+    assert_eq!(before.take_effects(), [cancelled], "nobody has the clip as it was before");
 }

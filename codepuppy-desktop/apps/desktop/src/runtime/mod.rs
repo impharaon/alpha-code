@@ -7,6 +7,7 @@ pub mod idle_reaper;
 pub mod resource_registry;
 pub mod scopes;
 pub mod task_supervisor;
+pub mod write_gate;
 
 pub use diagnostics::{RuntimeDiagnostics, RuntimeInvariantReport, ZeroPerRun};
 pub use idle_reaper::{IdleBlocker, IdleLimit, Occupancy, ReapPolicy};
@@ -20,3 +21,4 @@ pub use task_supervisor::{
     DEFAULT_CAPACITY, DROP_GRACE, LaneGauge, LaneLoad, LaneOutcome, LaneWork, LeftWork, Refused, SerialLane,
     TaskSubmitError,
 };
+pub use write_gate::WriteGate;

@@ -2,10 +2,13 @@
 //! frame reads.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart, TextPart,
     TimelineEvent,
@@ -125,7 +128,7 @@ fn visits(host: &DesktopHost, id: &str) -> u64 {
 /// The rows of the page of `window` with their text: what the frame copied.
 fn copied(host: &DesktopHost, window: WindowId) -> usize {
     let core = host.core.borrow();
-    core.conversation_props(window, core.windows.get(&window).unwrap()).timeline.len()
+    core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).timeline.len()
 }
 
 #[test]
@@ -163,7 +166,7 @@ fn composing(typed: &str) -> Ime {
 /// same chat is not drawn for it, and nothing is read for it.
 #[test]
 fn what_one_window_alone_shows_is_drawn_in_no_other() {
-    let acts: [Act; 16] = [
+    let acts: [Act; 18] = [
         ("look", |host, window| host.run_command(window, Command::ThemeToggle).unwrap()),
         ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Older).unwrap()),
         ("scroll back", |host, window| host.scroll_conversation(window, TimelineScroll::Latest).unwrap()),
@@ -190,6 +193,8 @@ fn what_one_window_alone_shows_is_drawn_in_no_other() {
         ("past chats", |host, window| host.conversation_action(window, ConversationAction::ToggleChats).unwrap()),
         ("a refused press", |host, window| host.record_intent_result(window, Err(HostError::NoWorkspace))),
         ("another page", |host, window| host.set_surface(window, Surface::Models)),
+        ("the models", |host, window| host.models_action(window, ModelsAction::TogglePicker).unwrap()),
+        ("no more of them", |host, window| host.models_action(window, ModelsAction::TogglePicker).unwrap()),
         ("the settings", |host, window| host.set_surface(window, Surface::Settings)),
         ("the chat again", |host, window| host.set_surface(window, Surface::Conversation)),
     ];
@@ -265,6 +270,78 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
         act(&host, one);
         assert_eq!(stale(&host, &all), [true; 4], "{what}");
         settle(&host, &all);
+    }
+}
+
+/// The sidebar of every window names the chats of its folder. It is drawn again when one of them gets its name, by
+/// the stream or by its history, and not for every word that is said in it.
+#[test]
+fn a_chat_that_gets_its_name_is_named_in_every_window_that_lists_it() {
+    let host = host("named");
+    let (chat, beside) = (window_on(&host, "ses_1"), window_on(&host, "ses_2"));
+    host.session_history(session("ses_2"), history(1, (0..2).map(message).collect())).unwrap();
+    host.session_history(session("ses_1"), history(1, Vec::new())).unwrap();
+    settle(&host, &[chat, beside]);
+    let lists = |name: &str| {
+        let Frame::Open(frame) = host.present(beside, Env::new(false, 1.0), 1280.0) else { panic!("it is open") };
+        format!("{:?}", frame.places[&Place::Sidebar]).contains(name)
+    };
+
+    let asked = |text: &str| TimelineEvent::PartUpserted {
+        message_id: MessageId::new("msg_000000").unwrap(),
+        part_id: PartId::new("prt_000000").unwrap(),
+        part: PartPayload::Text(TextPart { text: text.to_owned() }),
+    };
+    let user = TimelineEvent::MessageStarted {
+        message_id: MessageId::new("msg_000000").unwrap(),
+        role: MessageRole::User,
+        turn_id: None,
+    };
+    live(&host, "ses_1", 2, user);
+    live(&host, "ses_1", 3, asked("周报怎么写"));
+    assert_eq!(stale(&host, &[chat, beside]), [true, true], "it has a name now");
+    assert!(lists("周报怎么写"));
+    settle(&host, &[chat, beside]);
+
+    host.session_history(session("ses_1"), history(9, vec![message(0), message(1)])).unwrap();
+    assert_eq!(stale(&host, &[chat, beside]), [true, true], "the history has another first word");
+    assert!(lists(&said(0)[..40]));
+    settle(&host, &[chat, beside]);
+    live(&host, "ses_1", 10, grows(1));
+    assert_eq!(stale(&host, &[chat, beside]), [true, false], "its answer goes on where it is shown");
+}
+
+/// What a frame draws and what the window remembers of it are of one revision of the settings, however soon the
+/// next one is saved: a press is taken for what was drawn. Every page is drawn by the one read of the frame.
+#[test]
+fn a_frame_reads_the_settings_once_whatever_page_it_draws() {
+    let host = host("one-read");
+    let window = window_on(&host, "ses_1");
+    host.session_history(session("ses_1"), history(1, (0..4).map(message).collect())).unwrap();
+    host.show_column(window, codepuppy_ui::Column::Rail, true);
+    settle(&host, &[window]);
+    let followup = |page: &Node| format!("{:?}", page.find("settings/followup").unwrap());
+    host.set_surface(window, Surface::Settings);
+    let queued = followup(&draw(&host, window));
+
+    for surface in Surface::ALL {
+        host.set_surface(window, surface);
+        let (reads, store) = (Arc::new(AtomicUsize::new(0)), host.settings_service());
+        let counted = Arc::clone(&reads);
+        host.core.borrow().settings.after_each_read(move || {
+            // Somebody saves right behind it.
+            let read = counted.fetch_add(1, Ordering::SeqCst);
+            let next = if read.is_multiple_of(2) { PromptDelivery::Steer } else { PromptDelivery::Queue };
+            settings_binding::apply(&store, None, &SettingsAction::SetFollowup(next));
+        });
+        let page = draw(&host, window);
+        host.core.borrow().settings.after_each_read(|| {});
+        let remembered = host.presented(window).unwrap();
+        if surface == Surface::Settings {
+            assert_eq!(followup(&page) == queued, remembered.followup == PromptDelivery::Queue, "drawn as remembered");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{surface:?}: read by the frame and by nothing it draws");
+        settings_binding::apply(&host.settings_service(), None, &SettingsAction::SetFollowup(PromptDelivery::Queue));
     }
 }
 

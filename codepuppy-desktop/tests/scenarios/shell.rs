@@ -17,6 +17,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::path::Path;
+
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_desktop::bindings::sidebar::{CHATS_KEY, NEW_CHAT_KEY};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
@@ -32,7 +34,7 @@ use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{CHAT_SEARCH, COMPOSER};
 use feature_settings::SettingsSectionTab;
-use feature_workspace::FOLDER_INPUT_KEY;
+use feature_workspace::{FOLDER_INPUT_KEY, FeatureAction as WorkspaceAction};
 use support::*;
 
 /// A window `width` points wide on `surface`.
@@ -219,6 +221,40 @@ fn a_press_on_a_notice_closes_none_that_came_since() {
     assert!(since.is_some() && since != failed && since != unsent, "{since:?}");
     press(&mut rt, NOTICE_CLOSE_KEY);
     assert!(unsent.is_some() && said(&rt) == unsent, "{:?}", said(&rt));
+}
+
+/// Two chats can say the same of the last message of each. The window goes to the other one while the press on
+/// the notice still waits for its frame: the notice that was read is closed, and not the one that was not.
+#[test]
+fn a_press_on_a_notice_closes_that_of_the_chat_it_was_drawn_in() {
+    let world = World::new("shell-notices-chats");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    let id = id_of(&rt);
+    let said = |rt: &Runtime<WindowShell>| label_of(rt, WINDOW_ERROR_KEY);
+    // The new chat of a folder. What it brings is there and not drawn yet.
+    let go_to = |folder: &str| {
+        let path = Path::new(world.directory().as_str()).join(folder);
+        std::fs::create_dir_all(&path).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        host.workspace_action(id, WorkspaceAction::OpenDirectory { path }).unwrap();
+        host.flush_background();
+    };
+    let mut unsent = None;
+    for folder in ["one", "two"] {
+        go_to(folder);
+        refresh(&mut rt);
+        fill(&mut rt, COMPOSER, "not yet");
+        press(&mut rt, "conversation/send");
+        unsent = said(&rt);
+        assert!(unsent.is_some(), "{folder}: no model to send it to");
+    }
+    go_to("one");
+    press(&mut rt, NOTICE_CLOSE_KEY);
+    assert_eq!(said(&rt), unsent, "nobody read this one yet");
+    go_to("two");
+    refresh(&mut rt);
+    assert_eq!(said(&rt), None);
 }
 
 /// The refresh of the catalog fails without a network; the window is back at the chat then.

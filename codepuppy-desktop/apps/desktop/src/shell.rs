@@ -9,13 +9,13 @@
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
@@ -287,8 +287,8 @@ pub(crate) struct DropTarget {
     /// The draft of its chat; `None` while it had no folder open.
     pub(crate) draft: Option<DraftKey>,
     pub(crate) account_epoch: AccountEpoch,
-    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
-    pub(crate) sessions: BTreeSet<SessionId>,
+    /// How many new chats had become sessions by then. One that has since may be the one of `draft`.
+    pub(crate) started: usize,
 }
 
 /// The folders and the files among dropped paths, each in the order they were dropped.
@@ -748,6 +748,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
         WindowShell::have_done(ask, tx);

@@ -2,6 +2,8 @@
 //! the engine keeps of earlier, each with the folder it is in. A chat is named by what the user said first
 //! in it, and by the name the engine gave it as long as that is not known here.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 
 use crate::Snapshot;
@@ -108,6 +110,15 @@ impl Snapshot {
         let (before, listed) = self.chats.remove(&session).map_or((None, None), |chat| (chat.sent, chat.listed));
         let sent = before.or_else(|| text.and_then(title));
         self.chats.insert(session, KnownChat { directory, sent, used: Some(used), listed });
+    }
+
+    /// The chats of `since` that were used are, in that order, the ones used last.
+    pub(crate) fn chats_used_since(&mut self, since: BTreeMap<SessionId, KnownChat>) {
+        let mut used: Vec<_> = since.into_iter().filter(|(_, chat)| chat.was_used()).collect();
+        used.sort_by_key(|(_, chat)| chat.used);
+        for (session, chat) in used {
+            self.chat_used(session, chat.directory, chat.sent.as_deref());
+        }
     }
 
     /// `listed` are all the chats the engine keeps in `directory`. One it no longer has stays only when it

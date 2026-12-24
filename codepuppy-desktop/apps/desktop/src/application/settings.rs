@@ -23,6 +23,9 @@ pub(super) struct SettingsScope {
     /// Memory reads and writes run on this lane, off the frame and input path.
     memory: MemoryWorker,
     memory_scope: MemoryScope,
+    /// What a test has happen right behind each read of the settings.
+    #[cfg(test)]
+    after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
 }
 
 /// What a window keeps of the settings page.
@@ -49,6 +52,19 @@ impl WindowPart for SettingsWindow {
     fn forget(&mut self) -> Self {
         let (section, scheme_edit) = (self.section, self.scheme_edit);
         std::mem::replace(self, Self { section, scheme_edit, ..Self::default() })
+    }
+
+    fn take_back(&mut self, left: Self, _: bool) {
+        if self.memory.draft.is_none() && self.memory.writing == 0 {
+            self.memory = left.memory;
+        }
+        self.unsaved_scheme = self.unsaved_scheme.or(left.unsaved_scheme);
+        for (field, typed) in left.text_drafts {
+            self.text_drafts.entry(field).or_insert(typed);
+        }
+        if self.refused.error().is_none() {
+            self.refused = left.refused;
+        }
     }
 }
 
@@ -149,11 +165,21 @@ impl SettingsScope {
         app_state: AppStateFileStore,
         memory: Arc<DesktopMemory>,
         diagnostics: &RuntimeDiagnostics,
+        writes: &Arc<WriteGate>,
     ) -> Self {
-        let (writer, memory) = (SettingsWriter::start(Arc::clone(&store)), MemoryWorker::start(memory));
+        let writer = SettingsWriter::start(Arc::clone(&store), Arc::clone(writes));
+        let memory = MemoryWorker::start(memory, Arc::clone(writes));
         diagnostics.watch_lane("settings", writer.gauge());
         diagnostics.watch_lane("memory", memory.gauge());
-        Self { store, writer, app_state, memory, memory_scope: MemoryScope::UserPrivate }
+        Self {
+            store,
+            writer,
+            app_state,
+            memory,
+            memory_scope: MemoryScope::UserPrivate,
+            #[cfg(test)]
+            after_read: std::cell::RefCell::default(),
+        }
     }
 
     pub(super) fn store(&self) -> Arc<DesktopSettings> {
@@ -165,7 +191,18 @@ impl SettingsScope {
     }
 
     pub(super) fn shared_snapshot(&self) -> Arc<SettingsSnapshot> {
-        self.store.shared_snapshot()
+        let read = self.store.shared_snapshot();
+        #[cfg(test)]
+        if let Some(after) = self.after_read.borrow_mut().as_mut() {
+            after();
+        }
+        read
+    }
+
+    /// Has `after` happen right behind each read of the settings.
+    #[cfg(test)]
+    pub(super) fn after_each_read(&self, after: impl FnMut() + 'static) {
+        *self.after_read.borrow_mut() = Some(Box::new(after));
     }
 
     /// The writes and memory jobs whose end nobody took back.
@@ -238,6 +275,7 @@ impl HostCore {
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
+            keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             clearing: self.data_clear.is_running(),
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
@@ -1149,12 +1187,19 @@ mod tests {
         }
     }
 
-    /// The worker of a clear ends while it wipes, and the files go without it. What another lane had done
-    /// for the user until then is heard of only after that, and is not shown again.
+    /// The worker of a clear ends while it wipes, and the files go without it, unless something still runs that
+    /// may write beside that. What another lane had done for the user until then is heard of only after that, and
+    /// is not shown again.
     #[test]
     fn what_was_done_before_a_clear_lost_its_worker_does_not_come_back_with_its_receipt() {
+        for (lane, stays) in [(LaneName::Files, false), (LaneName::Automation, true)] {
+            loses_its_worker_beside(lane, stays);
+        }
+    }
+
+    fn loses_its_worker_beside(lane: LaneName, stays: bool) {
         let root = Root::new("clear-late");
-        let ((mut tell, told), (hear, heard)) = (channel(), channel::<()>());
+        let ((mut tell, told), (hear, heard), (begin, begun)) = (channel(), channel::<()>(), channel());
         let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
         let (host, _) = clearing_host(&root, &terminals, &Idle::default());
         let window = host.open_window(Surface::Settings).window();
@@ -1181,18 +1226,22 @@ mod tests {
             tell.send(()).unwrap();
             tell = next;
         }
-        let late = Job::<SettingsScope>::on(LaneName::Automation, move || {
+        let late = Job::<SettingsScope>::on(lane, move || {
+            begin.send(()).ok();
             heard.recv().ok();
             super::super::receipts::nothing()
         });
         host.core.borrow_mut().submit(late.asked_in(window)).unwrap();
         drop(tell);
+        // The gate opens as the worker goes, and nobody has heard of that yet: what begins now can still write.
+        begun.recv_timeout(Duration::from_secs(10)).unwrap();
         until(&|| matches!(host.clear_phase(), ClearPhase::Aborted { .. }));
-        assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(false)));
-        assert!(tasks() == Some(0) && host.pending_background_jobs() > 0);
+        assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(stays)));
+        let left = Some(usize::from(stays));
+        assert!(tasks() == left && host.pending_background_jobs() > 0);
         drop(hear);
         host.flush_background();
-        assert_eq!((tasks(), host.pending_background_jobs()), (Some(0), 0), "it ended, and brought nothing back");
+        assert_eq!((tasks(), host.pending_background_jobs()), (left, 0), "it ended, and brought nothing back");
     }
 
     fn hourly(anchor: UtcTimestamp) -> AutomationTask {

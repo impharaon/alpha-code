@@ -79,7 +79,13 @@ pub(crate) struct ApprovalsWindow {
     outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
 }
 
-impl WindowPart for ApprovalsWindow {}
+impl WindowPart for ApprovalsWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.saved_rules = self.saved_rules.take().or(left.saved_rules);
+        self.collapsed.extend(left.collapsed);
+        self.outcome = self.outcome.take().or(left.outcome);
+    }
+}
 
 impl ApprovalsWindow {
     /// The rules its settings page read last.
@@ -391,6 +397,8 @@ impl HostCore {
     /// Moves the desk on here when no lane took that. Off the frame only.
     pub(super) fn advance_fence_here(&mut self) {
         if self.approvals.fence_due {
+            let writes = Arc::clone(&self.kernel.writes);
+            let _writing = writes.enter(|_| {});
             let view = self.approvals.fence_advance(Arc::clone(&self.kernel.clock))();
             self.approvals.fence_due = false;
             self.approvals.view = view;
@@ -400,8 +408,6 @@ impl HostCore {
     /// Hands the pending fence advance to the decision lane, if there is one and the lane takes it.
     /// Without one the desk is current, so its cards are brought up to date.
     pub(super) fn submit_due_fence(&mut self) {
-        // Every poll begins here, before it hears what became of the prompts on their way.
-        self.note_sends();
         self.follow_transcripts();
         self.follow_saved_rules(false);
         if !self.approvals.fence_due {

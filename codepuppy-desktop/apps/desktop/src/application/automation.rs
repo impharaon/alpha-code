@@ -173,7 +173,12 @@ pub(crate) struct AutomationWindow {
     instructions: String,
 }
 
-impl WindowPart for AutomationWindow {}
+impl WindowPart for AutomationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.selected = self.selected.take().or(left.selected);
+        put_back(&mut self.instructions, left.instructions);
+    }
+}
 
 impl AutomationWindow {
     pub(crate) const fn selected(&self) -> Option<&AutomationId> {
@@ -439,6 +444,8 @@ impl HostCore {
     ) -> Result<T, AutomationError> {
         self.finish_jobs();
         self.kernel.redraw();
+        let writes = Arc::clone(&self.kernel.writes);
+        let _writing = writes.enter(|_| {});
         self.own::<AutomationScope>().change(act)
     }
 

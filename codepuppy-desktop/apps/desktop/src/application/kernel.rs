@@ -66,6 +66,13 @@ impl LaneName {
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
+    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page
+    /// does not, nor does a look-up, which a drive that is gone may keep for ever: no clear waits for that. On
+    /// the engine lane a clear itself is done, so nothing else is there meanwhile.
+    const fn may_write(self) -> bool {
+        !matches!(self, Self::Files | Self::Folder | Self::Engine | Self::Request(_))
+    }
+
     /// What the lane is called where its load is reported.
     const fn name(self) -> &'static str {
         match self {
@@ -89,8 +96,9 @@ impl LaneName {
     }
 
     /// Starts the lane, counted in `diagnostics` from now on.
-    fn start(self, diagnostics: &RuntimeDiagnostics) -> HostLane {
-        let lane = SerialLane::start(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY);
+    fn start(self, diagnostics: &RuntimeDiagnostics, writes: &Arc<WriteGate>) -> HostLane {
+        let gate = self.may_write().then(|| Arc::clone(writes));
+        let lane = SerialLane::start_behind(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY, gate);
         // A turn can always be stopped, however much else is asked of the engine.
         let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
         diagnostics.watch_lane(self.name(), lane.gauge());
@@ -140,21 +148,21 @@ pub(super) struct Lanes {
 pub(super) type HostLane = SerialLane<Option<HostReceipt>, Ticket>;
 
 impl Lanes {
-    fn start(diagnostics: &RuntimeDiagnostics) -> Self {
+    fn start(diagnostics: &RuntimeDiagnostics, writes: &Arc<WriteGate>) -> Self {
         Self {
-            host: LaneName::Host.start(diagnostics),
-            request: LaneName::REQUESTS.map(|lane| lane.start(diagnostics)),
-            decision: LaneName::Decision.start(diagnostics),
-            automation: LaneName::Automation.start(diagnostics),
-            prompt: LaneName::Prompt.start(diagnostics),
-            control: LaneName::Control.start(diagnostics),
-            account: LaneName::Account.start(diagnostics),
-            cloud: LaneName::Cloud.start(diagnostics),
-            files: LaneName::Files.start(diagnostics),
-            folder: LaneName::Folder.start(diagnostics),
-            engine: LaneName::Engine.start(diagnostics),
-            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics),
-            extension_io: LaneName::ExtensionIo.start(diagnostics),
+            host: LaneName::Host.start(diagnostics, writes),
+            request: LaneName::REQUESTS.map(|lane| lane.start(diagnostics, writes)),
+            decision: LaneName::Decision.start(diagnostics, writes),
+            automation: LaneName::Automation.start(diagnostics, writes),
+            prompt: LaneName::Prompt.start(diagnostics, writes),
+            control: LaneName::Control.start(diagnostics, writes),
+            account: LaneName::Account.start(diagnostics, writes),
+            cloud: LaneName::Cloud.start(diagnostics, writes),
+            files: LaneName::Files.start(diagnostics, writes),
+            folder: LaneName::Folder.start(diagnostics, writes),
+            engine: LaneName::Engine.start(diagnostics, writes),
+            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes),
+            extension_io: LaneName::ExtensionIo.start(diagnostics, writes),
         }
     }
 }
@@ -163,6 +171,8 @@ impl Lanes {
 pub(super) struct Kernel {
     pub(super) lanes: Lanes,
     pub(super) look_ups: LookUps,
+    /// What writes to the data root passes it, on whichever thread; a data clear shuts it while it removes.
+    pub(super) writes: Arc<WriteGate>,
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     pub(super) submitted: u64,
@@ -192,14 +202,16 @@ pub(super) struct Kernel {
 impl Kernel {
     pub(super) fn start(
         diagnostics: Arc<RuntimeDiagnostics>,
+        writes: Arc<WriteGate>,
         clock: Arc<dyn ClockPort>,
         ids: Arc<dyn IdMintPort>,
         locale: Locale,
         timeline: StartupTimeline,
     ) -> Self {
         Self {
-            lanes: Lanes::start(&diagnostics),
+            lanes: Lanes::start(&diagnostics, &writes),
             look_ups: LookUps::default(),
+            writes,
             submitted: 0,
             ticker: None,
             instance: None,

@@ -23,16 +23,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, WindowId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
+use codepuppy_session::AttachmentRef;
 use codepuppy_ui::Message;
+use codepuppy_ui::host::Ime;
 use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
-use feature_conversation::FeatureAction as ConversationAction;
+use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
+use feature_customization::FeatureAction as CustomizationAction;
+use feature_models::{CustomProviderField, FeatureAction as ModelsAction, PickerAction};
 use feature_settings::{FeatureAction as SettingsAction, FontSlot};
 use feature_workspace::FeatureAction as WorkspaceAction;
 use production::*;
@@ -165,6 +172,32 @@ fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     found
+}
+
+/// Types `text` into the field `key` of the page `window` shows.
+fn type_into(host: &DesktopHost, window: WindowId, key: &str, text: &str) {
+    assert!(host.handle_ime(window, &Ime::Commit(text.to_owned()), Some(key)), "{key} takes no text");
+}
+
+/// Another window of `host` on `surface`, in the folder `name` beside the one the others are in.
+fn window_beside(host: &DesktopHost, outside: &Outside, name: &str, surface: Surface) -> (WindowId, Drawn) {
+    let (window, rt) = open_drawn(host, surface);
+    go_to_folder(host, outside, window, name);
+    (window, rt)
+}
+
+/// Has `window` open the folder `name` and waits until it is there.
+fn go_to_folder(host: &DesktopHost, outside: &Outside, window: WindowId, name: &str) {
+    let folder = fs::canonicalize(&outside.folder.path).unwrap().join(name);
+    fs::create_dir_all(&folder).unwrap();
+    let folder = folder.to_str().unwrap().to_owned();
+    host.workspace_action(window, WorkspaceAction::OpenDirectory { path: folder.clone() }).unwrap();
+    poll_until(host, name, |host| host.chat(window).is_some_and(|chat| chat.directory.as_str() == folder));
+}
+
+/// Whether one of the lanes that write to the data root is the `lane` asked for and waits for a clear to end.
+fn waits_for_the_clear(host: &DesktopHost, lane: &str) -> bool {
+    host.runtime_diagnostics().lane_loads()[lane].is_held
 }
 
 fn is_empty(root: &TempRoot) -> bool {
@@ -510,4 +543,274 @@ fn a_clear_that_left_something_behind_takes_it_the_next_time() {
     assert!(kept.join("one").exists());
 
     assert!(matches!(clear(&host, window), ClearPhase::Completed { .. }) && is_empty(&root));
+}
+
+/// Which folder a window went to or left last is written by itself. While a clear removes, that waits: it goes
+/// with what is removed, and is written when nothing was.
+#[test]
+fn a_folder_that_is_left_while_a_clear_removes_is_noted_only_when_nothing_went() {
+    for stays in [false, true] {
+        let root = TempRoot::new("clear-folder", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let terminals = Arc::<Terminals>::default();
+        let (host, window, _rt) = start(&outside, &root, &terminals);
+        let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Settings);
+        let is_noted =
+            || files(&root.path).into_values().any(|bytes| String::from_utf8_lossy(&bytes).contains("/other\""));
+        poll_until(&host, "the note of the folder", |host| is_noted() && host.pending_background_jobs() == 0);
+
+        let wipe = hold_the_wipe(&host, window, &terminals);
+        let before = files(&root.path);
+        host.workspace_action(other, WorkspaceAction::CloseWorkspace).unwrap();
+        poll_until(&host, "all but the clear", |host| host.pending_background_jobs() == 1);
+        assert!(files(&root.path) == before, "written while the clear removes");
+        terminals.left.store(usize::from(stays), Ordering::SeqCst);
+        wipe.send(()).unwrap();
+        poll_until(&host, "the clear", is_over);
+        if stays {
+            assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+            poll_until(&host, "the note of what was left", |_| !is_noted());
+        } else {
+            assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+            host.run_due_work();
+            host.flush_background();
+            assert!(is_empty(&root), "{:?}", files(&root.path).keys());
+        }
+    }
+}
+
+/// What a window saves as the clear begins to remove is not written beside that: it waits until the clear is over
+/// with it. Then it goes with the rest, or is saved when nothing was removed.
+#[test]
+fn a_save_waits_for_the_clear_that_removes_and_never_lands_beside_it() {
+    for stays in [false, true] {
+        let root = TempRoot::new("clear-saves", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let terminals = Arc::<Terminals>::default();
+        let (host, window, _rt) = start(&outside, &root, &terminals);
+        let other = host.open_window(Surface::Settings).window();
+        host.settings_action(window, SettingsAction::SetFontSize(18)).unwrap();
+        host.flush_background();
+        let settings = root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+        let before = fs::read(&settings).unwrap();
+
+        let wipe = hold_the_wipe(&host, window, &terminals);
+        host.settings_action(other, SettingsAction::SetFontSize(19)).unwrap();
+        poll_until(&host, "the writer gets to it", |host| {
+            waits_for_the_clear(host, "settings") || fs::read(&settings).unwrap() != before
+        });
+        assert!(fs::read(&settings).unwrap() == before, "written while the clear removes");
+        terminals.left.store(usize::from(stays), Ordering::SeqCst);
+        wipe.send(()).unwrap();
+        poll_until(&host, "the clear", is_over);
+        host.flush_background();
+        let size = host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size);
+        if stays {
+            assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+            assert_eq!(size, Some(19));
+        } else {
+            assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+            assert_eq!((size, is_empty(&root)), (Some(14), true));
+        }
+    }
+}
+
+/// The clear finds a terminal that runs again and removes nothing. What was written, attached and chosen in a
+/// chat meanwhile is there beside what it had.
+#[test]
+fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
+    let root = TempRoot::new("clear-meanwhile", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Conversation);
+    let act = |action| host.conversation_action(other, action).unwrap();
+    let attach = |name: &str| {
+        let url = format!("file:///{name}");
+        let file = AttachmentRef { mime: String::new(), url, filename: Some(name.to_owned()) };
+        host.attach_to_draft(other, file, None).unwrap();
+    };
+    act(ConversationAction::EditDraft(String::from("typed before")));
+    act(ConversationAction::SelectTier(PermissionTier::FullUnsandboxed));
+    attach("before.md");
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    assert_eq!(host.draft(other), "");
+    act(ConversationAction::EditDraft(String::from("typed meanwhile")));
+    act(ConversationAction::SelectTier(PermissionTier::ReadOnly));
+    type_into(&host, other, ATTACHMENT_INPUT, "/a path");
+    attach("after.md");
+    let model = model_key(ModelSource::Byok, BYOK, "deepseek-reasoner");
+    host.models_action(other, ModelsAction::Select(model.clone())).unwrap();
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+
+    let (key, kept) = (host.draft_key(other).unwrap(), host.session_snapshot());
+    let draft = &kept.drafts[&key];
+    let names: Vec<_> = draft.attachments.iter().filter_map(|file| file.filename.as_deref()).collect();
+    assert_eq!((draft.text.as_str(), names), ("typed before\n\ntyped meanwhile", vec!["before.md", "after.md"]));
+    assert_eq!(kept.tier(&key), Some(PermissionTier::ReadOnly));
+    assert_eq!(kept.picked_models.get(&key).map(|pick| &pick.model), Some(&model));
+    assert!(format!("{:?}", host.page(other).unwrap()).contains("/a path"));
+}
+
+/// A window that went to another folder while the clear began to remove stays there when nothing goes. What it
+/// had is in the folder it left.
+#[test]
+fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
+    let root = TempRoot::new("clear-moved", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "one", Surface::Conversation);
+    // It stays open for the chats of it to be found again.
+    let (_, _beside) = window_beside(&host, &outside, "one", Surface::Conversation);
+    let session = SessionId::new("ses_one").unwrap();
+    let act = |action| host.conversation_action(other, action).unwrap();
+    host.open_chat_session(other, Some(session.clone())).unwrap();
+    act(ConversationAction::EditDraft(String::from("of one")));
+    type_into(&host, other, ATTACHMENT_INPUT, "/of one");
+    let notes = outside.folder.path.join("one/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
+    let opens = WorkspaceAction::ToggleFolder { path: String::from("notes"), expand: true };
+    host.workspace_action(other, opens).unwrap();
+
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    go_to_folder(&host, &outside, other, "two");
+    act(ConversationAction::EditDraft(String::from("of two")));
+    type_into(&host, other, ATTACHMENT_INPUT, "/of two");
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+    let chat = host.chat(other).unwrap();
+    assert!(chat.directory.as_str().ends_with("/two"));
+    assert_eq!((chat.session, host.draft(other).as_str()), (None, "of two"));
+    let page = format!("{:?}", host.page(other).unwrap());
+    assert!(page.contains("/of two") && !page.contains("/of one"), "what was typed since is not written over");
+
+    go_to_folder(&host, &outside, other, "one");
+    host.open_chat_session(other, Some(session)).unwrap();
+    assert_eq!(host.draft(other), "of one");
+    host.set_surface(other, Surface::Workspace);
+    let shows_it = |host: &DesktopHost| format!("{:?}", host.page(other).unwrap()).contains("inner.md");
+    poll_until(&host, "the folder it had open there", shows_it);
+}
+
+/// Has another window do `act`, on the lane `lane`, once the clear has begun to remove, and has the clear go on.
+/// Nothing of it is there then, in the windows or on the disk, nor in the next run.
+fn goes_with_the_clear(
+    name: &str,
+    lane: &str,
+    before: impl FnOnce(&DesktopHost, WindowId),
+    act: impl FnOnce(&DesktopHost, WindowId),
+    is_there: impl Fn(&DesktopHost) -> bool,
+) {
+    let root = TempRoot::new(&format!("clear-{name}"), BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, rt) = start(&outside, &root, &terminals);
+    let (other, drawn) = window_beside(&host, &outside, "other", Surface::Conversation);
+    before(&host, other);
+    let wipe = hold_the_wipe(&host, window, &terminals);
+    act(&host, other);
+    if !lane.is_empty() {
+        poll_until(&host, "the lane gets to it", |host| {
+            let load = host.runtime_diagnostics().lane_loads()[lane];
+            load.is_held || load.held() == 0
+        });
+    }
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{name}: {:?}", host.clear_phase());
+    host.run_due_work();
+    host.flush_background();
+    assert!(!is_there(&host), "{name}: a window still shows it");
+    assert!(is_empty(&root), "{name}: {:?}", files(&root.path).keys());
+    drop((rt, drawn, host));
+    let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
+    assert!(!is_there(&reopened), "{name}: the next run has it");
+}
+
+#[test]
+fn an_automation_made_while_a_clear_removes_goes_with_it() {
+    let make = AutomationAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
+    goes_with_the_clear(
+        "automation",
+        "automation",
+        |_, _| {},
+        |host, window| host.automation_action(window, make).unwrap(),
+        |host| host.automation_snapshot().is_some_and(|automations| !automations.tasks.is_empty()),
+    );
+}
+
+/// What a project's connectors may be started on: the user's trust in it, which the ledger keeps.
+#[test]
+fn the_trust_that_starts_connectors_given_while_a_clear_removes_goes_with_it() {
+    let project = |host: &DesktopHost, window| {
+        let chat = host.chat(window).unwrap();
+        let open = host.workspaces_snapshot().open.into_iter().find(|open| open.id == chat.workspace).unwrap();
+        open.project
+    };
+    goes_with_the_clear(
+        "connector",
+        "host",
+        |_, _| {},
+        |host, window| {
+            let trust = CustomizationAction::GrantProjectTrust(project(host, window));
+            host.customization_action(window, trust).unwrap();
+        },
+        // The ledger is its only place: that there is none is what the caller looks at.
+        |_| false,
+    );
+}
+
+#[test]
+fn the_last_folder_opened_while_a_clear_removes_goes_with_it() {
+    let (first, elsewhere) = (std::cell::Cell::new(true), "elsewhere");
+    let outside = Outside::new(CountingEngine::managed());
+    let place = fs::canonicalize(&outside.folder.path).unwrap().join(elsewhere);
+    fs::create_dir_all(&place).unwrap();
+    let path = place.to_str().unwrap().to_owned();
+    goes_with_the_clear(
+        "folder",
+        "",
+        |_, _| {},
+        |host, window| {
+            host.workspace_action(window, WorkspaceAction::OpenDirectory { path: path.clone() }).unwrap();
+            poll_until(host, elsewhere, |host| host.chat(window).is_some_and(|chat| chat.directory.as_str() == path));
+        },
+        // A window that is in it stays there; the next run has none.
+        |host| {
+            let is_open = host.workspaces_snapshot().open.iter().any(|open| open.directory.as_str() == path);
+            !first.replace(false) && is_open
+        },
+    );
+}
+
+#[test]
+fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
+    let fields = [
+        (CustomProviderField::Id, "acme"),
+        (CustomProviderField::Name, "Acme"),
+        (CustomProviderField::BaseUrl, "https://api.acme.test/v1"),
+        (CustomProviderField::Model, "acme-large"),
+    ];
+    goes_with_the_clear(
+        "endpoint",
+        "host",
+        |_, _| {},
+        |host, window| {
+            host.set_surface(window, Surface::Models);
+            host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+            for (field, text) in fields {
+                type_into(host, window, field.key(), text);
+            }
+            host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
+        },
+        |host| host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty()),
+    );
 }

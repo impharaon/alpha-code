@@ -86,6 +86,8 @@ pub(super) struct ModelsScope {
     /// Where the platform's own catalog is read from.
     catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
     start_account: AccountFacts,
+    /// The catalog this build came with, which a start has until the platform's is known.
+    start_catalog: CatalogFacts,
     published_preference: Option<Option<EngineModelRef>>,
     custom: CustomEndpoints,
     /// Keeps the model used last for the next run.
@@ -121,7 +123,13 @@ pub(crate) struct ModelsWindow {
     form: Option<CustomProviderForm>,
 }
 
-impl WindowPart for ModelsWindow {}
+impl WindowPart for ModelsWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.early_pick = self.early_pick.take().or(left.early_pick);
+        self.form = self.form.take().or(left.form);
+        put_back(&mut self.picker_query, left.picker_query);
+    }
+}
 
 impl ModelsWindow {
     pub(crate) const fn picker_query(&self) -> &str {
@@ -246,9 +254,10 @@ impl ModelsScope {
         Self {
             service,
             registration,
-            catalog,
             catalog_feed,
             start_account: account,
+            start_catalog: catalog.clone(),
+            catalog,
             published_preference: None,
             custom: CustomEndpoints {
                 store: endpoints,
@@ -436,10 +445,11 @@ impl HostCore {
     }
 
     /// The data root was emptied: a fresh domain over the same registrations takes what is stored now, the
-    /// custom endpoint file being gone.
+    /// custom endpoint file and the platform's catalog being gone.
     pub(super) fn models_cleared(&mut self, engine: Registered, custom: StoredCustomProviders) {
         let epoch = self.account.epoch();
         let models = &mut self.models;
+        models.catalog.clone_from(&models.start_catalog);
         models.service = ModelsScope::domain(&models.registration, &models.start_account, &models.catalog, epoch);
         models.published_preference = None;
         models.custom.pending = None;
@@ -1043,7 +1053,6 @@ impl HostCore {
                 HostError::CustomProvidersNotSaved(None)
             }
         };
-        self.models.custom.pending = None;
         self.models.custom.error = Some(failure.clone());
         Err(failure)
     }
@@ -1216,8 +1225,8 @@ impl HostCore {
             key.as_ref(),
             followup(settings),
             state.summary.picker_open,
-            state.parts.conversation().preedit().map(str::to_owned),
-            if self.waits_to_send(window) { Some(SendNotice::Held) } else { stopped_send(state, models) },
+            state.parts.conversation().preedit(key.as_ref()).map(str::to_owned),
+            if self.waits_to_send(window) { Some(SendNotice::Held) } else { self.stopped_send(window, models) },
         );
         // The picker searches with the window's query.
         let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);
@@ -1229,20 +1238,21 @@ impl HostCore {
         });
         props
     }
+
+    /// Why the last send of the chat `window` shows stopped before the engine. A blocked one says so only while
+    /// the models domain still blocks for it.
+    pub(super) fn stopped_send(&self, window: WindowId, models: &ModelsSnapshot) -> Option<SendNotice> {
+        match self.conversation.unsent(&self.draft_key(window)?)? {
+            Unsent::Stopped(SendNotice::Blocked(reason)) if models.send_block != Some(*reason) => None,
+            Unsent::Stopped(notice) => Some(*notice),
+            Unsent::Refused(_) => None,
+        }
+    }
 }
 
 /// The model of new chats `settings` have.
 fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
     settings.ui.as_ref().and_then(|ui| codepuppy_models::saved_default(&ui.value.models))
-}
-
-/// Why the last send of a window stopped before the engine. A blocked one says so only while the models
-/// domain still blocks for it.
-pub(super) fn stopped_send(state: &WindowState, models: &ModelsSnapshot) -> Option<SendNotice> {
-    state.parts.conversation().unsent().filter(|notice| match notice {
-        SendNotice::Blocked(reason) => models.send_block == Some(*reason),
-        _ => true,
-    })
 }
 
 impl DesktopHost {
@@ -1387,7 +1397,9 @@ impl DesktopHost {
         }
         core.mark(StartupMilestone::InputReady);
         match action {
-            ModelsAction::AppendDraft(_) | ModelsAction::DeleteBackward => core.windows.redraw(window),
+            ModelsAction::AppendDraft(_) | ModelsAction::DeleteBackward | ModelsAction::TogglePicker => {
+                core.windows.redraw(window);
+            }
             _ => core.kernel.redraw(),
         }
         match action {
@@ -2085,6 +2097,49 @@ mod tests {
         assert_eq!(form.editing, Some(ProviderId::new("my-lab").unwrap()), "the endpoint exists by now");
         assert_eq!(form.api_key.expose_secret(), API_KEY);
         assert!(host.job_error(page.window).is_some() && !page.said.contains(API_KEY));
+    }
+
+    /// Each save has what the ones before it added. One that failed is told, and takes none of those behind it
+    /// away from the next one.
+    #[test]
+    fn a_save_that_fails_loses_nothing_of_the_saves_behind_it() {
+        let root = Root::new();
+        let host = start(&root, &Engine::over(&root, &[]), account(false, false, false), StartOrder::BeforeFirstFrame);
+        let page = Page::open(&host);
+        let add = |id: &str| {
+            let entry = codepuppy_models::custom_providers::CustomProviderEntryV1 {
+                provider_id: ProviderId::new(id).unwrap(),
+                display_name: id.to_owned(),
+                protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+                base_url: String::from("https://lab.example.com/v1"),
+                models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+                    id: ModelId::new("lab-large").unwrap(),
+                    image_input: false,
+                }],
+                enabled: true,
+                has_credential: false,
+            };
+            let mut core = host.core.borrow_mut();
+            core.submit_custom_edit(Some(page.window), CustomProviderEdit::Add(entry)).unwrap();
+        };
+        let hold = || host.core.borrow_mut().hold_lane(LaneName::Host);
+        write(&root.document_path().join("in-the-way"), b"");
+        let first = hold();
+        add("lab-a");
+        let second = hold();
+        add("lab-b");
+        drop(first);
+        // The second hold is what the lane is at: the first save failed, and the next one was not begun.
+        while host.job_error(page.window).is_none() {
+            host.poll_background();
+        }
+        root.clear();
+        add("lab-c");
+        drop(second);
+        host.flush_background();
+        let stored: Vec<String> = root.stored().iter().map(|entry| entry["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(stored, ["lab-a", "lab-b", "lab-c"]);
+        assert_eq!(page.models().custom_providers.unwrap().entries().len(), 3);
     }
 
     #[test]

@@ -30,7 +30,6 @@ impl Place {
 pub(super) struct Drawing<'a> {
     pub(super) window: WindowId,
     pub(super) state: &'a WindowState,
-    pub(super) settings: &'a SettingsSnapshot,
     /// The models as this window resolves them ([`HostCore::window_models`]).
     pub(super) models: &'a ModelsSnapshot,
     /// What the rail is drawn from, while it is open.
@@ -42,15 +41,15 @@ pub(super) struct Drawing<'a> {
 }
 
 impl HostCore {
-    /// What `place` shows; `None` leaves it out of the window.
-    pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>) -> Option<Node> {
+    /// What `place` shows under `settings`; `None` leaves it out of the window.
+    pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing),
+            Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
+            Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Notices => {
                 let state = drawing.state;
-                let failure = state.job_error.clone().or_else(|| unsent(state, drawing.models));
+                let failure = state.job_error.clone().or_else(|| self.unsent(drawing));
                 failure.map(|failure| status_binding::view(&failure))
             }
             Place::Tools | Place::Dialog => None,
@@ -58,10 +57,10 @@ impl HostCore {
     }
 
     /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
-        let Drawing { window, state, settings, page, .. } = *drawing;
+    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
+        let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
-            Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
+            Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state, settings)),
             Surface::Models => feature_models::view(page?.models()?),
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
@@ -69,6 +68,34 @@ impl HostCore {
             Surface::Settings => feature_settings::view(&page?.settings()?.props),
             Surface::Account => feature_account::view(&self.account_page(window, settings)),
         })
+    }
+
+    /// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
+    /// became of a prompt that left; the models page has a notice of its own for this.
+    fn unsent(&self, drawing: &Drawing<'_>) -> Option<HostError> {
+        let key = self.draft_key(drawing.window).filter(|_| drawing.state.shows(Surface::Conversation))?;
+        let why = self.conversation.unsent(&key)?;
+        let still = matches!(why, Unsent::Refused(_)) || self.stopped_send(drawing.window, drawing.models).is_some();
+        why.notice().filter(|_| still)
+    }
+}
+
+impl Unsent {
+    /// What a window says of it beside the chat, if anything.
+    pub(super) fn notice(&self) -> Option<HostError> {
+        let stopped = match self {
+            Self::Refused(error) => return Some(error.clone()),
+            Self::Stopped(stopped) => *stopped,
+        };
+        match stopped {
+            SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
+            SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
+            SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
+            SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
+            SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
+            SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+            SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+        }
     }
 }
 
@@ -103,20 +130,5 @@ impl DesktopHost {
             Surface::Settings => self.settings_intent(window, intent),
             Surface::Account => self.account_intent(window, intent),
         }
-    }
-}
-
-/// Why the last send from the chat of a window went nowhere. The conversation page itself shows only what
-/// became of a prompt that left; the models page has a notice of its own for this.
-pub(super) fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
-    let stopped = state.shows(Surface::Conversation).then(|| models::stopped_send(state, models))??;
-    match stopped {
-        SendNotice::Blocked(reason) => Some(HostError::OperationRefused(Message::send_block(reason))),
-        SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
-        SendNotice::EngineStuck => Some(HostError::OperationRefused(Message::ConversationEngineStuck)),
-        SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
-        SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
-        SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
-        SendNotice::Held | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
     }
 }

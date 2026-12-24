@@ -67,6 +67,7 @@ const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
 const CAPABILITY_SAVE: &str = "settings.capability.apply";
 const CLEAR_CREDENTIALS: &str = "settings.clear.credentials";
 const CLEAR_DATA: &str = "settings.clear.data";
+const CLEAR_KEEPS_KEY: &str = "settings/clear-keeps-key";
 const FOLLOWUPS: [PromptDelivery; 2] = [PromptDelivery::Queue, PromptDelivery::Steer];
 const TITLEBARS: [TitlebarPosition; 2] = [TitlebarPosition::Top, TitlebarPosition::Bottom];
 
@@ -704,6 +705,8 @@ pub struct ViewProps {
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
+    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
+    pub keychain: bool,
     /// A clear of stored data runs; no other can start.
     pub clearing: bool,
     /// The model this window would send on waits for a membership or wallet balance.
@@ -1460,6 +1463,9 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
         SettingsSectionTab::General => {
             let mut nodes = ui.map(|ui| general(props, ui)).unwrap_or_default();
             nodes.push(clear_controls(props));
+            if props.keychain {
+                nodes.push(Node::Notice { key: CLEAR_KEEPS_KEY, message: Message::SettingsClearKeepsKey.key() });
+            }
             nodes
         }
         SettingsSectionTab::Appearance => appearance(props, ui),

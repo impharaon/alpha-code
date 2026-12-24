@@ -464,11 +464,11 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
 
 // ── what a send rests on ────────────────────────────────────────────────────────────────────
 
-/// What a send went out on: how many engines there were by then, and what the engine reads of the packages, by
-/// their names, and of the projects the user trusts.
+/// What a send went out on: the engines there were by then, by their generations, and what the last of them reads
+/// of the packages, by their names, and of the projects the user trusts.
 #[derive(Debug, PartialEq)]
 struct Sent {
-    engines: usize,
+    engines: Vec<EngineGeneration>,
     packages: BTreeMap<String, Value>,
     trust: Value,
 }
@@ -478,7 +478,7 @@ impl Sent {
     fn since<'a>(&'a self, before: &'a Sent) -> Vec<&'a str> {
         let names = self.packages.keys().chain(before.packages.keys()).collect::<BTreeSet<_>>().into_iter();
         let packages = names.filter(|name| self.packages.get(*name) != before.packages.get(*name));
-        let rest = [("engine", self.engines != before.engines), ("trust", self.trust != before.trust)];
+        let rest = [("engine", self.engines.last() != before.engines.last()), ("trust", self.trust != before.trust)];
         rest.into_iter()
             .filter(|(_, differs)| *differs)
             .map(|(name, _)| name)
@@ -527,10 +527,9 @@ fn a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else() {
         let submitted = outside.engine.prompts.submitted();
         assert_eq!(submitted.len(), number, "it went out");
         assert_eq!(host.manifest_scans(), scans, "a send reads no manifest");
-        let engines = outside.engine.start_count();
-        let generation = outside.engine.starts.lock().unwrap()[engines - 1].generation;
+        let engines: Vec<_> = outside.engine.starts.lock().unwrap().iter().map(|start| start.generation).collect();
         let ended = HistorySnapshot {
-            generation,
+            generation: *engines.last().unwrap(),
             seq: EventSeq::new(number as u64),
             messages: Vec::new(),
             execution: HistoryExecution::Idle,

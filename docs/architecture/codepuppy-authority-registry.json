@@ -2079,7 +2079,7 @@
       },
       "mechanism": {
         "file": "scripts/test-isolation/preload.ts",
-        "ladder": "L3 (re-taken bunfig.toml: one preload entry before upstream's own test/preload.ts; ext, ui-mac, schema, ai and plugin load the same preload from Code Puppy-owned bunfig files)"
+        "ladder": "L3 (re-taken bunfig.toml: one preload entry before upstream's own test/preload.ts; every other package loads the same preload from a Code Puppy-owned bunfig file, and scripts/test-isolation/check-packages.ts fails when a package whose tests load the engine's data folder has none; packages/cli and packages/tui have an upstream bunfig and wait for the owner)"
       },
       "tests": [
         {

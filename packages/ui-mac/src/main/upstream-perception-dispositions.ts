@@ -203,7 +203,7 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
 const NOT_LOADED = "Only a part Code Puppy does not load reads it, so turning it on changes nothing: "
 /** The upstream switches Code Puppy ships off (`ENGINE_EXPERIMENTAL_FLAGS`), each with its own verdict. */
 export const ENGINE_FLAG_HOLDS: Readonly<Record<string, UpstreamHold>> = {
-  media_blob: unverified("Moves new images and files out of the messages into one table. Deleting, exporting and reopening such a conversation has not been tried."),
+  media_blob: unverified("Moves new images and files out of the messages into one table. Deleting, exporting and reopening such a conversation has not been tried. The bytes lie in the data folder, not beside their database: conversations and automation runs keep two databases over one folder, and removing the last use in one deletes the file the other still names."),
   session_asset: unverified("Indexes a conversation's media for one endpoint; no Code Puppy screen reads it."),
   artifacts: unverified("The tools are ready under Code Puppy's name, but no Code Puppy screen shows an artifact the engine keeps."),
   console_watches: conflict("ADR-053#roots", NOT_LOADED + "the OpenCode Console plugin."),

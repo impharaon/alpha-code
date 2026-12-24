@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 // REQ-159 (`#1321`) —— main 侧:在 fork sidecar 之前把这一代的围栏**计划**做出来。
 //
@@ -24,8 +24,8 @@ import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
-import { resolveFenceAddonPath, type FenceAddonResolveInput } from "./process-fence-apply"
-import type { DirectoryAccessTarget, WriteApprovalKind } from "../shared/directory-write-approval"
+import { resolveFenceAddonPath, type FenceAddonResolveInput } from "../../../ext/host/main/process-fence-apply"
+import type { DirectoryAccessTarget, WriteApprovalKind } from "../../../ext/host/shared/directory-write-approval"
 import {
   assertSeatbeltSafePath,
   canonicalWorkspacePath,
@@ -47,7 +47,7 @@ import {
   type TrialCompile,
   type WorkspaceExclusion,
   type WorkspaceDirectoryInput,
-} from "./process-fence-profile"
+} from "../../../ext/host/main/process-fence-profile"
 import { readWritableLocationTruth, writeWritableLocationTruth, type WritableLocationTruth } from "./process-fence-workspaces"
 
 /** Static install/config candidates share R7 with caches; no user file is written here. */

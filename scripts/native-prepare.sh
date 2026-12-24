@@ -23,7 +23,7 @@ MAIN="$2"
 cd "$TARGET" || exit 1
 
 # 只在 darwin 上有这两样事要做(围栏是 seatbelt)。
-[ "$(uname -s)" = Darwin ] && [ -f packages/ui-mac/scripts/build-fence-addon.ts ] || exit 0
+[ "$(uname -s)" = Darwin ] && [ -f packages/ext/scripts/build-fence-addon.ts ] || exit 0
 
 # 声明 electron 的 workspace 包 → 它解析到的 electron 目录(真实路径,同一份合并);一行一份:<目录>\t<包,…>。
 electron_dirs() {
@@ -84,7 +84,7 @@ $ELECTRONS
 EOF_ELECTRONS
 if [ ! -f packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node ]; then
   echo "▶ 编译 codepuppy-fence 原生 addon"
-  (cd packages/ui-mac && bun run scripts/build-fence-addon.ts) || {
+  (cd packages/ui-mac && bun ../ext/scripts/build-fence-addon.ts --out native/codepuppy-fence/build/codepuppy_fence.node) || {
     echo "✗ codepuppy-fence 原生 addon 编译失败" >&2
     exit 1
   }

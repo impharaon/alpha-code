@@ -263,7 +263,7 @@ const { FILE_VIEWER_DOC_MAX_BYTES } = await import("../shared/file-viewer")
 const { nativeViewCoordinator } = await import("./native-view-coordinator")
 const { registerDownloadedArtifact } = await import("./artifact-service")
 const { artifactIdFor } = await import("../shared/cloud-artifact-descriptor")
-const { PROJECT_HIDDEN_DIR } = await import("../shared/project-hidden-dir")
+const { PROJECT_HIDDEN_DIR } = await import("../../../ext/host/shared/project-hidden-dir")
 
 __setRailPreviewElectron(fakeElectron as never)
 __setRailPreviewLogSink((name, message, extra, level) => {

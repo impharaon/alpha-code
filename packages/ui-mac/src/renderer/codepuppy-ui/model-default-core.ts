@@ -19,8 +19,8 @@
 // 没设 = 上面的链原样。平台模型的账户现值还没回来时先等,不抢先落到自带密钥的默认上。
 
 import type { ModelSelection as ModelRef } from "../../shared/engine-types"
-import type { ByokProvider } from "../../shared/codepuppy-model-types"
-import { byokModelMeta, isByokEngineId } from "../../shared/codepuppy-model-types"
+import type { ByokProvider } from "../../../../ext/host/shared/codepuppy-model-types"
+import { byokModelMeta, isByokEngineId } from "../../../../ext/host/shared/codepuppy-model-types"
 
 export type EngineModelRef = Pick<ModelRef, "providerID" | "id">
 

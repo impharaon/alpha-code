@@ -11,7 +11,7 @@ import { installedPackages, packageView } from "./packages-store/queries"
 import { hasPreinstalledTombstone, setComponentState, uninstallPackage } from "./packages-store/packages"
 import { packagesStore } from "./packages-store/service"
 import { extensionRuntimeSnapshot } from "./packages-store/snapshot"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { statSync, writeFileSync, mkdirSync } from "node:fs"
 
 let directory: string

@@ -1,9 +1,9 @@
 import { existsSync, globSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { NormalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-shape"
-import type { AppEnvironment } from "./codepuppy-environment"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { migrationContains, migrationDirectory, migrationManifest, readMigrationRecord, stageMigrationTree, verifyMigrationFile, writeMigrationJson, writeMigrationRecord, type MigrationFile, type SovereigntyMigrationRecord } from "./sovereignty-migration"
-import { fsyncDirSync } from "./ext-atomic-fs"
+import { fsyncDirSync } from "../../../ext/host/main/ext-atomic-fs"
 
 export const ENGINE_GLOBAL_IMPORTED_FILE = "opencode.json"
 export const ENGINE_GLOBAL_FACTORY_FILE = "opencode.jsonc"

@@ -24,10 +24,10 @@ import {
   type ReloadReportMessage,
   type ReloadRequestMessage,
   type ReloadScope,
-} from "./codepuppy-sidecar-messages"
+} from "../../../ext/host/main/codepuppy-sidecar-messages"
 import { syncExplicitConfig } from "./engine-explicit-config"
 
-export type { ReloadOrigin } from "./codepuppy-sidecar-messages"
+export type { ReloadOrigin } from "../../../ext/host/main/codepuppy-sidecar-messages"
 
 /** DESIGN-v033-core-reliability §4.4:强制只属于用户的「立即重载」;其他来源一律等会话空闲。 */
 export type ReloadRequestInput =

@@ -1,5 +1,5 @@
 //! `CustomProvidersDocumentV1`: the custom provider truth file, checked and written exactly as the
-//! published reader and writer do (`packages/ui-mac/src/main/custom-provider-truth.ts`,
+//! published reader and writer do (`packages/ext/host/main/custom-provider-truth.ts`,
 //! `custom-provider-truth-write.ts`): version 1, no key beyond the known ones (a secret never lives
 //! here), unique ids, and the fixed key order and final newline the writer produces.
 

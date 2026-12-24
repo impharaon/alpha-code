@@ -583,7 +583,7 @@ packages/ext/src/cloud-vision.ts	alpha-platform	3	external-anchor	GitHub 仓库�
 packages/ext/src/platform-credential-header.ts	@opencode/plugin/alpha-cloud-authority	1	upstream	导出路径由未接管的上游文件 packages/plugin/package.json 声明,改名要先接管那个文件(另需 ADR)
 packages/ext/src/policy/identity.ts	../../../plugin/src/alpha-cloud-authority	1	upstream	导出路径由未接管的上游文件 packages/plugin/package.json 声明,改名要先接管那个文件(另需 ADR)
 packages/ext/src/project-config.ts	.alpha	2	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
-packages/ui-mac/src/shared/project-directory-identity.ts	.alpha	1	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
+packages/ext/host/shared/project-directory-identity.ts	.alpha	1	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
 packages/ext/src/prompt-rebrand.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ext/src/staged-attachment-part.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ext/src/vision-image.ts	alpha-platform	6	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -592,7 +592,7 @@ packages/ui-mac/bunfig.toml	alpha-code	1	external-anchor	GitHub 仓库名 alpha-
 packages/ui-mac/electron-builder.config.ts	ALPHA_SIGN ALPHA_SIGN_IDENTITY ALPHA_MAC_SIGN_IDENTITY	1	retired-guard	退役签名变量名守卫:环境里出现旧名 ALPHA_SIGN / ALPHA_SIGN_IDENTITY / ALPHA_MAC_SIGN_IDENTITY 即拒绝打包(否则静默打出未签名包)
 packages/ui-mac/electron-builder.config.ts	impharaon/alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/electron-builder.config.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/engine/v1-migration-transform.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/engine/v1-migration-transform.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/package.json	https://github.com/impharaon/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/resources/NOTICE.txt	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/scripts/build-office-preview.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -617,7 +617,7 @@ packages/ui-mac/src/main/cloud-ipc.ts	alpha-platform	1	external-anchor	GitHub �
 packages/ui-mac/src/main/cloud-ipc.ts	/Alpha	1	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
 packages/ui-mac/src/main/cloud-run-tracker.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/cloud-schedule-config.ts	alpha-platform	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/cloud-web-search.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/cloud-web-search.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-account.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-account.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-artifact-download.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -625,19 +625,19 @@ packages/ui-mac/src/main/codepuppy-artifact-download.ts	alpha-work	1	external-an
 packages/ui-mac/src/main/codepuppy-auth.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-auth.ts	alpha-web	16	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-auth.ts	alpha-web alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-behavior.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-behavior.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-bridge.ts	audits/2026-07-03-req004-alpha-bridge-spike.md	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
 packages/ui-mac/src/main/codepuppy-cloud-jobs.ts	alpha-platform	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-cloud-jobs.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-cloud-schedules.ts	/Alpha	1	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
-packages/ui-mac/src/main/codepuppy-config-injection.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-config-injection.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-endpoints.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-environment.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-environment.ts	.alpha	2	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
-packages/ui-mac/src/main/codepuppy-identity.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-models.json	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-models.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-models.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-environment.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-environment.ts	.alpha	2	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
+packages/ext/host/main/codepuppy-identity.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-models.json	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-models.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/codepuppy-models.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-secrets.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-user-workspace.ts	/code-puppy	4	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
 packages/ui-mac/src/main/codepuppy-user-workspace.ts	/code-puppy code-puppy Alpha	1	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)；Alpha 仅记录 ADR-025 的原目录名
@@ -645,7 +645,7 @@ packages/ui-mac/src/main/codepuppy-user-workspace.ts	code-puppy	1	user-content	�
 packages/ui-mac/src/main/codepuppy-user-workspace.ts	/code-puppy/Outputs/	1	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
 packages/ui-mac/src/main/codepuppy-workdir.ts	.alpha	1	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
 packages/ui-mac/src/main/engine-config-dangling.ts	.alpha	1	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
-packages/ui-mac/src/main/engine-config-truth.ts	alpha-keychain	1	migration-source	旧版配置文件里的钥匙串标记识别器(PROVIDER_KEYCHAIN_MARKER),派发书判断点 1:持久化取值不改值
+packages/ext/host/main/engine-config-truth.ts	alpha-keychain	1	migration-source	旧版配置文件里的钥匙串标记识别器(PROVIDER_KEYCHAIN_MARKER),派发书判断点 1:持久化取值不改值
 packages/ui-mac/src/main/engine-explicit-config.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/fixtures/catalog-boot-0.1.24.json	alpha.catalog.trust.v1	2	user-content	#1632:真实 0.1.24 状态与公开签名响应的原始字节夹具;改写会破坏签名或历史输入
 packages/ui-mac/src/main/fixtures/catalog-boot-0.1.24.json	alpha.catalog.advisories.v1	1	user-content	#1632:真实 0.1.24 状态与公开签名响应的原始字节夹具;改写会破坏签名或历史输入
@@ -662,43 +662,43 @@ packages/ui-mac/src/main/index.ts	alpha-web	1	external-anchor	GitHub 仓库名 a
 packages/ui-mac/src/main/index.ts	/Alpha	2	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
 packages/ui-mac/src/main/ipc.ts	alpha-code:	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/ipc.ts	/Alpha	2	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
-packages/ui-mac/src/main/mcp-default-deny.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/main/mcp-default-deny.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/menu.ts	https://github.com/impharaon/alpha-code/blob/alpha/docs/runbooks/uninstall.md	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/moderation-keywords.ts	alpha-web	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-auth.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-pkce.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-byok-keys.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-secrets	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-mcp-secrets	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-behavior.md	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-identity.md	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-engine-config	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-endpoints.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-discovered-endpoints.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-live-models.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-byok-catalog.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-applied-catalog.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-shell-env.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-db-backups	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-surfaces.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-connections	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha.env	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-word	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-excel	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-powerpoint	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-pdf	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-automation	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-readonly	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-automation-standard	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-ask	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-cloud	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha-bundled	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha_cloud_access	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha_reload	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha_register	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha_echo	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha_ping	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
-packages/ui-mac/src/main/legacy-data-names.ts	alpha_vision	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-auth.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-pkce.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-byok-keys.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-secrets	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-mcp-secrets	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-behavior.md	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-identity.md	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-engine-config	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-endpoints.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-discovered-endpoints.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-live-models.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-byok-catalog.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-applied-catalog.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-shell-env.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-db-backups	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-surfaces.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-connections	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha.env	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-word	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-excel	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-powerpoint	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-pdf	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-automation	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-readonly	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-automation-standard	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-ask	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-cloud	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha-bundled	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha_cloud_access	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha_reload	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha_register	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha_echo	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha_ping	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ext/host/main/legacy-data-names.ts	alpha_vision	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
 packages/ui-mac/src/main/network-egress-derived.ts	alpha-cloud.tidelabs.click:443	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
 packages/ui-mac/src/main/network-egress-registry.ts	alpha-gateway.tidelabs.click	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
 packages/ui-mac/src/main/old-name-scan.ts	sk-alpha- code-puppy	1	retired-guard	旧名扫描门的判据本身(正则各分支与它们的说明),按定义写满旧名;I-09 把判据从测试文件搬进这个非测试模块后在这里登记
@@ -713,10 +713,10 @@ packages/ui-mac/src/main/old-name-scan.ts	code-puppy	1	retired-guard	旧名扫�
 packages/ui-mac/src/main/platform-error-code.ts	alpha-platform	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/platform/index.ts	/Alpha	1	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
 packages/ui-mac/src/main/process-fence-plan.ts	/code-puppy	3	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
-packages/ui-mac/src/main/process-fence-profile.ts	/code-puppy	3	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
+packages/ext/host/main/process-fence-profile.ts	/code-puppy	3	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
 packages/ui-mac/src/main/process-fence-workspaces.ts	/code-puppy	1	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
 packages/ui-mac/src/main/rail-preview-host.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/release-manifest.ts	alpha-work	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+scripts/native-package/release-manifest.ts	alpha-work	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/server.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/server.ts	/code-puppy	1	user-content	用户默认工作目录 ~/code-puppy:owner 现有工作区与绑定它的会话(派发书判断点 1)
 packages/ui-mac/src/main/windows.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -766,10 +766,10 @@ packages/ui-mac/src/shared/cloud-artifact-descriptor.ts	alpha-platform alpha-wor
 packages/ui-mac/src/shared/cloud-artifact-descriptor.ts	alpha-work	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/shared/cloud-artifact-descriptor.ts	alpha-platform	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/shared/cloud-artifact-descriptor.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/shared/codepuppy-config.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/shared/codepuppy-config.ts	:alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/shared/codepuppy-model-types.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/shared/codepuppy-model-types.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/shared/codepuppy-config.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/shared/codepuppy-config.ts	:alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/shared/codepuppy-model-types.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ext/host/shared/codepuppy-model-types.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/shared/file-viewer.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/shared/frontend-surface-manifest.ts	Alpha	1	external-anchor	GitHub Project 的现存名字 Alpha Delivery，本票冻结项目名，不是产品显示品牌
 packages/ui-mac/src/shared/html-preview.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -804,8 +804,6 @@ packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-web	1	his
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-work alpha-code :Alpha	3	historical	正式目录三个办公连接器的 REQ-133 历史来源说明；保留原始样本及其已记录摘要
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-work alpha-code :Alpha alpha-web Alpha alpha-code@e77cb02f3	1	historical	正式目录办公连接器的历史 intake 与字节来源记录；保留原始样本及其已记录摘要
 packages/ui-mac/test-fixtures/plugin-helper/catalog/catalog.json	alpha-web alpha-work	1	historical	正式目录套件的 REQ-105/REQ-135 历史来源说明；保留原始样本及其已记录摘要
-packages/ui-mac/icons/source/make-icons.py	Image.alpha_composite	1	third-party	#1784: Pillow module API; not a product name.
-packages/ui-mac/icons/source/make-icons.py	flat.alpha_composite	1	third-party	#1784: Pillow image API; not a product name.
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/video-whisper-large-v3-turbo-q5_0.bin	1	external-anchor	#1775 D3:既有公开正式 release 的固定资产/对应源代码位置；仓库 URL 是发布外部锚点，待 orchestrator 发布，不能改品牌词元
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/video-tessdata-fast-4.1.0-chi_sim.traineddata	1	external-anchor	#1775 D3:既有公开正式 release 的固定资产/对应源代码位置；仓库 URL 是发布外部锚点，待 orchestrator 发布，不能改品牌词元
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/video-tessdata-fast-4.1.0-chi_tra.traineddata	1	external-anchor	#1775 D3:既有公开正式 release 的固定资产/对应源代码位置；仓库 URL 是发布外部锚点，待 orchestrator 发布，不能改品牌词元
@@ -870,7 +868,7 @@ docs/runbooks/distribution.md	ALPHA_ENV impharaon/alpha-code	1	external-anchor	S
 packages/ui-mac/package.json	ALPHA_ENV	2	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/scripts/test-preload.ts	process.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/main/env.d.ts	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV.	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ext/host/shared/codepuppy-config.ts	ALPHA_ENV.	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/environments.v1.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/environments.v1.schema.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/limits.v1.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
@@ -878,7 +876,7 @@ packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/con
 packages/codepuppy-contracts-consumer/src/config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/main/platform-config.ts	import.meta.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/shared/data/egress-static.v1.json	alpha-web	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ext/host/shared/codepuppy-config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 .github/workflows/codepuppy-windows-build.yml	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 docs/architecture/2026-09-08-managed-policy-and-hook-abort-decision.md	packages/ui-mac/src/shared/host-extension-package-contract/alpha-package-envelope-v1.schema.json	1	historical	带日期的调研 / 决策记录,记录的是当时的名字
 docs/contracts/host-extension-package-v1.md	packages/codepuppy-contracts-consumer/alpha-web-extension-package.lock.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -897,7 +895,8 @@ packages/ui-mac/scripts/packaging-gate.ts	ALPHA_ENV:	3	external-anchor	S13: cons
 packages/ui-mac/scripts/release-cut.ts	impharaon/alpha-code	1	external-anchor	#1855 已批准的发布仓库切换窗口;发布仓库标识是固定外部锚点,不改品牌词元
 packages/ui-mac/scripts/release-cut.ts	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/scripts/release-prep.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code(以仓库名指称消费方 pin),owner D3 未裁,不改
-packages/ui-mac/scripts/release-verify.ts	impharaon/alpha-code	2	external-anchor	#1855 已批准的发布仓库切换窗口;发布仓库标识是固定外部锚点,不改品牌词元
+packages/ui-mac/scripts/release-verify.ts	impharaon/alpha-code	1	external-anchor	#1855 已批准的发布仓库切换窗口;发布仓库标识是固定外部锚点,不改品牌词元
+scripts/native-package/release-manifest.ts	impharaon/alpha-code	1	external-anchor	#1855 已批准的发布仓库切换窗口;发布仓库标识是固定外部锚点,不改品牌词元
 packages/ui-mac/scripts/release-version.ts	alpha-code	3	external-anchor	GitHub 仓库名 alpha-code(consumer pin 的 consumer 字段值与说明),owner D3 未裁,不改
 packages/ui-mac/scripts/release-version.ts	alpha-platform	1	external-anchor	GitHub 仓库名 alpha-platform(cutover gate 的消费方说明),owner D3 未裁,不改
 docs/design/current/conversation-timeline/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改

@@ -1,11 +1,11 @@
 // Endpoint precedence: CODEPUPPY_*_URL > settings pin > discovery > selected environment registry.
 import fs from "node:fs"
 import { ContractIncompatibleError } from "@codepuppy/contracts-consumer"
-import { type CodePuppyEndpoints } from "../shared/codepuppy-config"
+import { type CodePuppyEndpoints } from "../../../ext/host/shared/codepuppy-config"
 import { environmentRegistry, alphaEnvironment } from "./platform-config"
 import { resolveEndpointRoute, type RouteSelection } from "./endpoint-routing"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { readUserSettings } from "./layer-state"
 import { mainOutboundFetch } from "./main-outbound"
 

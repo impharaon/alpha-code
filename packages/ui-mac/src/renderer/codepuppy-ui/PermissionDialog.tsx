@@ -1,5 +1,5 @@
 import { workspaceReadonlyMessage } from "./workspace-writable"
-import { directoryAccessMetadata, type DirectoryAccessDescription } from "../../shared/directory-write-approval"
+import { directoryAccessMetadata, type DirectoryAccessDescription } from "../../../../ext/host/shared/directory-write-approval"
 import type {
   PermissionDecision as PermissionV2Decision,
   ApprovalCommand as PermissionV2DecisionCommand,
@@ -9,7 +9,7 @@ import type {
 import { createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
-import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, parseApprovalScope, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope, type ToolPolicyApi, type ToolPolicyChangedDetail } from "../../../../ext/host/shared/tool-policy-wire"
 import { approvalToolOf, PROVENANCE_SOURCE_KEYS } from "./session-timeline/cards/tool-card-model"
 import { installSourceLabelKey } from "../extensions/ext-package-presentation"
 import { authoredLabelKey } from "../extensions/ext-inventory-present"

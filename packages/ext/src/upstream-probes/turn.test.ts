@@ -17,7 +17,7 @@
 // Each probe also feeds its checker a known-bad copy of the real sample, so a checker that cannot fail is caught here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { toMessages as toV1Messages } from "../../../ui-mac/src/renderer/services/engine-shapes"
-import { ATTACHMENT_METADATA_KEY } from "../../../ui-mac/src/shared/attachment-path"
+import { ATTACHMENT_METADATA_KEY } from "../../host/shared/attachment-path"
 import { stagedAttachmentOfText } from "../attachment-reader-hooks"
 import { stagedAttachmentPart } from "../staged-attachment-part"
 import { FAIL_PROMPT, startProbeEngine, until, type Frame, type HookCall, type ProbeEngine } from "./engine.cases"

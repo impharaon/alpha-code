@@ -14,7 +14,7 @@ import {
   isWorkspacePolicyMcp,
   officeAdvisoryFor,
   retiredCommunityOfficeFor,
-} from "./office-advisories"
+} from "../../../ext/host/shared/office-advisories"
 
 describe("officeAdvisoryFor(archived Word/PPT 匹配)", () => {
   test("按 catalog id 与安装名都能命中;retired community Excel/markitdown 不在归档名单", () => {

@@ -16,19 +16,28 @@
   ],
   "scripts": {
     "build": "bun ./scripts/build.ts",
-    "typecheck": "tsgo --noEmit && bun check --no-script -p tsconfig.cases.json"
+    "typecheck": "tsgo --noEmit && bun check --no-script -p tsconfig.cases.json && bun check --no-script -p tsconfig.host.json"
   },
   "dependencies": {
-    "@codepuppy/kernel": "workspace:*",
     "@ai-sdk/provider": "3.0.16",
     "@codepuppy/contracts-consumer": "workspace:*",
+    "@codepuppy/kernel": "workspace:*",
     "@opencode/plugin": "workspace:*",
     "@opencode/schema": "workspace:*",
-    "@silvia-odwyer/photon-node": "0.3.4"
+    "@silvia-odwyer/photon-node": "0.3.4",
+    "@zip.js/zip.js": "2.7.62",
+    "jsonc-parser": "3.3.1",
+    "zod": "catalog:"
   },
   "devDependencies": {
+    "@effect/platform-node": "catalog:",
+    "@opencode/client": "workspace:*",
     "@opencode/core": "workspace:*",
+    "@opencode/server": "workspace:*",
+    "@opencode/util": "workspace:*",
+    "@types/node": "catalog:",
     "@typescript/native-preview": "7.0.0-dev.20251207.1",
-    "effect": "catalog:"
+    "effect": "catalog:",
+    "node-api-headers": "1.9.0"
   }
 }

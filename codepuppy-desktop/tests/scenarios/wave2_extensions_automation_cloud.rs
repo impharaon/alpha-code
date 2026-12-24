@@ -116,11 +116,11 @@ fn assert_typed_snapshot(composition: &Composition) {
     assert_eq!(fs::read(composition.runtime_snapshot.path()).unwrap(), typed.encode().unwrap());
 }
 
-/// What the engine's real reader (`packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts`,
+/// What the engine's real reader (`packages/ext/host/shared/extension-runtime-snapshot-read.ts`,
 /// run with Bun) accepts from the published snapshot.
 fn real_reader(composition: &Composition) -> Value {
     const SCRIPT: &str = r#"
-import { runtimeSnapshotCache } from "./src/shared/extension-runtime-snapshot-read.ts"
+import { runtimeSnapshotCache } from "./host/shared/extension-runtime-snapshot-read.ts"
 const logged = []
 const original = console.warn
 console.warn = (line) => logged.push(String(line))
@@ -137,7 +137,7 @@ console.log(JSON.stringify({
     let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
     let output = Command::new(&bun)
         .args(["-e", SCRIPT])
-        .current_dir(repo().join("packages/ui-mac"))
+        .current_dir(repo().join("packages/ext"))
         .env("SNAPSHOT_ROOT", engine)
         .output()
         .unwrap_or_else(|error| panic!("the engine's reader needs Bun ({bun:?}): {error}"));
@@ -974,7 +974,7 @@ mod on_a_managed_engine {
         }
 
         /// Where the published app keeps the credentials of the package `id`
-        /// (`packages/ui-mac/src/main/codepuppy-secret-files.ts`: `<packageKey>/<transaction>/<name>`).
+        /// (`packages/ext/host/main/codepuppy-secret-files.ts`: `<packageKey>/<transaction>/<name>`).
         fn credentials_of(&self, id: &str) -> PathBuf {
             let key = Sha256Digest::hash_bytes(format!("global\n\n{id}").as_bytes()).to_hex();
             self.root.compose().layout.path(LayoutKey::PackageSecrets).join(&key[..32])

@@ -1,7 +1,7 @@
 // cloud-main.harness — 测试用:main 一侧的云桥替身(#1897)。只替 parentPort 的另一端 —— ext 用的仍是生产的
 // createHubBridge 与生产的消息解析;这里按生产的消息形状答复就绪态查询与云调用,并记下 ext 发出的每条消息。
 // 先装再 activate(插件 setup 时从进程级状态取桥)。
-import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../host/shared/cloud-native-bridge"
 import { createHubBridge } from "./hub-bridge"
 import { PROCESS_STATE_KEY, processState } from "./plugin"
 

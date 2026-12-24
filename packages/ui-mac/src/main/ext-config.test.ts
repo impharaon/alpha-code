@@ -8,7 +8,7 @@ import { installedPackages } from "./packages-store/queries"
 import { installCustomMcp } from "./packages-store/custom"
 import { validateServer, validateProviderInput, readConfiguredProviderKeys, PROVIDER_KEYCHAIN_MARKER } from "./ext-config"
 import { classifyBaseUrl, egressDestinationFromBaseUrl } from "./network-egress-derived"
-import type { ProviderInput } from "../shared/codepuppy-model-types"
+import type { ProviderInput } from "../../../ext/host/shared/codepuppy-model-types"
 let tmp = ""
 let codepuppyTmp = ""
 let ledger: ReturnType<typeof packageStoreFixture>

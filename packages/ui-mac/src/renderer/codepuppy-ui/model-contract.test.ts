@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { ModelSelection as ModelRef, ModelInfo as ModelV2Info } from "../../shared/engine-types"
-import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../shared/codepuppy-config"
+import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../../../ext/host/shared/codepuppy-config"
 // #882:唤醒信道用的是**生产接线**本体(runtime-recovery 的同一对函数),不是测试替身。
 // 注入一个 subscribe 桩会让「删掉生产订阅仍全绿」重新成立 —— 那是本仓点名的第 ⑧ 类假闸门。
 import { notifyCatalogUpdated } from "../runtime-recovery"

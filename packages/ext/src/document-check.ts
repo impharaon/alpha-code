@@ -11,7 +11,7 @@ import {
   documentReceipt,
   requireDocumentCoverage,
   writeDocumentRecord,
-} from "../../ui-mac/src/shared/document-check-records"
+} from "../host/shared/document-check-records"
 
 type PageView = { path: string; sha256: string; inspected: boolean; reason?: string }
 export function createDocumentInspection() {

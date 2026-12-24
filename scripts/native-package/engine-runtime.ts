@@ -1,6 +1,6 @@
 // The engine a native candidate carries: the official OpenCode bundle, the sidecar that hosts it and the Code Puppy extension,
 // each as one file that a plain Node runs. Nothing here is a second build of them: the engine and the extension come out of
-// their own build scripts, and the sidecar is `packages/ui-mac/src/main/sidecar.ts`, the entry the shipping desktop runs.
+// their own build scripts, and the sidecar is `packages/ext/host/main/sidecar.ts`, the entry the Electron desktop runs too.
 import { createHash } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
@@ -11,7 +11,7 @@ import { ENGINE_FILES } from "./candidate"
 import { NODE_ARCHIVES, askNode, placeNode, type NodePlatform } from "./node-runtime"
 
 export const repository = resolve(import.meta.dirname, "../..")
-const uiMac = join(repository, "packages/ui-mac")
+const ext = join(repository, "packages/ext")
 
 /** The four names `build-engine.ts` leaves to the file around its bundle; here the bundle is a file of its own. */
 const CJS_SHIM = [
@@ -21,7 +21,7 @@ const CJS_SHIM = [
   `const require = __cjs_mod__.createRequire(import.meta.url)`,
 ].join("\n")
 
-const sidecar = join(uiMac, "src/main/sidecar.ts")
+const sidecar = join(ext, "host/main/sidecar.ts")
 
 /**
  * The Node that runs the sidecar also runs its fenced file worker. Without the line the sidecar takes the program it runs in for
@@ -48,10 +48,10 @@ interface Chunk {
 /** Bundles `entry` whole: only the modules of `node`, which will run it, and the engine beside it stay outside. */
 async function bundle(entry: string, out: string, name: string, node: { path: string; modules: ReadonlySet<string> }) {
   const builtin = (id: string) => id.startsWith("node:") || node.modules.has(id)
-  const require = createRequire(join(uiMac, "package.json"))
-  // The Vite of the desktop; this folder depends on nothing itself.
+  const require = createRequire(join(repository, "packages/cli/package.json"))
+  // The Vite the engine is built with; this folder depends on nothing itself.
   const { build } = await import(require.resolve("vite"))
-  const { packageManagerScannerPlugin } = await import("../../packages/ui-mac/scripts/package-manager-build")
+  const { packageManagerScannerPlugin } = await import("../../packages/ext/scripts/package-manager-build")
   const modules: string[] = []
   const imports = new Set<string>()
   const native = {
@@ -76,7 +76,7 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
   }
   await build({
     configFile: false,
-    root: uiMac,
+    root: ext,
     mode: "production",
     logLevel: "error",
     define: { "import.meta.env.DEV": "false", "import.meta.env.PROD": "true" },
@@ -101,8 +101,8 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
   const outside = `JSON.stringify(${JSON.stringify([...imports])}.filter((id) => !require("node:module").isBuiltin(id)))`
   const missing = JSON.parse(await run([node.path, "-p", outside], "/")) as string[]
   if (missing.length > 0) throw new Error(`${name} is not self-contained: ${missing.join(", ")}`)
-  const host = modules.filter((id) => /\/src\/(renderer|preload)\/|\/src\/main\/(index|windows|menu|updater)\.ts$|\/node_modules\/electron\//.test(id))
-  if (host.length > 0) throw new Error(`${name} contains the TypeScript desktop: ${host.map((id) => relative(repository, id)).join(", ")}`)
+  const desktop = modules.filter((id) => /\/packages\/ui-mac\/|\/node_modules\/electron\//.test(id))
+  if (desktop.length > 0) throw new Error(`${name} contains the TypeScript desktop: ${desktop.map((id) => relative(repository, id)).join(", ")}`)
 }
 
 /** The extension as it was built into `built`, without the folder of the build machine that bundling wrote into it. */
@@ -139,21 +139,21 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     const placed = await placeNode(platform, at("node"))
     const node = askNode(placed)
     await Promise.all([
-      run([process.execPath, "scripts/build-engine.ts", "--out", builtEngine, "--build", input.buildId], uiMac),
-      run([process.execPath, "scripts/build.ts", "--out", builtExt], join(repository, "packages/ext")),
+      run([process.execPath, "scripts/build-engine.ts", "--out", builtEngine, "--build", input.buildId], ext),
+      run([process.execPath, "scripts/build.ts", "--out", builtExt], ext),
     ])
 
     writeFileSync(at(ENGINE_FILES.engine), `${CJS_SHIM}\n${readFileSync(join(builtEngine, ENGINE_FILES.engine), "utf8")}`)
     cpSync(join(builtEngine, "assets"), at("assets"), { recursive: true })
     installExtension(builtExt, at("codepuppy-ext"))
-    const { buildFenceAddon } = await import("../../packages/ui-mac/scripts/build-fence-addon")
+    const { buildFenceAddon } = await import("../../packages/ext/scripts/build-fence-addon")
     buildFenceAddon({ out: at(ENGINE_FILES.fence), buildId: input.marker })
     // The linker names a module after the path it was written to; changing the name takes a new signature.
     await run(["install_name_tool", "-id", `@rpath/${basename(ENGINE_FILES.fence)}`, at(ENGINE_FILES.fence)])
     await run(["codesign", "--force", "--sign", "-", at(ENGINE_FILES.fence)])
     await Promise.all([
       bundle(sidecar, input.out, "sidecar", node),
-      bundle(join(uiMac, "src/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),
+      bundle(join(ext, "host/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),
     ])
     // Declares what is there: this candidate carries no Office, video or computer-use server.
     mkdirSync(dirname(at(ENGINE_FILES.office)), { recursive: true })

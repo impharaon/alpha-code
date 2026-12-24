@@ -13,7 +13,7 @@ import {
   parseCredentialsSidecarMessage,
   publishAcknowledged,
   type CredentialsMessage,
-} from "./sidecar-credentials"
+} from "../../../ext/host/main/sidecar-credentials"
 
 const TABLE = { "/u/codepuppy-secrets/CODEPUPPY_API_KEY": { value: "FAKE-A", use: { kind: "inline" as const } } }
 

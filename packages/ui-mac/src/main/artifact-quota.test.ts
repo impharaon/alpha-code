@@ -25,7 +25,7 @@ import {
   type ArtifactQuotaFinalizeOptions,
   type ArtifactQuotaLimits,
 } from "./artifact-service"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const RUN = "job-quota"
 const OTHER_RUN = "job-other"

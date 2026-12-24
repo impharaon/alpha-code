@@ -346,7 +346,7 @@ fn video_action(asked: &VideoAction) -> Result<codepuppy_cloud::VideoAction, Vid
     })
 }
 
-/// How far a video question is, as `VideoCloudState` of `packages/ui-mac/src/shared/video-understanding.ts`.
+/// How far a video question is, as `VideoCloudState` of `packages/ext/host/shared/video-understanding.ts`.
 fn video_reply(VideoStanding { request_id, state }: &VideoStanding) -> Result<VideoUnderstandReply, VideoFailure> {
     use serde_json::json;
     let state = match state {

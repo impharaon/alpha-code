@@ -2,7 +2,7 @@
 // bodies and events are the ones the in-tree engine (2.2.5) answered when probed.
 //
 // As the entry of a managed engine it takes its address and password from the `start` message and
-// talks to the host like `packages/ui-mac/src/main/sidecar.ts`. Without a parent port it is somebody
+// talks to the host like `packages/ext/host/main/sidecar.ts`. Without a parent port it is somebody
 // else's server: `node protocol-engine.mjs <port> <password>`.
 //
 // Started in a folder called `slow-events` it opens an event stream only after a while.

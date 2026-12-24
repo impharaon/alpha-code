@@ -1,6 +1,6 @@
-import { configureUserDataPath } from "./user-data-path"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // REQ-137 (`#1379`) —— 出网授权的**动态半场**:自带 Key 直连的目的地由用户的有效配置派生。
 //
 // 本文件守四件事,每一件都带一条「本该被拒」的对照臂:
@@ -19,8 +19,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { buildCodePuppyModelConfig } from "./codepuppy-models"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { buildCodePuppyModelConfig } from "../../../ext/host/main/codepuppy-models"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { parse } from "jsonc-parser"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import {
@@ -32,9 +32,9 @@ import {
   setConfiguredEgressDestinations,
 } from "./network-egress-derived"
 import { isEgressAuthorized } from "./network-egress-registry"
-import { pinAppliedCatalog, writeByokCatalogLkg } from "./codepuppy-live-allowlist"
-import { BYOK_ADAPTERS } from "./byok-adapters"
-import bundledCatalog from "./codepuppy-models.json"
+import { pinAppliedCatalog, writeByokCatalogLkg } from "../../../ext/host/main/codepuppy-live-allowlist"
+import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
+import bundledCatalog from "../../../ext/host/main/codepuppy-models.json"
 
 // 刻意不像密钥的测试值(与 codepuppy-models.test.ts 同一颗);断言里不出现它。
 const NOT_A_KEY = "test-value-not-a-real-key-Zq81"

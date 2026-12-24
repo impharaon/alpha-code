@@ -12,7 +12,7 @@
 //   `#1669`:经 Code Mode 的读取(`execute` 部件里引擎记下的内层调用,同一工具、同一路径)同样算数,见 officeCallsOf。
 //   没有调用时看本机读取工具的逐服务状态(引擎 mcp.status,当下重新取):不可用 ⇒「读取失败:没有启动」;
 //   回合还在跑 ⇒ 准备中「等待本机读取工具」/ 就绪「已存到本机，等助手读取」;回合结束 ⇒「这一轮助手没有读取」。
-import { mediaAttachmentOf, VIDEO_MCP_NAME, type MediaAttachment } from "../../../shared/media-attachment"
+import { mediaAttachmentOf, VIDEO_MCP_NAME, type MediaAttachment } from "../../../../../ext/host/shared/media-attachment"
 import type { FilePart, Part } from "../../../shared/engine-types"
 import {
   ATTACHMENT_READ_TOOL,
@@ -21,7 +21,7 @@ import {
   normalizePosixPath,
   stagedAttachmentOf,
   type StagedAttachmentMeta,
-} from "../../../shared/attachment-path"
+} from "../../../../../ext/host/shared/attachment-path"
 
 export type TimelineAttachmentRead =
   | { kind: "sent" }

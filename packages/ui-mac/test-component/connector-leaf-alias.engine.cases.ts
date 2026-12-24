@@ -1,4 +1,4 @@
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 // SPEC-stored-credentials-fence AC-04 / BR-04(DESIGN-stored-credentials-fence §1 (d)、§4.1 resolveConnectorLeaf、§6 E10 后半)的真入口证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物,装着真 ext(test-component/codepuppy-engine.ts)。
 // 用户在设置里启用连接器 = 生产持久写(setInstallStateByKey)+ main 的唯一运行时入口 createManagedMcpConvergence(与 ext-ipc 同一顺序)。
@@ -16,9 +16,9 @@ import { setInstallStateByKey } from "../src/main/ext-install-planner"
 
 import { createManagedMcpConvergence } from "../src/main/package-mcp-activation"
 import { writeMcpSecretVersioned } from "../src/main/codepuppy-mcp-secrets"
-import { secretFilePath, writeSecretFileAtomic } from "../src/main/codepuppy-secret-files"
-import type { EngineConnection } from "../src/main/engine-authorization"
-import { credentialsPublished } from "../src/main/sidecar-credentials"
+import { secretFilePath, writeSecretFileAtomic } from "../../ext/host/main/codepuppy-secret-files"
+import type { EngineConnection } from "../../ext/host/main/engine-authorization"
+import { credentialsPublished } from "../../ext/host/main/sidecar-credentials"
 
 let closeProxy: (() => Promise<void>) | undefined
 const sandbox = engineSandbox()

@@ -22,7 +22,7 @@ import bundledCatalog from "../src/renderer/extensions/testvectors/d5-old-catalo
 // (`platforms: ["darwin","win32"]`)。在 ubuntu runner 上不声明这一条,两条用例量到的是
 // 「runner 不是发布平台」而不是「返回值不回显 canary」。必须在任何生产模块 import 之前调。
 import { pinShippedPlatform } from "./pin-shipped-platform"
-import { PROJECT_HIDDEN_DIR } from "../src/shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../ext/host/shared/project-hidden-dir"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
 const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
@@ -191,10 +191,10 @@ mock.module("../src/main/package-mcp-activation", () => ({
   packageAppliesAt,
 }))
 
-const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
+const { initCodePuppyEnvironment } = await import("../../ext/host/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 const { publishPluginDataHome, publishPluginEnvironment } = await import("../src/main/plugin-package-data")
-const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
+const { codepuppyGlobalRoot } = await import("../../ext/host/main/engine-config-truth")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
 initCodePuppyEnvironment({ userDataPath: join(root, "user-data"),
@@ -452,7 +452,7 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
   codepuppySidecar.receive({type:"codepuppy.sources.search.request",id:819,directory:root,query:"context7"}, reply=>replies.push(reply), unexpectedSidecarCall, unexpectedSidecarCall)
   for(let n=0;n<200&&!replies.length;n++)await Bun.sleep(5)
   expect(replies).toMatchObject([{type:"codepuppy.sources.search.reply",result:{candidates:[{id:candidate.id}]}}])
-  const installed=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_search_install",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
+  const installed=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_search_install",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../../ext/host/shared/plugin-install").InstallOutcomeV1
   expect(installed).toMatchObject({ok:true,packageId:"claude:context7"})
   const after=await search!({sender:{id:1}},"context7") as typeof before
   expect(after.candidates.find(item=>item.id===candidate.id)?.installed).toEqual({packageId:"claude:context7",enabled:true})
@@ -475,8 +475,8 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
   const replies:unknown[]=[]
   codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:820,requestId:"bc1_catalog_chat",directory:root,sessionID:"bc1_session",agent:"build",ref:{kind:"id",id:candidate.id},scope:"all-projects"},reply=>replies.push(reply), unexpectedSidecarCall, unexpectedSidecarCall)
   expect(replies).toMatchObject([{accepted:true}])
-  let record:import("../src/main/codepuppy-sidecar-messages").HubRequestRecord|null=null
-  for(let n=0;n<400;n++){record=await handlers.get("ext-hub-request")!({sender:{id:1}},"bc1_catalog_chat") as import("../src/main/codepuppy-sidecar-messages").HubRequestRecord|null;if(record?.stage!=="submitted")break;await Bun.sleep(5)}
+  let record:import("../../ext/host/main/codepuppy-sidecar-messages").HubRequestRecord|null=null
+  for(let n=0;n<400;n++){record=await handlers.get("ext-hub-request")!({sender:{id:1}},"bc1_catalog_chat") as import("../../ext/host/main/codepuppy-sidecar-messages").HubRequestRecord|null;if(record?.stage!=="submitted")break;await Bun.sleep(5)}
   expect(record?.outcome).toMatchObject({ok:true,packageId:"package:github",resolvedToCatalog:"package:github"})
   const selected=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_catalog_plus",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"})
   expect(selected).toMatchObject({ok:true,packageId:"package:github",resolvedToCatalog:"package:github"})
@@ -569,7 +569,7 @@ test("BC3 production account save re-applies the same standalone MCP package and
   const found=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=found.candidates.find(candidate=>candidate.source==="mcp-registry")!
   expect(candidate).toBeDefined()
-  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc3_registry_account_install",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
+  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc3_registry_account_install",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../../ext/host/shared/plugin-install").InstallOutcomeV1
   expect(result.ok,JSON.stringify(result)).toBe(true)
   if(!result.ok)throw Error(result.detail)
   await settlePackageRuntime()
@@ -595,7 +595,7 @@ test("BC3 production account save re-applies the same standalone MCP package and
 // token. The package is off here: a disable never waits in convergence, so only the save entry's own wait holds it.
 test("the account save returns only after the engine acknowledged the table with the new token",async()=>{
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const {attachCredentialPublication}=await import("../src/main/sidecar-credentials")
+ const {attachCredentialPublication}=await import("../../ext/host/main/sidecar-credentials")
  const {buildCredentialTable}=await import("../src/main/codepuppy-credential-table")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch as typeof fetch)
  const sent:Array<{revision:number;credentials:Record<string,{value:string}>}>=[]
@@ -603,7 +603,7 @@ test("the account save returns only after the engine acknowledged the table with
  try{
   const found=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=found.candidates.find(candidate=>candidate.source==="mcp-registry")!
-  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"registered_token_save",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
+  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"registered_token_save",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../../ext/host/shared/plugin-install").InstallOutcomeV1
   if(!result.ok)throw Error(result.detail)
   await settlePackageRuntime()
   expect(await handlers.get("ext-set-package-state")!({sender:{id:1}},{packageId:result.packageId,state:"disabled"})).toMatchObject({ok:true})
@@ -633,7 +633,7 @@ test("R14 B3 current Registry package account state crosses the real tool bridge
   const result=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=result.candidates.find(item=>item.source==="mcp-registry")!
   expect(candidate).toBeDefined()
-  const installed=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_account_package",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
+  const installed=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_account_package",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../../ext/host/shared/plugin-install").InstallOutcomeV1
   expect(installed.ok).toBe(true)
   if(!installed.ok)throw Error(installed.code)
   const wire:unknown[]=[]
@@ -794,7 +794,7 @@ test("an explicit package off immediately after content completion cancels its q
  try {
   const prepared=await pluginSources.prepareCapture(await captureFixture("external_plugins/context7"))
   if(prepared.kind!=="package")throw Error("expected real package")
-  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"off_before_default_activation",source:{kind:"candidate",candidateId:prepared.candidateId},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
+  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"off_before_default_activation",source:{kind:"candidate",candidateId:prepared.candidateId},effect:{kind:"all-projects"},via:"hub"}) as import("../../ext/host/shared/plugin-install").InstallOutcomeV1
   if(!result.ok)throw Error(result.detail)
   expect(await handlers.get("ext-set-package-state")!({sender:{id:1}},{packageId:result.packageId,state:"disabled"})).toMatchObject({ok:true})
   await new Promise<void>(resolve=>setImmediate(resolve))

@@ -12,7 +12,7 @@
 // CODEPUPPY_PLATFORM_URL; see shared/codepuppy-config.ts).
 
 import { decodeJsonContract, type RoutePurpose } from "@codepuppy/contracts-consumer"
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import type { AccountResult, AccountSummary, AccountTransaction } from "../preload/types"
 import type { DailyUsageDay, SpendSource } from "../shared/domain-services"

@@ -16,12 +16,12 @@ import {
   type EngineStoragePaths,
 } from "@opencode/util/codepuppy-bootstrap"
 import type { LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
-import { secretFileRef } from "./codepuppy-secret-files"
-import { engineDesktopToggles } from "./engine-server-options"
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { secretFileRef } from "../../../ext/host/main/codepuppy-secret-files"
+import { engineDesktopToggles } from "../../../ext/host/main/engine-server-options"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { platformLimits } from "./platform-config"
 import { endpointRouteRef, endpointRouteSelection } from "./codepuppy-endpoints"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 export type CodePuppyBootstrapInput = {
   purpose: CodePuppyBootstrap["purpose"]

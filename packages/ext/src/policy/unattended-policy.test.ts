@@ -9,7 +9,7 @@ import {
   UNATTENDED_DENIAL_KEY,
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 import { policyWorkspace, registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
 import { createToolPolicyStore, defaultPolicyBaseDir, mcpBindingEvidence } from "./resolver"

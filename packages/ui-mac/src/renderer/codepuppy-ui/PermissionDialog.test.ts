@@ -20,7 +20,7 @@ import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 import { toApprovalRequest } from "../services/engine-approvals"
 import { classifyPermissionRequest } from "../../../../ext/src/policy/risk"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfProject, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope } from "../../shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfProject, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope } from "../../../../ext/host/shared/tool-policy-wire"
 
 type TestRuntime = {
   createComponent: typeof createComponent

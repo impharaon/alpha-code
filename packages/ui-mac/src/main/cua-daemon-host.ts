@@ -28,7 +28,7 @@ import {
   type CuaHostCallRequestV1,
   type CuaHostCallResponseV1,
   type CuaPermissionItem,
-} from "../shared/computer-use-service"
+} from "../../../ext/host/shared/computer-use-service"
 
 /** 上游线上码(`structuredContent.code` / `structuredContent.refusal.code`)里表示缺系统权限的那几个(cua-driver-core server.rs:198-210)。 */
 const PERMISSION_CODES = new Set(["permission_denied", "accessibility_permission_denied", "screen_recording_permission_denied", "tcc_permission_denied", "permissions_pending", "permission_required"])

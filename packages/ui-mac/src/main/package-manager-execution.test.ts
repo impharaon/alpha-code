@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, resolve, join } from "node:path"
 import { spawnSync } from "node:child_process"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
-import { packageManagerScannerCode, PACKAGE_MANAGER_SCANNER } from "../../scripts/package-manager-build"
+import { packageManagerScannerCode, PACKAGE_MANAGER_SCANNER } from "../../../ext/scripts/package-manager-build"
 
 // Integration uses the real main book, kernel claims and signed helper. Real formula installs are scenario-only.
 test.skipIf(process.platform !== "darwin")("main node book rejects bad proofs and frames, consumes once, and cleans the whole process group", async () => {
@@ -145,7 +145,7 @@ const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data
 const [exit]=await once(shell,"close");console.log(JSON.stringify({exit,stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString()}))
 `)
     const driver = join(scratch, "driver.ts")
-    await Bun.write(driver, `import {openPackageManagerGeneration,handlePackageManagerProcess} from ${JSON.stringify(resolve(import.meta.dirname, "package-manager-execution.ts"))}\nimport {renderProcessFenceProfile,resolveEngineRoots} from ${JSON.stringify(resolve(import.meta.dirname, "process-fence-profile.ts"))}\nconst root=${JSON.stringify(scratch)},addon=${JSON.stringify(addon)},fencedScript=${JSON.stringify(fenced)}\n` + String.raw`
+    await Bun.write(driver, `import {openPackageManagerGeneration,handlePackageManagerProcess} from ${JSON.stringify(resolve(import.meta.dirname, "package-manager-execution.ts"))}\nimport {renderProcessFenceProfile,resolveEngineRoots} from ${JSON.stringify(resolve(import.meta.dirname, "../../../ext/host/main/process-fence-profile.ts"))}\nconst root=${JSON.stringify(scratch)},addon=${JSON.stringify(addon)},fencedScript=${JSON.stringify(fenced)}\n` + String.raw`
 import assert from "node:assert/strict"
 import http from "node:http"
 import {once} from "node:events"
@@ -237,7 +237,7 @@ const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data
 const [exit]=await once(shell,"close");console.log(JSON.stringify({exit,stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString()}))
 `)
     const driver = join(scratch, "driver.ts")
-    const main = (file: string) => JSON.stringify(resolve(import.meta.dirname, file))
+    const main = (file: string) => JSON.stringify([import.meta.dirname, resolve(import.meta.dirname, "../../../ext/host/main")].map((dir) => join(dir, file)).find((path) => existsSync(path)))
     await Bun.write(driver, `import {openPackageManagerGeneration,handlePackageManagerProcess} from ${main("package-manager-execution.ts")}\nimport {renderProcessFenceProfile,resolveEngineRoots,processFenceWriteRules} from ${main("process-fence-profile.ts")}\nimport {planPackageManagerCaches,planUserWritableLocations,planProtectedLocations} from ${main("process-fence-plan.ts")}\nimport {readHomebrewInstallations,homebrewFenceLocations} from ${main("homebrew-installation.ts")}\nimport {layoutPaths} from ${main("user-data-layout.ts")}\nconst root=${JSON.stringify(scratch)},addon=${JSON.stringify(addon)},fencedScript=${JSON.stringify(fenced)}\n` + String.raw`
 import assert from "node:assert/strict"
 import http from "node:http"

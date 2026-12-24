@@ -22,13 +22,13 @@ import type { CodePuppySettingsTools, ToolsHeader, createToolsView } from "./set
 import type { SettingsNetworkEgress } from "./settings-network-egress"
 import type { SettingsSurfaceApi } from "./settings-authority-client"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
-import { TOOL_POLICY_CHANGED_EVENT } from "../../shared/tool-policy-wire"
+import { TOOL_POLICY_CHANGED_EVENT } from "../../../../ext/host/shared/tool-policy-wire"
 import type {
   ToolPolicyInventoryV1,
   ToolPolicyRecord,
   ToolPolicySelector,
   ToolPolicyWriteResult,
-} from "../../shared/tool-policy-wire"
+} from "../../../../ext/host/shared/tool-policy-wire"
 import { dict as zh } from "../i18n/zh"
 import { dict as en } from "../i18n/en"
 

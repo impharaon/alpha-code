@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
-import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../../packages/ui-mac/src/main/release-manifest"
+import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../native-package/release-manifest"
 import { APP_NAME, BUNDLE_IDS, ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
 import { reportProblems } from "../native-package/benchmarks"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
@@ -211,6 +211,9 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     // `candidate.ts` names what it refuses.
     const electron = name === "candidate.ts" ? undefined : text.match(/electron-builder|electron-vite|@electron\/|\bout\/(main|preload|renderer)\b|node_modules\/electron\/|process\.versions\.electron/)?.[0]
     if (electron) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${electron} from an Electron build`)
+    // Only the coexistence run starts the older client; a candidate has no input there, whatever its comments speak of.
+    const older = electron || name === "verify-coexistence.ts" ? undefined : text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, "").match(/packages\/ui-mac[^"`]*/)?.[0]
+    if (older) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${older} from the older client`)
     const makes = ["build-candidate.ts", "builds.ts", "engine-runtime.ts", "node-runtime.ts"].includes(name)
     const developers = !makes ? undefined : text.match(/which\("node"\)|\bvalues\.(node|version)\b|\benv\.\w*(NODE|SDK|BUILD)\w*/)?.[0]
     if (developers) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${developers} from whoever runs it`)

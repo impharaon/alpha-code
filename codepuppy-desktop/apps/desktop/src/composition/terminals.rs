@@ -24,7 +24,7 @@ use super::egress::{EngineEgress, WayOut};
 use super::local::data_root_fence;
 
 /// What zsh, the system's login shell, writes of its history: the file, the one it replaces it with
-/// and the lock of both (row W8 of `packages/ui-mac/src/main/process-fence-profile.ts`).
+/// and the lock of both (row W8 of `packages/ext/host/main/process-fence-profile.ts`).
 const SHELL_HISTORY: [&str; 3] = [".zsh_history", ".zsh_history.new", ".zsh_history.LOCK"];
 
 /// The real folder `path` names; its own spelling while there is none.

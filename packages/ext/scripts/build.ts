@@ -37,7 +37,7 @@ const result = await Bun.build({
   // No `external`: inline EVERYTHING (incl. @opencode/plugin + effect) so the embedded
   // Node server never has to resolve a raw `.ts` at runtime — the whole point of ADR-006.
   //
-  // `#1662`: jsonc-parser (ui-mac/src/shared/project-jsonc.ts) is resolved to its ESM entry. Its `main` is a UMD whose
+  // `#1662`: jsonc-parser (host/shared/project-jsonc.ts) is resolved to its ESM entry. Its `main` is a UMD whose
   // factory calls `require("./impl/format")` at run time; inlined, that path points next to dist/server.js and Electron's
   // node refuses to load the ext ("Cannot find module './impl/format'"), so the sidecar never reports ready
   // (net-failure-real-stack.test.ts loads this bundle there; process-fence-engine.test.ts loads it in the real engine and waits

@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // B1:登录 shell env 探测的缓存与异步刷新(electron-free,读写与形状校验单测覆盖)。
 //
 // 痛点:preferAppEnv 在启动关键路径上**同步** spawn 登录 shell(-il 5s 超时,失败再 -l 5s,最坏 ~10s)
@@ -12,7 +12,7 @@ import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { isNushell, loginShellExports, parseShellEnv, type ShellProbeFenceContext } from "./shell-env"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const PROBE_TIMEOUT = 5_000
 

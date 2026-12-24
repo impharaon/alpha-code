@@ -18,8 +18,8 @@ import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../src/shared/document-resources"
-import { prepareDocumentFonts } from "../src/shared/document-runtime-fonts"
+import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../../ext/host/shared/document-resources"
+import { prepareDocumentFonts } from "../../ext/host/shared/document-runtime-fonts"
 
 const [soffice, out] = process.argv.slice(2)
 if (!soffice || !out) throw Error("usage: bun ./scripts/document-font-acceptance.ts <soffice executable> <new output directory>")

@@ -4,7 +4,7 @@
 //   bun scripts/verify-windows-signing.ts --channel <dev|beta|prod> --facts <windows-signing-facts.json>
 //
 // facts JSON 由同 workflow 的 pwsh 步骤从最终 .exe 采集(Get-AuthenticodeSignature + Get-FileHash)。
-// 裁决 = src/main/release-manifest.ts#evaluateWindowsSigning(出厂策略):
+// 裁决 = scripts/native-package/release-manifest.ts#evaluateWindowsSigning(出厂策略):
 // beta/prod 上未签名 / status 非 Valid / publisher 不在白名单(今天白名单为空 = 全拒)⇒ exit 1。
 // dev 只要求事实完整如实,不要求签名 —— dev 包不发布。
 
@@ -17,7 +17,7 @@ import {
   evaluateWindowsSigning,
   validateWindowsFactsDoc,
   type ReleaseChannel,
-} from "../src/main/release-manifest"
+} from "../../../scripts/native-package/release-manifest"
 
 const { values } = parseArgs({
   args: process.argv.slice(2),

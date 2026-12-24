@@ -6,7 +6,7 @@ import type { ComposerAttachment } from "./composer-attachments-core"
 import type { MentionPart } from "./composer-autocomplete-core"
 import type { PendingSendPreview } from "./pending-sends"
 import type { PromptSubmission } from "../services/engine-client"
-import type { PermMode } from "../../shared/permission-tier"
+import type { PermMode } from "../../../../ext/host/shared/permission-tier"
 import type { ModelSelection } from "../../shared/engine-types"
 
 /** 首发的会话落点:建好之前就铸好 id(`created` = 引擎已确认建成)。 */

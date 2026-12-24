@@ -69,11 +69,11 @@ const packageRoot = join(import.meta.dir, "../..")
  * added here too, which is the maintenance cost this list is paying for its precision.
  */
 const CATALOG_SURFACE = [
-  "src/main/codepuppy-models.json",
-  "src/main/codepuppy-models.ts",
-  "src/main/codepuppy-live-allowlist.ts",
+  "../ext/host/main/codepuppy-models.json",
+  "../ext/host/main/codepuppy-models.ts",
+  "../ext/host/main/codepuppy-live-allowlist.ts",
   "src/main/codepuppy-platform-models.ts",
-  "src/shared/codepuppy-model-types.ts",
+  "../ext/host/shared/codepuppy-model-types.ts",
   "src/renderer/codepuppy-ui/model-picker-core.ts",
   "src/renderer/codepuppy-ui/model-default-core.ts",
   "src/renderer/codepuppy-ui/codepuppy-composer-model.tsx",
@@ -157,7 +157,7 @@ describe("#679 平台计价权威棘轮:本地目录不得重新长出价格轴"
 
   test("codepuppy-models.json 结构上就没有价格轴:无 tiers 块、无逐模型 tier、也不含 pricing", () => {
     // 数据层单独钉一次:正则读的是文本,这条读的是解析后的结构 —— 两种读法一起错的概率低得多。
-    const catalog = JSON.parse(readFileSync(join(packageRoot, "src/main/codepuppy-models.json"), "utf8")) as {
+    const catalog = JSON.parse(readFileSync(join(packageRoot, "../ext/host/main/codepuppy-models.json"), "utf8")) as {
       tiers?: unknown
       defaultPlatformModel?: unknown
       platformModels?: unknown

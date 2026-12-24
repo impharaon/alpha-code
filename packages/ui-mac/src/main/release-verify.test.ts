@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test"
 import { releaseFixture, newSigningKey, trustFor } from "../../test-component/release-fixture"
 import { verifyPublishedRelease } from "../../scripts/release-verify"
 import { parseReleaseVersion } from "../../scripts/release-version"
-import type { ReleaseChannel } from "./release-manifest"
+import type { ReleaseChannel } from "../../../../scripts/native-package/release-manifest"
 
 const REPO = "impharaon/alpha-code"
 

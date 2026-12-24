@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, posix } from "node:path"
-import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
+import { layoutPaths } from "../../packages/ext/host/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
 import type { RustWorkspaces, UpstreamInventory } from "./upstream-inventory"
 

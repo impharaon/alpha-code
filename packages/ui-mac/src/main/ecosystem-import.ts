@@ -1,6 +1,6 @@
-import { layoutPaths } from "./user-data-layout"
-import { desktopUserDataPath } from "./user-data-path"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // ecosystem-import — REQ-063(ADR-024):本机其他工具(Claude Code / Codex)里的扩展内容的检测与转换导入。
 //
 // 上游静默继承面只有两类(源码钉死,skill/index.ts:21-22 + instruction.ts:62-66):
@@ -15,7 +15,7 @@ import * as path from "node:path"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import { parse as parseToml } from "smol-toml"
 import type { Capture } from "@codepuppy/kernel"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 
 export type ExternalSkill = { name: string; dir: string; source: "claude" | "agents" | "codex" }
 export type ExternalContent = { skills: ExternalSkill[]; claudeMd: string | null }
@@ -83,7 +83,7 @@ export function listCodePuppyInstructionFiles(root: string = layoutPaths(desktop
 // 插件与 MCP 走与定制中心同一条转换 + 安装管线(shared converter → installFromSource),本模块只负责找到它们
 // 并把 MCP 那一段配置切成一棵最小的捕获树 —— 其它配置(~/.claude.json 里的会话、项目记录等)不读也不复制。
 
-import type { ExtensionScope, ExternalCandidate, ExternalCandidateSource, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult } from "../shared/extension-status-projection"
+import type { ExtensionScope, ExternalCandidate, ExternalCandidateSource, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult } from "../../../ext/host/shared/extension-status-projection"
 
 export type ExternalPlugin = { name: string; dir: string }
 /** `label` = 转换后的包名(同一来源在家目录与项目里各是一个包)。 */

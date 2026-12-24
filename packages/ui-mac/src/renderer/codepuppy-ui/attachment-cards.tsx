@@ -8,8 +8,8 @@
 import { createSignal, For, Show } from "solid-js"
 import { Dialog } from "../design-system"
 import { t } from "../i18n"
-import { mediaDurationText } from "../../shared/media-attachment"
-import { MAX_ATTACHMENT_BYTES } from "../../shared/attachment-path"
+import { mediaDurationText } from "../../../../ext/host/shared/media-attachment"
+import { MAX_ATTACHMENT_BYTES } from "../../../../ext/host/shared/attachment-path"
 import {
   fileRouteOf,
   IMAGE_MAX_BYTES,

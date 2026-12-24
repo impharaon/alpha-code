@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { officePythonPath } from "../src/shared/document-resources"
+import { officePythonPath } from "../../ext/host/shared/document-resources"
 import { officeRuntimeDir } from "./build-office-runtime"
 // gen-office-mcp-tools — #1565(REQ-236 §2.3):四个随包文档工具的「声明定义」清单(产品实例只在忽略输出 out/generated-inputs/office-mcp/tools.json;#1882)。
 //
@@ -17,12 +17,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { GENERATED_INPUTS_DIR } from "../src/shared/desktop-resources"
 
-import { videoToolDefinitions } from "../resources/video-mcp/contracts"
+import { videoToolDefinitions } from "../../ext/host/video-mcp/contracts"
 import { videoRecipes } from "../resources/video-mcp/asset-recipes"
 import { VIDEO_RUNTIME_BUILD_DIR } from "./target-arch"
-import { VIDEO_DECLARATION_ID, VIDEO_SERVICE_COMMAND } from "../src/shared/video-service"
-import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../src/shared/office-advisories"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, cuaDriverExecutable } from "../src/shared/computer-use-service"
+import { VIDEO_DECLARATION_ID, VIDEO_SERVICE_COMMAND } from "../../ext/host/shared/video-service"
+import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../../ext/host/shared/office-advisories"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, cuaDriverExecutable } from "../../ext/host/shared/computer-use-service"
 import { cuaDriverBuildDir } from "./build-cua-runtime"
 
 const OFFICE_MCP_DIR = join(import.meta.dir, "..", "resources", "office-mcp")

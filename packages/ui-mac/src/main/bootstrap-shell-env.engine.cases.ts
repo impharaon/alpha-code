@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // `#1698` R33:随包技能交给模型的 shell 命令仍使用 $CODEPUPPY_GLOBAL_DIR。真实引擎 + 真 ext + 模型桩发起一次真实 shell 工具调用,
 // 回显 0.2.0 上观察到的全局根和三份技能使用的路径;进程本身前后都没有这个键。夹具来自实际随包内容:
 // resources/factory-skills/customize-codepuppy/SKILL.md:17、agent-creator/SKILL.md:70、integrate-project/SKILL.md:22。
@@ -7,7 +7,7 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, scriptedModel } from "../../test-component/codepuppy-engine"
-import { createSidecarEnv } from "./sidecar-env"
+import { createSidecarEnv } from "../../../ext/host/main/sidecar-env"
 import { toMessages } from "../renderer/services/engine-shapes"
 
 const sandbox = engineSandbox()

@@ -1,8 +1,8 @@
 import { closePackagesStore } from "./packages-store/service"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout, secretFilePath } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 // SPEC-stored-credentials-fence AC-02(功能部分)/ AC-05(DESIGN-stored-credentials-fence §4.2–§4.4、§5,E4 / E6 / E11 / E12)的真引擎证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2(test-component/codepuppy-engine.ts:生产注入 + 真 ext)。引擎配置每次装载之前经**生产**的凭据通道
 // 向 main 拉整表:sidecar 那一侧是 createCredentialRequester(10 秒上限、按 id 记账、超时发 credentials.unavailable),main 那一侧是
@@ -21,7 +21,7 @@ import { codepuppyEngine, scriptedModel, type Running } from "../../test-compone
 import { mainCredentialTable } from "../../test-component/credential-table"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
-import { answerCredentialsMessage, createCredentialRecovery, createCredentialRequester, CREDENTIALS_PULL_TIMEOUT_MS, type CredentialsMessage } from "./sidecar-credentials"
+import { answerCredentialsMessage, createCredentialRecovery, createCredentialRequester, CREDENTIALS_PULL_TIMEOUT_MS, type CredentialsMessage } from "../../../ext/host/main/sidecar-credentials"
 
 const sandbox = engineSandbox()
 const model = scriptedModel()

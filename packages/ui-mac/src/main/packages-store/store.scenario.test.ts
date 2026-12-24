@@ -8,7 +8,7 @@ import { captureFixture } from "../../../test-fixtures/plugin-helper/fixture"
 import { packageStoreFixture } from "../../../test-component/package-store-fixture"
 import { createManagedMcpConvergence } from "../package-mcp-activation"
 import { installPackage, uninstallPackage } from "./packages"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 import { relativeImportClosure } from "../process-fence-write-sites"
 
 // Scenario/nightly: the approved production engine harness runs in its own OS process.
@@ -34,7 +34,7 @@ test.skipIf(process.platform !== "darwin")("real engine consumes only the runtim
     expect(mainHandles.status).toBe(0)
     expect(mainHandles.stdout).toContain("n" + paths.packagesDb)
     const repo = resolve(import.meta.dir, "../../../../..")
-    for (const entry of ["packages/ext/src/plugin.ts", "packages/ui-mac/src/main/sidecar.ts"]) {
+    for (const entry of ["packages/ext/src/plugin.ts", "packages/ext/host/main/sidecar.ts"]) {
       const closure = relativeImportClosure(join(repo, entry))
       expect(closure.some(file => file.includes("/packages-store/"))).toBe(false)
       expect(closure.flatMap(file => readFileSync(file, "utf8").match(/from ["']node:sqlite["']/g) ?? [])).toEqual([])

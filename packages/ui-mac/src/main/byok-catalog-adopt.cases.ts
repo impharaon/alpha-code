@@ -22,11 +22,11 @@ mock.module("./logging", () => ({ getLogger: () => logger, initLogging: () => lo
 mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, isStoredTokenExpired: () => false, getAuthIdentityTag: () => undefined }))
 
 const { adoptByokCatalog } = await import("./catalog-refresher")
-const { BYOK_ADAPTERS } = await import("./byok-adapters")
-const { projectByokProviders } = await import("./codepuppy-models")
-const { downloadedByokCatalog, pinAppliedCatalog, readAppliedByokCatalog, writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
+const { BYOK_ADAPTERS } = await import("../../../ext/host/main/byok-adapters")
+const { projectByokProviders } = await import("../../../ext/host/main/codepuppy-models")
+const { downloadedByokCatalog, pinAppliedCatalog, readAppliedByokCatalog, writeByokCatalogLkg } = await import("../../../ext/host/main/codepuppy-live-allowlist")
 // The shipped JSON; its literal fields (schema_version: 1) widen to number on import.
-const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV2
+const bundled = (await import("../../../ext/host/main/codepuppy-models.json")).default.byokCatalog as ByokCatalogV2
 
 const PRODUCER = join(
   import.meta.dir,

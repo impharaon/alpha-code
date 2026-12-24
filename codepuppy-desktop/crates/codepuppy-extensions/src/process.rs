@@ -2,7 +2,7 @@
 //! time limits with every option, credential and path of the package filled in.
 //!
 //! This is what the published host tells the engine (`bindPluginMcp` of
-//! `packages/ui-mac/src/shared/plugin-mcp-config.ts` and `projectServerConfig` of
+//! `packages/ext/host/shared/plugin-mcp-config.ts` and `projectServerConfig` of
 //! `packages/ext/src/engine-transforms.ts`), held to it by `testdata/generate-local-processes.ts`. What
 //! only that host can hand out is not there to be filled in, and a connector that needs it is refused by
 //! the name of what is missing: nothing is started with a placeholder in its command.

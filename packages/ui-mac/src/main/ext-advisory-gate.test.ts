@@ -1,5 +1,5 @@
 import producer from "../../test-fixtures/catalog-v2/producer.json"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // REQ-101 #315 —— advisory 激活闸:匹配语义(向量钉住)+ 新鲜度 + 生产链 wiring
 // (真实 refreshChannelCatalog 落盘 → makeAdvisoryGate 真信任链 → planner 真函数)。
 //
@@ -12,7 +12,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { evaluateAdvisoryGate, listAdvisoryBlockedFacts, makeAdvisoryGate } from "./ext-advisory-gate"
-import { ARCHIVED_OFFICE_ADVISORIES, RETIRED_COMMUNITY_OFFICE_CONNECTORS } from "../shared/office-advisories"
+import { ARCHIVED_OFFICE_ADVISORIES, RETIRED_COMMUNITY_OFFICE_CONNECTORS } from "../../../ext/host/shared/office-advisories"
 import { setInstallStateByKey } from "./ext-install-planner"
 import { validateAdvisoriesDoc, type AdvisoriesDoc } from "./catalog-channels"
 import { refreshChannelCatalog } from "./catalog-channels"

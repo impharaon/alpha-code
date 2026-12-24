@@ -181,7 +181,7 @@ fn baseline_authority_boundaries_and_bindings_match_policy_and_registry() {
 
 /// `LAYER_LAYOUT` key → relative path, parsed from the TypeScript path authority.
 fn electron_layer_layout() -> Vec<(String, String)> {
-    let source = fs::read_to_string(repo_root().join("packages/ui-mac/src/main/user-data-layout.ts")).unwrap();
+    let source = fs::read_to_string(repo_root().join("packages/ext/host/main/user-data-layout.ts")).unwrap();
     let body = source.split("const LAYER_LAYOUT = {").nth(1).unwrap().split("} as const").next().unwrap();
     body.split(',')
         .filter_map(|entry| {

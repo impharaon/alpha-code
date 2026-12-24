@@ -11,7 +11,7 @@ use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
 use super::{ManagedEngineSpec, ManagedNodeRuntime};
 
 /// What the engine, git, the package managers and the user's shell need of this process's own
-/// environment. The names are those of `packages/ui-mac/src/main/sidecar-env.ts`.
+/// environment. The names are those of `packages/ext/host/main/sidecar-env.ts`.
 const PASSED: &[&str] = &[
     "PATH",
     "USER",

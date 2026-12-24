@@ -1,5 +1,7 @@
-import type { PackageNotRunningV1 } from "./plugin-install"
-export type { NotRunningReasonV1, PackageNotRunningV1 } from "./plugin-install"
+import type { PackageAuthorizationItemV1, PackageAuthorizationResultV1 } from "../../../ext/host/shared/plugin-source-wire"
+export type { PackageAuthorizationItemV1, PackageAuthorizationResultV1 }
+import type { PackageNotRunningV1 } from "../../../ext/host/shared/plugin-install"
+export type { NotRunningReasonV1, PackageNotRunningV1 } from "../../../ext/host/shared/plugin-install"
 import type { CapabilityDiffWire } from "./ext-capability-authorization"
 
 import type { PackageComponentSkipReasonV1 } from "./catalog-package-view"
@@ -32,13 +34,6 @@ export type PackageSourceV1 =
 export type PackageOptionValuesV1 = Record<string, string | number | boolean>
 export type PackageSettingsIntentV1 = { packageId: string; secrets?: Record<string, string>; options?: PackageOptionValuesV1; mcpVersions?: Record<string, string> }
 
-export type PackageAuthorizationItemV1 =
-  | { kind: "mcp-version"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; token: string; value: string; suggestion?: string }
-  | { kind: "option"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; type: "string" | "number" | "boolean"; description: string; required: boolean; sensitive: boolean; helpUrl?: string; configured: boolean; value?: string | number | boolean }
-  | { kind: "secret"; componentId: string; prerequisiteId: string; serviceName: string; label: string; description?: string; helpUrl?: string; optional?: boolean; saved: boolean }
-  /** `required`: the package declares the account needed before the connector works; otherwise the service only offers one. */
-  | { kind: "mcp-oauth"; componentId: string; prerequisiteId: string; serviceName: string; label: string; required: boolean; authenticated: boolean; status: string }
-  | { kind: "connection"; componentId: string; prerequisiteId: string; serviceName: string; label: string; ready: boolean }
 
 /**
  * U-27: an account needs signing in only when it really does — the service answers that it needs one (`needs_auth`), or the
@@ -48,9 +43,6 @@ export function accountSignInNeeded(item: Extract<PackageAuthorizationItemV1, { 
   return item.status === "needs_auth" || (item.required && !item.authenticated)
 }
 
-export type PackageAuthorizationResultV1 =
-  | { ok: true; packageId: string; items: PackageAuthorizationItemV1[] }
-  | { ok: false; reason: string }
 
 export type PackageActionResultV1 = { ok: true; warning?: string; generation?: number } | { ok: false; reason: string }
 

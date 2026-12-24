@@ -21,7 +21,7 @@ import { packagesStore, packagesStoreDegradedReason } from "./packages-store/ser
 
 import type { InstallReceipt } from "../preload/types"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
-import { officeAdvisoryFor } from "../shared/office-advisories"
+import { officeAdvisoryFor } from "../../../ext/host/shared/office-advisories"
 import { ownershipFromCatalogEntry, ownershipFromInstall, ownershipFromSeedAsset, type CatalogTrustChannel, type OwnershipDims } from "../shared/ext-ownership"
 import { deriveActivation, deriveAvailability, deriveHealth, type ActivationState, type AvailabilityView, type HealthView } from "../shared/ext-states"
 import type { InstallRecordV2 } from "../shared/installed-package-view"

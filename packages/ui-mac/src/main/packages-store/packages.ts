@@ -11,7 +11,7 @@ import {
   mergeInstallMetadata, readInstallMetadata,
   validPackageInstallMetadata,
   type PackageInstallMetadata,
-} from "../../shared/package-install-metadata"
+} from "../../../../ext/host/shared/package-install-metadata"
 import { releaseConnectionBindings } from "../codepuppy-connection-store"
 import {
   canonicalJson,
@@ -27,9 +27,9 @@ import {
 import { hostTargetPlatform } from "../platform"
 import { mkdirSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, join } from "node:path"
-import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
-import { writeLayerFile } from "../layer-file"
-import { layoutPaths } from "../user-data-layout"
+import type { ExtensionRuntimeSnapshotV1 } from "../../../../ext/host/shared/extension-runtime-snapshot"
+import { writeLayerFile } from "../../../../ext/host/main/layer-file"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 import { semverGt } from "../first-party-seed"
 import {
   PackagesStoreError,

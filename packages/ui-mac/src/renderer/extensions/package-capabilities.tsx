@@ -6,7 +6,7 @@
 import { For, Show, type JSX } from "solid-js"
 import type { CloudBehaviorV1, CloudPipelineBehavior } from "@codepuppy/kernel"
 import type { CatalogPackageViewV1, InstalledPackageCapabilitiesV1 } from "../../shared/catalog-package-view"
-import type { ToolPolicyInventoryV1 } from "../../shared/tool-policy-wire"
+import type { ToolPolicyInventoryV1 } from "../../../../ext/host/shared/tool-policy-wire"
 import { Badge } from "../design-system"
 import { t } from "../i18n"
 import { CloudFormBox } from "./cloud-form-box"

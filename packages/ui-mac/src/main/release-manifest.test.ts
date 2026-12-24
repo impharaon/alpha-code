@@ -24,7 +24,7 @@ import {
   type ReleaseChannel,
   type ReleaseTrustDoc,
   type WindowsSigningFactsDoc,
-} from "./release-manifest"
+} from "../../../../scripts/native-package/release-manifest"
 
 // ── 夹具:全部摘要都是真实哈希(合成内容),不是手编字符串 ─────────────────────────────
 

@@ -10,7 +10,7 @@ export { resourcesRoot } from "./runtime-resources"
 import { createPluginSources, pluginSourceIdentity } from "./plugin-sources"
 import { convertPluginTree } from "@codepuppy/kernel"
 import { installCapturedPlugin } from "./install-from-source"
-import { desktopUserDataPath } from "./user-data-path"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
 
 const oneLine = (value: string) => value.split("\n")[0]!.trim()
 function isExtensionAssetKey(

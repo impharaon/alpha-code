@@ -16,7 +16,7 @@ export function buildCommit(cwd: string): string {
 }
 
 /**
- * 随包引擎(内核)的版本:与 scripts/build-engine.ts 打引擎包时读的是同一个 `packages/core/package.json`(#2000 运行环境
+ * 随包引擎(内核)的版本:与 packages/ext/scripts/build-engine.ts 打引擎包时读的是同一个 `packages/core/package.json`(#2000 运行环境
  * 「版本」卡的「内核」行)。`packageDir` = packages/ui-mac;读不到为空串(运行端写「未知」)。
  */
 export function engineVersion(packageDir: string): string {

@@ -1,7 +1,7 @@
 // #1994 §4.3.3:renderer 读扩展状态投影的唯一入口(定制中心之外的面 —— 会话里的隔离横幅、后台问题提醒)。
 // 只读 main 给的 `extensions.status()`;投影变了(`onStatusChanged`)就重读。没有这条通道时如实报错,不编状态。
 import { createResource, onCleanup } from "solid-js"
-import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
+import type { ExtensionStatusProjectionV1 } from "../../../../ext/host/shared/extension-status-projection"
 import { extensionsIpc } from "./ext-ipc"
 
 export function useExtensionStatus(directory: () => string | undefined, enabled: () => boolean = () => true) {

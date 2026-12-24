@@ -126,14 +126,14 @@ review_after: 2027-02-23
 
 只有这些(方案 §2.9),其余都走 A / B:
 
-1. 新 BYOK 供应商(新端点 / Key 名 / 协议适配器):加进 `packages/ui-mac/src/main/byok-adapters.ts`(`{ id, compat, baseURL, keyEnv, pico }`),
+1. 新 BYOK 供应商(新端点 / Key 名 / 协议适配器):加进 `packages/ext/host/main/byok-adapters.ts`(`{ id, compat, baseURL, keyEnv, pico }`),
    同时在 B 发布它的模型。只发目录不发 App,旧 App 会跳过这个 provider。
 2. 新的推理选项键或新的请求协议(超出 `reasoningEffort | reasoning | thinking`、`openai | anthropic` 适配器)。
 3. 新厂商要显示专属图标(`model-picker-core.ts` 的 `BRAND_ICONS` 要加一行,图形取现有图标集已有的)。厂商本身不需要发 App(前提同 A:route 仍用已有的 `provider`;新增直连 provider 要改契约):
    0.2.9 起表外厂商回落为通用图形;0.2.8 及更早的 App 则整份拒绝含旧七家以外厂商的清单。
 4. 目录 schema 主版本变化(V3→V4、byok v1→v2)。
 5. 平台模型需要客户端新能力(例如看图要开平台聊天入口的图片通道)。
-6. 换 picker 的**平台默认模型**:`packages/ui-mac/src/main/codepuppy-models.json` 顶层 `defaultPlatformModel`(现为 `deepseek-v4-flash`,裸 model id)。
+6. 换 picker 的**平台默认模型**:`packages/ext/host/main/codepuppy-models.json` 顶层 `defaultPlatformModel`(现为 `deepseek-v4-flash`,裸 model id)。
    桌面端拿它去**已发布的目录**里找:id 不在目录中,就不自动默认任何平台模型(不会替你挑一个便宜的)。
    所以已发出的 App 用作默认的那个 id,**不要从 A 的目录里改名或下架**;要换默认模型就发 App。
 

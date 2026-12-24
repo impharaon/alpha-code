@@ -99,12 +99,12 @@ mock.module("./codepuppy-auth", () => ({
 
 const { registerModelsIpcHandlers } = await import("./models-ipc")
 const { syncLiveAllowlist } = await import("./codepuppy-platform-models")
-const { buildCodePuppyModelConfig, getModelCatalog } = await import("./codepuppy-models")
-const { liveAllowlistPath, pinAppliedCatalog } = await import("./codepuppy-live-allowlist")
+const { buildCodePuppyModelConfig, getModelCatalog } = await import("../../../ext/host/main/codepuppy-models")
+const { liveAllowlistPath, pinAppliedCatalog } = await import("../../../ext/host/main/codepuppy-live-allowlist")
 const { getContractFailure } = await import("./codepuppy-contract-health")
 const { registerCatalogHealthIpcHandlers } = await import("./codepuppy-catalog-health")
-const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
-import type { EffectiveCatalog, PricingMultiplier } from "../shared/codepuppy-model-types"
+const { initCodePuppyEnvironment } = await import("../../../ext/host/main/codepuppy-environment")
+import type { EffectiveCatalog, PricingMultiplier } from "../../../ext/host/shared/codepuppy-model-types"
 
 // buildCodePuppyModelConfig 经 readCustomProviderRecords → resolveCodePuppyGlobalRoot 解析 alpha 全局根。用 main 自己的
 // composition root 冻结一份临时环境(**不是**给 process.env.CODEPUPPY_GLOBAL_DIR 赋值 —— 那条路

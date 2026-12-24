@@ -3,7 +3,7 @@
 // 追问的那一轮归它自己。文件沿用本机产物的同一套准入与去重(readLocalArtifacts),子会话只沿这一段里的子代理调用读。
 // 零 DOM、零 window.api;读消息由调用方给。
 import type { AutomationRunRecord } from "../../../shared/automation-types"
-import { PROJECT_HIDDEN_DIR } from "../../../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../../../ext/host/shared/project-hidden-dir"
 import { humanInput, readLocalArtifacts, type LocalArtifact, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 
 /**

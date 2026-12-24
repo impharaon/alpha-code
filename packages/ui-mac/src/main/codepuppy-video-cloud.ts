@@ -11,7 +11,7 @@ import {
   type VideoSourceRange,
 } from "@codepuppy/contracts-consumer"
 import { cachePath, digest, fileDigest, readJson, writeJson, type Published } from "../../resources/video-mcp/cache"
-import { preparedVideo } from "../../resources/video-mcp/contracts"
+import { preparedVideo } from "../../../ext/host/video-mcp/contracts"
 import type { Source } from "../../resources/video-mcp/source"
 import { guardCloudEnvelope } from "./cloud-envelope-guard"
 import { createVideoUploadSnapshot } from "./codepuppy-upload-manifest"
@@ -24,7 +24,7 @@ import type {
   VideoCloudRequest,
   VideoCloudResult,
   VideoCloudState,
-} from "../shared/video-understanding"
+} from "../../../ext/host/shared/video-understanding"
 
 type Attempt = {
   sourceRange: VideoSourceRange

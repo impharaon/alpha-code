@@ -17,7 +17,7 @@ import { OFFICE_PACKAGE_ID } from "./document-office-skills"
 import { setPackageState } from "./packages-store/packages"
 import { packagesStore } from "./packages-store/service"
 import { installOfficePackage } from "../../test-component/office-package-fixture"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const roots: string[] = []
 const generations: ReturnType<typeof openDocumentGeneration>[] = []

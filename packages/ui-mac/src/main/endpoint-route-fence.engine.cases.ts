@@ -1,17 +1,17 @@
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, mock, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { EventEmitter } from "node:events"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import type { ProcessFenceStartInput } from "./process-fence-apply"
+import type { ProcessFenceStartInput } from "../../../ext/host/main/process-fence-apply"
 import { mockElectron } from "../../test-component/electron-mock"
 import { engineSandbox, assertEngineSandboxed } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, scriptedModel } from "../../test-component/codepuppy-engine"
 import { serveCredentialsFromOutside } from "../../test-component/credential-table"
-import { processFenceWriteRules } from "./process-fence-profile"
+import { processFenceWriteRules } from "../../../ext/host/main/process-fence-profile"
 
 const sandbox = engineSandbox()
 const name = "fence-route"
@@ -24,12 +24,12 @@ mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, c
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => undefined }))
-const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment } = await import("../../../ext/host/main/codepuppy-environment")
 const { initEndpoints, endpointRouteRef, setDiscoveredEndpoints } = await import("./codepuppy-endpoints")
-const { applyProcessFence } = await import("./process-fence-apply")
+const { applyProcessFence } = await import("../../../ext/host/main/process-fence-apply")
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
-const { CODEPUPPY_ENDPOINTS } = await import("../shared/codepuppy-config")
+const { CODEPUPPY_ENDPOINTS } = await import("../../../ext/host/shared/codepuppy-config")
 let start: { bootstrap: CodePuppyBootstrap; fence: ProcessFenceStartInput } | undefined
 class Child extends EventEmitter {
   stdout = new EventEmitter()

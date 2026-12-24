@@ -7,8 +7,8 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import type { AppEndpointsV1, ConnectorAppRef } from "../../../util/src/codepuppy-connector-launch"
 import { outermostAppBundle } from "./app-bundles"
-import { loadFenceAddon } from "./process-fence-apply"
-import { assertSeatbeltSafePath } from "./process-fence-profile"
+import { loadFenceAddon } from "../../../ext/host/main/process-fence-apply"
+import { assertSeatbeltSafePath } from "../../../ext/host/main/process-fence-profile"
 
 /** One listening process (native `listeningProcesses()`, codepuppy-fence package_manager.c). */
 export type ListeningProcessV1 = {

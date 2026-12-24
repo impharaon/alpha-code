@@ -5,7 +5,7 @@ import Module, { createRequire } from "node:module"
 let floorPty = false
 
 /**
- * Production's engine bundle maps `#pty` to engine/package-manager-pty.ts (scripts/build-engine.ts), which loads its
+ * Production's engine bundle maps `#pty` to packages/ext/engine/package-manager-pty.ts (packages/ext/scripts/build-engine.ts), which loads its
  * native binding with require() — through Node's Module._load, where the spawn floor (execution-spawn-floor.ts) wraps
  * every PTY spawn in the current profile. A source-loaded engine under bun differs twice: `#pty` resolves to core's
  * pty.bun.ts, and bun's Module._load returns nothing and is not on require()'s path. So the PTY never met the floor.
@@ -34,12 +34,12 @@ function installEngineFloorPty() {
 /** Scheme B fixture: the engine stays outside Seatbelt; the production host owns children and file IO. */
 export async function installEngineExecutionFence(profile: string, workspace: string, output: string) {
   mkdirSync(output, { recursive: true })
-  const worker = resolve(import.meta.dir, "../src/main/execution-file-worker.ts")
+  const worker = resolve(import.meta.dir, "../../ext/host/main/execution-file-worker.ts")
   const pidFile = join(workspace, ".file-worker-pid")
   const built = await Bun.build({ banner: `import codepuppyWorkerPidFs from "node:fs"; codepuppyWorkerPidFs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`, entrypoints: [worker], target: "bun", outdir: output, naming: "[name].js" })
   if (!built.success) throw new Error(`file worker build failed: ${built.logs.join("\n")}`)
   installEngineFloorPty()
-  const { installExecutionHost } = await import("../src/main/execution-host")
+  const { installExecutionHost } = await import("../../ext/host/main/execution-host")
   process.chdir(workspace)
   const execution = await installExecutionHost({ profile, workerFile: join(output, "execution-file-worker.js"), originalProxyEnvironment: {}, post: () => {} })
   const workerPid = Number(readFileSync(pidFile, "utf8"))

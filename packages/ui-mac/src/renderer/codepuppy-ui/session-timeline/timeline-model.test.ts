@@ -33,7 +33,7 @@ import {
   TURN_ERROR_MAX_CHARS,
   USER_TEXT_MAX_CHARS,
 } from "./timeline-model"
-import { PROJECT_HIDDEN_DIR } from "../../../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../../../ext/host/shared/project-hidden-dir"
 
 describe("#863 reasoning 折叠头安全摘要", () => {
   test("只提取显式标题并清理展示标记；普通正文不猜摘要", () => {

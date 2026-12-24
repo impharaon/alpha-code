@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { ModelInfo as ModelV2Info } from "../../shared/engine-types"
-import type { EffectiveCatalog, ProviderKeyStatus } from "../../shared/codepuppy-model-types"
-import { byokEngineId } from "../../shared/codepuppy-model-types"
+import type { EffectiveCatalog, ProviderKeyStatus } from "../../../../ext/host/shared/codepuppy-model-types"
+import { byokEngineId } from "../../../../ext/host/shared/codepuppy-model-types"
 import { setLocale, t } from "../i18n"
 import { PROVIDER_MARKS } from "../design-system/provider-marks"
 import {
@@ -13,7 +13,7 @@ import {
   pricingStatusText,
   withModelVariant,
 } from "./model-picker-core"
-import { projectPlatformModels } from "../../main/codepuppy-live-allowlist"
+import { projectPlatformModels } from "../../../../ext/host/main/codepuppy-live-allowlist"
 import {
   effectiveCatalogFixture,
   v4Snapshot,

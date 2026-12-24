@@ -7,7 +7,7 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { WORKSPACE_MARKER, codepuppyOfficeInstallCommand } from "../shared/office-advisories"
+import { WORKSPACE_MARKER, codepuppyOfficeInstallCommand } from "../../../ext/host/shared/office-advisories"
 import { aggregateFilesDigest } from "./ext-manifest-v2"
 import { BUNDLED_OFFICE_SERVER_PATH, applyMcpWritePolicy, bundledOfficeServerDigest, officeRuntimeReadiness } from "./ext-mcp-policy"
 

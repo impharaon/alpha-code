@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs"
 import { open, realpath, stat } from "node:fs/promises"
 import path from "node:path"
 import { cachePath, digest, readJson, withMediaLock, writeJson } from "./cache"
-import type { MediaRef, TimeRange } from "./contracts"
+import type { MediaRef, TimeRange } from "../../../ext/host/video-mcp/contracts"
 import { fail, mediaFailure, type VideoRuntime } from "./runtime"
 import { runComponent } from "./process"
 

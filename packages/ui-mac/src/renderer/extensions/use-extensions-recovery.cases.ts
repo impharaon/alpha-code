@@ -12,8 +12,8 @@ import type { createRoot } from "solid-js"
 import type { SidecarGenerationState } from "../../preload/types"
 import type { useExtensions } from "./use-extensions"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "../../main/engine-server-options"
-import { engineAuthorization } from "../../main/engine-authorization"
+import { buildEngineServerOptions } from "../../../../ext/host/main/engine-server-options"
+import { engineAuthorization } from "../../../../ext/host/main/engine-authorization"
 import { createEngineClient } from "../services/engine-client"
 import { createMcpControl } from "../services/engine-mcp-signin"
 import { serverInfoFor } from "../../../test-component/server-info.fixture"
@@ -114,7 +114,7 @@ beforeAll(async () => {
   await Bun.write(join(projectDirectory, "opencode.json"), JSON.stringify({
     mcp: { "recovery-sample": { type: "remote", url: "http://127.0.0.1:1", enabled: false } },
   }))
-  const { startEngine } = await import("../../../engine/engine-embed")
+  const { startEngine } = await import("../../../../ext/engine/engine-embed")
   engine = await startEngine(buildEngineServerOptions({
     hostname: "127.0.0.1", port: 0, password: PASSWORD, engineVersion: "test",
     databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { content: "{}" },

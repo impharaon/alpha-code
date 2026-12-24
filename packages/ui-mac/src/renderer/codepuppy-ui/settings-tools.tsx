@@ -13,7 +13,7 @@
 // 未来成员),service / tool 层的启用写入携带 inventory 给出的**当前** bindingDigest,class 层不带 ——
 // 这条由 wire schema 在引擎侧再执行一次(400),本文件不是最后一道。
 // 横幅、确认条与开发者详情的样式随本组件导入(以前只由扩展详情导入,设置页靠它碰巧被打包)。
-import type { ExtensionComponentStatus } from "../../shared/extension-status-projection"
+import type { ExtensionComponentStatus } from "../../../../ext/host/shared/extension-status-projection"
 import type { JSX } from "solid-js"
 import "./settings.css"
 import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, on, onCleanup, Show } from "solid-js"
@@ -24,7 +24,7 @@ import {
   type CapabilityScopeRules,
   type ToolPolicyChangedDetail,
   type ToolPolicyScope,
-} from "../../shared/tool-policy-wire"
+} from "../../../../ext/host/shared/tool-policy-wire"
 import type {
   EffectiveToolPolicyV1,
   ToolClass,
@@ -38,7 +38,7 @@ import type {
   ToolPolicyState,
   ToolPolicyWriteFailureCode,
   ToolPolicyWriteResult,
-} from "../../shared/tool-policy-wire"
+} from "../../../../ext/host/shared/tool-policy-wire"
 import { Button } from "./Button"
 import {
   Badge,

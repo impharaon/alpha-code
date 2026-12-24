@@ -53,7 +53,7 @@
 // `isEgressAuthorizedForSidecar` ⇒ 换代即生效,不必重启代理。
 // 进程内单例是刻意的:代理与 main 同进程,而放行集合与「这一代 sidecar 拿到的那份配置」一一对应。
 
-import type { ProviderAddressRejection } from "../shared/codepuppy-model-types"
+import type { ProviderAddressRejection } from "../../../ext/host/shared/codepuppy-model-types"
 import { isUserGrantedEgressDestination } from "./network-egress-grants"
 import { isEgressAuthorized, isEgressHostShape, isLoopbackHost } from "./network-egress-registry"
 

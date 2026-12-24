@@ -6,9 +6,9 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { buildVideoMcp } from "../../scripts/build-video-mcp"
 import { createVideoServer } from "../../resources/video-mcp/server"
-import { videoToolDefinitions } from "../../resources/video-mcp/contracts"
+import { videoToolDefinitions } from "../../../ext/host/video-mcp/contracts"
 import { videoServerDefinition } from "./codepuppy-video"
-import { VIDEO_SERVICE_COMMAND } from "../shared/video-service"
+import { VIDEO_SERVICE_COMMAND } from "../../../ext/host/shared/video-service"
 
 test("video declaration delegates the Node slot to the host expander without deriving an interpreter", () => {
   const seen: string[][] = []

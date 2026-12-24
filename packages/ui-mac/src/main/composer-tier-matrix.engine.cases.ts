@@ -37,13 +37,13 @@ import { createProjector } from "../renderer/services/engine-events"
 import { createShellRunState, shellRunProps, transitionShellRun, viewShellRun } from "../../../session-ui/src/tools/run-machine"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { allowProject, codepuppyEngine, fakeMainReceived, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { watchExplicitSources } from "./engine-explicit-config"
 import { handOverCredentials, mainCredentialTable } from "../../test-component/credential-table"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
-import { attachCredentialPublication, credentialsPublished, publishAcknowledged, type CredentialsMessage } from "./sidecar-credentials"
-import { customProviderSecretName, secretFilePath, writeSecretFileAtomic } from "./codepuppy-secret-files"
-import { BYOK_ADAPTERS } from "./byok-adapters"
+import { attachCredentialPublication, credentialsPublished, publishAcknowledged, type CredentialsMessage } from "../../../ext/host/main/sidecar-credentials"
+import { customProviderSecretName, secretFilePath, writeSecretFileAtomic } from "../../../ext/host/main/codepuppy-secret-files"
+import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 
 const sandbox = engineSandbox()
 // Exhaustive input on the published domain axis; never inherit a host credential location.

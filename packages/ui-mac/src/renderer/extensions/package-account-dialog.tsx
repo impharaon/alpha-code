@@ -3,7 +3,7 @@ import { createEffect, createSignal, on, onCleanup, For, Match, Show, Switch } f
 import type { InstalledPackageV1 } from "../../preload/types"
 import { t } from "../i18n"
 import { Button as UiButton, Checkbox, CollapsibleGroup, Dialog as UiDialog, IconButton, InlineNotice, Input } from "../design-system"
-import { connectorAuthFailureOf, type ConnectorAuthFailure, type PackageActionResult } from "../../shared/extension-status-projection"
+import { connectorAuthFailureOf, type ConnectorAuthFailure, type PackageActionResult } from "../../../../ext/host/shared/extension-status-projection"
 import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
 import { extensionsIpc } from "./ext-ipc"
 import { CONNECTOR_AUTH_FAILURE_COPY, EXTENSION_STAGE_COPY } from "./package-copy"

@@ -1,6 +1,6 @@
 import cp from "node:child_process"
 import { readFileSync } from "node:fs"
-import { installExecutionSpawnFloor } from "../../src/main/execution-spawn-floor"
+import { installExecutionSpawnFloor } from "../../../ext/host/main/execution-spawn-floor"
 
 // #2000: each run spawns under the production fence installed here. A run with `grant` first takes the floor's one-launch
 // reach grant for exactly its command and those ports (what the sidecar's `reach` answered for an installed connector);

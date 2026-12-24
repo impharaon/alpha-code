@@ -4,8 +4,8 @@
 // scripts/bundled-runtimes.ts 按 ID 分派;本文件不带可执行闭包。
 import { join } from "node:path"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../src/shared/connector-launchers-manifest.ts"
-import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR } from "../src/shared/document-build-paths.ts"
-import { CUA_DRIVER_RESOURCE_DIR, CUA_MCP_RESOURCE_DIR, CUA_MCP_SERVER_FILE, CUA_MCP_TOOLS_FILE, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service.ts"
+import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR } from "../../ext/host/shared/document-build-paths.ts"
+import { CUA_DRIVER_RESOURCE_DIR, CUA_MCP_RESOURCE_DIR, CUA_MCP_SERVER_FILE, CUA_MCP_TOOLS_FILE, cuaDriverRuntimeFiles } from "../../ext/host/shared/computer-use-service.ts"
 import type { DesktopTarget } from "../src/shared/desktop-target.ts"
 
 /** 本期出包的两个目标(§4.1),定义在纯类型叶 src/shared/desktop-target.ts;构建契约与资源解析都向下 type import 它。 */
@@ -111,14 +111,14 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     build("metainfo", ["bun", "./scripts/copy-metainfo.ts"]),
     build("db-expected", ["bun", "./scripts/gen-db-expected.ts"]),
     build("office-preview", ["bun", "./scripts/build-office-preview.ts"]),
-    build("fence-addon", ["bun", "./scripts/build-fence-addon.ts"]),
+    build("fence-addon", ["bun", "../ext/scripts/build-fence-addon.ts", "--out", "native/codepuppy-fence/build/codepuppy_fence.node"]),
     build("package-manager-helper", ["bun", "./scripts/build-package-manager-helper.ts"], ["fence-addon"]),
     build("office-runtime", ["bun", "./scripts/build-office-runtime.ts"]),
     build("document-assets", ["bun", "./scripts/build-document-assets.ts"], ["office-runtime"]),
     build("office-mcp-tools", ["bun", "./scripts/gen-office-mcp-tools.ts"], ["office-runtime", "video-mcp", "video-runtime", "cua-runtime", "cua-mcp"]),
     build("ripgrep", ["bun", "./scripts/build-ripgrep.ts"]),
     build("ext", ["bun", "run", "build"], [], "../ext"),
-    build("engine", ["bun", "./scripts/build-engine.ts"]),
+    build("engine", ["bun", "../ext/scripts/build-engine.ts", "--out", "dist-engine"]),
   ],
   resources: [
     ...BOTH.map((key) => resource({

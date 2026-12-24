@@ -15,7 +15,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ReleaseManifestV1 } from "./release-manifest"
+import type { ReleaseManifestV1 } from "../../../../scripts/native-package/release-manifest"
 
 const RELAY = "github-hk.codepuppy.cn"
 const feeds: { provider: string; owner: string; repo: string; host: string }[] = []
@@ -140,7 +140,7 @@ mock.module("./store", () => ({ getStore: () => ({ get: () => record, set(_key: 
 mock.module("../../../../docs/contracts/desktop-release-manifest.trust.json", () => ({ default: trust }))
 
 const appData = mkdtempSync(join(tmpdir(), "updater-wiring-"))
-const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
 initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
 const { setupAutoUpdater } = await import("./updater")
 const legacyFile = () => join(userData, "opencode.updater")

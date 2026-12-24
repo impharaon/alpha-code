@@ -13,9 +13,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { OFFICE_MCP_TOOLS_FIXTURE, OFFICE_MCP_SERVER, renderOfficeMcpTools } from "../../scripts/gen-office-mcp-tools"
-import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../shared/office-advisories"
-import { VIDEO_DECLARATION_ID } from "../shared/video-service"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, classifyComputerUseTools, type RawCuaTool } from "../shared/computer-use-service"
+import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../../../ext/host/shared/office-advisories"
+import { VIDEO_DECLARATION_ID } from "../../../ext/host/shared/video-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, classifyComputerUseTools, type RawCuaTool } from "../../../ext/host/shared/computer-use-service"
 import { buildVideoMcp } from "../../scripts/build-video-mcp"
 
 const scratch = mkdtempSync(join(tmpdir(), "codepuppy-1565-snapshot-"))

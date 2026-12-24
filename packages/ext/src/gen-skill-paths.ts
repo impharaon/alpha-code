@@ -1,4 +1,4 @@
-import { runtimeSnapshotCache } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { runtimeSnapshotCache } from "../host/shared/extension-runtime-snapshot-read"
 import type { PackageAllowSetV3 } from "./package-scope"
 
 /** In-memory membership derived once per snapshot index from the same validated packages as runtime definitions. */

@@ -18,7 +18,7 @@
 // canonical picker's module name: the REQ-090 takeover ratchet scans renderer sources for it as text.
 
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
-import type { CodePuppyModelCatalog, ByokProvider, ProviderAddressRejection, ProviderKeyStatus, ProviderResult } from "../../shared/codepuppy-model-types"
+import type { CodePuppyModelCatalog, ByokProvider, ProviderAddressRejection, ProviderKeyStatus, ProviderResult } from "../../../../ext/host/shared/codepuppy-model-types"
 import { t } from "../i18n"
 import { BrandIcon } from "./brand-icon"
 import { Dialog } from "./Dialog"

@@ -1,6 +1,6 @@
-import { layoutPaths } from "./user-data-layout"
-import { desktopUserDataPath } from "./user-data-path"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { desktopUserDataPath } from "../../../ext/host/main/user-data-path"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // 自动化任务存储(REQ-021 A1)——<current-environment-root>/automations/<id>.json + _state.json。
 // 形制对齐 codepuppy-installs.ts(codepuppyGlobalRoot 同根、校验后原子写、坏文件跳过不清库)。
 // 纯存储层:不含调度逻辑(automation-scheduler.ts)、不触达引擎。
@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto"
 import type { AutomationGlobalState, AutomationRunRecord, AutomationStoreErrorCode, AutomationTask } from "../shared/automation-types"
 import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import { isValidCron } from "../shared/automation-schedule"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { getLogger } from "./logging"
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/

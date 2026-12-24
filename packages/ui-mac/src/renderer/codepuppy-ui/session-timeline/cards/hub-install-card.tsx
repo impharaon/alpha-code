@@ -2,9 +2,9 @@
 // 下面一行图标、名称与「连接器 · N 个工具」、一个状态词、一个动作。装好之后的状态只读 main 的投影(#2000),
 // 词与动作只取 `extension-status-word.ts` 那一张表 —— 与定制中心的列表、左栏、详情、问题提醒同一句话。
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
-import type { HubRequestRecord } from "../../../../main/codepuppy-sidecar-messages"
+import type { HubRequestRecord } from "../../../../../../ext/host/main/codepuppy-sidecar-messages"
 import type { InstalledPackageV1 } from "../../../../preload/types"
-import type { ExtensionStatusProjectionV1 } from "../../../../shared/extension-status-projection"
+import type { ExtensionStatusProjectionV1 } from "../../../../../../ext/host/shared/extension-status-projection"
 import { t } from "../../../i18n"
 import { extIpc, extensionsIpc } from "../../../extensions/ext-ipc"
 import { openExtHubAt, openPackageManagement, type HubSection, type PackageScopeRef } from "../../../extensions/ext-hub-state"

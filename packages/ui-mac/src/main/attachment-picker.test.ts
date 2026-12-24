@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { assertAttachmentBudget, createPickedFileAuthorizations } from "./attachment-picker"
-import { MAX_ATTACHMENT_BYTES } from "../shared/attachment-path"
+import { MAX_ATTACHMENT_BYTES } from "../../../ext/host/shared/attachment-path"
 
 test("media selections do not consume the document byte budget", () => {
   expect(() => assertAttachmentBudget([{ name: "large.mp4", size: 2_000_000_000 }, { name: "recording.mp3", size: 100_000_000 }])).not.toThrow()

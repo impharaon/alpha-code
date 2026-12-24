@@ -5,7 +5,7 @@
 // 窗口;网关仍以 `min(客户端值, route.maxOutputTokens)` 封顶),这条腿随之删除。文件名是历史名。
 //
 // ── 判据:哪个节点是「平台代理」────────────────────────────────────────────────────────────
-//   注入侧(`ui-mac/src/main/codepuppy-models.ts`)只在启动文档 `platform.modelProxyBaseURL` 存在时创建平台节点,且把
+//   注入侧(`host/main/codepuppy-models.ts`)只在启动文档 `platform.modelProxyBaseURL` 存在时创建平台节点,且把
 //   `options.baseURL` **逐字**写成该值(`#1698` G2:main 写进文档,不再经 sidecar 环境)。
 //   于是「provider.options.baseURL === platform.modelProxyBaseURL」与注入侧是同一个事实,不需要第二份 id 清单。
 //   严格相等(不 normalize 尾斜杠):两边写的是同一个字符串,normalize 只会引入一格「看起来相等其实

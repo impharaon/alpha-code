@@ -12,7 +12,7 @@ import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { TextReader, Uint8ArrayWriter, ZipWriter } from "@zip.js/zip.js"
 import { artifactIdFor, type ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
-import { OOXML_SUBTYPES } from "../shared/ooxml"
+import { OOXML_SUBTYPES } from "../../../ext/host/shared/ooxml"
 import { registerDownloadedArtifact } from "./artifact-service"
 import {
   previewRunArtifactQuickLook,
@@ -20,7 +20,7 @@ import {
   type ArtifactQuickLookResult,
   type RunArtifactIdentity,
 } from "./artifact-quick-look"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const RUN = "job_quick_look_1"
 let projectDir: string

@@ -1,5 +1,5 @@
 import { Deferred, Effect } from "effect"
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import type { SidecarGenerationState } from "../preload/types"
 import { planSelfHeal, type SelfHealPlan, type SelfHealState } from "./sidecar-self-heal"
 

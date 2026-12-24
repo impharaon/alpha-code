@@ -3,7 +3,7 @@ import { constants } from "node:fs"
 import { open } from "node:fs/promises"
 import { CONTROL_ENVELOPE_MAX_BYTES, decodeJsonContract, type VideoModelsV1 } from "@codepuppy/contracts-consumer"
 import { httpErrorCode } from "./platform-error-code"
-import type { VideoClip } from "../shared/video-understanding"
+import type { VideoClip } from "../../../ext/host/shared/video-understanding"
 import type { CloudDispatchResult } from "../preload/types"
 
 export function videoFits(clip: VideoClip, model: VideoModelsV1["models"][number]) {

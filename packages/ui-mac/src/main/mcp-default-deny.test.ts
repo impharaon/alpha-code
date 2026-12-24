@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
-import { engineMcpServers, injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { engineMcpServers, injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
 
 // `#1667`:OpenCode 2 形状 —— 注入写在 `mcp.servers` 下;关掉一个 server 写完整的中和条目(2.x 按名字整条替换,
 // v1 的 lone `{enabled:false}` 叶子会被上游丢弃并出诊断)。

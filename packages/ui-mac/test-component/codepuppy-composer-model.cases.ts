@@ -1,4 +1,4 @@
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // 独立进程运行：隔离仓内其他测试预先缓存的 Solid server 条件导出。
 import { afterAll, afterEach, describe, expect, mock, setSystemTime, test } from "bun:test"
@@ -18,14 +18,14 @@ import type {
   EffectiveCatalog,
   ProviderInput,
   ProviderKeyStatus,
-} from "../src/shared/codepuppy-model-types"
+} from "../../ext/host/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import type { ComposerSessionDockApi, CodePuppyComposerRuntimeProps } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import type { ComposerModel } from "../src/renderer/codepuppy-ui/composer-state"
 import type { ModelContract } from "../src/renderer/codepuppy-ui/model-contract"
-import { codepuppyJsoncPath } from "../src/main/engine-config-truth"
-import { buildCodePuppyModelConfig } from "../src/main/codepuppy-models"
-import { syncSecretFiles } from "../src/main/codepuppy-secret-files"
+import { codepuppyJsoncPath } from "../../ext/host/main/engine-config-truth"
+import { buildCodePuppyModelConfig } from "../../ext/host/main/codepuppy-models"
+import { syncSecretFiles } from "../../ext/host/main/codepuppy-secret-files"
 import { readCustomProviderRecords } from "../src/main/custom-provider-records"
 import { dict as zh } from "../src/renderer/i18n/zh"
 import { dict as enDict } from "../src/renderer/i18n/en"
@@ -110,9 +110,9 @@ const {
 } = await import(
   "../src/renderer/codepuppy-ui/composer-state"
 )
-const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
+const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../../ext/host/shared/codepuppy-config")
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
-const { byokEngineId } = await import("../src/shared/codepuppy-model-types")
+const { byokEngineId } = await import("../../ext/host/shared/codepuppy-model-types")
 const { brandIconId } = await import("../src/renderer/codepuppy-ui/model-picker-core")
 const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recovery")
 const { resetAccountSummaryForTests } = await import("../src/renderer/account-summary")

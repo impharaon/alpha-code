@@ -7,7 +7,7 @@ import { join } from "node:path"
 import { Effect, Layer, ManagedRuntime, Option, Stream } from "effect"
 import { layer } from "@effect/platform-node/NodeFileSystem"
 import { FSUtil } from "@opencode/util/fs-util"
-import { createExecutionFileClient } from "../../src/main/execution-file-client"
+import { createExecutionFileClient } from "../../../ext/host/main/execution-file-client"
 const input = JSON.parse(readFileSync(0, "utf8"))
 const { scratch, outside, credential, protectedFile } = input
 const runtime = ManagedRuntime.make(FSUtil.layer.pipe(Layer.provide(layer)))

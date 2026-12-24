@@ -5,7 +5,7 @@ import {
   ATTACHMENT_METADATA_KEY,
   attachmentAbsolutePath,
   type StagedAttachmentMeta,
-} from "../../ui-mac/src/shared/attachment-path"
+} from "../host/shared/attachment-path"
 import { attachmentReadOf } from "../../ui-mac/src/renderer/codepuppy-ui/session-timeline/timeline-attachments"
 import { createAttachmentReaderHooks, createSessionStagedAttachments, mediaAttachmentOfText, mediaInstruction, attachmentInstruction } from "./attachment-reader-hooks"
 import { mcpEffectiveName } from "./policy/identity"

@@ -19,13 +19,13 @@ import { tmpdir } from "node:os"
 import { basename, isAbsolute, join, normalize, relative } from "node:path"
 import { isSafeRunId, safeResolveInCodePuppy } from "./codepuppy-workdir"
 import { isSafeSavedPath, readArtifactManifest } from "./artifact-manifest"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 import {
   OOXML_LIMITS,
   detectOoxmlContainer,
   isPrivilegedOoxmlOpen,
   shouldGateOoxml,
-} from "../shared/ooxml"
+} from "../../../ext/host/shared/ooxml"
 
 export type ArtifactExternalOpenCode =
   | "INVALID_ARGUMENTS"

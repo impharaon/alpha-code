@@ -1,11 +1,11 @@
-import { readInstallMetadata } from "../../shared/package-install-metadata"
+import { readInstallMetadata } from "../../../../ext/host/shared/package-install-metadata"
 import { randomUUID } from "node:crypto"
 import { pathToFileURL } from "node:url"
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 import { sha256Hex } from "@codepuppy/kernel"
-import { layoutPaths } from "../user-data-layout"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
 import { PACKAGES_DB_VERSION, PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./schema"
 import { OFFICIAL_CONNECTOR_NAMES, isOfficialConnector } from "../official-connector-names"
 

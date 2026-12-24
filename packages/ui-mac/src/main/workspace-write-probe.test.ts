@@ -19,7 +19,7 @@ import {
   parseWriteProbeCommand,
   parseWriteProbeReply,
   runWorkspaceWriteProbe,
-} from "./workspace-write-probe"
+} from "../../../ext/host/main/workspace-write-probe"
 
 const errno = (code: string) => Object.assign(new Error(`${code}: synthetic`), { code })
 

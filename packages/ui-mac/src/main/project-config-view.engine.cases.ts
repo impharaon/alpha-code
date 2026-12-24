@@ -7,15 +7,15 @@ import fs from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { allowProject, codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
-import { answerProjectConfigView } from "./sidecar-project-config-view"
-import { buildProjectConfigViewRequest } from "./project-config-view-message"
-import { projectExecutableRows } from "./codepuppy-ext-trust"
+import { answerProjectConfigView } from "../../../ext/host/main/sidecar-project-config-view"
+import { buildProjectConfigViewRequest } from "../../../ext/host/main/project-config-view-message"
+import { projectExecutableRows } from "../../../ext/host/main/codepuppy-ext-trust"
 
 type Arm = "unallowed" | "allowed"
 const sandbox = engineSandbox()
 const model = scriptedModel()
 let engine: Running
-let projectConfigView: (typeof import("../../engine/engine-embed"))["projectConfigView"]
+let projectConfigView: (typeof import("../../../ext/engine/engine-embed"))["projectConfigView"]
 const projects = {} as Record<Arm, string>
 const markers = (arm: Arm) => path.join(sandbox.root, "view-markers", arm)
 const mark = (arm: Arm, name: string) => `echo ran >> '${path.join(markers(arm), name)}'`
@@ -64,7 +64,7 @@ function fixture(arm: Arm, directory: string) {
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  projectConfigView = (await import("../../engine/engine-embed")).projectConfigView
+  projectConfigView = (await import("../../../ext/engine/engine-embed")).projectConfigView
   const host = codepuppyEngine({ sandbox, name: "project-view", modelBaseURL: model.baseURL, filewatcher: true })
   projects.allowed = host.projectDirectory
   projects.unallowed = path.join(sandbox.root, "view-unallowed")

@@ -13,7 +13,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, r
 import { homedir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { parseMacSigningOutputs } from "../../packages/ui-mac/src/main/release-manifest"
+import { parseMacSigningOutputs } from "./release-manifest"
 import { BUILDS, chooseBuild, type BuildId, type SourceTree } from "./builds"
 import {
   APP_BUNDLE,
@@ -192,7 +192,7 @@ async function main() {
     chmodSync(executable(bundle), 0o755)
     writeFileSync(join(bundle, "Contents/Info.plist"), infoPlist(channel, version))
     writeFileSync(join(bundle, "Contents/PkgInfo"), "APPL????")
-    cpSync(join(repository, "packages/ui-mac/icons", channel, "icon.icns"), join(bundle, "Contents/Resources/icon.icns"))
+    cpSync(join(workspace, "apps/desktop/icons", channel, "icon.icns"), join(bundle, "Contents/Resources/icon.icns"))
 
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)

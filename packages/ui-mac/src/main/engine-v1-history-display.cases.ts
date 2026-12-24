@@ -13,10 +13,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
 import { legacyAssistant, legacyUser, registerV1MigrationTransform, seedLegacyTables } from "../../test-component/v1-legacy-db"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const TRANSFORM = process.env.CODEPUPPY_TEST_V1_DISPLAY_TRANSFORM !== "off"
@@ -32,7 +32,7 @@ afterAll(async () => {
 })
 
 async function startOn(slot: ReturnType<typeof engineSlot>) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   let fetch: EngineFetch | undefined
   const engine = await startEngine(
     buildEngineServerOptions({

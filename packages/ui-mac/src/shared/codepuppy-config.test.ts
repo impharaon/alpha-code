@@ -5,7 +5,7 @@
 // domains (those may legitimately move) — except the known-bad host, which must never come back.
 
 import { describe, expect, test } from "bun:test"
-import { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } from "./codepuppy-config"
+import { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 
 describe("CODEPUPPY_ENDPOINTS", () => {
   const required = ["web", "platform", "account", "cloud"] as const

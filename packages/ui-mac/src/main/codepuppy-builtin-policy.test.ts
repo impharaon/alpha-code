@@ -1,8 +1,8 @@
 import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { writeUserEngineConfig } from "./engine-explicit-config"
-import { configureUserDataPath } from "./user-data-path"
-import { layoutPaths } from "./user-data-layout"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // REQ-037 — 治理层单测:保护名单硬校验、物化叶子计算(denylist/allowlist)、apply/reset 端到端
 // (真临时目录:CODEPUPPY_GLOBAL_DIR + 受控 home jsonc;验收③⑥⑦ 的机制面)。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"

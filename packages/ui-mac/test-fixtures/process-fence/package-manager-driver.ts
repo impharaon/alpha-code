@@ -2,17 +2,17 @@ import { Effect } from "effect"
 import { ChildProcess } from "effect/process"
 import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import { LayerNode } from "../../../util/src/effect/layer-node"
-import { CrossSpawnSpawner } from "../../engine/package-manager-spawner"
+import { CrossSpawnSpawner } from "../../../ext/engine/package-manager-spawner"
 import { load } from "../../../util/src/npm-config"
-import { NpmConfig } from "../../engine/package-manager-npm-config"
-import { installPackageManagerEnvironment } from "../../src/shared/package-manager-environment"
+import { NpmConfig } from "../../../ext/engine/package-manager-npm-config"
+import { installPackageManagerEnvironment } from "../../../ext/host/shared/package-manager-environment"
 
 installPackageManagerEnvironment(JSON.parse(process.env.CACHE_PROJECTION!))
 const live = LayerNode.compile(CrossSpawnSpawner.node)
 if (process.argv[2] === "npm") {
   console.log("RESULT " + JSON.stringify({ original: await Effect.runPromise(load(process.argv[3]!)), projected: await Effect.runPromise(NpmConfig.load(process.argv[3]!)) }))
 } else if (process.argv[2] === "pty") {
-  const pty = await import("../../engine/package-manager-pty")
+  const pty = await import("../../../ext/engine/package-manager-pty")
   await new Promise<void>((resolve) => {
     const proc = pty.spawn(process.execPath, ["-e", "console.log(JSON.stringify(Object.fromEntries(['npm_config_cache','CARGO_HOME','GOCACHE','PLAIN'].filter(k => process.env[k] !== undefined).map(k => [k,process.env[k]]))))"], {
       name: "xterm-256color", env: { PATH: process.env.PATH!, npm_config_cache: "/caller/cache", PLAIN: "pty" },

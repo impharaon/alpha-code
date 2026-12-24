@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { registerFenceDecider } from "../../../util/src/codepuppy-execution"
-import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
+import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 
 export type ExecutionBinding = {
   directory: string

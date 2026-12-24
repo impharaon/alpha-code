@@ -23,7 +23,7 @@ import {
   RETIRED_COMMUNITY_OFFICE_CONNECTORS,
   officeAdvisoryFor,
   retiredCommunityOfficeFor,
-} from "../shared/office-advisories"
+} from "../../../ext/host/shared/office-advisories"
 import {
   BUILTIN_CATALOG_PUBKEY_B64,
   readAdvisoriesLKG,

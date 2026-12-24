@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // Custom provider lifecycle (REQ-226 `#1343`; `#1392` moved the definition to the truth file): a custom provider is
 // two durable writes, in a fixed order, followed by ONE runtime refresh. MAIN-PROCESS ONLY — this is the only
 // module besides the write module itself that imports custom-provider-truth-write.ts, and neither may enter the
@@ -33,11 +33,11 @@ import { writeLayerFile } from "./layer-file"
 // v2 model.list again.
 
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import type { ProviderInput, ProviderResult } from "../shared/codepuppy-model-types"
+import type { ProviderInput, ProviderResult } from "../../../ext/host/shared/codepuppy-model-types"
 import { isExtensionName } from "../shared/extension-name"
 import { discardByokKey, getByokKey, removeByokKey, setByokKey, storeByokKey } from "./codepuppy-byok-keys"
 import { resolveCustomProviderTruthLocation } from "./custom-provider-records"
-import { canonicalCustomProviderRecord, readCustomProviderTruth, type CustomProviderRecord } from "./custom-provider-truth"
+import { canonicalCustomProviderRecord, readCustomProviderTruth, type CustomProviderRecord } from "../../../ext/host/main/custom-provider-truth"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { retireLegacyProviderKeys, validateProviderInput } from "./ext-config"
 import { getLogger } from "./logging"

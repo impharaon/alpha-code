@@ -1,14 +1,14 @@
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable, credentialLayout } from "../src/main/codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../ext/host/main/codepuppy-secret-files"
 // SPEC-stored-credentials-fence 自关围栏的真引擎用例里的「main」:在用例进程装围栏之前起(所以它在围栏外),经 Bun IPC 应答引擎装载配置之前的拉取
 // (生产 answerCredentialsMessage + 生产 buildCredentialTable),并替用例做 main 才能做的事:写凭据存放点(生产写者)、续期后推整表、经生产
 // createManagedMcpConvergence 启停连接器、结构性重启前重写显式文件。参数 = JSON { userData: string[] }。只碰测试沙箱里的假凭据。
 import fs from "node:fs"
 import path from "node:path"
-import { answerCredentialsMessage, type CredentialsMessage } from "../src/main/sidecar-credentials"
+import { answerCredentialsMessage, type CredentialsMessage } from "../../ext/host/main/sidecar-credentials"
 import { buildCredentialTable } from "../src/main/codepuppy-credential-table"
-import { applyPlatformCredentialsHot, syncSecretFiles, writeSecretFileAtomic } from "../src/main/codepuppy-secret-files"
-import { credentialsPublished } from "../src/main/sidecar-credentials"
+import { applyPlatformCredentialsHot, syncSecretFiles, writeSecretFileAtomic } from "../../ext/host/main/codepuppy-secret-files"
+import { credentialsPublished } from "../../ext/host/main/sidecar-credentials"
 
 const input = JSON.parse(process.argv[2] ?? "{}") as { userData: string[] }
 const table = () => Object.assign({}, ...input.userData.map((userDataPath) => buildCredentialTable(userDataPath, (line) => process.stderr.write(`[main] ${line}\n`))))

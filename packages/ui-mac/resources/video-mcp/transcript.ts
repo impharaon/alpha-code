@@ -1,7 +1,7 @@
 import { readdir, rm } from "node:fs/promises"
 import { cachePath, digest, publish, readPublished, withMediaLock } from "./cache"
 import { decodeAudio, recognizeAudio, type TimedText, type SpeakerSpan } from "./audio"
-import type { TimeRange, TranscriptSegment } from "./contracts"
+import type { TimeRange, TranscriptSegment } from "../../../ext/host/video-mcp/contracts"
 import { mediaInfo, requireRange, sourceFile, verifySourceFile, type Source, type MediaInfo } from "./source"
 import type { VideoRuntime } from "./runtime"
 

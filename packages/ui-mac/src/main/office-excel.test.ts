@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { buildOfficeRuntime, installOfficeExcel } from "../../scripts/build-office-runtime"
-import { officePythonPath } from "../shared/document-resources"
+import { officePythonPath } from "../../../ext/host/shared/document-resources"
 // Build (or reuse) the runtime like office-mcp.test.ts: a fresh clone has no native/office-runtime, and
 // installOfficeExcel only syncs the Excel module into a runtime that must already exist.
 let runtime: string

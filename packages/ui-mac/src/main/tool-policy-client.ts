@@ -22,7 +22,7 @@ import {
   type ToolPolicyResetResult,
   type ToolPolicyScope,
   type ToolPolicyWriteResult,
-} from "../shared/tool-policy-wire"
+} from "../../../ext/host/shared/tool-policy-wire"
 import type { CapabilityPolicyStore } from "./capability-policy-store"
 
 export type ToolPolicyServerInfo = {

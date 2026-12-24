@@ -1,6 +1,6 @@
-import { layoutPaths } from "./user-data-layout"
-import { configFenceLocations, processFenceWriteRules } from "./process-fence-profile"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { configFenceLocations, processFenceWriteRules } from "../../../ext/host/main/process-fence-profile"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1412` —— 用户批准的出网目的地真源(读端 + 写端 + 闭包)的判据,与 mcp-server-truth.test.ts 同形:
 //   ① I3:真源路径 `<casBaseRoot>/egress-grants/<env>.json` 不在可写集任何**固定行**之下 —— 对着生产渲染器渲染的(受保护集 CF 按空渲染:本文件只判别的行)
 //      profile 枚举 `(allow file-write*` 块里每条规则的 W-id,默认 base / 覆盖 base / 两种 XDG_STATE_HOME 都过。
@@ -17,12 +17,12 @@ import * as fs from "node:fs"
 import { mkdirSync, renameSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve } from "node:path"
-import { environmentMutableRoot } from "./codepuppy-environment"
+import { environmentMutableRoot } from "../../../ext/host/main/codepuppy-environment"
 import { egressGrantTruthPath, readEgressGrantTruth, type EgressGrantRecord } from "./egress-grant-truth"
 import { writeEgressGrantTruth } from "./egress-grant-truth-write"
 
 import { relativeImportClosure, sidecarSourceFiles } from "./process-fence-write-sites"
-import { renderProcessFenceProfile, type ProcessFenceProfileInput } from "./process-fence-profile"
+import { renderProcessFenceProfile, type ProcessFenceProfileInput } from "../../../ext/host/main/process-fence-profile"
 
 const repoRoot = resolve(import.meta.dir, "../../../..")
 const HOME = "/Users/alpha"
@@ -167,7 +167,7 @@ describe("严格站点文档与原子替换", () => {
 
 test("main 站点写端不进入 sidecar 闭包，读端消费共享校验但没有写盘权", () => {
   const files = sidecarSourceFiles(repoRoot)
-  expect(files).toContain("packages/ui-mac/src/main/codepuppy-config-injection.ts")
+  expect(files).toContain("packages/ext/host/main/codepuppy-config-injection.ts")
   for (const name of ["egress-grant-truth-write", "egress-grant-records", "network-egress-approval"]) expect(files).not.toContain(`packages/ui-mac/src/main/${name}.ts`)
   const closure = relativeImportClosure(join(repoRoot, "packages/ui-mac/src/main/egress-grant-truth.ts"))
   expect(closure.some((path) => path.endsWith("egress-grant-truth-write.ts"))).toBe(false)

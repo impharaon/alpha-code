@@ -9,7 +9,7 @@
 //       upstream's tools, agents, commands and skills register before a package plugin such as ext; config agents,
 //       browser, config commands / skills / providers and the policy plugin come after it. ext's `seal()`, tail rules
 //       and `holdAsk` are built on this (packages/ext/src/policy/index.ts), and so is the sidecar's readiness poll
-//       (packages/ui-mac/src/main/sidecar-ext-ready.ts).
+//       (packages/ext/host/main/sidecar-ext-ready.ts).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import path from "node:path"
 import { RECORDER_PLUGIN_ID, startProbeEngine, until, type HookCall, type ProbeEngine } from "./engine.cases"

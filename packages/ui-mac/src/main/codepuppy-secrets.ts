@@ -1,7 +1,7 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { layoutPaths } from "./user-data-layout"
-import { isRuntimeInjectionKey } from "./env-injection-guard"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { isRuntimeInjectionKey } from "../../../ext/host/main/env-injection-guard"
 
 // alpha-code secrets loader. Reads a plain KEY=VALUE file (".env" style) at main-process startup
 // and fills any MISSING environment variables from it -- so app users can keep their API keys

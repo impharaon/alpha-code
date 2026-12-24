@@ -5,8 +5,8 @@ import {
   buildProjectConfigViewReply,
   parseProjectConfigViewReply,
   createProjectConfigViewRequester,
-} from "./project-config-view-message"
-import { answerProjectConfigView } from "./sidecar-project-config-view"
+} from "../../../ext/host/main/project-config-view-message"
+import { answerProjectConfigView } from "../../../ext/host/main/sidecar-project-config-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 const view: ProjectConfigView = {
   directory: "/w",

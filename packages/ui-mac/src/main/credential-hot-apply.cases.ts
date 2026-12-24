@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // REQ-236 AC1 / AC2(原子写)/ AC4(`#1562`)—— 续期热应用的生产链:真 codepuppy-auth(refreshTokens → doRefresh →
 // applyCredentials)+ 真 codepuppy-secret-files(syncSecretFiles 记 fork 集合、applyPlatformCredentialsHot 原子写)+ 真
 // sidecar-lifecycle(createSidecarRespawnQueue、armRespawnGenerationTerminal)。index.ts 结构上进不了 bun,
@@ -67,7 +67,7 @@ const { getAuthState, getTokenGeneration, initAuthEnv, markTokenGenerationApplie
   "./codepuppy-auth"
 )
 const { applyPlatformCredentialsHot, secretFilePath, syncSecretFiles, writeSecretFileAtomic } = await import(
-  "./codepuppy-secret-files"
+  "../../../ext/host/main/codepuppy-secret-files"
 )
 const { armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry } = await import("./sidecar-lifecycle")
 type SidecarRespawnTrigger = import("./sidecar-lifecycle").SidecarRespawnTrigger

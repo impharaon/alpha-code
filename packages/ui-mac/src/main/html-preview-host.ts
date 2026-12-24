@@ -51,7 +51,7 @@ export function __setHtmlPreviewLogSink(fn: HtmlPreviewLogFn | null) {
 import { resolveArtifact } from "./artifact-service"
 import { isSafeSavedPath, RUN_ARTIFACTS_SUBDIR } from "./artifact-manifest"
 import { safeResolveInCodePuppy, sanitizeArtifactName } from "./codepuppy-workdir"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 import {
   canPreviewHtml,
   HTML_PREVIEW_CSP,

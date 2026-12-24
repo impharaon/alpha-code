@@ -1,6 +1,6 @@
-import type { AppEnvironment } from "../main/codepuppy-environment"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import type { InstallReceiptType, InstallReceiptOrigin } from "../preload/types"
-import type { PackageGraphAnnotationsV1 } from "./plugin-install"
+import type { PackageGraphAnnotationsV1 } from "../../../ext/host/shared/plugin-install"
 
 /** IPC presentation derived from the canonical package rows; none of these views is a ledger. */
 export type ScopeIdentity = { kind: "global" } | { kind: "project"; projectPath: string; projectPathHash: string }

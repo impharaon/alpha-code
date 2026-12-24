@@ -3,7 +3,7 @@
 // 发送前的读取路径标签(图片随引擎能力与登录状态变化)。
 
 import { describe, expect, test } from "bun:test"
-import { ATTACHMENT_METADATA_KEY, MAX_ATTACHMENT_BYTES, stagedAttachmentOf } from "../../shared/attachment-path"
+import { ATTACHMENT_METADATA_KEY, MAX_ATTACHMENT_BYTES, stagedAttachmentOf } from "../../../../ext/host/shared/attachment-path"
 import {
   ATTACH_ACCEPT,
   ATTACH_MAX_COUNT,

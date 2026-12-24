@@ -98,8 +98,8 @@ const negatives: Record<string, Array<[Mutation, G9Check, string]>> = {
       "codepuppy-desktop/crates/codepuppy-platform/src/native.rs:3 uses dlopen"],
     [rewrite("crates/codepuppy-platform/Cargo.toml", raw => raw.replace("[dependencies]", '[dependencies]\nlibloading = "0.8"')), "actual-loader",
       "crates/codepuppy-platform/Cargo.toml declares libloading"],
-    [options => ({ ...options, nativeReferences: ["packages/ui-mac/engine/engine-embed.ts"] }), "actual-loader",
-      "packages/ui-mac/engine/engine-embed.ts names codepuppy-engine-native while engineNative.registered=false: no loader is registered"],
+    [options => ({ ...options, nativeReferences: ["packages/ext/engine/engine-embed.ts"] }), "actual-loader",
+      "packages/ext/engine/engine-embed.ts names codepuppy-engine-native while engineNative.registered=false: no loader is registered"],
     [native({ loader: "desktop" }), "manifest-classification", "rust-workspaces.json engineNative.loader is desktop, not managed-engine"],
   ],
   "transitive-engine-only-link": [

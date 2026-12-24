@@ -56,7 +56,7 @@ import {
   type UpstreamInventory,
   verifyUpstreamInventory,
 } from "../../../../scripts/native-architecture/upstream-inventory"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const rules = checkPolicy(architecture, catalog.contracts)
 const repoRoot = join(import.meta.dir, "../../../..")

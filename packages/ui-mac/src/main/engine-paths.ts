@@ -1,6 +1,6 @@
-import type { EnginePurpose } from "../shared/host-code"
-import { layoutPaths } from "./user-data-layout"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import type { EnginePurpose } from "../../../ext/host/shared/host-code"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
 // `#1667`(#1662 L5,基线 §2.7、清点表 D1 / E3,裁决书 F7 ARCH-NOTE ③):引擎读哪个会话库、哪个全局配置目录,由 Code Puppy
 // 算、经 `start()` 的 `database.path` / `config.directory` 显式交给引擎 —— H1 下上游 CLI 宿主的推导
 // (`packages/cli/src/database-path.ts`、`server-process.ts` 的 `OPENCODE_CONFIG_DIR`)不在路径上。
@@ -12,7 +12,7 @@ import { join } from "node:path"
 import { resolveDbPath } from "./db-safety"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
-import { resolveAppEnvironment, type BuildChannel } from "./codepuppy-environment"
+import { resolveAppEnvironment, type BuildChannel } from "../../../ext/host/main/codepuppy-environment"
 
 /** `OPENCODE_DB=:memory:` 时 db-safety 不守(path=null),引擎也就用内存库。 */
 const IN_MEMORY = ":memory:"

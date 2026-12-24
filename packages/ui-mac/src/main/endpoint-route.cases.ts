@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { afterAll, expect, mock, test, vi } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -11,7 +11,7 @@ const CODEPUPPY_ENDPOINTS = { web: "https://staging-web.test", platform: "https:
 const stagingRelay = { platform: "https://staging-gateway-relay.test", cloud: "https://staging-cloud-relay.test", mcp: "https://staging-cloud-relay.test/mcp" }
 const environmentRegistry = loadEnvironments({ ...ENVIRONMENTS, environments: { ...ENVIRONMENTS.environments, staging: { ...ENVIRONMENTS.environments.prod!, issuer: "https://staging-issuer.test", direct: CODEPUPPY_ENDPOINTS, relay: stagingRelay } } })
 mock.module("./platform-config", () => ({ environmentRegistry, alphaEnvironment: () => "staging", platformLimits: LIMITS }))
-import { initCodePuppyEnvironment } from "./codepuppy-environment"
+import { initCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { setMainOutboundFetch } from "./main-outbound"
 import { fetchStub } from "../../test-component/fetch-stub"
 

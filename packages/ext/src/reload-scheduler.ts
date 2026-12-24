@@ -36,8 +36,8 @@
 // 报给 main 的 `error` 文本会原样出现在定制中心(只进 title),所以只写给人看的短句,不放异常原文与内部细节;
 // 细节进本进程日志。
 
-import type { ReloadOrigin, ReloadOutcome, ReloadScope } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
-import type { EngineFetch } from "../../ui-mac/src/main/in-process-engine"
+import type { ReloadOrigin, ReloadOutcome, ReloadScope } from "../host/main/codepuppy-sidecar-messages"
+import type { EngineFetch } from "../host/main/in-process-engine"
 
 /** 进程内调用的结果:非 2xx 记 `error.status`;2xx 时 `data` 是响应体(204 为 null)。 */
 export type EngineResponse = { data?: unknown; error?: { status: number } }

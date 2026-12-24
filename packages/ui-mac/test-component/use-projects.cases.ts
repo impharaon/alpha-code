@@ -18,7 +18,7 @@ import presetSolid from "babel-preset-solid"
 import type { ModelInfo as ModelV2Info } from "../src/shared/engine-types"
 import type { JSX } from "solid-js"
 import type { SidecarGenerationState, AccountSummary, AuthState } from "../src/preload/types"
-import type { EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import type { EffectiveCatalog, ProviderKeyStatus } from "../../ext/host/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi, ServerInfo } from "../src/renderer/sidebar/use-projects"
 import type { CodePuppyComposerRuntimeProps } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import type { ModelContract } from "../src/renderer/codepuppy-ui/model-contract"
@@ -257,7 +257,7 @@ const { composerModel, setComposerModel, setComposerAgent, resetComposerModelPro
 // #882:接线用例要驱动**真的**就绪屏障 —— 只订阅 notifyCatalogUpdated 只能证明「最终被唤醒」,
 // 证明不了「事件跑赢了兜底档位」。
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
-const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
+const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../../ext/host/shared/codepuppy-config")
 
 const serverInfo: ServerInfo = serverInfoFor({ baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch }, { internalDirectories: async () => ({ scratch: [SCRATCH], defaultWorkspace: [] }) })
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))

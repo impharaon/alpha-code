@@ -1,17 +1,17 @@
 import { readdirSync } from "node:fs"
 
 import { isEditorBundleId } from "../shared/editor-apps"
-import { MEMORY_CONTEXT_MAX_ITEMS } from "../shared/memory-context"
+import { MEMORY_CONTEXT_MAX_ITEMS } from "../../../ext/host/shared/memory-context"
 import { packagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { readUserSettingsFile } from "./layer-state"
 import { createHash } from "node:crypto"
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 
 
-import { fsyncDirRequiredSync, fsyncFileSync } from "./ext-atomic-fs"
+import { fsyncDirRequiredSync, fsyncFileSync } from "../../../ext/host/main/ext-atomic-fs"
 import { writeFileDurableAtomicSync, type DurableAtomicFileSystem, type DurableAtomicWriteOptions } from "./settings-durable-writer"
 import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings, type ExtensionStorageResult, type ExtensionStorageSnapshot, type SettingsAuthority, type SettingsReadResult, type SettingsValidateResult, type SettingsWriteResult } from "../shared/settings-adapters"
 

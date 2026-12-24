@@ -9,7 +9,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { bundleCuaMcpServer, writeCuaToolsSchema } from "../../scripts/build-cua-mcp"
 import { OFFICE_MCP_TOOLS_FIXTURE } from "../../scripts/gen-office-mcp-tools"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE, type RawCuaTool } from "../shared/computer-use-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE, type RawCuaTool } from "../../../ext/host/shared/computer-use-service"
 
 const raw = JSON.parse(readFileSync(path.join(import.meta.dir, "fixtures", "cua-mcp", "describe-darwin.json"), "utf8")).tools as RawCuaTool[]
 const cleanup: Array<() => Promise<void> | void> = []

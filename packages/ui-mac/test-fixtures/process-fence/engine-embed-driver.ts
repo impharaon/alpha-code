@@ -6,13 +6,13 @@ import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { join } from "node:path"
 import { readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
-import { injectCodePuppyConfig } from "../../src/main/codepuppy-config-injection"
-import { buildEngineServerOptions } from "../../src/main/engine-server-options"
-import { engineAuthorization, withEngineAuthorization } from "../../src/main/engine-authorization"
-import { publishInProcessEngine } from "../../src/main/in-process-engine"
+import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { engineAuthorization, withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { publishInProcessEngine } from "../../../ext/host/main/in-process-engine"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { engineProjectTrust } from "../../src/main/engine-project-trust"
-import { installExecutionHost } from "../../src/main/execution-host"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
+import { installExecutionHost } from "../../../ext/host/main/execution-host"
 
 const env = process.env
 const userData = env.CP1321_USER_DATA!
@@ -36,7 +36,7 @@ Object.assign(process.env, { XDG_DATA_HOME: storage.dataHome, XDG_CACHE_HOME: st
 const injection = injectCodePuppyConfig(userData, extDir, "stable", codepuppyBootstrap().paths.userConfig ?? null)
 if (!injection.ok) console.error(`engine-embed-driver: injection failed: ${injection.error.message}`)
 if (extDir) await import(pathToFileURL(join(extDir, "server.js")).href)
-const { startEngine } = await import("../../engine/engine-embed")
+const { startEngine } = await import("../../../ext/engine/engine-embed")
 const engine = await startEngine(
   buildEngineServerOptions({
     hostname: "127.0.0.1",

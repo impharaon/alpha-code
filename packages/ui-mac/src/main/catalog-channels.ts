@@ -1,8 +1,9 @@
+import type { ChannelName } from "../../../ext/host/shared/plugin-source-wire"
 import { decodePluginCatalogV2, type CatalogDecodeResult } from "@codepuppy/kernel"
 import type { PackagesStore } from "./packages-store/index"
 import { channelVerificationError, channelRollbackError, channelVerification, recordChannelVerification, type ChannelVerification } from "./packages-store/channel-state"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 // catalog-channels — signed channel metadata 消费端验证机器(REQ-101 A 侧,issue #193;#314 snapshot)。
 //
@@ -43,7 +44,7 @@ const MAX_DOC_BYTES = 512 * 1024 // trust/channel 指针文档上限(现 <2KB;�
 const MAX_SIG_BYTES = 8 * 1024
 const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 // 与 remote-catalog MAX_CATALOG_BYTES 一致
 
-export type ChannelName = "stable" | "preview" | "dev"
+export type { ChannelName }
 
 export type TrustKey = {
   keyId: string

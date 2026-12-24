@@ -1,5 +1,5 @@
 import type { UpdaterState } from "../shared/updater-types"
-import { UPDATE_FEED_HOSTS, UPDATE_FEED_OWNER, UPDATE_FEED_REPO } from "./codepuppy-environment"
+import { UPDATE_FEED_HOSTS, UPDATE_FEED_OWNER, UPDATE_FEED_REPO } from "../../../ext/host/main/codepuppy-environment"
 
 export type { UpdaterState } from "../shared/updater-types"
 

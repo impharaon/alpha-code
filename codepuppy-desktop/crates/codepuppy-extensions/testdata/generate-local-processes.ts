@@ -4,7 +4,7 @@
 // The connectors are those of local-imports.json, a recorded configuration among them; the others are written here for what no
 // imported file can say.
 import { join } from "node:path"
-import { bindPluginMcp } from "../../../../packages/ui-mac/src/shared/plugin-mcp-config"
+import { bindPluginMcp } from "../../../../packages/ext/host/shared/plugin-mcp-config"
 import { launchedByPackageRunner, RUNNER_FIRST_FETCH_STARTUP_MS } from "../../../../packages/ui-mac/src/main/engine-explicit-config"
 import { projectServerConfig } from "../../../../packages/ext/src/engine-transforms"
 

@@ -34,8 +34,8 @@ export function __setWorkspaceFileElectron(e: ElectronFacade | null) {
 
 // ---- 路径守卫(main 侧;与 renderer files-core 的 isSafeRelPath 同语义)----
 
-export { resolveWorkspaceFile, type ResolvedWorkspaceFile, type ResolveResult } from "../shared/workspace-file"
-import { resolveWorkspaceFile } from "../shared/workspace-file"
+export { resolveWorkspaceFile, type ResolvedWorkspaceFile, type ResolveResult } from "../../../ext/host/shared/workspace-file"
+import { resolveWorkspaceFile } from "../../../ext/host/shared/workspace-file"
 
 /** 逐项 = resolveWorkspaceFile(workspaceDir, rel);非字符串项 → invalid-path。与入参同序同长。不读内容、不开 fd。 */
 export function statWorkspaceFiles(workspaceDir: string, relPaths: readonly unknown[]): WorkspaceFileStatResult[] {

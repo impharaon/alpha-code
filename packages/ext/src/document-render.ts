@@ -8,7 +8,7 @@ import {
   readDocumentCheck,
   writeDocumentRecord,
   type DocumentCheckIdentity,
-} from "../../ui-mac/src/shared/document-check-records"
+} from "../host/shared/document-check-records"
 import { SessionMessage } from "@opencode/schema/session-message"
 import {
   DOCUMENT_PREVIEW_JOB_PREFIX,
@@ -33,9 +33,9 @@ import {
   resolveDocumentArtifact,
   documentContainerKind,
   documentPngInfo,
-} from "../../ui-mac/src/shared/workspace-file"
-import { readDocumentAssets } from "../../ui-mac/src/shared/document-resources"
-import { prepareDocumentProfile } from "../../ui-mac/src/shared/document-runtime-fonts"
+} from "../host/shared/workspace-file"
+import { readDocumentAssets } from "../host/shared/document-resources"
+import { prepareDocumentProfile } from "../host/shared/document-runtime-fonts"
 import { runDocumentPython } from "./document-process"
 
 type TemplateCandidate = { source: "bundled" | "user"; path: string; sha256: string; supplied?: Extract<RenderTemplateSource, { source: "user" }>["supplied"] }

@@ -1,10 +1,10 @@
 import { installedPluginSkill } from "./plugin-package-skills"
-import { runtimeSnapshotCache, type PackageAllowSetV3, type SnapshotIndex } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+import { runtimeSnapshotCache, type PackageAllowSetV3, type SnapshotIndex } from "../host/shared/extension-runtime-snapshot-read"
 import { join, resolve } from "node:path"
 import { tryCodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
-import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
+import { layoutPaths } from "../host/main/user-data-layout"
 
-export type { PackageAllowSetV3 } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
+export type { PackageAllowSetV3 } from "../host/shared/extension-runtime-snapshot-read"
 
 export function decodePackageAllowSet(input: unknown): PackageAllowSetV3 | undefined {
   if (!object(input) || input.v !== 3 || !Array.isArray(input.keys) || !Array.isArray(input.scoped) || !Array.isArray(input.mcp)) return

@@ -129,7 +129,7 @@ test("the packaging scripts keep their checks and take nothing from an Electron 
       expect(found(script(name, at, `const taken = ${line}\n${at}`)), `${name} ${line}`).toEqual([`packaging-script: ${name}`])
   }
   for (const call of ["driveEngine(", "lsof", `"--engine-smoke"`]) expect(found(script("verify-candidate.ts", call, "skip")), call).toEqual(["packaging-script: verify-candidate.ts"])
-  for (const line of ["packages/ui-mac/out/main/index.js", "electron-builder", "/Users/somebody/checkout/"]) {
+  for (const line of ["packages/ui-mac/out/main/index.js", "../../packages/ui-mac/src/main/sidecar.ts", "electron-builder", "/Users/somebody/checkout/"]) {
     expect(found(script("build-candidate.ts", "async function main() {", `const taken = "${line}"\nasync function main() {`)), line).toEqual([builder])
   }
 })

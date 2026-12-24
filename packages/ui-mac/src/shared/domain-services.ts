@@ -110,4 +110,4 @@ export type RuntimeInstallResult =
 export const RUNTIME_IDS: readonly RuntimeId[] = ["libreoffice", "sensevoice", "cli", "wsl"]
 
 /** 记忆的项目归属键(规则唯一住在 memory-context.ts,ext 读渲染文件用同一个函数)。 */
-export { memoryProjectKey } from "./memory-context"
+export { memoryProjectKey } from "../../../ext/host/shared/memory-context"

@@ -18,8 +18,8 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { userInfo } from "node:os"
 import { join } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
-import { processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
+import { processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 const run = process.env.CODEPUPPY_ZSH_STARTUP_TEST_ROOT!
 const home = join(run, "home")
@@ -33,7 +33,7 @@ let addon = ""
 const DRIVER = `
 import { readFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
-import { applyProcessFence } from ${JSON.stringify(join(import.meta.dir, "process-fence-apply.ts"))}
+import { applyProcessFence } from ${JSON.stringify(join(import.meta.dir, "../../../ext/host/main/process-fence-apply.ts"))}
 const [addonPath, profileFile, insideDir, ...command] = process.argv.slice(1)
 applyProcessFence({ addonPath, profile: readFileSync(profileFile, "utf8") }, { insideDir })
 process.exit(spawnSync(command[0], command.slice(1), { stdio: "inherit" }).status ?? 125)

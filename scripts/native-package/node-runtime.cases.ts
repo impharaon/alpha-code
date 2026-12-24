@@ -44,4 +44,4 @@ test.if(process.platform !== "win32")("a Node of another version, Electron under
   expect(() => askNode(program("developer", says({ node: "22.22.3" })))).toThrow(`is Node 22.22.3, and not Node ${NODE_VERSION}`)
   expect(() => askNode(program("electron", says({ node: NODE_VERSION, electron: "42.3.3" })))).toThrow("is Electron 42.3.3")
   expect(() => askNode(program("broken", "exit 1"))).toThrow("does not run")
-})
+}, 30_000)

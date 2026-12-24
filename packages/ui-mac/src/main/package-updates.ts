@@ -1,4 +1,4 @@
-import type { PackageSourceV1, PackageUpdateCheckV1, PackageUpdateUnknownReason } from "../shared/plugin-install"
+import type { PackageSourceV1, PackageUpdateCheckV1, PackageUpdateUnknownReason } from "../../../ext/host/shared/plugin-install"
 import { catalogVersionLess } from "./catalog-channels"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { pluginContentDigest, sourceOf } from "./package-source"

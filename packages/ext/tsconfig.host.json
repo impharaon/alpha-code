@@ -1,0 +1,14 @@
+// The sidecar that hosts the engine (`host/`), what is built into the engine itself (`engine/`) and the scripts that build both. They run
+// on Node, but are checked as the engine packages they import are: by `bun check` (#1846).
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "customConditions": ["bun"],
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "types": ["node", "bun"]
+  },
+  "include": ["host", "engine", "scripts"]
+}

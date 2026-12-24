@@ -7,10 +7,9 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 
-
-
 import { aggregateFilesDigest, sha256Hex } from "./ext-manifest-v2"
-import { CODEPUPPY_OFFICE_CONNECTORS, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, codepuppyOfficeInstallCommand, checkCodePuppyOfficeMcpSafety, isCodePuppyOfficeMcp, isRetiredOfficeMcp, officeRuntimePython, type OfficeRuntimeReadiness } from "../shared/office-advisories"
+import { CODEPUPPY_OFFICE_CONNECTORS, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, codepuppyOfficeInstallCommand, checkCodePuppyOfficeMcpSafety, isCodePuppyOfficeMcp, isRetiredOfficeMcp, officeRuntimePython, type OfficeRuntimeReadiness } from "../../../ext/host/shared/office-advisories"
+import { officeRuntimePythonPath } from "../../../ext/host/shared/plugin-mcp-config"
 import { resourcesRoot } from "./runtime-resources"
 
 export const RETIRED_OFFICE_MCP_REASON = "community excel-mcp-server is retired; use mcp:codepuppy-excel (REQ-135)"
@@ -35,11 +34,6 @@ export function bundledOfficeServerDigest(serverPath: string): string {
  *  without the planner re-deriving or guessing it. Absent for every other MCP — an absent digest
  *  means "not recorded", never "audited". */
 export type McpWritePolicyResult = { ok: true; artifactDigest?: string } | { ok: false; reason: string }
-
-/** The bundled interpreter under Code Puppy's resources on `platform` (I-04: Windows has `python.exe`, not `bin/python3`). */
-export function officeRuntimePythonPath(codepuppyResources: string, platform: string): string {
-  return path.join(codepuppyResources, "office-runtime", ...officeRuntimePython(platform).split("/"))
-}
 
 /** #1564 AC1: the four first-party Office entries always persist main's template — the app-bundled
  *  interpreter and server resolved against Code Puppy's resources, the `{workspace}` spawn-time marker —

@@ -2,7 +2,7 @@ import { BrowserWindow, ipcMain, nativeTheme } from "electron"
 import type { McpTaskOwner, McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import type { McpSkillConsentAction } from "../shared/mcp-extension-views"
 import { mcpAppBindingKey, mcpToolIconsOf } from "./mcp-app-services"
-import type { createMcpRuntimeClient } from "./mcp-runtime-message"
+import type { createMcpRuntimeClient } from "../../../ext/host/main/mcp-runtime-message"
 import type { createMcpSkillConsentHost } from "./mcp-skill-consent-host"
 
 type Runtime = Pick<ReturnType<typeof createMcpRuntimeClient>, "request">

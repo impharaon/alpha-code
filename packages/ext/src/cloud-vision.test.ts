@@ -28,11 +28,11 @@ import { SessionMessage } from "../../schema/src/session-message.ts"
 import CodePuppyExt from "./plugin"
 import { activate, it } from "./plugin-host.harness"
 import { createCloudVisionHooks } from "./cloud-vision-hooks"
-import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
+import { outputs } from "../host/video-mcp/contracts"
 import { VisionSession, visionRequestBody } from "./cloud-vision"
 import { compressForVision } from "./vision-image"
 import { installFakeCloudMain, type FakeCloudAnswer } from "./cloud-main.harness"
-import type { CloudAccessStateV1 } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudAccessStateV1 } from "../host/shared/cloud-native-bridge"
 
 type Recorded = { path: string; authorization: string | null; body: Record<string, unknown> }
 type Reply = { status: number; body: unknown }

@@ -23,7 +23,7 @@ import {
   type CloudRunTrackerDeps,
 } from "./cloud-run-tracker"
 import type { CloudArtifactDescriptor, CloudArtifactList, CloudJobEvent, CloudJobStatus, CloudResult } from "../preload/types"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const producer = path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer")
 const STATUS_FIXTURE = (await Bun.file(path.join(producer, "cloud-job-status.json")).json()).value as CloudJobStatus

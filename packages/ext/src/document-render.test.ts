@@ -17,7 +17,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
 import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
-import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
+import { officePythonPath } from "../host/shared/document-resources"
 import { unpackOfficePackage } from "../../ui-mac/test-component/office-package-fixture"
 import { createDocumentPreviewConverter, createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
@@ -240,7 +240,7 @@ test("rendering uses a private profile without reinstalling the prepared runtime
   copyFileSync(join(f.input.assets, "templates/chinese-report.docx"), source)
   const environment = f.input.host.environment
   f.input.host.environment = async (caller) => ({ ...await environment(caller), renderState: { phase: "ready", version: "fixture", executable: "/runtime/LibreOffice.app/Contents/MacOS/soffice" } })
-  const fonts = await import("../../ui-mac/src/shared/document-runtime-fonts")
+  const fonts = await import("../host/shared/document-runtime-fonts")
   const installer = spyOn(fonts, "prepareDocumentFonts")
   try {
     const render = createDocumentRenderer({ ...f.input, execute: async (job) => { const output = await f.input.execute(job); const result = JSON.parse(output.stdout); return { ...output, stdout: JSON.stringify({ ...result, renderer: "libreoffice-pdfium" }) } } })

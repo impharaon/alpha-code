@@ -1,5 +1,5 @@
 import type { UnattendedProfile } from "../../../schema/src/codepuppy-unattended"
-import type { UnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { UnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 
 /** 由进程级 hubBridge 持有,Location 和插件重载共同消费这一份。 */
 export function createUnattendedState() {

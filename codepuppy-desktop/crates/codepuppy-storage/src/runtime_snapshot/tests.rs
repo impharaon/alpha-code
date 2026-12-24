@@ -1,5 +1,5 @@
 //! The runtime snapshot derived from a real ledger on disk, read back by the engine's real reader
-//! (`packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts`, run with Bun).
+//! (`packages/ext/host/shared/extension-runtime-snapshot-read.ts`, run with Bun).
 //!
 //! Package definitions are the published preinstall seed (`packages/ui-mac/resources/catalog-v2/
 //! preinstall-seed.json`): `package:dev-kit` (two skills and an agent) and `package:video` (a local
@@ -201,7 +201,7 @@ fn inputs<'a>(plugin_data: &'a Path, unavailable: &'a HashSet<EntryKey>) -> Runt
 /// What the engine's reader accepts from the snapshot under `engine`.
 fn real_reader(engine: &Path) -> Value {
     const SCRIPT: &str = r#"
-import { runtimeSnapshotCache, readRuntimeSnapshot } from "./src/shared/extension-runtime-snapshot-read.ts"
+import { runtimeSnapshotCache, readRuntimeSnapshot } from "./host/shared/extension-runtime-snapshot-read.ts"
 const root = process.env.SNAPSHOT_ROOT
 const diagnostics = []
 const original = console.warn

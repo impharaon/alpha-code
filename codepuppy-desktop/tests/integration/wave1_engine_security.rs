@@ -1560,12 +1560,12 @@ mod launch_inputs {
     /// The skill folders the engine's own reader takes from the snapshot below `engine`.
     fn read_by_the_engine(engine: &Path) -> Vec<String> {
         const SCRIPT: &str = r#"
-            import { runtimeSnapshotCache } from "./src/shared/extension-runtime-snapshot-read.ts"
+            import { runtimeSnapshotCache } from "./host/shared/extension-runtime-snapshot-read.ts"
             console.warn = () => {}
             console.log(JSON.stringify(runtimeSnapshotCache().get(process.env.SNAPSHOT_ROOT)?.liveSkillDirs ?? []))
         "#;
         let mut bun = std::process::Command::new(on_path("bun"));
-        let bun = bun.args(["-e", SCRIPT]).current_dir(repository().join("packages/ui-mac"));
+        let bun = bun.args(["-e", SCRIPT]).current_dir(repository().join("packages/ext"));
         let answer = bun.env("SNAPSHOT_ROOT", engine).output().unwrap();
         serde_json::from_slice(&answer.stdout).unwrap_or_else(|_| panic!("{answer:?}"))
     }

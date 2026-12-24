@@ -280,7 +280,7 @@ export function resolveCatalogProbeDirectory(sources: CatalogProbeDirectorySourc
 
 // —— 探针本体(main 侧对引擎的真 HTTP,不是进程内 app.request)——
 // URL 形状与 prewarm 单一来源(initialLocationPrewarmRequest,#857/#881 lineage),不自写替身。
-import { initialLocationPrewarmRequest } from "./sidecar-location-prewarm"
+import { initialLocationPrewarmRequest } from "../../../ext/host/main/sidecar-location-prewarm"
 
 export type CatalogLivenessProbeOptions = {
   /** 引擎真实 base,如 `http://127.0.0.1:<port>`。 */

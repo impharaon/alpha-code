@@ -18,7 +18,7 @@ import type { CatalogEntry, CloudPipelineSpec } from "./catalog-types"
 import { rendererCatalogFixture } from "../../../test-fixtures/catalog-v2/fixture"
 const bundledCatalog = await rendererCatalogFixture()
 import { dict as zh } from "../i18n/zh"
-import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../../ext/host/shared/project-hidden-dir"
 
 type Runtime = {
   VideoUploadDialog: typeof import("./video-upload-dialog").VideoUploadDialog

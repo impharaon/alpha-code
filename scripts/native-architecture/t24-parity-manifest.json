@@ -729,7 +729,7 @@
       "channels": [],
       "legacySourceFiles": [
         "packages/ui-mac/src/renderer/codepuppy-ui/composer-state.ts",
-        "packages/ui-mac/src/main/codepuppy-config-injection.ts"
+        "packages/ext/host/main/codepuppy-config-injection.ts"
       ],
       "nativeOwnerCrate": "codepuppy-contracts",
       "nativeSourceFiles": [
@@ -1429,7 +1429,7 @@
       "id": "ipc.lsp",
       "family": "extensions/hub-install/local-import/connectors/lsp/skill-consent",
       "channels": [],
-      "legacySourceFiles": ["packages/ui-mac/src/main/codepuppy-sidecar-messages.ts"],
+      "legacySourceFiles": ["packages/ext/host/main/codepuppy-sidecar-messages.ts"],
       "nativeOwnerCrate": "codepuppy-engine",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs",
@@ -2576,7 +2576,7 @@
           "contains": ["providerStream", "llm.stream"]
         },
         {
-          "file": "packages/ui-mac/engine/engine-embed.ts",
+          "file": "packages/ext/engine/engine-embed.ts",
           "contains": ["@opencode/server/process", "start"]
         }
       ],
@@ -2757,11 +2757,11 @@
           "contains": ["grep"]
         },
         {
-          "file": "packages/ui-mac/src/main/execution-file-worker.ts",
+          "file": "packages/ext/host/main/execution-file-worker.ts",
           "contains": ["makeFiles"]
         },
         {
-          "file": "packages/ui-mac/src/main/execution-host.ts",
+          "file": "packages/ext/host/main/execution-host.ts",
           "contains": ["createExecutionFileClient"]
         }
       ],
@@ -2979,7 +2979,7 @@
           "contains": ["@opencode/Config"]
         },
         {
-          "file": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
+          "file": "packages/ext/host/main/codepuppy-config-injection.ts",
           "contains": ["CodePuppyConfigInjectionFailure"]
         }
       ],
@@ -3029,7 +3029,7 @@
       "planComponents": ["opencode-kit", "opencode-runtime", "opencode-servers"],
       "consumers": [
         {
-          "file": "packages/ui-mac/src/main/sidecar.ts",
+          "file": "packages/ext/host/main/sidecar.ts",
           "contains": ["./execution-host", "installExecutionHost"]
         },
         {
@@ -3048,7 +3048,7 @@
         },
         {
           "file": "scripts/native-package/engine-runtime.ts",
-          "contains": ["src/main/sidecar.ts"]
+          "contains": ["host/main/sidecar.ts"]
         }
       ],
       "facts": [
@@ -4237,19 +4237,19 @@
       "correction": "就绪报告写 `execution-host.ts` 是旧端代码、不在候选包里，这不对。`sidecar.ts` 引入并安装它，候选包把 `sidecar.ts` 整体打包成 `sidecar.js`，所以它随候选包在引擎进程里运行。",
       "requires": [
         {
-          "file": "packages/ui-mac/src/main/sidecar.ts",
+          "file": "packages/ext/host/main/sidecar.ts",
           "contains": ["import { installExecutionHost } from \"./execution-host\"", "await installExecutionHost("]
         },
         {
           "file": "scripts/native-package/engine-runtime.ts",
-          "contains": ["\"src/main/sidecar.ts\""]
+          "contains": ["\"host/main/sidecar.ts\""]
         },
         {
           "file": "scripts/native-package/candidate.ts",
           "contains": ["sidecar.js"]
         },
         {
-          "file": "packages/ui-mac/src/main/execution-host.ts",
+          "file": "packages/ext/host/main/execution-host.ts",
           "contains": ["export async function installExecutionHost"]
         }
       ]

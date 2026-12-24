@@ -1,5 +1,5 @@
-import { parseUnfenceRequest, type UnfenceReply } from "../shared/execution-wire"
-import { activitySession, networkActivityKey, parseNetworkInbound, sessionRefKey, type NetworkActivity, type NetworkOutbound, type SessionRef, type RuntimeTier } from "../shared/network-egress-wire"
+import { parseUnfenceRequest, type UnfenceReply } from "../../../ext/host/shared/execution-wire"
+import { activitySession, networkActivityKey, parseNetworkInbound, sessionRefKey, type NetworkActivity, type NetworkOutbound, type SessionRef, type RuntimeTier } from "../../../ext/host/shared/network-egress-wire"
 import { unattendedRuns } from "./codepuppy-unattended"
 
 export type NetworkInspection = {

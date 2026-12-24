@@ -16,7 +16,7 @@ import { Tool } from "../../../core/src/tool"
 import { Permission } from "../../../core/src/permission"
 import { SessionMessage } from "../../../schema/src/session-message"
 import { fenceDecider } from "../../../util/src/codepuppy-execution"
-import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
+import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 import { activate, packageIt } from "../plugin-host.harness"
 import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
 

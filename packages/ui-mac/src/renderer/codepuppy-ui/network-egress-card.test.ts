@@ -8,10 +8,10 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { createNetworkEgressActivity } from "../../main/network-egress-activity"
 import { createNetworkEgressApproval } from "../../main/network-egress-approval"
-import type { NetworkOutbound } from "../../shared/network-egress-wire"
+import type { NetworkOutbound } from "../../../../ext/host/shared/network-egress-wire"
 import { randomUUID } from "node:crypto"
 import { createEgressPassLog } from "../../main/network-egress-passes"
-import type { EgressPass } from "../../shared/network-egress-wire"
+import type { EgressPass } from "../../../../ext/host/shared/network-egress-wire"
 
 const directory = mkdtempSync(join(tmpdir(), "codepuppy-network-render-"))
 await build({ configFile: false, logLevel: "silent", plugins: [solidPlugin()], build: { outDir: directory, lib: { entry: join(import.meta.dir, "network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })

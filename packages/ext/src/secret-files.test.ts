@@ -301,7 +301,7 @@ console.log(JSON.stringify({touched:audit.touched,chain:has('fixture-chain-token
 // source root, and in production the stores live under it, so a link into a store must never count as inside a source.
 test("links into the app's credential stores under HOME are never followed", async () => {
   const { root, roots } = await setup()
-  const { credentialLayout } = await import("../../ui-mac/src/main/codepuppy-secret-files")
+  const { credentialLayout } = await import("../host/main/codepuppy-secret-files")
   const userData = path.join(roots.home, "Library", "Application Support", "Code Puppy")
   const stores = credentialLayout({ userDataPath: userData }).fence
   await mkdir(userData, { recursive: true })

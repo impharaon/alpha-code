@@ -89,7 +89,7 @@ last_reviewed: 2026-12-24
 ## 复现
 
 ```sh
-# OPENCODE_TEST_HOME 指向新建的临时目录，四个 XDG_*_HOME 指向它里面，否则拒绝启动
+# 每条命令自己新建一个隔离的 home，结束后删除，不需要设变量。给了 OPENCODE_TEST_HOME 就用它，指到真实 home 则拒绝启动
 bun scripts/native-sdk-probe/verify-t12.ts docs/verification/2026-12-24-t12-rust-ai-sdk-engine/t12-evidence.json   # 约两分钟
 bun scripts/native-sdk-probe/client-certificate.ts   # 客户端证书经代理，现在应当失败
 bun scripts/native-sdk-probe/live/check.ts      # 真实供应商那条命令的本机验证，约三分钟

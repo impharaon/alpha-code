@@ -66,7 +66,7 @@ describe("the manifest on this checkout", () => {
     const gap = (entries: { id: string; gap?: string }[], id: string) =>
       entries.find((entry) => entry.id === id)?.gap ?? ""
     expect(gap(T24_MANIFEST.ipc, "ipc.wallet")).toContain("WalletSession")
-    expect(gap(T24_MANIFEST.ipc, "ipc.web-surface")).toMatch(/HtmlPreviewSandbox.*McpAppSandbox.*forbid\(unsafe_code\)/)
+    expect(gap(T24_MANIFEST.ipc, "ipc.web-surface")).toMatch(/HtmlPreviewSandbox.*McpAppSandbox.*WebView2/)
     expect(gap(T24_MANIFEST.ipc, "ipc.runner")).toContain("launchd")
     expect(gap(T24_MANIFEST.ipc, "ipc.egress")).toContain("originalProxyEnvironment")
     expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("unserved_shell")

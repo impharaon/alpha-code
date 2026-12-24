@@ -450,10 +450,20 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/web_surface.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/web_surface/partitioned.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/web_surface/webkit.rs",
         "codepuppy-desktop/apps/desktop/src/application/account.rs",
+        "codepuppy-desktop/apps/desktop/src/application/web_views.rs",
         "codepuppy-desktop/features/account/src/lib.rs"
       ],
-      "requiredSymbols": ["WalletSession", "PlatformWebSurfaceBackend", "open_wallet", "OPEN_WALLET_COMMAND"],
+      "requiredSymbols": [
+        "WalletSession",
+        "PlatformWebSurfaceBackend",
+        "remove_store",
+        "draw_web_views",
+        "open_wallet",
+        "OPEN_WALLET_COMMAND",
+        "CLOSE_WALLET_COMMAND"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_account_entry_signs_in_renews_once_and_hands_over_to_another_account",
         "codepuppy-desktop/apps/desktop/src/application/account.rs::the_wallet_is_signed_in_for_its_account_in_a_partition_of_its_own_and_in_no_browser",
@@ -462,8 +472,8 @@
       ],
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "`WalletSession` 会在独立分区里登录，换账号时清除，但没有画出钱包网页：`#![forbid(unsafe_code)]` 下没有 `WKWebView`/`WebView2` 的系统视图。用户只看到地址和提示，不能在应用里充值。交易流水和每日用量没有页面，`LedgerPage` 只有领域代码。",
-      "absentInNative": ["WKWebView", "WebView2"]
+      "gap": "macOS 14 及以上，`WalletSession` 在窗口里画出钱包网页；macOS 13.5 不能按账号分开存储，仍显示“打不开”。Windows 没有 `WebView2` 视图。没有用真实钱包页面充值验证过。交易流水和每日用量没有页面，`LedgerPage` 只有领域代码。",
+      "absentInNative": ["WebView2"]
     },
     {
       "id": "ipc.models",
@@ -1150,10 +1160,20 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-platform/src/web_surface.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/web_surface/partitioned.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/web_surface/webkit.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/web_surface/mcp_app.rs",
         "codepuppy-desktop/crates/codepuppy-preview/src/placement.rs",
         "codepuppy-desktop/apps/desktop/src/composition/production.rs"
       ],
-      "requiredSymbols": ["HtmlPreviewSandbox", "McpAppSandbox", "PreviewSurfaces", "HTML_PREVIEW_CSP", "PaneViews"],
+      "requiredSymbols": [
+        "HtmlPreviewSandbox",
+        "McpAppSandbox",
+        "McpAppProxy",
+        "PreviewSurfaces",
+        "HTML_PREVIEW_CSP",
+        "PaneViews",
+        "remove_store"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/production_composition_g6.rs::every_web_surface_profile_opens_on_the_production_carrier",
         "codepuppy-desktop/tests/integration/production_composition_g6.rs::a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_window_draws_it",
@@ -1162,8 +1182,8 @@
       ],
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "`HtmlPreviewSandbox` 和 `McpAppSandbox` 有策略、分区和占位，没有画出网页：`#![forbid(unsafe_code)]` 下没有 `WKWebView`/`WebView2` 的系统视图。HTML 预览的区域是空的。正式装配不运行连接器应用的代理，所以 MCP 应用不会打开。",
-      "absentInNative": ["WKWebView", "WebView2"]
+      "gap": "macOS 上 `HtmlPreviewSandbox` 在窗口里画出网页。`McpAppSandbox` 的视图、代理和消息通道已有并测过，但正式装配没有连接器应用的文档和服务来源，所以 MCP 应用不会打开；它还需要 macOS 14。Windows 没有 `WebView2` 视图。",
+      "absentInNative": ["WebView2"]
     },
     {
       "id": "ipc.extensions",

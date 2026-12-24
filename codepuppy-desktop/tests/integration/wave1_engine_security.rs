@@ -660,6 +660,7 @@ mod conversation {
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
             last_agent: None,
+            last_model: None,
         }
     }
 

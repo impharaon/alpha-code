@@ -95,6 +95,7 @@ impl HostCore {
     /// refused or unconfirmed control is reconciled from the engine's own snapshot, never retried
     /// blind.
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+        self.follow_started_chats();
         let effects = self.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)
@@ -699,6 +700,9 @@ impl DesktopHost {
     pub fn open_chat_session(&self, window: WindowId, session: Option<SessionId>) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let chat = core.windows.get(&window).and_then(|state| state.chat.clone()).ok_or(HostError::NoWorkspace)?;
+        if session.is_none() {
+            core.leave_started_chat(window, chat.workspace.clone());
+        }
         core.enter_chat(window, chat.workspace, chat.directory, session.clone());
         core.generation += 1;
         session.map_or(Ok(()), |session| core.open_history(window, &session))

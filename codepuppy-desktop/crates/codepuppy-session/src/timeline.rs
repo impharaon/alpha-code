@@ -21,10 +21,10 @@ use codepuppy_contracts::entities::{
     EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
 };
 
-use crate::LastAgent;
 use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
+use crate::{LastAgent, LastModel};
 
 /// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed
 /// and another one is needed.
@@ -222,6 +222,9 @@ pub struct HistorySnapshot {
     pub inbox: Vec<QueuedPrompt>,
     /// The agent the user's last prompt went to. `None` when there is none, or the engine does not say.
     pub last_agent: Option<LastAgent>,
+    /// The model the session works with, as of that prompt. `None` when there is none, or the engine does
+    /// not say.
+    pub last_model: Option<LastModel>,
 }
 
 /// What happened to one live event.

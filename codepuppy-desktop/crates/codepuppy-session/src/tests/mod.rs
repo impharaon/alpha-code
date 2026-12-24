@@ -5,6 +5,7 @@ mod chats;
 mod dock;
 mod elicitation;
 mod media_prefetch;
+mod model;
 mod prompt;
 mod recovery;
 mod service;

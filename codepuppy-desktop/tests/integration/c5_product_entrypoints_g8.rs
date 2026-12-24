@@ -199,7 +199,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
 /// say the same. The picker stays open.
 fn assert_blocked(rt: &mut Runtime<WindowShell>, reason: SelectedInvalidReason, draft: &str) {
     let blocked = SendBlockReason::Selected(reason);
-    assert_eq!(host_of(rt).models_snapshot().send_block, Some(blocked));
+    assert_eq!(host_of(rt).window_models(id_of(rt)).send_block, Some(blocked));
     assert_eq!(says(rt, "models/selected-invalid"), Some(Message::selected_invalid(reason).key()));
     if !draft.is_empty() {
         fill(rt, "models/draft", draft);
@@ -230,7 +230,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     until(&mut rt, "the model of the endpoint", |rt| element(rt, "models/picker-option-custom").is_some());
     choose(&mut rt, "models/picker-option-custom", "lab-large");
     let lab = model_key(ModelSource::Custom, "my-lab", "lab-large");
-    assert_eq!(host.models_snapshot().selected, Some(lab.clone()));
+    assert_eq!(host.window_models(id_of(&rt)).selected, Some(lab.clone()));
     host.shutdown(PATIENCE);
     drop(rt);
     drop(host);
@@ -249,7 +249,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert!(!stored.contains("sk-g8-own-key"), "the key is not in the document");
     until(&mut rt, "the model of the endpoint", |rt| element(rt, "models/picker-option-custom").is_some());
     choose(&mut rt, "models/picker-option-custom", "lab-large");
-    assert_eq!(host.models_snapshot().send_block, None, "it can be used");
+    assert_eq!(host.window_models(id_of(&rt)).send_block, None, "it can be used");
 
     // The user signs in, picks a platform model, also for new chats, and the platform takes it back.
     go(&mut rt, Surface::Account);
@@ -258,8 +258,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     press(&mut rt, "models/picker");
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Pro");
     let pro = model_key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
-    assert_eq!(host.models_snapshot().selected, Some(pro.clone()));
-    assert_eq!(host.models_snapshot().send_block, None);
+    assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
+    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-models");
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
@@ -269,8 +269,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     press(&mut rt, "account/refresh");
     let gone = SelectedInvalidReason::ProviderGone;
     go(&mut rt, Surface::Models);
-    assert_eq!(host.models_snapshot().selected, Some(pro), "the choice is the user's");
-    assert_eq!(host.models_snapshot().executable_target, None, "nothing takes its place");
+    assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro), "the choice is the user's");
+    assert_eq!(host.window_models(id_of(&rt)).executable_target, None, "nothing takes its place");
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("codepuppy/deepseek-v4-pro"));
     assert_blocked(&mut rt, gone, "say hello");
     go(&mut rt, Surface::Settings);
@@ -281,7 +281,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Flash");
     go(&mut rt, Surface::Models);
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host.models_snapshot().send_block, None);
+    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     world.platform.state().without_credit.insert("acct_m".into());
     go(&mut rt, Surface::Account);
     press(&mut rt, "account/refresh");
@@ -1165,9 +1165,14 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
         assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
         tab_to(&mut rt, "settings/theme-option#0");
-        key(&mut rt, Key::Down, Mods::NONE);
-        key(&mut rt, Key::Enter, Mods::NONE);
-        assert_eq!(host.window(id_of(&rt)).unwrap().theme, ThemeChoice::Light);
+        // It is saved for every window, so the last pick gives the next one the system's look back.
+        for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {
+            key(&mut rt, arrow, Mods::NONE);
+            key(&mut rt, Key::Enter, Mods::NONE);
+            host.flush_background();
+            refresh(&mut rt);
+            assert_eq!(host.presented(id_of(&rt)).unwrap().theme.choice, scheme);
+        }
         host.close_window(id_of(&rt));
         drawn_as.push(pages);
     }
@@ -1203,7 +1208,12 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     drop(rt);
     refresh(&mut other);
     assert_eq!(value(&other, COMPOSER), "from the second");
-    // It chose no model yet, which the chat says instead of doing nothing.
+    // It chose no model, and the platform took back the one new chats run on: the chat says so instead of
+    // doing nothing.
+    world.platform.state().models.retain(|model| model != "deepseek-v4-flash");
+    go(&mut other, Surface::Account);
+    press(&mut other, "account/refresh");
+    go(&mut other, Surface::Conversation);
     press(&mut other, "conversation/send");
     assert!(element(&other, WINDOW_ERROR_KEY).is_some());
     assert_eq!(world.engine.prompts_of("from the second"), 0);

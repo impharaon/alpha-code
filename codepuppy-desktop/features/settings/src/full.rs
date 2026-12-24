@@ -685,8 +685,6 @@ pub struct ViewProps {
     pub clearing: bool,
     /// The model this window would send on waits for a membership or wallet balance.
     pub needs_credit: bool,
-    /// The window's own theme choice.
-    pub theme: ThemeChoice,
     pub revision: Option<String>,
     pub last_error: Option<SettingsWriteError>,
     pub new_chat_options: Vec<ModelOption>,
@@ -765,7 +763,7 @@ pub enum FeatureAction {
     SetFont(FontSlot, String),
     /// Every font family back to the default.
     ResetFonts,
-    /// The window's own theme; nothing is written.
+    /// Light or dark for every window that is not switched for now.
     SetTheme(ThemeChoice),
     /// Drops the overrides of every listed command; overrides of other surfaces are kept.
     ResetKeybinds,
@@ -813,6 +811,7 @@ impl FeatureAction {
             Self::SetFollowup(delivery) => ui.general.followup = *delivery,
             Self::SetTitlebar(position) => ui.general.mobile_titlebar_position = *position,
             Self::SetOpenFilesWith(bundle) => ui.general.open_files_with.clone_from(bundle),
+            Self::SetTheme(scheme) => ui.appearance.color_scheme = *scheme,
             Self::SetFontSize(size) => ui.appearance.font_size = *size,
             Self::SetFont(slot, family) => slot.slot(ui).clone_from(family),
             Self::ResetFonts => FontSlot::ALL.into_iter().for_each(|slot| slot.slot(ui).clear()),
@@ -856,7 +855,6 @@ impl FeatureAction {
                 AlertKind::Errors => ui.sounds.errors.clone_from(sound),
             },
             Self::SelectSection(_)
-            | Self::SetTheme(_)
             | Self::SetMemoryMaxItems(_)
             | Self::SaveMemory(_)
             | Self::ReloadMemory
@@ -1070,7 +1068,7 @@ fn font_size_control(props: &ViewProps) -> Node {
     }
 }
 
-fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
+fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         nodes.push(font_size_control(props));
@@ -1095,8 +1093,8 @@ fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeCho
             ],
         });
     }
-    // The window theme works even when the document cannot be read.
-    nodes.push(theme_control(theme));
+    // While the document cannot be read every window follows the system, unless it was switched.
+    nodes.push(theme_control(ui.map_or(ThemeChoice::System, |ui| ui.appearance.color_scheme)));
     nodes
 }
 
@@ -1414,7 +1412,7 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
             nodes.push(clear_controls(props));
             nodes
         }
-        SettingsSectionTab::Appearance => appearance(props, ui, props.theme),
+        SettingsSectionTab::Appearance => appearance(props, ui),
         SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
         SettingsSectionTab::Permissions => {
             // None of this is a preference: it stays when those cannot be read.

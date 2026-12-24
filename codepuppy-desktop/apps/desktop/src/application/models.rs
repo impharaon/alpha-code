@@ -13,10 +13,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::EnginePurpose;
-use codepuppy_contracts::models::{PreflightBlockReason, ProviderId, SendBlockReason};
+use codepuppy_contracts::models::{PreflightBlockReason, ProviderId, ReasoningVariantId, SendBlockReason};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_models::{PlatformCatalogV4, decode_model_catalog_v4, keyed_byok_providers};
+use codepuppy_models::{ChatChoice, PlatformCatalogV4, SessionBinding, decode_model_catalog_v4, keyed_byok_providers};
+use codepuppy_session::{ModelPick, StartedChat};
 use codepuppy_ui::Message;
 use feature_models::{CustomProviderField, CustomProviderForm, FormProblem};
 
@@ -54,62 +55,103 @@ fn platform_catalog(bytes: &[u8]) -> Result<PlatformCatalogV4, HostError> {
 }
 
 impl HostCore {
-    /// The first admitted send of a new chat started session `session`: the window's new-chat slot
-    /// becomes that session, so its timeline, stop and follow-ups address it. Whatever the window
-    /// typed into the slot since the send moves along with it.
-    pub(super) fn bind_new_session(&mut self, window: WindowId, sent_from: &DraftKey, session: SessionId) {
-        use codepuppy_session::Command as SessionCommand;
-        if sent_from.session.is_some() {
-            return;
+    /// A window whose new chat became a session shows that session from now on, so its timeline, stop and
+    /// follow-ups address it. What the slot had is the session's already. A window that went to another
+    /// chat meanwhile stays there.
+    pub(super) fn follow_started_chats(&mut self) {
+        for StartedChat { slot, session } in self.session.take_started_chats() {
+            self.generation += 1;
+            if self.draft_key(slot.window).as_ref() == Some(&slot)
+                && let Some(chat) = self.windows.get_mut(&slot.window).and_then(|state| state.chat.as_mut())
+            {
+                chat.session = Some(session);
+            }
         }
-        let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut()) else { return };
-        if chat.session.is_some() || chat.workspace != sent_from.workspace {
-            return;
-        }
-        chat.session = Some(session.clone());
-        self.session.bind_submissions(sent_from, &session);
-        let bound = DraftKey { session: Some(session), ..sent_from.clone() };
-        if let Some(left) = self.session.snapshot().drafts.get(sent_from).cloned() {
-            // Moving a draft between keys cannot fail; each step only replaces a field.
-            let key = bound;
-            self.session.apply(SessionCommand::EditDraft { key: key.clone(), text: left.text }).ok();
-            let attachments = left.attachments;
-            self.session.apply(SessionCommand::SetDraftAttachments { key: key.clone(), attachments }).ok();
-            let (model, variant) = (left.model, left.variant);
-            self.session.apply(SessionCommand::SetDraftModel { key: key.clone(), model, variant }).ok();
-            self.session.apply(SessionCommand::SetDraftAgent { key, agent: left.agent }).ok();
-            self.session.apply(SessionCommand::DiscardDraft { key: sent_from.clone() }).ok();
-            self.drain_session_effects(None).ok();
-        }
-        self.generation += 1;
     }
 
-    /// The models domain's facts resolved for the choice `window` made: what its pages show, its
-    /// status bar says and its sends run on. A window without a choice of its own is on the default.
+    /// `window` begins another new chat in `workspace`. One it started there before that has no answer yet,
+    /// or waits for the engine to start, leaves the slot to it.
+    pub(super) fn leave_started_chat(&mut self, window: WindowId, workspace: WorkspaceId) {
+        let slot = DraftKey { window, workspace, session: None };
+        self.leave_waiting_send(&slot);
+        self.session.leave_unanswered_chat(&slot);
+    }
+
+    /// What the chat of `key` brings to the resolution of its model.
+    fn chat_choice(&self, key: &DraftKey) -> ChatChoice {
+        let session = self.session.snapshot();
+        let bound = session.bound_model(key);
+        let pick = session.picked_models.get(key);
+        ChatChoice {
+            explicit: pick.map(|pick| pick.model.clone()),
+            variant: pick.map_or_else(|| bound.and_then(|(_, variant)| variant.cloned()), |pick| pick.variant.clone()),
+            session: match bound {
+                Some((model, _)) => Some(SessionBinding::Model(model.clone())),
+                None => key.session.as_ref().map(|_| SessionBinding::Unknown),
+            },
+        }
+    }
+
+    /// What the chat `window` shows brings to the resolution of its model, or the window without one.
+    fn window_choice(&self, window: WindowId) -> ChatChoice {
+        if let Some(key) = self.draft_key(window) {
+            return self.chat_choice(&key);
+        }
+        let early = self.windows.get(&window).and_then(|state| state.early_pick.clone());
+        early.map_or_else(ChatChoice::default, |ModelPick { model, variant }| ChatChoice {
+            explicit: Some(model),
+            variant,
+            ..ChatChoice::default()
+        })
+    }
+
+    /// The models domain's facts resolved for the chat `window` shows: what its pages show, its status bar
+    /// says and its sends run on.
     pub(super) fn window_models(&self, window: WindowId) -> ModelsSnapshot {
-        let state = self.windows.get(&window);
-        let selected = state.and_then(|state| state.selected_model.as_ref());
-        let variant = state.and_then(|state| state.selected_variant.as_ref());
-        self.models.snapshot_for(selected, variant)
+        self.models.snapshot_for(&self.window_choice(window))
     }
 
-    /// `window` picked `model`. A reasoning variant it asked for before stays only if the new model
-    /// lists it. The models domain hears of the last pick of any window.
+    /// The user picked `model` for the chat `window` shows, and for no other. A reasoning variant the chat
+    /// had stays only if the model lists it.
     fn choose_model(&mut self, window: WindowId, model: ModelKey) {
-        let Some(state) = self.windows.get_mut(&window) else { return };
-        state.summary.picker_open = false;
-        if state.selected_model.as_ref() != Some(&model) {
-            state.selected_variant = self.models.snapshot_for(Some(&model), state.selected_variant.as_ref()).variant;
-            state.selected_model = Some(model.clone());
+        let asked = ChatChoice { explicit: Some(model.clone()), ..self.window_choice(window) };
+        let variant = self.models.snapshot_for(&asked).variant;
+        self.pick_model(window, ModelPick { model: model.clone(), variant });
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.summary.picker_open = false;
         }
-        // Selecting only replaces the explicit choice; it cannot fail.
-        self.models.apply(ModelsCommand::Select(model.clone())).ok();
-        self.keep_selected_model(model);
+        self.keep_last_used(model);
     }
 
-    /// Writes `model` down on the host lane as the one the next run begins with. A disk that refuses it
-    /// changes nothing in this run.
-    fn keep_selected_model(&mut self, model: ModelKey) {
+    /// The user asked for `variant` of the model the chat of `window` is on, which picks the two together.
+    fn choose_variant(&mut self, window: WindowId, variant: Option<ReasoningVariantId>) {
+        if let Some(model) = self.window_models(window).chat_model().cloned() {
+            self.pick_model(window, ModelPick { model, variant });
+        }
+    }
+
+    fn pick_model(&mut self, window: WindowId, pick: ModelPick) {
+        if let Some(key) = self.draft_key(window) {
+            // A pick only replaces the one before; it cannot fail.
+            self.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
+        } else if let Some(state) = self.windows.get_mut(&window) {
+            state.early_pick = Some(pick);
+        }
+    }
+
+    /// What was picked in `window` before it had a chat is for the new chat it has now.
+    pub(super) fn take_early_pick(&mut self, window: WindowId) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        let Some(chat) = &state.chat else { return };
+        let key = DraftKey { window, workspace: chat.workspace.clone(), session: None };
+        if let Some(pick) = state.early_pick.take() {
+            self.session.apply(codepuppy_session::Command::PickModel { key, pick }).ok();
+        }
+    }
+
+    /// Writes `model` down on the host lane as the one used last, for the list of the next run. A disk that
+    /// refuses it changes nothing in this run.
+    fn keep_last_used(&mut self, model: ModelKey) {
         let store = self.app.app_state.clone();
         let kept = self.submit_lane_work(None, LaneName::Host, move || -> HostApply {
             store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model)));
@@ -118,20 +160,7 @@ impl HostCore {
         kept.ok();
     }
 
-    /// The windows that chose no model yet go on with the one the last run was left on, whether it can run
-    /// now or not: that is said as for any other choice.
-    fn restore_selected_model(&mut self, model: ModelKey) {
-        let mut restored = false;
-        for state in self.windows.values_mut().filter(|state| state.selected_model.is_none()) {
-            state.selected_model = Some(model.clone());
-            restored = true;
-        }
-        if restored {
-            self.models.apply(ModelsCommand::Select(model)).ok();
-        }
-    }
-
-    /// Sends the draft of `key` on the model `window` shows. What stops it is decided here and
+    /// Sends the draft of `key` on the model its chat is on, which its page shows. What stops it is decided here and
     /// nothing is queued then; the engine itself is called on the prompt lane, once. The draft stays
     /// until the engine admitted it, so a full or stopped lane loses nothing.
     pub(super) fn submit_prompt(
@@ -147,7 +176,7 @@ impl HostCore {
                 Ok(()) => return Ok(()),
                 Err(send) => send,
             };
-        let models = self.window_models(window);
+        let models = self.models.snapshot_for(&self.chat_choice(&key));
         let draft = models_binding::draft_text(self.session.snapshot(), &key);
         let checked = models_binding::check_send(&models, draft);
         let stopped = match (&checked, &self.server.prompts) {
@@ -167,11 +196,7 @@ impl HostCore {
             self.discover_models();
             return Ok(());
         };
-        self.session.apply(codepuppy_session::Command::SetDraftModel {
-            key: key.clone(),
-            model: Some(model),
-            variant,
-        })?;
+        self.session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
         if self.is_waiting_to_send(&key, delivery) {
             return Ok(());
         }
@@ -211,7 +236,7 @@ impl HostCore {
         self.submit_lane_work(Some(window), LaneName::Prompt, move || {
             let outcome = codepuppy_session::probe_submission(prompts.as_ref(), &submission);
             Box::new(move |core, tag, _| {
-                core.reconcile_ended(tag, &key, &message_id, outcome);
+                core.reconcile_ended(tag, &message_id, outcome);
                 None
             })
         })?;
@@ -234,7 +259,7 @@ impl HostCore {
         // A submission the session domain no longer holds went with a data clear.
         let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
         match outcome {
-            SubmitOutcome::Admitted { .. } => self.prompt_admitted(tag.window, key, message_id),
+            SubmitOutcome::Admitted { .. } => self.prompt_admitted(),
             SubmitOutcome::Rejected { error, .. } => {
                 // The draft it left from has been replaced, so no page still holds this refusal.
                 let unseen = !self.session.snapshot().submissions.contains_key(message_id);
@@ -269,23 +294,20 @@ impl HostCore {
     }
 
     /// Settles the prompt `message_id` by what its read-only check found under the same account.
-    fn reconcile_ended(&mut self, tag: &ReceiptTag, key: &DraftKey, message_id: &MessageId, outcome: ReconcileOutcome) {
+    fn reconcile_ended(&mut self, tag: &ReceiptTag, message_id: &MessageId, outcome: ReconcileOutcome) {
         if tag.fence.account_epoch != self.fence().account_epoch {
             return;
         }
         if self.session.settle_reconcile_probe(message_id, outcome) == Ok(ReconcileOutcome::Accepted) {
-            self.prompt_admitted(tag.window, key, message_id);
+            self.prompt_admitted();
         }
     }
 
-    /// The engine admitted `message_id`, sent from the draft of `key`: the first send of a new chat
-    /// started its session, and the window it was sent from now shows it.
-    fn prompt_admitted(&mut self, window: Option<WindowId>, key: &DraftKey, message_id: &MessageId) {
+    /// The engine admitted a prompt. The first one of a new chat started its session, and the window it was
+    /// sent from now shows it.
+    fn prompt_admitted(&mut self) {
         self.mark(StartupMilestone::FirstMessageAdmitted);
-        let session = self.session.snapshot().admitted_in(message_id).cloned();
-        if let (Some(window), Some(session)) = (window, session) {
-            self.bind_new_session(window, key, session);
-        }
+        self.follow_started_chats();
     }
 
     /// Takes over from the account which built-in providers have a key: the pages list them by it, and the
@@ -748,14 +770,14 @@ impl HostCore {
         let job = HostJob::Work { lane: LaneName::Host, on_abort: None };
         let queued = self.queue_job(None, job, move || {
             let stored = engine.map(|engine| engine.stored_models());
-            let selected = left.read().ok().and_then(|document| document.state().window.selected_model);
+            let last_used = left.read().ok().and_then(|document| document.state().window.selected_model);
             HostOutcome::Apply(Box::new(move |core, _, _| {
                 // It fills in only what this run does not know yet.
                 if let Some(stored) = stored {
                     core.models.apply(ModelsCommand::StoredModelsArrived(stored)).ok();
                 }
-                if let Some(model) = selected {
-                    core.restore_selected_model(model);
+                if let Some(model) = last_used {
+                    core.models.apply(ModelsCommand::LastUsed(model)).ok();
                 }
                 core.generation += 1;
                 None
@@ -942,8 +964,8 @@ impl DesktopHost {
 
     /// Takes `bytes`, a platform catalog as `GET /v1/models` answers it (`ModelCatalogV4`), into use and
     /// keeps it for the next start, which reads it back the same way. Anything else is refused by name
-    /// and changes nothing. A model the catalog no longer has stays chosen in the windows that chose
-    /// it: they say why it cannot run.
+    /// and changes nothing. A model the catalog no longer has stays chosen in the chats it was
+    /// picked for: they say why it cannot run.
     pub fn apply_platform_catalog_bytes(&self, bytes: &[u8]) -> Result<ModelsSnapshot, HostError> {
         let mut core = self.core.borrow_mut();
         core.platform_catalog_arrived(bytes)?;
@@ -970,8 +992,8 @@ impl DesktopHost {
         Ok(())
     }
 
-    /// Applies a model picker action. The search text and the choice stay in the window, and the
-    /// models domain hears of the choice; custom endpoints are the models domain's.
+    /// Applies a model picker action. The search text stays in the window and a pick in its chat; custom
+    /// endpoints are the models domain's.
     pub fn picker_action(&self, window: WindowId, action: PickerAction) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -980,10 +1002,7 @@ impl DesktopHost {
         match action {
             PickerAction::SetSearchQuery(query) => state.picker_query = query,
             PickerAction::Select(model) => core.choose_model(window, model),
-            PickerAction::SelectVariant(variant) => {
-                state.selected_variant.clone_from(&variant);
-                core.models.apply(ModelsCommand::SelectVariant(variant)).ok();
-            }
+            PickerAction::SelectVariant(variant) => core.choose_variant(window, variant),
             PickerAction::ToggleCustomProvider { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
             // The removal is saved on the background worker; the models list follows the saved file.
             PickerAction::RemoveCustomProvider(provider_id) => {
@@ -1617,7 +1636,7 @@ mod tests {
         page.press("models/picker-option-custom");
         assert_eq!(page.models().selected, Some(lab.clone()));
         page.type_into(feature_models::DRAFT_KEY, "你好");
-        assert_eq!(page.check(), SendCheck::Ready { model: lab.engine_ref(), variant: None });
+        assert_eq!(page.check(), SendCheck::Ready { model: Some(lab.engine_ref()), variant: None });
         let mut said = std::mem::take(&mut page.said);
         host.shutdown(std::time::Duration::from_secs(5));
         drop((page, host));
@@ -1644,7 +1663,7 @@ mod tests {
         page.press("models/picker-option-custom");
         page.type_into(feature_models::DRAFT_KEY, "你好");
         assert_eq!((page.models().selected, page.models().selected_invalid), (Some(lab.clone()), None));
-        assert_eq!(page.check(), SendCheck::Ready { model: lab.engine_ref(), variant: None });
+        assert_eq!(page.check(), SendCheck::Ready { model: Some(lab.engine_ref()), variant: None });
 
         // The key was typed, saved and used, and no frame, no node and no document ever held it.
         said.push_str(&page.said);
@@ -1794,7 +1813,7 @@ mod tests {
         host.models_action(page.window, ModelsAction::Send).unwrap();
         page.settle();
         assert_eq!((engine.starts(), engine.stops.load(Ordering::SeqCst)), (2, 1));
-        assert_eq!(page.check(), SendCheck::Ready { model: reference("my-lab", "lab-large"), variant: None });
+        assert_eq!(page.check(), SendCheck::Ready { model: Some(reference("my-lab", "lab-large")), variant: None });
     }
 
     // ── the keys of the built-in providers (EP-06) ───────────────────────────────────────────
@@ -1846,7 +1865,7 @@ mod tests {
         page.press("models/picker-option-byok");
         page.type_into(feature_models::DRAFT_KEY, "你好");
         let own = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
-        assert_eq!(page.check(), SendCheck::Ready { model: own.engine_ref(), variant: None });
+        assert_eq!(page.check(), SendCheck::Ready { model: Some(own.engine_ref()), variant: None });
         let mut said = std::mem::take(&mut page.said);
         host.shutdown(std::time::Duration::from_secs(5));
         drop((page, host));
@@ -1906,7 +1925,7 @@ mod tests {
         }
         page.save_key("models/byok-missing#0", API_KEY);
         assert_eq!(engine.starts(), starts + 1);
-        assert_eq!(page.check(), SendCheck::Ready { model: reference(BYOK, "deepseek-chat"), variant: None });
+        assert_eq!(page.check(), SendCheck::Ready { model: Some(reference(BYOK, "deepseek-chat")), variant: None });
     }
 
     #[test]
@@ -2058,6 +2077,7 @@ mod tests {
         assert_eq!(engine.starts(), earlier, "nobody asked an engine for it");
     }
 
+    /// The model used last is history: the next run offers it first and chooses it for nobody.
     #[test]
     fn ac07_the_model_a_window_was_left_on_is_there_after_a_restart_before_any_engine_runs() {
         let root = Root::new();
@@ -2076,13 +2096,16 @@ mod tests {
         host.shutdown(std::time::Duration::from_secs(5));
         drop((page, host));
 
+        write(&root.0.join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog)), &direct_catalog());
         let starts = engine.starts();
         let host = start(&root, &engine, nobody, StartOrder::AfterFirstFrame);
         let mut page = Page::open(&host);
-        assert_eq!(page.models().selected, Some(own.clone()));
+        let models = page.models();
+        assert_eq!(models.choices.first().map(|choice| &choice.key), Some(&own), "it leads the list");
+        assert_eq!((models.selected, models.source), (None, None), "and nobody chose it in this run");
         page.type_into(feature_models::DRAFT_KEY, "你好");
         let waits = SendBlockReason::Preflight(PreflightBlockReason::NotReady);
-        assert_eq!((page.check(), page.models().selected), (SendCheck::Blocked(waits), Some(own)));
+        assert_eq!(page.check(), SendCheck::Blocked(waits));
         assert_eq!(engine.starts(), starts);
     }
 
@@ -2168,7 +2191,7 @@ mod tests {
     fn settings_list(page: &Page) -> Vec<String> {
         let core = page.host.core.borrow();
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(core.windows.get(&page.window).unwrap(), &settings);
+        let props = core.settings_props(core.windows.get(&page.window).unwrap(), &settings, &page.models());
         props.new_chat_options.into_iter().map(|option| option.reference).collect()
     }
 
@@ -2232,7 +2255,7 @@ mod tests {
         let chosen = model_key(ModelSource::Platform, PLATFORM, dropped);
         host.models_action(page.window, ModelsAction::Select(chosen.clone())).unwrap();
         page.type_into(feature_models::DRAFT_KEY, "你好");
-        assert_eq!(page.check(), SendCheck::Ready { model: chosen.engine_ref(), variant: None });
+        assert_eq!(page.check(), SendCheck::Ready { model: Some(chosen.engine_ref()), variant: None });
 
         host.apply_platform_catalog_bytes(&catalog_bytes(&[kept])).unwrap();
         page.settle();

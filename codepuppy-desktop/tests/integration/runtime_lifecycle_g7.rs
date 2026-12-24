@@ -73,8 +73,8 @@ use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
+use codepuppy_ui::Command;
 use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, Mods, Runtime, Tx};
-use codepuppy_ui::{Command, ThemeChoice};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use packages::{content, definition, install, pid};
@@ -1379,7 +1379,7 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(others(&host).len(), 1, "one press opens one window");
     let shell = others(&host).remove(0);
     let second = shell.window();
-    assert_ne!(host.window(first).unwrap().theme, ThemeChoice::System);
+    assert!(host.window(first).unwrap().theme.is_some());
     assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);

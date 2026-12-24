@@ -1,5 +1,5 @@
 //! Windows: the window scope (ADR-059 `LifecycleScope::Window`). Each window keeps its own page,
-//! theme, locale, model choice, picker, page selections, typed drafts, input-method composition and
+//! theme, locale, picker, page selections, typed drafts, input-method composition and
 //! the leases it holds. Nothing here is a business fact: every window reads the domains' published
 //! facts, so a commit in one window is what every window shows on its next frame, while what one
 //! window types or selects never reaches another.
@@ -11,10 +11,10 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, ElicitationRequestId, PartId,
     SessionId, WindowId, WorkspaceId,
 };
-use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
 use codepuppy_contracts::primitives::{LeaseOwner, Redacted, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_session::ModelPick;
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
@@ -139,7 +139,8 @@ pub struct SavedRules {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
     pub surface: Surface,
-    pub theme: ThemeChoice,
+    /// What the window was switched to for now; without it the window follows the settings.
+    pub theme: Option<ThemeChoice>,
     pub locale: Locale,
     pub picker_open: bool,
 }
@@ -254,10 +255,10 @@ pub(crate) struct WindowState {
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The model this window's user chose; without one the window sends on the default.
-    pub(crate) selected_model: Option<ModelKey>,
-    /// The reasoning variant this window's user asked for; it applies while the model lists it.
-    pub(crate) selected_variant: Option<ReasoningVariantId>,
+    /// The number of the settings edit that picks a scheme in this window and ends its switch once saved.
+    pub(crate) scheme_edit: Option<u64>,
+    /// The model picked while the window had no chat yet: the first new chat it gets takes it over.
+    pub(crate) early_pick: Option<ModelPick>,
     /// What the window typed into the open model picker's search field.
     pub(crate) picker_query: String,
     /// The custom endpoint the window is adding or editing; `None` while its form is closed.
@@ -324,8 +325,8 @@ impl WindowState {
             saved_rules: None,
             memory: WindowMemory::default(),
             chat,
-            selected_model: None,
-            selected_variant: None,
+            scheme_edit: None,
+            early_pick: None,
             picker_query: String::new(),
             custom_provider_form: None,
             workspace_folder_input: String::new(),
@@ -401,13 +402,29 @@ impl WindowState {
         }
     }
 
+    /// Switches this window to the other of light and dark for now; `saved` is the scheme of the settings.
+    /// A scheme picked here before and still on its way to the disk does not end this later switch.
+    pub(crate) fn switch_scheme(&mut self, saved: ThemeChoice) {
+        let system_dark = self.presented.as_ref().is_some_and(|presented| presented.system_dark);
+        self.summary.theme = Some(self.summary.theme.unwrap_or(saved).toggled(system_dark));
+        self.scheme_edit = None;
+    }
+
+    /// The settings edit `seq` of this window was saved. If it picked the scheme, the window follows the
+    /// settings from now on.
+    pub(crate) fn scheme_saved(&mut self, seq: u64) {
+        if self.scheme_edit == Some(seq) {
+            self.scheme_edit = None;
+            self.summary.theme = None;
+        }
+    }
+
     /// Forgets everything the window typed, selected or was told after the data root was emptied;
     /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
     pub(crate) fn reset_after_data_clear(&mut self) {
         self.memory = WindowMemory::default();
         self.saved_rules = None;
-        self.selected_model = None;
-        self.selected_variant = None;
+        self.early_pick = None;
         self.picker_query.clear();
         self.custom_provider_form = None;
         self.workspace_folder_input.clear();
@@ -504,13 +521,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_saved_scheme_ends_the_switch_it_was_picked_over_and_not_a_later_one() {
+        let summary =
+            WindowSummary { surface: Surface::Settings, theme: None, locale: Locale::ZhCn, picker_open: false };
+        let mut state = WindowState::new(summary, None);
+        state.switch_scheme(ThemeChoice::Dark);
+        assert_eq!(state.summary.theme, Some(ThemeChoice::Light));
+        state.scheme_edit = Some(7);
+        state.scheme_saved(6);
+        assert_eq!(state.summary.theme, Some(ThemeChoice::Light), "an earlier edit was not the pick");
+        state.scheme_saved(7);
+        assert_eq!(state.summary.theme, None);
+
+        // Switched again while the next pick was on its way to the disk: the last thing done holds.
+        state.scheme_edit = Some(8);
+        state.switch_scheme(ThemeChoice::System);
+        state.scheme_saved(8);
+        assert_eq!(state.summary.theme, Some(ThemeChoice::Dark));
+    }
+
+    #[test]
     fn a_data_clear_forgets_every_page_draft_and_selection_of_the_window() {
-        let summary = WindowSummary {
-            surface: Surface::Workspace,
-            theme: ThemeChoice::System,
-            locale: Locale::ZhCn,
-            picker_open: false,
-        };
+        let summary =
+            WindowSummary { surface: Surface::Workspace, theme: None, locale: Locale::ZhCn, picker_open: false };
         let mut state = WindowState::new(summary, None);
         state.custom_provider_form = Some(CustomProviderForm::default());
         state.set_page_text(PageTextField::CustomProvider(CustomProviderField::ApiKey), String::from("sk-typed"));

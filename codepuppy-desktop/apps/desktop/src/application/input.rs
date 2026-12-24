@@ -191,7 +191,7 @@ impl DesktopHost {
             return None;
         }
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(state, &settings);
+        let props = core.settings_props(state, &settings, &core.window_models(window));
         if !props.editable(field) {
             return None;
         }

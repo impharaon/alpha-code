@@ -994,7 +994,7 @@ impl World {
     pub fn config(&self, workspace: Option<CanonicalDirectory>) -> HostConfig {
         let account =
             AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
-        HostConfig { workspace, account, catalog: CatalogFacts::default(), locale: Locale::EnUs }
+        HostConfig { workspace, account, catalog: CatalogFacts::shipped(), locale: Locale::EnUs }
     }
 
     pub fn compose(&self) -> ComposedHost {
@@ -1268,7 +1268,7 @@ pub fn ready_to_chat(world: &World, rt: &mut Runtime<WindowShell>, subject: &str
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
     choose(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host_of(rt).models_snapshot().send_block, None);
+    assert_eq!(host_of(rt).window_models(id_of(rt)).send_block, None);
     go(rt, Surface::Conversation);
 }
 

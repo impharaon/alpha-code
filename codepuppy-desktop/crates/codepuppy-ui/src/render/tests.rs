@@ -807,7 +807,7 @@ fn code_and_terminal_text_keep_their_columns_and_body_text_does_not() {
 fn the_fonts_of_the_settings_reach_body_code_and_terminal_text() {
     let font = |sans: &str, mono: &str, terminal: &str| {
         let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
-        AppearanceSettings { font_size: 14, sans, mono, terminal }
+        AppearanceSettings { font_size: 14, sans, mono, terminal, color_scheme: ThemeChoice::System }
     };
     // `ui-monospace` and `Inter` are there on every computer; which one is drawn shows in the columns. A
     // name may be a list, as in CSS.

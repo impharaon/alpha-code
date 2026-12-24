@@ -97,12 +97,13 @@ use self::approval_desk::{
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::{HostAbort, HostApply, ScheduleTicker};
 use self::cloud::CloudHost;
+use self::data_clear::{ClearReceipt, ClearTicket, DataClear};
 use self::engine_events::EngineNews;
 use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
-use self::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState, ShutAnswers};
+use self::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
 use self::startup::{ExtensionsRestore, HeldSend, StagedStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
@@ -116,6 +117,7 @@ mod capabilities;
 mod cloud;
 mod conversation;
 mod customization;
+mod data_clear;
 mod engine_events;
 mod engine_use;
 pub mod extensions_host;
@@ -337,6 +339,8 @@ enum HostJob {
     Folder,
     /// The read that catches up with a session after events of it were missed.
     SessionRead { session: SessionId },
+    /// A step of the clear a window pressed for ([`data_clear`]).
+    DataClear(ClearTicket),
     /// Work a use case settles itself ([`HostCore::submit_lane_work`]). `on_abort` puts back what the
     /// use case marked as on its way.
     Work { lane: LaneName, on_abort: Option<HostAbort> },
@@ -437,7 +441,7 @@ impl HostJob {
             Self::Account => LaneName::Account,
             Self::Cloud => LaneName::Cloud,
             Self::Folder => LaneName::Folder,
-            Self::SessionRead { .. } => LaneName::Engine,
+            Self::SessionRead { .. } | Self::DataClear(_) => LaneName::Engine,
             Self::Work { lane, .. } => *lane,
             Self::Approval | Self::FenceAdvance => LaneName::Decision,
             Self::Automation => LaneName::Automation,
@@ -495,6 +499,8 @@ enum HostOutcome {
     Folder(Result<(WorkspaceId, CanonicalDirectory), HostError>),
     /// What the engine holds of a session; `None` when that engine was gone.
     SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
+    /// How the step of [`HostJob::DataClear`] ended.
+    DataClear(ClearReceipt),
     /// What the work of [`HostJob::Work`] found, as the change it makes to the host.
     Apply(HostApply),
     /// The worker ended before this job did: what it changed is read back, never assumed.
@@ -545,12 +551,7 @@ struct ApplicationScope {
     app_state: AppStateFileStore,
     /// The one-click data clear of the data root.
     wiper: DataRootWiper,
-    clear: DataClearCoordinator,
-    /// Keeps the questions of engines out while a clear begun by [`DesktopHost::begin_clear`] runs.
-    answers_shut: Option<ShutAnswers>,
-    /// What [`HostCore::submitted`] was as the last wipe was queued; `None` when other work was still
-    /// on its way then.
-    wiped_at: Option<u64>,
+    clear: DataClear,
     /// Links from the operating system waiting for, or delivered to, a ready window.
     deep_links: DeepLinkQueue,
     /// Memory reads and writes run on this lane, off the frame and input path.
@@ -915,9 +916,7 @@ impl DesktopHost {
         let app = ApplicationScope {
             app_state,
             wiper,
-            clear: DataClearCoordinator::default(),
-            answers_shut: None,
-            wiped_at: None,
+            clear: DataClear::default(),
             deep_links: DeepLinkQueue::default(),
             memory,
             memory_scope: MemoryScope::UserPrivate,
@@ -1150,10 +1149,14 @@ impl DesktopHost {
         self.core.borrow().settings.snapshot()
     }
 
-    /// The models domain's published snapshot. Its selection is the last pick of any window; what a
-    /// window shows and sends on is resolved from its own choice.
+    /// The models domain's published snapshot: what a new chat nobody picked a model for runs on.
     pub fn models_snapshot(&self) -> ModelsSnapshot {
         self.core.borrow().models.snapshot().clone()
+    }
+
+    /// The same facts resolved for the chat `window` shows: what its pages show and its sends run on.
+    pub fn window_models(&self, window: WindowId) -> ModelsSnapshot {
+        self.core.borrow().window_models(window)
     }
 
     pub fn session_snapshot(&self) -> SessionSnapshot {
@@ -1161,7 +1164,7 @@ impl DesktopHost {
     }
 
     /// The summary of the published snapshots: a second read-only consumer of both projections. Each
-    /// window's status bar shows the summary of its own model choice.
+    /// window's status bar shows the summary of its own chat's model.
     pub fn status(&self) -> StatusSummary {
         let core = self.core.borrow();
         status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())

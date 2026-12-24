@@ -11,6 +11,7 @@ mod support;
 
 use std::sync::Arc;
 
+use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::primitives::AmbiguousCause;
@@ -49,8 +50,8 @@ fn journey(locale: Locale, system_dark: bool) {
     let root = TempRoot::new("journey", BuildChannel::Dev);
     let host =
         host_in(&root, config(locale), memory_environment(settings, Box::new(registration.clone()), Some(prompts)));
-    let w1 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
-    let w2 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
+    let w1 = host.open_window_with(Surface::Models, locale, None);
+    let w2 = host.open_window_with(Surface::Models, locale, None);
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, system_dark);
     let mut rt2 = runtime(w2, system_dark);
@@ -90,16 +91,15 @@ fn journey(locale: Locale, system_dark: bool) {
     assert!(host.window(id1).unwrap().picker_open);
     press(&mut rt1, "models/picker-option-byok");
     let byok = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
-    let models = host.models_snapshot();
+    let models = host.window_models(id1);
     assert_eq!(models.selected.as_ref(), Some(&byok));
     assert_eq!(models.selected_invalid, None);
     assert_eq!(models.preflight, Some(PreflightBlockReason::ByokNotRegistered));
     assert!(!host.window(id1).unwrap().picker_open);
 
     // The status bar reads both projections as they are.
-    let status = host.status();
-    assert_eq!(status.models, Message::preflight(PreflightBlockReason::ByokNotRegistered));
-    assert_eq!(status.followup, PromptDelivery::Queue);
+    assert_eq!(status_of(&host, id1), Message::preflight(PreflightBlockReason::ByokNotRegistered).key());
+    assert_eq!(host.status().followup, PromptDelivery::Queue);
 
     // mod+enter sends with the follow-up preference; the preflight stops it before the transport.
     key(&mut rt1, Key::Enter, Mods::CMD);
@@ -113,7 +113,7 @@ fn journey(locale: Locale, system_dark: bool) {
     let drawn = rt1.elements().into_iter().any(|info| info.text.as_deref() == Some(blocked));
     assert!(drawn, "the localized block reason is drawn");
     assert_eq!(host.draft(id1), WINDOW1_DRAFT);
-    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&byok));
+    assert_eq!(host.window_models(id1).selected.as_ref(), Some(&byok));
 
     // Switching surfaces, the theme and the font keeps both drafts and the selection.
     press(&mut rt1, Surface::Settings.tab_key());
@@ -122,22 +122,26 @@ fn journey(locale: Locale, system_dark: bool) {
     press(&mut rt1, "settings/tab-appearance");
     let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
     press(&mut rt1, dark_choice);
-    let toggled = host.window(id1).unwrap().theme;
-    assert_ne!(toggled, ThemeChoice::System);
+    settle_writes(&mut rt1);
+    let saved = host.settings_snapshot().ui.unwrap().value.appearance.color_scheme;
+    assert_ne!(saved, ThemeChoice::System);
+    assert_eq!(host.presented(id1).unwrap().theme.choice, saved);
     type_font_size(&mut rt1, 16);
     settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
     key(&mut rt1, Key::Command('2'), Mods::CMD);
     assert_eq!(host.window(id1).unwrap().surface, Surface::Models);
     key(&mut rt1, Key::Command('L'), Mods::CMD | Mods::SHIFT);
-    assert_ne!(host.window(id1).unwrap().theme, toggled, "the theme shortcut toggles the window's theme");
+    let toggled = host.window(id1).unwrap().theme;
+    assert!(toggled.is_some_and(|theme| theme != saved), "the theme shortcut toggles the window's theme");
     assert_eq!(host.draft(id1), WINDOW1_DRAFT);
     assert_eq!(host.draft(id2), WINDOW2_DRAFT);
-    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&byok));
+    assert_eq!(host.window_models(id1).selected.as_ref(), Some(&byok));
     let window2 = host.window(id2).unwrap();
-    assert_eq!((window2.surface, window2.theme), (Surface::Models, ThemeChoice::System));
+    assert_eq!((window2.surface, window2.theme), (Surface::Models, None));
     refresh(&mut rt2);
-    assert_eq!(host.presented(id2).unwrap().font_size, 16, "the other window shows the committed font");
+    let other = host.presented(id2).unwrap();
+    assert_eq!((other.font_size, other.theme.choice), (16, saved), "the other window shows what was committed");
     assert_eq!(text_of(&rt2, "models/draft:text").as_deref(), Some(WINDOW2_DRAFT));
 
     // Keyboard users reach the composer controls with Tab.
@@ -151,10 +155,10 @@ fn journey(locale: Locale, system_dark: bool) {
     registration.set_ready(&[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
     host.refresh_models().unwrap();
     refresh(&mut rt1);
-    assert_eq!(host.models_snapshot().preflight, None);
+    assert_eq!(host.window_models(id1).preflight, None);
     assert!(!has_key(&host.page(id1).unwrap(), "models/send-blocked"));
     assert!(element(&rt1, "models/send-blocked").is_none());
-    assert_eq!(host.status().models, Message::StatusReady);
+    assert_eq!(status_of(&host, id1), Message::StatusReady.key());
 
     // First send: unknown outcome. Sent once, checked read-only once, nothing resent.
     press(&mut rt1, "models/send");
@@ -246,6 +250,14 @@ fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
 
 /// One window over a host whose engine registered `models`, with an admitting transport.
 /// The data root it lives in is returned too: it must outlive the host.
+/// What the status bar of `window` said of its model in the last frame.
+fn status_of(host: &DesktopHost, window: WindowId) -> &'static str {
+    match host.presented(window).unwrap().status.find("app/status-models") {
+        Some(Node::Notice { message, .. }) => message,
+        other => panic!("{other:?}"),
+    }
+}
+
 fn blocked_send_host(
     models: &[(&str, &str)],
 ) -> (DesktopHost, SwitchableRegistration, Arc<ScriptedTransport>, TempRoot) {
@@ -266,13 +278,13 @@ fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_s
     press(&mut rt, "models/picker");
     press(&mut rt, "models/picker-option-custom");
     let custom = model_key(ModelSource::Custom, "lab", "qwen");
-    assert_eq!(host.models_snapshot().executable_target.as_ref(), Some(&custom));
+    assert_eq!(host.window_models(id).executable_target.as_ref(), Some(&custom));
 
     // The refreshed directory no longer has the endpoint. The preflight alone would let a send
     // through; the domain's send verdict must not.
     registration.set_ready(&[(PLATFORM, "fable")]);
     host.refresh_models().unwrap();
-    let models = host.models_snapshot();
+    let models = host.window_models(id);
     assert_eq!(models.preflight, None);
     assert_eq!(models.executable_target, None);
     assert_eq!(models.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
@@ -287,9 +299,9 @@ fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_s
         alert_message(&host.page(id).unwrap(), "models/send-blocked"),
         Some(Message::selected_invalid(SelectedInvalidReason::ProviderGone).key())
     );
-    assert_eq!(host.status().models, Message::selected_invalid(SelectedInvalidReason::ProviderGone));
+    assert_eq!(status_of(&host, id), Message::selected_invalid(SelectedInvalidReason::ProviderGone).key());
     // The selection stays, and stays on screen with its explanation.
-    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&custom));
+    assert_eq!(host.window_models(id).selected.as_ref(), Some(&custom));
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("lab/qwen"));
     assert!(element(&rt, "models/selected-invalid").is_some());
     assert_eq!(host.draft(id), WINDOW1_DRAFT);
@@ -304,11 +316,12 @@ fn an_account_change_that_loses_credit_blocks_the_send_and_keeps_the_selection()
     press(&mut rt, "models/picker");
     press(&mut rt, "models/picker-option-platform");
     let platform = model_key(ModelSource::Platform, PLATFORM, "fable");
-    assert_eq!(host.models_snapshot().executable_target.as_ref(), Some(&platform));
+    assert_eq!(host.window_models(id).executable_target.as_ref(), Some(&platform));
 
     // The account domain reports that the membership and wallet ran out.
     let broke = codepuppy_models::AccountFacts { account_usable: false, ..signed_in() };
-    let models = host.account_facts_arrived(broke).unwrap();
+    host.account_facts_arrived(broke).unwrap();
+    let models = host.window_models(id);
     assert_eq!(models.preflight, None);
     assert_eq!(models.executable_target, None);
     assert_eq!(models.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::NeedsCredit)));
@@ -322,7 +335,7 @@ fn an_account_change_that_loses_credit_blocks_the_send_and_keeps_the_selection()
         alert_message(&host.page(id).unwrap(), "models/send-blocked"),
         Some(Message::selected_invalid(SelectedInvalidReason::NeedsCredit).key())
     );
-    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&platform));
+    assert_eq!(host.window_models(id).selected.as_ref(), Some(&platform));
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("Fable"));
     assert!(element(&rt, "models/selected-invalid").is_some());
     assert_eq!(host.draft(id), WINDOW1_DRAFT);

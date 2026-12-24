@@ -104,6 +104,7 @@ fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: Some(LastAgent { message_id: MessageId::new(id).unwrap(), agent: agent.map(str::to_owned) }),
+        last_model: None,
     };
     for (id, agent, tier) in [
         ("ses_ask", Some(ASK_AGENT), PermissionTier::Ask),
@@ -168,7 +169,6 @@ fn a_prompt_on_its_way_keeps_the_tier_it_was_sent_with_and_the_choice_made_since
     };
 
     // The new chat became a session: the choice goes along, and the next new chat starts automatic.
-    sessions.bind_submissions(&chat, &started);
     let bound = DraftKey { session: Some(started.clone()), ..chat.clone() };
     assert_eq!(sessions.snapshot().tier(&bound), Some(PermissionTier::FullUnsandboxed));
     assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Auto));

@@ -14,7 +14,7 @@ pub struct WindowRestoreV1 {
     /// The folder the window worked in last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_workspace_dir: Option<CanonicalDirectory>,
-    /// The model the window's user picked; without one the window sends on the default.
+    /// The model used last. The next run lists it first and chooses it for nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_model: Option<ModelKey>,
 }

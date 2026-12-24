@@ -73,8 +73,17 @@ fn save_own_key(host: &DesktopHost) {
 
 /// A signed-in host over `root` whose last engine run registered the platform model.
 fn signed_in_host(root: &TempRoot, outside: &Outside) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
-    outside.engine.registers(&[(PLATFORM, "fable")]);
+    signed_in_host_with(root, outside, &[(PLATFORM, "fable")])
+}
+
+/// [`signed_in_host`] whose last engine run registered `models`.
+fn signed_in_host_with(
+    root: &TempRoot,
+    outside: &Outside,
+    models: &[(&str, &str)],
+) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
+    write_engine_models(&root.compose(), models);
+    outside.engine.registers(models);
     let host = outside.start(root);
     let (window, rt) = open_drawn(&host, Surface::Models);
     sign_in(&host, outside, window, SUBJECT);
@@ -212,7 +221,7 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
     poll_until(&host, "dormancy", |host| engine_states(host).iter().all(|state| *state == RuntimeState::Dormant));
     assert_eq!((host.account_snapshot(), host.settings_snapshot()), before, "reclaiming loses no authorization");
-    assert_eq!(host.status().models, Message::StatusReady, "what the last engine registered is still offered");
+    assert_eq!(host.window_models(window).send_block, None, "what the last engine registered is still offered");
 
     press_send(&host, window, "more work");
     host.flush_background();
@@ -276,6 +285,49 @@ fn an_unconfirmed_prompt_keeps_the_engine_for_as_long_as_its_window_can_look_for
         outside.idle();
         poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
         assert_eq!(outside.engine.prompts.submitted().len(), 1, "it is never sent again");
+    }
+}
+
+/// The first prompt of a chat waits, for the engine to start or for its answer, and the user begins another
+/// new chat. What was sent stays with its own chat and its own model; the late answer neither fills nor
+/// empties the new draft, and the window is not taken out of it.
+#[test]
+fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile() {
+    for (name, starting) in [("late-start", true), ("late-answer", false)] {
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let both = [(PLATFORM, "fable"), (BYOK, "deepseek-chat")];
+        let (host, window, _rt) = signed_in_host_with(&root, &outside, &both);
+        // The platform's model is picked; without a pick a chat runs on the one the user has a key of.
+        save_own_key(&host);
+        let picked = model_key(ModelSource::Platform, PLATFORM, "fable");
+        let gate = if starting { outside.engine.hold_starts() } else { outside.engine.prompts.hold() };
+        press_send(&host, window, "the first chat");
+        poll_until(&host, "the wait", |_| gate.entered() == 1);
+
+        host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        assert_eq!(host.draft(window), "", "{name}: it begins empty");
+        assert_eq!(host.window_models(window).selected, None, "{name}: and without a pick");
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("the second"))).unwrap();
+        gate.open();
+        poll_until(&host, "the first prompt", |host| {
+            outside.engine.prompts.submitted().len() == 1 && host.pending_background_jobs() == 0
+        });
+        assert_eq!(host.draft(window), "the second", "{name}");
+        assert_eq!(host.chat(window).unwrap().session, None, "{name}: the window stays where the user is");
+
+        host.models_action(window, ModelsAction::Send).unwrap();
+        poll_until(&host, "the second prompt", |_| outside.engine.prompts.submitted().len() == 2);
+        host.flush_background();
+        let sent = outside.engine.prompts.submitted();
+        let ran = |at: usize| (sent[at].text.as_str(), sent[at].model.clone());
+        assert_eq!(ran(0), ("the first chat", Some(picked.engine_ref())), "{name}");
+        assert_eq!(ran(1), ("the second", Some(model_ref(BYOK, "deepseek-chat"))), "{name}");
+        assert_ne!(sent[0].session_id, sent[1].session_id, "{name}");
+        assert_eq!(host.chat(window).unwrap().session, sent[1].session_id, "{name}");
+        // The first chat is there to be gone back to, on the model it was started with.
+        host.open_chat_session(window, sent[0].session_id.clone()).unwrap();
+        assert_eq!((host.draft(window), host.window_models(window).selected), (String::new(), Some(picked)), "{name}");
     }
 }
 
@@ -673,6 +725,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     live.histories.lock().unwrap().insert(session.clone(), history);
     live.report(EngineLiveNotification::GapDetected { cursor: None });
@@ -762,6 +815,7 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
         execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     engine.live.histories.lock().unwrap().insert(session.clone(), history);
     host.conversation_action(window, ConversationAction::Stop).unwrap();

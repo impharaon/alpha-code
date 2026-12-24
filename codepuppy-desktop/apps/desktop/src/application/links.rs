@@ -42,6 +42,9 @@ impl HostCore {
                     Some((chat.workspace.clone(), chat.directory.clone()))
                 };
                 let Some((workspace, directory)) = folder.or_else(own) else { return LinkOutcome::Refused(window) };
+                if session_id.is_none() {
+                    self.leave_started_chat(window, workspace.clone());
+                }
                 self.enter_chat(window, workspace, directory, session_id.clone());
                 // A chat of an earlier start is still with the engine only.
                 let read = session_id.as_ref().map_or(Ok(()), |session| self.open_history(window, session));

@@ -123,10 +123,10 @@ impl HostCore {
         for WriteDone { window, seq, effect } in ready {
             let Some(state) = self.windows.get_mut(&window) else { continue };
             match effect {
-                SettingsEffect::Theme(choice) => state.summary.theme = choice,
                 SettingsEffect::Committed { .. } => {
                     // An older edit landing after a newer one was refused does not answer for it.
                     state.settings_error.committed(seq);
+                    state.scheme_saved(seq);
                     // The window now shows its own commit; its next edit is based on it.
                     if let Some(presented) = state.presented.as_mut() {
                         presented.settings.clone_from(&published.ui);
@@ -326,6 +326,10 @@ impl HostCore {
                 self.session_read(session, current.then_some(read).flatten().map(|read| *read));
                 None
             }
+            HostOutcome::DataClear(receipt) => {
+                self.clear_step_ended(receipt);
+                None
+            }
             HostOutcome::Apply(apply) => apply(self, &tag, current),
             HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
         };
@@ -399,6 +403,10 @@ impl HostCore {
             }
             HostJob::SessionRead { session } => {
                 self.session_read(session, None);
+                return None;
+            }
+            HostJob::DataClear(ticket) => {
+                self.clear_step_ended(ticket.lost());
                 return None;
             }
             HostJob::Work { on_abort, .. } => {

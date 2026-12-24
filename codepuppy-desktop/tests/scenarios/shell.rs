@@ -801,6 +801,40 @@ fn chats_that_cannot_be_read_are_asked_for_again() {
     }
 }
 
+/// What another window does to a chat shows in a search that is open here.
+#[test]
+fn an_open_search_follows_what_becomes_of_the_chats() {
+    let (world, _, _roots) = world_with_projects("shell-search-follows", 3);
+    let host = world.start();
+    let [mut here, mut there] = [(); 2].map(|()| window(&host, Surface::Conversation, WINDOW_SIZE.0));
+    for rt in [&mut here, &mut there] {
+        until(rt, "the chats", |rt| element(rt, &chat("ses_shop0")).is_some());
+    }
+    search(&mut here, "shop");
+    let names = |rt: &Runtime<WindowShell>| {
+        let first = |name: String| name.split(',').next().unwrap().to_owned();
+        found(rt).into_iter().map(first).filter(|name| name.contains("Shop") || name.contains("Spring")).collect()
+    };
+    until(&mut here, "the answer", |_| {
+        world.engine.asked("GET /api/fs/find") > 0 && host.pending_background_jobs() == 0
+    });
+    refresh(&mut here);
+    let all: Vec<String> = names(&here);
+    assert_eq!(all, ["Shop 0", "Shop 1", "Shop 2"]);
+    key(&mut here, Key::Down, Mods::NONE);
+    key(&mut here, Key::Down, Mods::NONE);
+
+    choose(&mut there, &actions("ses_shop0"), "Delete");
+    press(&mut there, CONFIRM_KEY);
+    assert!(element(&there, &chat("ses_shop0")).is_none());
+    here.frame(0.0);
+    let left: Vec<String> = names(&here);
+    assert_eq!(left, ["Shop 1", "Shop 2"], "the deleted one can still be chosen");
+    // What was chosen meanwhile stays chosen.
+    key(&mut here, Key::Enter, Mods::NONE);
+    until(&mut here, "the chat that was chosen", |rt| shows(rt, "About Shop 2"));
+}
+
 /// Whether anything drawn reads `words`.
 fn shows_words(rt: &Runtime<WindowShell>, words: &str) -> bool {
     rt.elements().into_iter().any(|info| info.text.as_deref() == Some(words))

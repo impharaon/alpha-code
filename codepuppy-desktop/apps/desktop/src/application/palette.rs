@@ -31,8 +31,8 @@ struct OpenPalette {
     rows: Vec<PaletteEntry>,
     active: usize,
     files: FileSearch,
-    /// The chats of the user were known when it was looked for them.
-    knows_chats: bool,
+    /// The state of the host it was last filled from.
+    filled_at: u64,
 }
 
 /// The search for files. While the next one runs, what the last one found stays.
@@ -98,14 +98,15 @@ impl HostCore {
         let mut own = self.own::<PaletteScope>();
         let Some(open) = own.window(window).and_then(|part| part.open.as_mut()) else { return };
         if open.query.trim() != query.trim() {
-            open.files.has_failed = false;
+            (open.files.has_failed, open.active) = (false, 0);
         }
         open.query = query;
         self.look_for_palette_files(window);
         self.fill_palette(window);
     }
 
-    /// Shows what fits what is typed in `window`. When that is something else than before, the first is active.
+    /// Shows what fits what is typed in `window`. When that is something else than before, the first is active,
+    /// unless the user chose another one that is still there.
     fn fill_palette(&mut self, window: WindowId) {
         let Some(state) = self.windows.get(&window) else { return };
         let Some(open) = &state.parts.palette().open else { return };
@@ -118,11 +119,13 @@ impl HostCore {
         let shown = ranked(&open.query, &items);
         let mut all: Vec<Option<PaletteEntry>> = items.into_iter().zip(targets).map(Some).collect();
         let rows: Vec<PaletteEntry> = shown.into_iter().filter_map(|at| all.get_mut(at)?.take()).collect();
-        let knows_chats = self.conversation.snapshot().projects.is_known();
+        let filled_at = self.kernel.generation;
         if let Some(open) = self.own::<PaletteScope>().window(window).and_then(|part| part.open.as_mut()) {
-            open.knows_chats = knows_chats;
+            open.filled_at = filled_at;
             if open.rows != rows {
-                (open.rows, open.active) = (rows, 0);
+                let chosen = open.rows.get(open.active).filter(|_| open.active > 0);
+                let still = chosen.and_then(|chosen| rows.iter().position(|row| row.1 == chosen.1));
+                (open.rows, open.active) = (rows, still.unwrap_or_default());
             }
         }
         self.windows.redraw(window);
@@ -195,14 +198,11 @@ impl HostCore {
         }
     }
 
-    /// The chats of the user became known while a search was open.
+    /// What an open search finds changed: a chat was deleted or got another name, an extension was removed.
     pub(super) fn follow_palette(&mut self) {
-        if !self.conversation.snapshot().projects.is_known() {
-            return;
-        }
         for window in self.windows.ids() {
             let open = self.windows.get(&window).and_then(|state| state.parts.palette().open.as_ref());
-            if open.is_some_and(|open| !open.knows_chats) {
+            if open.is_some_and(|open| open.filled_at != self.kernel.generation) {
                 self.fill_palette(window);
             }
         }

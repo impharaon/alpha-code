@@ -396,7 +396,6 @@ impl HostCore {
     /// The engine does not have the chat `session` any more, or the user put it away. A window that shows it
     /// begins a new one.
     pub(super) fn chat_gone(&mut self, session: SessionId) {
-        self.kernel.redraw();
         for window in self.windows.ids() {
             if self.chat_session(window).as_ref() == Some(&session) {
                 self.chat_becomes(window, None);
@@ -407,6 +406,7 @@ impl HostCore {
 
     /// Takes the chat `session` off the list of the chats.
     pub(super) fn unlist_chat(&mut self, session: SessionId) {
+        self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::ChatGone { session }).ok();
     }
 

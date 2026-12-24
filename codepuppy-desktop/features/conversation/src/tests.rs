@@ -709,3 +709,82 @@ fn a_question_is_filled_in_and_answered_while_the_chat_stays_usable() {
     let rt = runtime(&late, Locale::ZhCn);
     assert!(shown(&rt, "提问已超时") && rt.find(ELICITATION_SUBMIT).is_none());
 }
+
+/// The lines of the open list count through its groups, and one that cannot be picked is not.
+#[test]
+fn the_open_list_is_picked_from_by_its_position() {
+    let line = |name: &str, enabled| OfferLineView { name: name.to_owned(), detail: String::from("说明"), enabled };
+    let group = |title, lines| OfferGroupView { title: Some(title), hint: None, lines };
+    let offers = OffersView {
+        groups: vec![
+            group(Message::ComposerGroupAdd, vec![line("添加附件", true), line("计划模式", false)]),
+            OfferGroupView {
+                hint: Some(Message::ComposerSearchFiles),
+                ..group(Message::ComposerGroupFiles, Vec::new())
+            },
+            group(Message::ComposerGroupExtensions, vec![line("扩展市场…", true)]),
+        ],
+        marked: 2,
+    };
+    let props = ViewProps { offers: Some(offers), ..ViewProps::new(None) };
+    let tree = view(&props);
+    assert!(matches!(tree.find(OFFERS_MARKED), Some(Node::Text { text, .. }) if text == "↵ 扩展市场…"));
+    assert!(matches!(tree.find("conversation/offers-1:hint"), Some(Node::Notice { .. })));
+    let picks =
+        |group: usize, index| intent_action(&props, UiIntent::Choose { listbox: offer_lines(group).unwrap(), index });
+    assert_eq!(picks(0, 0), Some(FeatureAction::PickOffer(0)));
+    assert_eq!(picks(0, 1), None);
+    assert_eq!(picks(2, 0), Some(FeatureAction::PickOffer(2)));
+    assert_eq!((picks(1, 0), picks(2, 1)), (None, None));
+
+    let nothing = ViewProps { offers: Some(OffersView { groups: Vec::new(), marked: 0 }), ..ViewProps::new(None) };
+    assert!(view(&nothing).find(OFFERS_NONE).is_some());
+    assert!(view(&ViewProps::new(None)).find(OFFERS).is_none());
+    assert_eq!(
+        intent_action(&nothing, UiIntent::Command("conversation.attachment.choose")),
+        Some(FeatureAction::ChooseFiles)
+    );
+}
+
+/// The figures of a chat are offered once there is one, and what is open decides what can be pressed.
+#[test]
+fn what_a_chat_is_as_a_whole_is_shown_where_it_can_be_used() {
+    let pair = |name: &str, detail: &str| (name.to_owned(), detail.to_owned());
+    let press = |props: &ViewProps, command| intent_action(props, UiIntent::Command(command));
+    let nothing = ViewProps::new(None);
+    assert!(view(&nothing).find(INFO_BUTTON).is_none() && view(&nothing).find(CONTEXT_BUTTON).is_none());
+    assert_eq!((press(&nothing, "conversation.info"), press(&nothing, "conversation.context")), (None, None));
+
+    let detail = ContextDetailView {
+        groups: vec![pair("规则与记忆", "1,500"), pair("对话", "3.2 万")],
+        sources: vec![pair("AGENTS.md", "规则  500")],
+        can_compact: false,
+    };
+    let context =
+        ContextView { percent: Some(17), amount: "已用 3.4 万 / 共 20.0 万".into(), detail: Some(detail) };
+    let info = ChatInfoView { figures: Some(Err(Message::ChatInfoGone)), exporting: true, exported: None };
+    let session = Some(SessionId::new("ses_1").unwrap());
+    let mut props = ViewProps { context: Some(context), info: Some(info), ..ViewProps::new(session) };
+    let said = |props: &ViewProps, key| match view(props).find(key) {
+        Some(Node::Text { text, .. }) => Some(text.clone()),
+        _ => None,
+    };
+    assert_eq!(said(&props, CONTEXT_AMOUNT).as_deref(), Some("17%  已用 3.4 万 / 共 20.0 万"));
+    assert_eq!(said(&props, CONTEXT_GROUPS).as_deref(), Some("规则与记忆  1,500\n对话  3.2 万"));
+    assert_eq!(said(&props, CONTEXT_SOURCES).as_deref(), Some("AGENTS.md  规则  500"));
+    assert!(matches!(view(&props).find(COMPACT), Some(Node::Button { enabled: false, .. })));
+    assert!(matches!(view(&props).find(INFO_FIGURES), Some(Node::Notice { .. })));
+    let actions = ["conversation.context", "conversation.context.compact", "conversation.info"];
+    let pressed = |props: &ViewProps| actions.map(|command| press(props, command));
+    assert_eq!(pressed(&props), [Some(FeatureAction::ToggleContext), None, Some(FeatureAction::ToggleInfo)]);
+    assert_eq!(press(&props, "conversation.export.json"), None, "one is on its way");
+
+    props.context.as_mut().unwrap().detail.as_mut().unwrap().can_compact = true;
+    let figures = Some(Ok(vec![pair("消息", "4")]));
+    props.info = Some(ChatInfoView { figures, exporting: false, exported: Some("已导出 /tmp/a.md".into()) });
+    assert_eq!(pressed(&props)[1], Some(FeatureAction::Compact));
+    assert_eq!(press(&props, "conversation.export.json"), Some(FeatureAction::ExportJson));
+    assert_eq!(press(&props, "conversation.export.markdown"), Some(FeatureAction::ExportMarkdown));
+    assert_eq!(said(&props, INFO_FIGURES).as_deref(), Some("消息  4"));
+    assert_eq!(said(&props, EXPORTED).as_deref(), Some("已导出 /tmp/a.md"));
+}

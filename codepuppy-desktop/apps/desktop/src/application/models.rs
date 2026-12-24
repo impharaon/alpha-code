@@ -1408,10 +1408,14 @@ impl DesktopHost {
         let delivery = match action {
             ModelsAction::TogglePicker | ModelsAction::Select(_) | ModelsAction::Picker(_) => return Ok(()),
             ModelsAction::AppendDraft(typed) => {
-                return core.append_draft(&key, &typed);
+                core.append_draft(&key, &typed)?;
+                core.composer_typed(window);
+                return Ok(());
             }
             ModelsAction::DeleteBackward => {
-                return core.delete_backward(&key);
+                core.delete_backward(&key)?;
+                core.composer_typed(window);
+                return Ok(());
             }
             ModelsAction::Reconcile => return core.submit_reconcile(window, key),
             ModelsAction::Send => followup(&settings),

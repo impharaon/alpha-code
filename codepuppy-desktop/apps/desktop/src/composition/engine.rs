@@ -45,8 +45,8 @@ use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, ListedChat, PromptReceipt, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, send_prepared,
+    CallKind, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, ListedChat, PromptReceipt,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall, send_prepared,
 };
 
 use super::PlatformWriteHardening;
@@ -1580,6 +1580,17 @@ impl PromptTransportPort for LazyEngine {
         self.with_engine(demand, |engine| engine.prompts.submit(submission))
             .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
+
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine(demand, |engine| engine.prompts.called(directory, name)).ok().flatten()
+    }
+
+    fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        let demand = EngineDemand::user("conversation.send");
+        self.with_engine(demand, |engine| engine.prompts.call(submission, call))
+            .unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
+    }
 }
 
 impl PromptReconcilePort for LazyEngine {
@@ -1612,6 +1623,7 @@ impl EngineControlPort for LazyEngine {
             EngineControl::Revert { .. } | EngineControl::Unrevert { .. } => {
                 self.with_engine(EngineDemand::user("conversation.edit"), ask).ok()
             }
+            EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::SetDelivery { .. }
             | EngineControl::CancelQueued { .. }

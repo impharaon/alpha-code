@@ -162,6 +162,11 @@ impl SettingsScope {
         self.store.shared_snapshot()
     }
 
+    /// What is remembered, as it is stored.
+    pub(super) fn memory(&self) -> Arc<DesktopMemory> {
+        self.memory.service()
+    }
+
     /// The writes and memory jobs whose end nobody took back.
     pub(super) fn pending(&self) -> usize {
         self.writer.pending() + self.memory.pending()

@@ -53,7 +53,14 @@ pub const ATTACH: &str = "conversation/attach";
 pub const ATTACHED_FILES: &str = "conversation/attached-files";
 /// This page's own command, not one of the application's: attach the file the path field names.
 pub const ATTACH_COMMAND: &str = "conversation.attachment.add";
+/// The button that opens the file dialog of the system.
+pub const CHOOSE_FILES: &str = "conversation/choose-files";
+const CHOOSE_FILES_COMMAND: &str = "conversation.attachment.choose";
 const ATTACH_ROW: &str = "conversation/attach-row";
+/// The list the composer opened, and the line of it the keys are on.
+pub const OFFERS: &str = "conversation/offers";
+pub const OFFERS_MARKED: &str = "conversation/offers-marked";
+pub const OFFERS_NONE: &str = "conversation/offers-none";
 const DOCK: &str = "conversation/dock";
 /// Says that the message waits for the engine and goes out by itself.
 pub const HELD: &str = "conversation/held";
@@ -78,6 +85,31 @@ pub const TIER_BADGE: &str = "conversation/tier-current";
 pub const TIERS: &str = "conversation/tiers";
 /// Says that this system has no sandbox, whatever the tier.
 pub const NO_OS_SANDBOX: &str = "conversation/no-os-sandbox";
+
+/// How full the context of the chat is, and the button that shows with what.
+pub const CONTEXT_BUTTON: &str = "conversation/context";
+const CONTEXT_COMMAND: &str = "conversation.context";
+pub const CONTEXT_AMOUNT: &str = "conversation/context-amount";
+const CONTEXT_DETAIL: &str = "conversation/context-detail";
+/// What fills the context, and what was brought along.
+pub const CONTEXT_GROUPS: &str = "conversation/context-groups";
+pub const CONTEXT_SOURCES: &str = "conversation/context-sources";
+/// The button that has the chat summed up.
+pub const COMPACT: &str = "conversation/context-compact";
+const COMPACT_COMMAND: &str = "conversation.context.compact";
+/// The button that shows the figures of the chat.
+pub const INFO_BUTTON: &str = "conversation/info";
+const INFO_COMMAND: &str = "conversation.info";
+const INFO_DETAIL: &str = "conversation/info-detail";
+pub const INFO_FIGURES: &str = "conversation/info-figures";
+pub const EXPORT_MARKDOWN: &str = "conversation/export-markdown";
+const EXPORT_MARKDOWN_COMMAND: &str = "conversation.export.markdown";
+pub const EXPORT_JSON: &str = "conversation/export-json";
+const EXPORT_JSON_COMMAND: &str = "conversation.export.json";
+/// Where the last export is now.
+pub const EXPORTED: &str = "conversation/exported";
+const RECORD_BAR: &str = "conversation/record-bar";
+const EXPORT_BAR: &str = "conversation/export-bar";
 
 const CHATS_BAR: &str = "conversation/sessions-bar";
 /// The button that starts a new chat.
@@ -298,6 +330,62 @@ pub struct InlineApprovalView {
     pub allow_always: bool,
 }
 
+/// One line of the list the composer opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferLineView {
+    pub name: String,
+    pub detail: String,
+    /// Whether it can be picked.
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferGroupView {
+    /// `None` for what a search left, in the order of how well it fits.
+    pub title: Option<Message>,
+    /// How to find more of them.
+    pub hint: Option<Message>,
+    pub lines: Vec<OfferLineView>,
+}
+
+/// The list the composer opened for a `/` or an `@`. Its lines count through all the groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffersView {
+    pub groups: Vec<OfferGroupView>,
+    /// The line the keys are on.
+    pub marked: usize,
+}
+
+/// How full the context of the chat is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextView {
+    /// `None` when it is not known how much its model takes.
+    pub percent: Option<u64>,
+    pub amount: String,
+    /// What it is filled with; `None` while that is closed.
+    pub detail: Option<ContextDetailView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextDetailView {
+    /// What fills it, and what is left, each with its amount.
+    pub groups: Vec<(String, String)>,
+    /// What the chat was given besides what was said in it, each with its kind.
+    pub sources: Vec<(String, String)>,
+    /// Whether summing up the chat makes room.
+    pub can_compact: bool,
+}
+
+/// The figures of the chat, and its export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatInfoView {
+    /// `None` while they are read. The reason when they cannot be.
+    pub figures: Option<Result<Vec<(String, String)>, Message>>,
+    pub exporting: bool,
+    /// Where the last export is, in words.
+    pub exported: Option<String>,
+}
+
 /// A past chat to go back to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatView {
@@ -326,6 +414,12 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// The list over the composer; `None` while it is closed.
+    pub offers: Option<OffersView>,
+    /// `None` while it is not known.
+    pub context: Option<ContextView>,
+    /// `None` while they are closed.
+    pub info: Option<ChatInfoView>,
     /// The path typed into the attachment field.
     pub attachment_input: String,
     pub submission: SubmissionState,
@@ -362,6 +456,9 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            offers: None,
+            context: None,
+            info: None,
             attachment_input: String::new(),
             submission: SubmissionState::Idle,
             tier: Some(PermissionTier::default()),
@@ -498,6 +595,18 @@ pub enum FeatureAction {
     AnswerApproval(ApprovalAnswer),
     /// Attach the file the path field names.
     Attach,
+    /// Ask the system for files to attach.
+    ChooseFiles,
+    /// Pick this line of [`ViewProps::offers`].
+    PickOffer(usize),
+    /// Show what fills the context, or close that again.
+    ToggleContext,
+    /// Sum up the chat to make room.
+    Compact,
+    /// Show the figures of the chat, or close them again.
+    ToggleInfo,
+    ExportMarkdown,
+    ExportJson,
     /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
     RemoveAttachment(usize),
     /// Open the tier selector, or close it again.
@@ -727,6 +836,63 @@ fn attachments_node(props: &ViewProps) -> Option<Node> {
     Some(Node::Row { key: ATTACHMENTS, children })
 }
 
+/// The keys of one group of the open list.
+struct OfferKeys {
+    group: &'static str,
+    hint: &'static str,
+    lines: &'static str,
+}
+
+macro_rules! offer_keys {
+    ($($group:literal)+) => {
+        [$(OfferKeys {
+            group: concat!("conversation/offers-", $group),
+            hint: concat!("conversation/offers-", $group, ":hint"),
+            lines: concat!("conversation/offers-", $group, ":lines"),
+        },)+]
+    };
+}
+
+/// A list has five groups at most.
+const OFFER_GROUPS: [OfferKeys; 5] = offer_keys!("0" "1" "2" "3" "4");
+const PICK_BUTTON: ActionListButton = ActionListButton { part: "pick", message: Message::ComposerPick.key() };
+
+/// The key of the lines of the group at `index` of the open list.
+pub fn offer_lines(index: usize) -> Option<&'static str> {
+    OFFER_GROUPS.get(index).map(|keys| keys.lines)
+}
+
+fn offers_node(offers: &OffersView) -> Node {
+    let line = |line: &OfferLineView| match line.detail.as_str() {
+        "" => line.name.clone(),
+        detail => format!("{}  {detail}", line.name),
+    };
+    let mut children = Vec::new();
+    for (group, keys) in offers.groups.iter().zip(&OFFER_GROUPS) {
+        let mut listed = Vec::new();
+        listed.extend(group.hint.map(|hint| Node::Notice { key: keys.hint, message: hint.key() }));
+        if !group.lines.is_empty() {
+            listed.push(Node::ActionList {
+                key: keys.lines,
+                label_message: group.title.unwrap_or(Message::ComposerOffers).key(),
+                buttons: vec![PICK_BUTTON],
+                entries: group.lines.iter().map(line).collect(),
+                enabled: true,
+            });
+        }
+        children.push(match group.title {
+            Some(title) => Node::Section { key: keys.group, title_message: title.key(), children: listed },
+            None => Node::Column { key: keys.group, children: listed },
+        });
+    }
+    let marked = offers.groups.iter().flat_map(|group| &group.lines).nth(offers.marked);
+    children.push(match marked {
+        Some(marked) => Node::Text { key: OFFERS_MARKED, text: format!("↵ {}", marked.name) },
+        None => Node::Notice { key: OFFERS_NONE, message: Message::ComposerNoMatches.key() },
+    });
+    Node::Column { key: OFFERS, children }
+}
+
 /// The attached files by name, each with its remove button.
 fn attached_files_node(props: &ViewProps) -> Option<Node> {
     (!props.attachments.is_empty()).then(|| Node::ActionList {
@@ -752,7 +918,13 @@ fn attach_node(props: &ViewProps) -> Node {
         command: ATTACH_COMMAND,
         enabled: props.can_attach(),
     };
-    Node::Row { key: ATTACH_ROW, children: vec![field, attach] }
+    let choose = Node::Button {
+        key: CHOOSE_FILES,
+        message: Message::ComposerChooseFiles.key(),
+        command: CHOOSE_FILES_COMMAND,
+        enabled: true,
+    };
+    Node::Row { key: ATTACH_ROW, children: vec![field, attach, choose] }
 }
 
 fn button(command: Command, enabled: bool, key: &'static str) -> Node {
@@ -891,6 +1063,58 @@ fn chats_nodes(props: &ViewProps) -> Vec<Node> {
     nodes
 }
 
+/// Whether the open figures offer an export now.
+fn can_export(props: &ViewProps) -> bool {
+    props.info.as_ref().is_some_and(|info| !info.exporting)
+}
+
+/// Each name with what belongs to it, one to a line.
+fn lines(key: &'static str, of: &[(String, String)]) -> Node {
+    let lines: Vec<String> = of.iter().map(|(name, detail)| format!("{name}  {detail}")).collect();
+    Node::Text { key, text: lines.join("\n") }
+}
+
+/// How full the chat is and what it is as a whole, each with what is open of it.
+fn record_nodes(props: &ViewProps) -> Vec<Node> {
+    let own = |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
+    let mut bar = Vec::new();
+    if let Some(context) = &props.context {
+        let percent = context.percent.map(|percent| format!("{percent}%  ")).unwrap_or_default();
+        bar.push(own(CONTEXT_BUTTON, Message::ContextUsed, CONTEXT_COMMAND, true));
+        bar.push(Node::Text { key: CONTEXT_AMOUNT, text: format!("{percent}{}", context.amount) });
+    }
+    if props.session.is_some() {
+        bar.push(own(INFO_BUTTON, Message::ChatInfo, INFO_COMMAND, true));
+    }
+    if bar.is_empty() {
+        return Vec::new();
+    }
+    let mut nodes = vec![Node::Row { key: RECORD_BAR, children: bar }];
+    if let Some(detail) = props.context.as_ref().and_then(|context| context.detail.as_ref()) {
+        let mut children = vec![lines(CONTEXT_GROUPS, &detail.groups)];
+        if !detail.sources.is_empty() {
+            children.push(lines(CONTEXT_SOURCES, &detail.sources));
+        }
+        children.push(own(COMPACT, Message::ContextCompact, COMPACT_COMMAND, detail.can_compact));
+        nodes.push(Node::Section { key: CONTEXT_DETAIL, title_message: Message::ContextFilling.key(), children });
+    }
+    if let Some(info) = &props.info {
+        let mut children = vec![match &info.figures {
+            None => Node::Notice { key: INFO_FIGURES, message: Message::CommonLoading.key() },
+            Some(Ok(figures)) => lines(INFO_FIGURES, figures),
+            Some(Err(why)) => Node::Notice { key: INFO_FIGURES, message: why.key() },
+        }];
+        let exports = vec![
+            own(EXPORT_MARKDOWN, Message::ChatExportMarkdown, EXPORT_MARKDOWN_COMMAND, !info.exporting),
+            own(EXPORT_JSON, Message::ChatExportJson, EXPORT_JSON_COMMAND, !info.exporting),
+        ];
+        children.push(Node::Row { key: EXPORT_BAR, children: exports });
+        children.extend(info.exported.iter().map(|to| Node::Text { key: EXPORTED, text: to.clone() }));
+        nodes.push(Node::Section { key: INFO_DETAIL, title_message: Message::ChatInfo.key(), children });
+    }
+    nodes
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let mut children = chats_nodes(props);
     children.push(timeline_node(props));
@@ -941,6 +1165,7 @@ pub fn view(props: &ViewProps) -> Node {
     children.extend(attachments_node(props));
     children.extend(attached_files_node(props));
     children.push(attach_node(props));
+    children.extend(props.offers.as_ref().map(offers_node));
     children.push(Node::Textbox {
         key: COMPOSER,
         message: Message::ConversationComposerLabel.key(),
@@ -948,6 +1173,7 @@ pub fn view(props: &ViewProps) -> Node {
         preedit: props.preedit.clone(),
     });
     children.extend(tier_nodes(props));
+    children.extend(record_nodes(props));
     children.push(dock_node(props));
     Node::Column { key: ROOT, children }
 }
@@ -966,6 +1192,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     }
     match intent {
         UiIntent::Command(ATTACH_COMMAND) => props.can_attach().then_some(FeatureAction::Attach),
+        UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
+        UiIntent::Command(CONTEXT_COMMAND) => props.context.as_ref().map(|_| FeatureAction::ToggleContext),
+        UiIntent::Command(COMPACT_COMMAND) => {
+            let detail = props.context.as_ref()?.detail.as_ref()?;
+            detail.can_compact.then_some(FeatureAction::Compact)
+        }
+        UiIntent::Command(INFO_COMMAND) => props.session.as_ref().map(|_| FeatureAction::ToggleInfo),
+        UiIntent::Command(EXPORT_MARKDOWN_COMMAND) => can_export(props).then_some(FeatureAction::ExportMarkdown),
+        UiIntent::Command(EXPORT_JSON_COMMAND) => can_export(props).then_some(FeatureAction::ExportJson),
         UiIntent::Command(TIER_COMMAND) => Some(FeatureAction::ToggleTiers),
         UiIntent::Command(NEW_CHAT_COMMAND) => props.session.as_ref().map(|_| FeatureAction::NewChat),
         UiIntent::Command(CHATS_COMMAND) => Some(FeatureAction::ToggleChats),
@@ -1013,6 +1248,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             } else {
                 Some(FeatureAction::CancelQueued(queued.id.clone()))
             }
+        }
+        UiIntent::Choose { listbox, index } if OFFER_GROUPS.iter().any(|keys| keys.lines == listbox) => {
+            let groups = &props.offers.as_ref()?.groups;
+            let at = OFFER_GROUPS.iter().position(|keys| keys.lines == listbox)?;
+            groups.get(at)?.lines.get(index).filter(|line| line.enabled)?;
+            let before: usize = groups.iter().take(at).map(|group| group.lines.len()).sum();
+            Some(FeatureAction::PickOffer(before + index))
         }
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))

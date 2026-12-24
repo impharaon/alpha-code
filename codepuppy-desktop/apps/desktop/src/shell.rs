@@ -20,9 +20,10 @@ use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_preview::NativeBounds;
 use codepuppy_session::DraftKey;
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
-    WindowSpec, open_window,
+    App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
+    Mods, Runtime, Tx, WindowSpec, open_window,
 };
+use codepuppy_ui::system::{choose_files, choose_place};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NativeSlots, NavTab, Node,
     RenderContext, UiIntent, WindowParts, app_frame, name_menus, press_scope, render_node, render_node_in,
@@ -633,8 +634,10 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 &theme,
             )
             .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
-            .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
-                shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
+            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
+                if !shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+                    shell.host.paste(shell.window, content.text(), tx.focused(), &mut shell.editing);
+                }
             })
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
@@ -647,7 +650,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
-fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
     if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
         std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
@@ -657,6 +660,18 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
     }
     shell.host.run_due_work();
     shell.host.draw_web_views(shell.window, &shell.slots);
+    if let Some(target) = shell.host.take_choosing(shell.window) {
+        let title = shell.host.choosing_title().to_owned();
+        choose_files(tx, title, move |shell: &mut WindowShell, chosen, _| {
+            shell.host.files_chosen(shell.window, target, chosen, &shell.dropped);
+        });
+    }
+    if let Some((export, title)) = shell.host.take_export(shell.window) {
+        let (directory, name) = (export.directory.clone(), export.name.clone());
+        choose_place(tx, title.to_owned(), directory, name, move |shell: &mut WindowShell, place, _| {
+            shell.host.export_placed(shell.window, export, place);
+        });
+    }
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
     shell.refresh_menu();
@@ -677,6 +692,11 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
 
 /// Keys no focused control handled, or every key while nothing has focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // The list over the composer is on top of everything else a key could be for.
+    if shell.host.composer_key(shell.window, event, tx.focused()) {
+        shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
+        return true;
+    }
     // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {

@@ -27,8 +27,15 @@ impl KeptTexts {
 impl ConversationScope {
     pub(in crate::application) fn start(store: UnsentTextsFileStore, is_staged: bool) -> Self {
         let kept = KeptTexts { store, stored: None, is_read: false, is_writing: false };
-        let mut scope =
-            Self { session: SessionService::new(), kept, trusted: None, controls: Vec::new(), waiting: Vec::new() };
+        let mut scope = Self {
+            session: SessionService::new(),
+            kept,
+            trusted: None,
+            controls: Vec::new(),
+            waiting: Vec::new(),
+            offers: BTreeMap::new(),
+            usages: ChatUsages::default(),
+        };
         if !is_staged {
             let texts = scope.kept.store.read();
             scope.unsent_known(texts);

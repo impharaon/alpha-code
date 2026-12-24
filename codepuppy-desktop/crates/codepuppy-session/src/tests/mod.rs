@@ -3,11 +3,13 @@
 
 mod chats;
 mod checkpoint;
+mod composer;
 mod dock;
 mod elicitation;
 mod media_prefetch;
 mod model;
 mod prompt;
+mod record;
 mod recovery;
 mod rows;
 mod service;

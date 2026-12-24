@@ -26,6 +26,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot, SendFailure,
 };
 
+use crate::composer::{ENGINE_AGENT, Picked, SlashCall, Then, mention_parts, slash_call};
 use crate::dock::{CancelQueuedRequest, request_stop};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
@@ -41,9 +42,6 @@ use crate::{
     AttachmentRef, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports, PromptReconcilePort,
     ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
 };
-
-/// The engine's own agent, which works inside the sandbox without a tier of its own.
-const ENGINE_AGENT: &str = "build";
 
 /// Result of one submission attempt as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +118,13 @@ impl PromptReceipt {
 /// Sends `submission` once and, only when the outcome is ambiguous, checks it read-only by its
 /// message id. Never resends and touches no session state, so it can run on any thread.
 pub fn send_prepared(ports: &dyn Ports, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
-    let admission = ports.submit(submission);
+    let call = slash_call(&submission.text);
+    let call = call
+        .and_then(|(name, said)| ports.called(&submission.directory, name).map(|kind| SlashCall { kind, name, said }));
+    let admission = match call {
+        Some(call) => ports.call(submission, &call),
+        None => ports.submit(submission),
+    };
     let ambiguous = matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } });
     let probed = ambiguous.then(|| probe_submission(ports, submission));
     PromptReceipt { admission, probed }
@@ -176,6 +180,7 @@ impl SessionService {
                 draft.variant = variant;
             }),
             Command::SetDraftAgent { key, agent } => self.edit_draft(key, |draft| draft.agent = agent),
+            Command::PickOffer { key, picked } => self.offer_picked(key, picked),
             Command::SelectTier { key, tier } => {
                 self.snapshot.chosen_tiers.insert(key, tier);
             }
@@ -397,7 +402,7 @@ impl SessionService {
     /// `prepared` is not sent: its text and its files are in the draft of its chat, before what was written
     /// there since.
     pub fn give_back(&mut self, prepared: PreparedPrompt) {
-        let PreparedPrompt { key, confirmed: Draft { text, attachments, .. }, .. } = prepared;
+        let PreparedPrompt { key, confirmed: Draft { text, attachments, mentions, .. }, .. } = prepared;
         self.edit_draft(key, |draft| {
             if draft.text.trim().is_empty() {
                 draft.text = text;
@@ -407,6 +412,11 @@ impl SessionService {
             for file in attachments {
                 if !draft.attachments.iter().any(|kept| kept.url == file.url) {
                     draft.attachments.push(file);
+                }
+            }
+            for mention in mentions {
+                if !draft.mentions.contains(&mention) {
+                    draft.mentions.push(mention);
                 }
             }
         });
@@ -602,6 +612,10 @@ impl SessionService {
         let before = draft.text.clone();
         edit(&mut draft);
         let is_typed = draft.text != before;
+        if is_typed {
+            let Draft { text, mentions, .. } = &mut draft;
+            mentions.retain(|mention| text.contains(&mention.written));
+        }
         if draft != Draft::default() {
             self.snapshot.drafts.insert(key.clone(), draft);
         }
@@ -610,6 +624,25 @@ impl SessionService {
             self.snapshot.keep_unsent(&key);
         }
         self.release_attachments(&key);
+    }
+
+    fn offer_picked(&mut self, key: DraftKey, picked: Picked) {
+        let Picked { text, mention, then } = picked;
+        self.edit_draft(key, |draft| {
+            draft.text = text;
+            if let Some(mention) = mention.filter(|mention| !draft.mentions.contains(mention)) {
+                draft.mentions.push(mention);
+            }
+            if let Then::WorkAs(agent) = then {
+                draft.agent = Some(agent);
+            }
+        });
+    }
+
+    /// The agent the next prompt of `key` goes to, by name.
+    pub fn works_as(&self, key: &DraftKey) -> String {
+        let draft = self.snapshot.drafts.get(key).cloned().unwrap_or_default();
+        self.agent_to_name(key, &draft).unwrap_or_else(|| ENGINE_AGENT.to_owned())
     }
 
     /// Adds a file to the draft; an audio or video file with its digest starts or joins its
@@ -696,10 +729,11 @@ impl SessionService {
         previous: Option<&PromptSubmissionSnapshot>,
     ) -> Vec<PromptPartSnapshotV1> {
         let files = draft.parts();
+        let mentioned = mention_parts(&draft.text, &draft.mentions);
         if let Some(previous) = previous {
-            let previous_files: Vec<&PromptPartSnapshotV1> =
-                previous.parts.iter().filter(|part| matches!(part, PromptPartSnapshotV1::File { .. })).collect();
-            if previous.text == draft.text && previous_files.iter().copied().eq(files.iter()) {
+            let is_transcript = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { .. });
+            let before = previous.parts.iter().filter(|part| !is_transcript(part));
+            if previous.text == draft.text && before.eq(files.iter().chain(&mentioned)) {
                 return previous.parts.clone();
             }
         }
@@ -711,6 +745,7 @@ impl SessionService {
                 parts.push(binding.prompt_part());
             }
         }
+        parts.extend(mentioned);
         parts
     }
 

@@ -379,7 +379,7 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     assert_eq!(sent.agent.as_deref(), PermissionTier::ReadOnly.agent_name());
     let names = sent.parts.iter().filter_map(|part| match part {
         PromptPartSnapshotV1::File { filename, .. } => filename.as_deref(),
-        PromptPartSnapshotV1::Text { .. } => None,
+        PromptPartSnapshotV1::Text { .. } | PromptPartSnapshotV1::Agent { .. } => None,
     });
     assert_eq!(names.collect::<Vec<_>>(), ["before.md"]);
     assert_eq!(run.draft(), "as it was pressed, and more", "what was typed since is still there");

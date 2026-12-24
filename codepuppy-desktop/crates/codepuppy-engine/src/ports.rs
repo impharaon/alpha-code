@@ -17,8 +17,8 @@ use codepuppy_contracts::session::{
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_session::{
-    ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort,
-    ReconcileOutcome,
+    CallKind, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, SlashCall,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -270,10 +270,17 @@ impl EngineConnectionHandle {
         Ok(())
     }
 
-    /// The prompt body: text parts follow the user's text, files keep their order.
-    fn prompt_body(&self, submission: &PromptSubmissionSnapshot) -> Result<Value, DefiniteSendError> {
-        let mut texts: Vec<&str> = Some(submission.text.as_str()).filter(|text| !text.is_empty()).into_iter().collect();
+    /// The prompt body: text parts follow the user's text, files keep their order. Of a `call` it has what is
+    /// said to it, and waits its turn like every other one.
+    fn prompt_body(
+        &self,
+        submission: &PromptSubmissionSnapshot,
+        call: Option<&SlashCall<'_>>,
+    ) -> Result<Value, DefiniteSendError> {
+        let said = call.map_or(submission.text.as_str(), |call| call.said);
+        let mut texts: Vec<&str> = Some(said).filter(|text| !text.is_empty()).into_iter().collect();
         let mut files = Vec::new();
+        let mut agents = Vec::new();
         for part in &submission.parts {
             match part {
                 PromptPartSnapshotV1::Text { text } => texts.push(text),
@@ -285,15 +292,30 @@ impl EngineConnectionHandle {
                     }
                     files.push(file);
                 }
+                PromptPartSnapshotV1::Agent { name, start, end, text } => {
+                    let mut agent = json!({ "name": name });
+                    // In what is said to a call the word stands elsewhere.
+                    if call.is_none() {
+                        agent["mention"] = json!({ "start": start, "end": end, "text": text });
+                    }
+                    agents.push(agent);
+                }
             }
         }
-        let mut body = json!({
-            "id": submission.message_id.as_str(),
-            "text": texts.join("\n"),
-            "delivery": delivery_name(submission.delivery),
-        });
-        if !files.is_empty() {
-            body["files"] = Value::Array(files);
+        let delivery = if call.is_some() { PromptDelivery::Queue } else { submission.delivery };
+        let mut body = json!({ "text": texts.join("\n"), "delivery": delivery_name(delivery) });
+        match call {
+            Some(SlashCall { kind: CallKind::Command, name, .. }) => body["name"] = json!(name),
+            Some(SlashCall { kind: CallKind::Skill, name, .. }) => body["skills"] = json!([{ "id": name }]),
+            None => {}
+        }
+        if call.is_none_or(|call| call.kind == CallKind::Skill) {
+            body["id"] = json!(submission.message_id.as_str());
+        }
+        for (field, items) in [("files", files), ("agents", agents)] {
+            if !items.is_empty() {
+                body[field] = Value::Array(items);
+            }
         }
         Ok(body)
     }
@@ -334,6 +356,55 @@ impl EngineConnectionHandle {
     }
 }
 
+impl EngineConnectionHandle {
+    /// Has the engine run a command. It answers without a word of the message it made of it, so nothing can be
+    /// looked up: a command that is not known to have run counts as one that did not.
+    fn run_command(&self, session: &SessionId, body: &Value) -> Result<(), MutationFailure<PromptRefusal>> {
+        match self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "command"], body)) {
+            Effect::Done(_) => Ok(()),
+            Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
+                Err(MutationFailure::definite(PromptRefusal::SessionNotFound))
+            }
+            _ => Err(MutationFailure::definite(PromptRefusal::Invalid)),
+        }
+    }
+
+    /// Sends `submission` once, as the `call` it is or as it was written.
+    fn admit(&self, submission: &PromptSubmissionSnapshot, call: Option<&SlashCall<'_>>) -> PromptAdmission {
+        let is_command = call.is_some_and(|call| call.kind == CallKind::Command);
+        let send = || -> Result<(), SendFailure> {
+            let definite = |error| SendFailure::Definite { error };
+            // Everything that can be refused here is refused before the first request.
+            let session = submission.session_id.as_ref().ok_or(definite(DefiniteSendError::InvalidRequest))?;
+            let directory = self.directories().to_engine(&submission.directory);
+            let directory = directory.map_err(|_| definite(DefiniteSendError::InvalidRequest))?;
+            let body = self.prompt_body(submission, call).map_err(definite)?;
+            let info = self.ensure_session(session, &directory).map_err(|refusal| match refusal {
+                SessionRefusal::Missing => definite(DefiniteSendError::SessionNotFound),
+                SessionRefusal::Invalid => definite(DefiniteSendError::InvalidRequest),
+                SessionRefusal::Unavailable => definite(DefiniteSendError::Conflict),
+                // This attempt sent no prompt, but an earlier one under the same id may have been
+                // admitted: calling it refused would forget that.
+                SessionRefusal::Unanswered(cause) => {
+                    SendFailure::Ambiguous { correlation_id: submission.message_id.as_str().to_owned(), cause }
+                }
+            })?;
+            self.select(session, &info, submission).map_err(definite)?;
+            let sent = if is_command { self.run_command(session, &body) } else { self.post_prompt(session, &body) };
+            sent.map_err(|failure| match failure {
+                MutationFailure::Definite { error } => definite(error.into()),
+                MutationFailure::Ambiguous { correlation_id, cause } => {
+                    SendFailure::Ambiguous { correlation_id, cause }
+                }
+            })
+        };
+        match send() {
+            Ok(()) => PromptAdmission::Admitted,
+            Err(failure) => PromptAdmission::Rejected { failure },
+        }
+    }
+}
+
 /// Why a prompt was definitely not admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PromptRefusal {
@@ -357,35 +428,16 @@ impl From<PromptRefusal> for DefiniteSendError {
 
 impl PromptTransportPort for EngineConnectionHandle {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
-        let send = || -> Result<(), SendFailure> {
-            let definite = |error| SendFailure::Definite { error };
-            // Everything that can be refused here is refused before the first request.
-            let session = submission.session_id.as_ref().ok_or(definite(DefiniteSendError::InvalidRequest))?;
-            let directory = self.directories().to_engine(&submission.directory);
-            let directory = directory.map_err(|_| definite(DefiniteSendError::InvalidRequest))?;
-            let body = self.prompt_body(submission).map_err(definite)?;
-            let info = self.ensure_session(session, &directory).map_err(|refusal| match refusal {
-                SessionRefusal::Missing => definite(DefiniteSendError::SessionNotFound),
-                SessionRefusal::Invalid => definite(DefiniteSendError::InvalidRequest),
-                SessionRefusal::Unavailable => definite(DefiniteSendError::Conflict),
-                // This attempt sent no prompt, but an earlier one under the same id may have been
-                // admitted: calling it refused would forget that.
-                SessionRefusal::Unanswered(cause) => {
-                    SendFailure::Ambiguous { correlation_id: submission.message_id.as_str().to_owned(), cause }
-                }
-            })?;
-            self.select(session, &info, submission).map_err(definite)?;
-            self.post_prompt(session, &body).map_err(|failure| match failure {
-                MutationFailure::Definite { error } => definite(error.into()),
-                MutationFailure::Ambiguous { correlation_id, cause } => {
-                    SendFailure::Ambiguous { correlation_id, cause }
-                }
-            })
-        };
-        match send() {
-            Ok(()) => PromptAdmission::Admitted,
-            Err(failure) => PromptAdmission::Rejected { failure },
-        }
+        self.admit(submission, None)
+    }
+
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
+        let folder = self.directories().to_engine(directory).ok()?;
+        self.called_in(&folder, name).ok().flatten()
+    }
+
+    fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
+        self.admit(submission, Some(call))
     }
 }
 
@@ -451,6 +503,9 @@ impl EngineControlPort for EngineConnectionHandle {
             EngineControl::Revert { session, message } => self.revert(session, message),
             EngineControl::Unrevert { session } => {
                 self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "revert"]))
+            }
+            EngineControl::Compact { session } => {
+                self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})))
             }
             // Neither the engine's routes nor the control pipe carries a transcript request: the
             // host has the cloud make transcripts (`application/cloud.rs`) and asks no engine for one.

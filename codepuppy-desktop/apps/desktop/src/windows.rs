@@ -12,6 +12,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
+use codepuppy_session::composer::Offer;
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
@@ -65,6 +66,8 @@ pub struct Presented {
     pub elicitation: Option<ElicitationRequestId>,
     /// The past chats the window listed: a press finds its chat by position.
     pub chats: Option<Vec<feature_conversation::ChatView>>,
+    /// The lines of the list the composer had open: a press finds its line by position.
+    pub offers: Option<Vec<Offer>>,
     /// What the page was drawn from while it was the workspace page.
     pub workspace: Option<Arc<PresentedWorkspace>>,
 }

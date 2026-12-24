@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 pub mod chats;
+pub mod composer;
 pub mod dock;
 pub mod elicitation;
 pub mod engine_control;
 pub mod media_prefetch;
 pub mod prompt;
+pub mod record;
 pub mod recovery;
 pub mod service;
 pub mod timeline;
@@ -32,6 +34,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
+pub use composer::{CallKind, SlashCall};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
@@ -74,6 +77,8 @@ pub struct Draft {
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
+    /// What was picked from the list for the text. It goes along while the text still says it.
+    pub mentions: Vec<composer::Mention>,
 }
 
 impl Draft {
@@ -312,6 +317,11 @@ pub enum Command {
         attachment: AttachmentRef,
         content: Option<Sha256Digest>,
     },
+    /// Something was picked from the list of the composer.
+    PickOffer {
+        key: DraftKey,
+        picked: composer::Picked,
+    },
     /// Adds a file to a draft while its content is still being read. [`Command::AttachmentRead`]
     /// ends the reading.
     AttachUnread {
@@ -440,6 +450,15 @@ pub enum ReconcileOutcome {
 /// Sends one submission to the engine and reports its admission.
 pub trait PromptTransportPort: Send + Sync {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission;
+    /// What a message in `directory` calls by `name`. `None` when nothing there is called so, or when the
+    /// engine does not say: it is sent as it was written then.
+    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Option<CallKind> {
+        None
+    }
+    /// Sends `submission` as `call`. What became of a command cannot be looked up, so its answer is definite.
+    fn call(&self, submission: &PromptSubmissionSnapshot, _call: &SlashCall<'_>) -> PromptAdmission {
+        self.submit(submission)
+    }
 }
 
 /// Read-only check whether a message was admitted (inbox, exact message read, in-flight

@@ -32,6 +32,8 @@ use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSub
 pub(crate) mod connectors;
 pub(crate) mod directories;
 pub(crate) mod history;
+mod offers;
+mod records;
 
 pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,

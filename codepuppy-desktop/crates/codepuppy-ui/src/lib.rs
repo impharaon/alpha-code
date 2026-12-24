@@ -38,8 +38,8 @@ pub mod host {
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
     };
-    // Dialogs, the share sheet and the events `system` puts into words.
-    pub use rune::{FileDialogOptions, PowerEvent, Share};
+    // Dialogs, the clipboard, the share sheet and the events `system` puts into words.
+    pub use rune::{ClipboardContent, ClipboardImage, FileDialogOptions, PowerEvent, Share};
 }
 
 pub use commands::{

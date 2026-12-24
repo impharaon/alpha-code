@@ -10,6 +10,7 @@ pub mod browser;
 pub mod catalog;
 pub mod cloud;
 pub mod http;
+mod proxy_script;
 #[cfg(test)]
 pub(crate) mod test_server;
 pub mod upload;

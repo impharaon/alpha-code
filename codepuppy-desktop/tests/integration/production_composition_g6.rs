@@ -22,7 +22,7 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1918,6 +1918,91 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
 
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
     run(2, "echo done=1.");
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+}
+
+/// What the policy lets through goes on the way the user has set up: with the proxy of theirs, which looks the
+/// names up, for the engine and what it starts as for a terminal. Only a process of its own can have the
+/// variables of one, so the test starts itself again.
+#[test]
+fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
+    let name = "an_engine_and_a_terminal_leave_through_the_proxy_of_the_user";
+    const INNER: &str = "CODEPUPPY_G6_BEHIND_A_PROXY";
+    if std::env::var_os(INNER).is_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tell, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let mut first = String::new();
+                let mut head = BufReader::new(&client);
+                head.read_line(&mut first).ok();
+                while head.read_line(&mut String::new()).is_ok_and(|count| count > 2) {}
+                tell.send(first.trim_end().to_owned()).ok();
+                (&client).write_all(b"HTTP/1.1 200 OK\r\n\r\n").ok();
+            }
+        });
+        let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
+        for variable in ["ALL_PROXY", "all_proxy", "https_proxy", "NO_PROXY", "no_proxy"] {
+            inner.env_remove(variable);
+        }
+        let ran = inner.args(["--exact", name, "--nocapture"]).env(INNER, "1").env("HTTPS_PROXY", address).output();
+        let ran = ran.unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        let heard: Vec<String> = heard.try_iter().collect();
+        assert_eq!(heard, ["CONNECT relay.invalid:443 HTTP/1.1"; 2], "the engine, then the terminal: {said}");
+        return;
+    }
+    let (root, outside) = (TempRoot::new("g6-user-proxy", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    // Only the way out is that of this computer: its key store and its browser are not touched.
+    let way_out = HostSeams::system(&root.layout(), CountingEngine::managed(), |_| None).unwrap().egress_listener;
+    let seams = HostSeams { egress_listener: way_out, ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
+    let relay = json!({ "v": 1, "providers": [
+        { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.invalid/v1", "models": ["m"] },
+    ] });
+    let set_up = composed.composition.custom_providers.path();
+    std::fs::create_dir_all(set_up.parent().unwrap()).unwrap();
+    std::fs::write(set_up, relay.to_string()).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let fence = egress.proxy().current_fence();
+    let start = EngineStart {
+        purpose: EnginePurpose::Interactive,
+        account_epoch: fence.account_epoch,
+        generation: fence.engine_generation,
+        cancel: CancelFlag::default(),
+    };
+    let mut engine = connect(&egress.way_out(&start).unwrap().unwrap(), "relay.invalid:443");
+    let mut answer = [0; 12];
+    engine.read_exact(&mut answer).unwrap();
+    assert_eq!(String::from_utf8_lossy(&answer), "HTTP/1.1 200");
+
+    let pty = composed.environment.pty.clone().unwrap();
+    let lease = ResourceLease {
+        lease_id: LeaseId::new(1),
+        owner: LeaseOwner::Application,
+        generation: LeaseGeneration::new(1),
+    };
+    let script = "curl -s -m 10 -w 'proxy said %{http_connect}.' https://relay.invalid/; sleep 60";
+    let spec = PtySessionSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        working_dir: outside.folder.path.clone(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        size: PtySize { columns: 200, rows: 24 },
+    };
+    let session = pty.open(&lease, &spec).unwrap();
+    let (mut text, until) = (String::new(), Instant::now() + Duration::from_secs(20));
+    while !text.contains("proxy said 200.") {
+        assert!(Instant::now() < until, "{text}");
+        for chunk in pty.take_output(session).unwrap() {
+            text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
 }
 

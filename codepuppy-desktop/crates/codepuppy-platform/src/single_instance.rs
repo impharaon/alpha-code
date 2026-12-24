@@ -15,7 +15,8 @@
 //! The door is a socket in a folder of this user, outside the data root: clearing the data empties the
 //! root, and a socket's path is short. Systems without such sockets have one on the loopback interface,
 //! which only a launch that can read this user's note about it gets through. Beside it the first process
-//! notes what it starts on the root, so that the next one ends what it left if it died.
+//! notes what it starts on the root, so that the next one ends what it left if it died. A note may get lost
+//! or never be written, so what is started also carries the mark of the root ([`RootOwnership::mark`]).
 
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{constant_time_eq, sha256};
 use crate::fs_identity::{DirectoryIdentity, directory_identity};
-use crate::process::{StartedProcess, end_left_behind};
+use crate::process::{StartedProcess, end_left_behind, started_with};
 
 #[cfg(any(not(unix), test))]
 mod loopback;
@@ -131,10 +132,15 @@ fn own<D: Door>(door: &Arc<D>, root: &DirectoryIdentity) -> io::Result<Option<Ro
 
 fn door_of(root: &Path) -> io::Result<(DirectoryIdentity, SystemDoor)> {
     let root = directory_identity(root)?;
-    // One directory has one name here, whichever path led to it.
-    let name = sha256(format!("{}:{}", root.device, root.inode).as_bytes()).to_hex();
-    let door = SystemDoor::of(&root.canonical, name.get(..32).unwrap_or(&name))?;
+    let door = SystemDoor::of(&root.canonical, &name_of(&root))?;
     Ok((root, door))
+}
+
+/// One directory has one name here, whichever path led to it.
+fn name_of(root: &DirectoryIdentity) -> String {
+    let mut name = sha256(format!("{}:{}", root.device, root.inode).as_bytes()).to_hex();
+    name.truncate(32);
+    name
 }
 
 /// How the processes of one data root find each other.
@@ -214,11 +220,12 @@ struct Owned {
 }
 
 /// The processes noted beside the door.
-#[derive(Default)]
 struct Children {
     /// Of a process that had this place before. Nobody saw them end.
     left: Vec<StartedProcess>,
     own: Vec<StartedProcess>,
+    /// The system was asked for those that nobody noted.
+    asked: bool,
 }
 
 impl std::fmt::Debug for RootOwnership {
@@ -232,7 +239,7 @@ impl RootOwnership {
         let notes = door.notes().ok();
         let noted = notes.as_deref().and_then(|notes| std::fs::read(notes).ok());
         let left = noted.and_then(|noted| serde_json::from_slice(&noted).ok()).unwrap_or_default();
-        let children = Mutex::new(Children { left, own: Vec::new() });
+        let children = Mutex::new(Children { left, own: Vec::new(), asked: false });
         Self(Arc::new(Owned { root: root.clone(), notes, children, _hold: hold }))
     }
 
@@ -240,6 +247,12 @@ impl RootOwnership {
     pub fn is_of(&self, path: &Path) -> bool {
         let Owned { root, .. } = &*self.0;
         directory_identity(path).is_ok_and(|other| (other.device, other.inode) == (root.device, root.inode))
+    }
+
+    /// What every process that is started on the data root carries on its command line, so that the next
+    /// process finds it without a note. No other root has the same.
+    pub fn mark(&self) -> String {
+        format!("codepuppy-root:{}", name_of(&self.0.root))
     }
 
     /// Notes that this process started `pid` on the data root, as the leader of a tree of its own, so that
@@ -255,7 +268,14 @@ impl RootOwnership {
     pub fn end_left_behind(&self, grace: Duration) -> bool {
         // Whoever asks meanwhile waits: until they have gone nothing may start in their place.
         let mut children = lock(&self.0.children);
-        if children.left.is_empty() {
+        let Children { left, asked, .. } = &mut *children;
+        // Once: whatever is started from now on is this process's.
+        if !*asked && let Some(mut found) = started_with(&self.mark()) {
+            *asked = true;
+            left.retain(|noted| found.iter().all(|found| found.pid() != noted.pid()));
+            left.append(&mut found);
+        }
+        if left.is_empty() {
             return true;
         }
         if !end_left_behind(&children.left, grace) {
@@ -266,8 +286,8 @@ impl RootOwnership {
         true
     }
 
-    /// Without the note a child still ends by itself, as it finds out that nobody runs it any more.
-    fn note(&self, Children { left, own }: &Children) {
+    /// Without the note the next process finds a child by its mark.
+    fn note(&self, Children { left, own, .. }: &Children) {
         let Some(notes) = &self.0.notes else { return };
         let noted: Vec<_> = left.iter().chain(own).collect();
         let Ok(noted) = serde_json::to_vec(&noted) else { return };

@@ -88,7 +88,8 @@ pub(super) fn process(spec: &ManagedEngineSpec, bridge: &str) -> ProcessSpec {
     let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &spec.runtime;
     let command = ProcessSpec::new(program, &spec.working_directory)
         .arg("--eval")
-        .arg(bridge)
+        // In front of the script, so that the engine finds nothing new among its arguments.
+        .arg(format!("// {}\n{bridge}", spec.root_mark))
         .arg("--")
         .arg(spec.entry.as_os_str());
     variables(spec, |name| std::env::var_os(name))

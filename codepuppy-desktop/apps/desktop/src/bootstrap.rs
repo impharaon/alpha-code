@@ -24,7 +24,7 @@ use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
 use crate::composition::engine::{EngineActivatorPort, EngineStart};
-use crate::composition::managed_engine::ManagedEngineActivator;
+use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
@@ -370,12 +370,17 @@ pub(crate) fn application(
 ) -> Result<App<WindowShell>, LaunchError> {
     // Quitting leaves behind what does not end in time, and that may still write. The place is free when
     // this process has ended, not before.
-    std::mem::forget(instance.ownership().clone());
+    let ownership = instance.ownership().clone();
+    std::mem::forget(ownership.clone());
     let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
-    Ok(host.open_window(Surface::Models).app(WINDOW_TITLE))
+    // Nobody waits for it: a start of an engine tries again.
+    let ends_what_is_left = move || {
+        end_engines_left_behind(&ownership);
+    };
+    Ok(host.open_window(Surface::Models).once_drawn(ends_what_is_left).app(WINDOW_TITLE))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the

@@ -38,6 +38,9 @@ use crate::windows::{PageTextField, WINDOW_SIZE};
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
+/// How long what waits for the first frame of a window waits at most.
+const DRAWN_WITHIN: Duration = Duration::from_secs(5);
+
 /// Title of a headless window; nothing shows it.
 const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 
@@ -309,6 +312,10 @@ pub struct WindowShell {
     editing: TextEditing,
     /// Files and folders dropped on the window, once they are told apart.
     dropped: DropInbox,
+    /// The window was drawn.
+    drawn: Cell<bool>,
+    /// What runs beside it from then on, and since when it waits.
+    once_drawn: Option<(Instant, Arc<dyn Fn() + Send + Sync>)>,
 }
 
 impl WindowShell {
@@ -321,7 +328,15 @@ impl WindowShell {
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
+            drawn: Cell::new(false),
+            once_drawn: None,
         }
+    }
+
+    /// Has `work` run once, on a thread of its own, when this window has drawn its first frame. One nobody
+    /// sees is not drawn, and then it runs after [`DRAWN_WITHIN`].
+    pub(crate) fn once_drawn(self, work: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { once_drawn: Some((Instant::now(), Arc::new(work))), ..self }
     }
 
     /// Waits for this host's queued settings writes; off the frame path only.
@@ -534,6 +549,7 @@ fn ignore(_: &mut WindowShell, _: UiIntent) {}
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
+    shell.drawn.set(true);
     match shell.host.present(shell.window, cx.env()) {
         Frame::Closed { locale, theme } => {
             let catalog = I18nCatalog::new(locale);
@@ -633,6 +649,10 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+    let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
+    if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
+        std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
+    }
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
@@ -762,6 +782,23 @@ mod tests {
         assert_eq!(gone, [], "a window that was brought back stays");
         let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
         assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
+
+    /// What waits for the first frame holds nobody up: it runs after that, once and on a thread of its own.
+    #[test]
+    fn what_waits_for_the_first_frame_runs_once_beside_the_window() {
+        let root = std::env::temp_dir().join("cp-shell-once-drawn");
+        let host = desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap();
+        let (runs, ran) = std::sync::mpsc::channel();
+        let work = move || runs.send(std::thread::current().id()).unwrap();
+        let app = host.open_window(Surface::Models).once_drawn(work).app("Code Puppy (test)");
+        let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+        assert!(ran.try_recv().is_err(), "before the first frame");
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+        assert_ne!(ran.recv().unwrap(), std::thread::current().id());
+        assert!(ran.recv().is_err(), "it ran twice");
     }
 
     /// #1753: the last window of macOS stays for the Dock, and only that one.

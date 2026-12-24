@@ -21,7 +21,7 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
@@ -44,8 +44,9 @@ use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostSeams, LaunchMode, LaunchOptions, Surface,
     WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, run_at,
 };
+use codepuppy_platform::crypto::sha256;
 use codepuppy_platform::{
-    ELECTRON_DATA_DIRS, HandedLaunch, InstanceClaim, RunningInstance, claim_instance, claim_root,
+    ELECTRON_DATA_DIRS, HandedLaunch, InstanceClaim, RunningInstance, claim_instance, claim_root, directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
 use feature_settings::SettingsSectionTab;
@@ -802,6 +803,48 @@ fn the_engine_of_a_process_that_died_ends_before_another_starts() {
     let engines = install_engine(&root);
     let left = leaves_an_engine("the_engine_of_a_process_that_died_ends_before_another_starts", &root, &engines);
     starts_the_only_engine(&root, &engines, left);
+}
+
+/// The same when nobody could note that it was started: neither did that keep it from starting.
+#[test]
+fn an_engine_nobody_could_note_ends_before_another_starts() {
+    if plays() {
+        return;
+    }
+    let root = TempRoot::new("ownership-unnoted", BuildChannel::Dev);
+    let engines = install_engine(&root);
+    let of = directory_identity(&root.path).unwrap();
+    let name = sha256(format!("{}:{}", of.device, of.inode).as_bytes()).to_hex();
+    let user = std::fs::metadata(&root.path).unwrap().uid();
+    let note = Path::new("/tmp").join(format!("codepuppy-{user}/{}.children", &name[..32]));
+    // Nothing can be written there, and that is where a note is written first.
+    let in_its_way = note.with_extension("next");
+    std::fs::create_dir_all(&in_its_way).unwrap();
+    let left = leaves_an_engine("an_engine_nobody_could_note_ends_before_another_starts", &root, &engines);
+    assert!(!note.exists(), "it was noted and this test shows nothing");
+    starts_the_only_engine(&root, &engines, left);
+    std::fs::remove_dir(in_its_way).unwrap();
+}
+
+/// It ends with the next window on that data root as well, though nobody asks for an engine there: it would
+/// write what it still has.
+#[test]
+fn the_engine_of_a_process_that_died_ends_once_a_window_took_its_place() {
+    if plays() {
+        return;
+    }
+    let root = TempRoot::new("ownership-taken-over", BuildChannel::Dev);
+    let engines = install_engine(&root);
+    let test = "the_engine_of_a_process_that_died_ends_once_a_window_took_its_place";
+    let left = leaves_an_engine(test, &root, &engines);
+    let mut program = open_application(Path::new(PROGRAM), root.path.to_str().unwrap(), &[]);
+    let deadline = Instant::now() + PATIENCE;
+    while runs(left) {
+        assert_eq!(program.ended(Duration::ZERO, || {}), None, "the program does not run");
+        assert!(Instant::now() < deadline, "the engine of the process that died still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(starts(&engines).len(), 1, "nobody asked for one");
 }
 
 /// The data of the released client is not this application's. It is refused with a window and without one, by

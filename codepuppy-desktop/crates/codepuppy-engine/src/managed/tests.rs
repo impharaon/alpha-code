@@ -71,6 +71,7 @@ pub(super) fn spec(root: &str) -> ManagedEngineSpec {
     ManagedEngineSpec {
         runtime: ManagedNodeRuntime::Node("node".into()),
         entry: fixture("protocol-engine.mjs"),
+        root_mark: "codepuppy-root:test".into(),
         home: format!("{root}/home").into(),
         working_directory: root.into(),
         generation: EngineGeneration::new(1),

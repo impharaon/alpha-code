@@ -27,6 +27,8 @@ export type CodePuppySettings = {
     mono: string
     sans: string
     terminal: string
+    /** 原生桌面保存的明暗选择。这一代客户端的明暗仍由 `renderer/stores/theme.tsx` 自己保存,不读也不写这一项。 */
+    colorScheme: "system" | "light" | "dark"
   }
   keybinds: Record<string, string>
   permissions: {
@@ -83,6 +85,7 @@ export const CODEPUPPY_SETTINGS_DEFAULTS: CodePuppySettings = {
     mono: "",
     sans: "",
     terminal: "",
+    colorScheme: "system",
   },
   keybinds: {},
   permissions: {

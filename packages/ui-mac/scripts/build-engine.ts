@@ -21,6 +21,7 @@ import { mainConfig } from "../../cli/vite.node.config"
 import { nodeTarget } from "../../cli/src/node/target"
 import { collectNodeAssets, hashNodeAssets } from "../../cli/script/node-assets"
 import { projectDirectoryAccessSource } from "../engine/file-access-transform"
+import { keepHostDispatcher } from "../engine/undici-dispatcher-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
 import { packageManagerScannerPlugin } from "./package-manager-build"
 import { packageManagerShellSource } from "../engine/package-manager-shell-transform"
@@ -62,6 +63,7 @@ const config = mainConfig({
   assetHash: await hashNodeAssets(assets),
   target,
 })
+let undiciCopies = 0
 config.plugins = [
   packageManagerScannerPlugin(),
   {
@@ -78,6 +80,11 @@ config.plugins = [
       if (id === "bun:sqlite") return bunSqliteShim
     },
     transform(code: string, id: string) {
+      const undici = keepHostDispatcher(code, id)
+      if (undici !== undefined) {
+        undiciCopies++
+        return undici
+      }
       const delegated = packageManagerShellSource(code, path.resolve(id))
       const directoryAccess = projectDirectoryAccessSource(delegated ?? code, path.resolve(id))
       if (directoryAccess !== undefined) return directoryAccess
@@ -124,4 +131,5 @@ config.build = {
   },
 }
 await build(config)
+if (undiciCopies === 0) throw new Error("the engine no longer bundles undici: remove engine/undici-dispatcher-transform.ts")
 console.log(`built ${path.relative(uiMac, path.join(ENGINE_OUT_DIR, ENGINE_BUNDLE))} (OpenCode ${version}, node24, ${assets.length} native assets)`)

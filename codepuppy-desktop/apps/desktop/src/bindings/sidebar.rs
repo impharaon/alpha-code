@@ -1,93 +1,291 @@
 //! The sidebar of a window: where its mode leads, as the released client has it in its contextual sidebar.
-//! It is built from published facts, and every entry carries what a press on it opens.
+//! It is built from published facts, and everything that can be pressed in it carries what that does.
 
-use codepuppy_contracts::entities::SessionId;
-use codepuppy_ui::{ChoiceLabel, HeadButton, IconName, Message, NavEntry, Node};
-use feature_conversation::ChatView;
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_session::{ChatAge, ProjectChat, ProjectEntry};
+use codepuppy_ui::{
+    ChoiceLabel, ContextualSidebar, I18nCatalog, IconName, Message, Node, SideButton, SideLevel, SideMark, SidePart,
+    SideRow, SideSection, UiIntent,
+};
+use codepuppy_workspace::LayoutChange;
 use feature_settings::SettingsSectionTab;
 
 use crate::navigation::Surface;
 
-/// Key of the head of the sidebar.
-pub const HEAD_KEY: &str = "app/sidebar-head";
-/// Key of the button that starts a chat, and the command it names.
+/// Key of the sidebar, and of the list a press in it names.
+pub const SIDEBAR: &str = "app/sidebar-body";
+/// Key of the button that starts a chat, of the one that adds a project and of the one that asks for the
+/// list again.
 pub const NEW_CHAT_KEY: &str = "app/new-chat";
-pub const NEW_CHAT: &str = "app.chat.new";
-/// Key of the list with the chats.
-pub const CHATS_KEY: &str = "app/sidebar-chats";
+pub const ADD_PROJECT_KEY: &str = "app/add-project";
+pub const RETRY_KEY: &str = "app/sidebar-retry";
+/// Key of the row that shows the projects that were put away.
+pub const ARCHIVED_KEY: &str = "app/archived-projects";
+/// Key of the button that leaves the settings.
+pub const BACK_KEY: &str = "app/sidebar-back";
 
-/// Where an entry of the sidebar leads.
+/// How many chats of a project are shown until the user asks for the others.
+pub const CHATS_SHOWN: usize = 5;
+
+/// Key of the row of `chat`; `part` names a button in it.
+pub fn chat_key(chat: &SessionId) -> String {
+    format!("app/chat/{}", chat.as_str())
+}
+
+pub fn chat_part_key(chat: &SessionId, part: &str) -> String {
+    format!("{}:{part}", chat_key(chat))
+}
+
+/// Key of the name of the project in `folder`; `part` names something else of it.
+pub fn project_key(folder: &CanonicalDirectory) -> String {
+    format!("app/project{}", folder.as_str())
+}
+
+pub fn project_part_key(folder: &CanonicalDirectory, part: &str) -> String {
+    format!("{}:{part}", project_key(folder))
+}
+
+/// What something in the sidebar does when it is pressed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarTarget {
     Page(Surface),
     Section(SettingsSectionTab),
+    /// Back to where the settings were opened from.
+    Back,
+    /// A new chat, in the project in this folder if one is named.
+    NewChat(Option<CanonicalDirectory>),
+    AddProject,
     Chat(SessionId),
+    Rename(SessionId),
+    Copy(SessionId),
+    Delete(SessionId),
+    /// Every chat of the project shows from now on.
+    ShowAll(CanonicalDirectory),
+    Arrange(LayoutChange),
+    /// The projects that were put away show, or not any more.
+    ToggleArchived,
+    /// Asks for the list again.
+    Retry,
 }
 
-/// Entries under one another, with where each leads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SidebarList {
-    pub key: &'static str,
-    pub label: Message,
-    pub entries: Vec<(NavEntry, SidebarTarget)>,
-}
-
-/// What stands left of a page.
+/// What stands left of a page, with where everything in it leads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sidebar {
-    pub title: ChoiceLabel,
-    /// What is started from here.
-    pub start: Option<HeadButton>,
-    pub lists: Vec<SidebarList>,
+    pub drawn: ContextualSidebar,
+    targets: Vec<SidebarTarget>,
 }
 
 impl Sidebar {
-    /// A sidebar that only has a name.
-    pub const fn named(title: Message) -> Sidebar {
-        Sidebar { title: ChoiceLabel::Message(title.key()), start: None, lists: Vec::new() }
+    fn new(title: ChoiceLabel) -> Sidebar {
+        Sidebar { drawn: ContextualSidebar::new(SIDEBAR, title), targets: Vec::new() }
     }
 
-    /// Where the entry at `index` of the list keyed `list` leads.
-    pub fn target(&self, list: &str, index: usize) -> Option<&SidebarTarget> {
-        let list = self.lists.iter().find(|shown| shown.key == list)?;
-        list.entries.get(index).map(|(_, target)| target)
+    /// A sidebar that only has a name.
+    pub fn named(title: Message) -> Sidebar {
+        Sidebar::new(ChoiceLabel::Message(title.key()))
+    }
+
+    /// The press that does `target`.
+    fn to(&mut self, target: SidebarTarget) -> UiIntent {
+        self.targets.push(target);
+        UiIntent::Choose { listbox: SIDEBAR, index: self.targets.len() - 1 }
+    }
+
+    /// What `intent` does, which this sidebar was drawn with.
+    pub fn target(&self, intent: UiIntent) -> Option<&SidebarTarget> {
+        match intent {
+            UiIntent::Choose { listbox: SIDEBAR, index } => self.targets.get(index),
+            _ => None,
+        }
     }
 }
 
 /// Draws `sidebar`.
 pub fn view(sidebar: &Sidebar) -> Node {
-    let head = Node::Head { key: HEAD_KEY, title: sidebar.title.clone(), buttons: sidebar.start.into_iter().collect() };
-    let lists = sidebar.lists.iter().map(|list| Node::NavList {
-        key: list.key,
-        label_message: list.label.key(),
-        is_titled: true,
-        entries: list.entries.iter().map(|(entry, _)| entry.clone()).collect(),
-    });
-    Node::Column { key: "app/sidebar-body", children: std::iter::once(head).chain(lists).collect() }
+    Node::Sidebar(Box::new(sidebar.drawn.clone()))
 }
 
-/// The chats of the folder a window is in, the one used last first; `shown` is the one it is in.
-pub fn chats(chats: Vec<ChatView>, shown: Option<&SessionId>) -> Sidebar {
-    let entries: Vec<_> = chats
-        .into_iter()
-        .map(|chat| {
-            let is_selected = shown == Some(&chat.session);
-            let entry = NavEntry { key: None, label: ChoiceLabel::Text(chat.title), icon: None, is_selected };
-            (entry, SidebarTarget::Chat(chat.session))
-        })
-        .collect();
-    let lists = if entries.is_empty() {
-        Vec::new()
+/// What is known of the projects and their chats.
+pub enum ChatList<'a> {
+    /// The engine that knows them starts, or reads them.
+    Loading,
+    Failed,
+    Known(Projects<'a>),
+}
+
+/// The projects as a window shows them.
+pub struct Projects<'a> {
+    pub listed: Vec<ProjectEntry>,
+    pub folded: &'a BTreeSet<CanonicalDirectory>,
+    /// Those the window shows every chat of.
+    pub expanded: &'a BTreeSet<CanonicalDirectory>,
+    /// Those that were put away, by folder and name; and whether the window shows them.
+    pub archived: Vec<(CanonicalDirectory, String)>,
+    pub shows_archived: bool,
+    /// The chat the window is in.
+    pub shown: Option<&'a SessionId>,
+    pub now: UtcTimestamp,
+    /// How far the clock on the wall is ahead of UTC.
+    pub offset_minutes: i16,
+}
+
+const fn says(message: Message) -> ChoiceLabel {
+    ChoiceLabel::Message(message.key())
+}
+
+/// Every project with its chats.
+pub fn chats(list: ChatList<'_>, catalog: &I18nCatalog) -> Sidebar {
+    let mut sidebar = Sidebar::new(ChoiceLabel::Text(String::from("Code Puppy")));
+    sidebar.drawn.is_branded = true;
+    let start = sidebar.to(SidebarTarget::NewChat(None));
+    sidebar.drawn.buttons = vec![SideButton::new(NEW_CHAT_KEY, IconName::Plus, says(Message::ConversationNew), start)];
+    match list {
+        // LOOK: `Skeleton::new(..).lines(5)`.
+        ChatList::Loading => sidebar.drawn.parts = vec![SidePart::Page(says_only(Message::ShellChatsLoading))],
+        // LOOK: `EmptyState::new(..).icon(CircleAlert)`, the button in its actions.
+        ChatList::Failed => {
+            let again = sidebar.to(SidebarTarget::Retry);
+            sidebar.drawn.parts = vec![
+                SidePart::Page(says_only(Message::ShellChatsFailed)),
+                SidePart::Row(
+                    SideRow::new(RETRY_KEY, says(Message::ShellRetry), again).lead(SideMark::Icon(IconName::Refresh)),
+                ),
+            ];
+        }
+        ChatList::Known(projects) if projects.listed.is_empty() => {
+            // LOOK: `EmptyState::new(..).icon(Message)`, with the button that starts a chat.
+            sidebar.drawn.parts = vec![SidePart::Page(says_only(Message::ShellChatsNone))];
+            sidebar.drawn.foot = archived(&mut sidebar, &projects, catalog);
+        }
+        ChatList::Known(projects) => {
+            let add = sidebar.to(SidebarTarget::AddProject);
+            let add = SideButton::new(ADD_PROJECT_KEY, IconName::Plus, says(Message::ShellProjectAdd), add);
+            let heading = SideSection::new("app/projects", says(Message::ShellProjects), Vec::new());
+            let mut parts = vec![SidePart::Section(SideSection { buttons: vec![add], ..heading })];
+            for project in &projects.listed {
+                parts.push(SidePart::Section(section(&mut sidebar, project, &projects, catalog)));
+            }
+            sidebar.drawn.parts = parts;
+            sidebar.drawn.foot = archived(&mut sidebar, &projects, catalog);
+        }
+    }
+    sidebar
+}
+
+const fn says_only(message: Message) -> Node {
+    Node::Notice { key: "app/sidebar-state", message: message.key() }
+}
+
+/// One project with the chats of it that show.
+fn section(sidebar: &mut Sidebar, project: &ProjectEntry, all: &Projects<'_>, catalog: &I18nCatalog) -> SideSection {
+    let folder = &project.folder;
+    let is_folded = all.folded.contains(folder);
+    let fold = LayoutChange::FoldProject { folder: folder.clone(), is_folded: !is_folded };
+    let fold = sidebar.to(SidebarTarget::Arrange(fold));
+    let start = sidebar.to(SidebarTarget::NewChat(Some(folder.clone())));
+    let archive = sidebar.to(SidebarTarget::Arrange(LayoutChange::ArchiveProject(folder.clone())));
+    let button =
+        |part, icon, message, press| SideButton::new(project_part_key(folder, part), icon, says(message), press);
+    // LOOK: `Menu`「<name> 的操作」.
+    let buttons = vec![
+        button("archive", IconName::Archive, Message::ShellProjectArchive, archive),
+        button("new", IconName::Plus, Message::ShellProjectNewChat, start),
+    ];
+    let mut parts = Vec::new();
+    if !is_folded {
+        let shown = if all.expanded.contains(folder) { usize::MAX } else { CHATS_SHOWN };
+        parts.extend(project.chats.iter().take(shown).map(|chat| SidePart::Row(row(sidebar, chat, all, catalog))));
+        let others = project.total.saturating_sub(shown);
+        if others > 0 {
+            let more = ChoiceLabel::Text(catalog.filled(Message::ShellChatsMore, &others.to_string()));
+            let more = SideRow::new(
+                project_part_key(folder, "more"),
+                more,
+                sidebar.to(SidebarTarget::ShowAll(folder.clone())),
+            );
+            parts.push(SidePart::Row(SideRow { level: SideLevel::More, ..more }));
+        }
+    }
+    SideSection {
+        hint: Some(folder.as_str().to_owned()),
+        fold: Some((is_folded, fold)),
+        buttons,
+        ..SideSection::new(project_key(folder), ChoiceLabel::Text(project.name.clone()), parts)
+    }
+}
+
+fn row(sidebar: &mut Sidebar, listed: &ProjectChat, all: &Projects<'_>, catalog: &I18nCatalog) -> SideRow {
+    let chat = &listed.chat.session;
+    let title = match &listed.chat.title {
+        Some(title) => ChoiceLabel::Text(title.clone()),
+        None => says(Message::ConversationUntitled),
+    };
+    let open = sidebar.to(SidebarTarget::Chat(chat.clone()));
+    let mut button = |part, icon, message, target| {
+        SideButton::new(chat_part_key(chat, part), icon, says(message), sidebar.to(target))
+    };
+    let buttons = vec![
+        button("rename", IconName::Pencil, Message::ShellChatRename, SidebarTarget::Rename(chat.clone())),
+        button("copy", IconName::Copy, Message::ShellChatCopy, SidebarTarget::Copy(chat.clone())),
+        button("delete", IconName::Trash, Message::ShellChatDelete, SidebarTarget::Delete(chat.clone())),
+    ];
+    let end = if listed.is_running {
+        SideMark::Running(says(Message::ShellChatRunning))
     } else {
-        vec![SidebarList { key: CHATS_KEY, label: Message::NavConversation, entries }]
+        let age = listed.updated.map_or(ChatAge::JustNow, |updated| ChatAge::of(updated, all.now, all.offset_minutes));
+        SideMark::Words(ChoiceLabel::Text(age_text(age, catalog)))
     };
-    let start = HeadButton {
-        key: NEW_CHAT_KEY,
-        icon: IconName::Plus,
-        message: Message::ConversationNew.key(),
-        command: NEW_CHAT,
-    };
-    Sidebar { title: ChoiceLabel::Text(String::from("Code Puppy")), start: Some(start), lists }
+    SideRow {
+        end: Some(end),
+        buttons,
+        level: SideLevel::Nested,
+        is_selected: all.shown == Some(chat),
+        ..SideRow::new(chat_key(chat), title, open)
+    }
+}
+
+/// How long ago something was, as the released client says it.
+pub fn age_text(age: ChatAge, catalog: &I18nCatalog) -> String {
+    match age {
+        ChatAge::JustNow => catalog.text(Message::ShellAgeNow).to_owned(),
+        ChatAge::Minutes(minutes) => catalog.filled(Message::ShellAgeMinutes, &minutes.to_string()),
+        ChatAge::Hours(hours) => catalog.filled(Message::ShellAgeHours, &hours.to_string()),
+        ChatAge::Yesterday => catalog.text(Message::ShellAgeYesterday).to_owned(),
+        ChatAge::Days(days) => catalog.filled(Message::ShellAgeDays, &days.to_string()),
+        ChatAge::Date { month, day } => format!("{month:02}-{day:02}"),
+        ChatAge::DateOfYear { year, month, day } => format!("{year}-{month:02}-{day:02}"),
+    }
+}
+
+/// The way back for the projects that were put away.
+fn archived(sidebar: &mut Sidebar, all: &Projects<'_>, catalog: &I18nCatalog) -> Vec<SidePart> {
+    if all.archived.is_empty() {
+        return Vec::new();
+    }
+    // LOOK: `Menu` over the button in the place of the rows below it.
+    let how_many = catalog.filled(Message::ShellProjectsArchived, &all.archived.len().to_string());
+    let toggle = sidebar.to(SidebarTarget::ToggleArchived);
+    let toggle =
+        SideRow::new(ARCHIVED_KEY, ChoiceLabel::Text(how_many), toggle).lead(SideMark::Icon(IconName::Archive));
+    let mut rows = vec![SidePart::Row(toggle)];
+    if all.shows_archived {
+        let mut restore = |key: String, label, change| {
+            let row = SideRow::new(key, label, sidebar.to(SidebarTarget::Arrange(change)));
+            rows.push(SidePart::Row(row.lead(SideMark::Icon(IconName::Undo))));
+        };
+        for (folder, name) in &all.archived {
+            let label = ChoiceLabel::Text(catalog.filled(Message::ShellProjectRestore, name));
+            restore(project_part_key(folder, "restore"), label, LayoutChange::RestoreProject(folder.clone()));
+        }
+        if all.archived.len() > 1 {
+            let label = says(Message::ShellProjectsRestore);
+            restore(String::from("app/restore-projects"), label, LayoutChange::RestoreEveryProject);
+        }
+    }
+    rows
 }
 
 /// The groups of the settings with their entries, in the order of the released client.
@@ -120,31 +318,29 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
 /// The settings: their sections, and the account and the models between them. `surface` is the page the
 /// window shows and `section` where its settings page is.
 pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
-    let lists = SETTINGS.iter().map(|(key, label, targets)| SidebarList {
-        key,
-        label: *label,
-        entries: targets.iter().filter_map(|target| settings_entry(target, surface, section)).collect(),
-    });
-    Sidebar { lists: lists.collect(), ..Sidebar::named(Message::SettingsTitle) }
-}
-
-fn settings_entry(
-    target: &SidebarTarget,
-    surface: Surface,
-    section: SettingsSectionTab,
-) -> Option<(NavEntry, SidebarTarget)> {
-    let (key, label, icon, is_selected) = match target {
-        SidebarTarget::Page(page) => {
-            let icon = if *page == Surface::Account { IconName::Gauge } else { IconName::Cpu };
-            (page.tab_key(), page.label(), icon, surface == *page)
+    let mut sidebar = Sidebar::named(Message::SettingsTitle);
+    let back = sidebar.to(SidebarTarget::Back);
+    sidebar.drawn.back = Some(SideButton::new(BACK_KEY, IconName::ArrowLeft, says(Message::ShellBack), back));
+    for (key, label, targets) in SETTINGS {
+        let mut rows = Vec::new();
+        for target in targets {
+            let (key, label, icon, is_selected) = match target {
+                SidebarTarget::Page(page) => {
+                    let icon = if *page == Surface::Account { IconName::Gauge } else { IconName::Cpu };
+                    (page.tab_key(), page.label(), icon, surface == *page)
+                }
+                SidebarTarget::Section(tab) => {
+                    let is_shown = surface == Surface::Settings && section == *tab;
+                    (tab.tab_key(), tab.message(), section_icon(*tab), is_shown)
+                }
+                _ => continue,
+            };
+            let row = SideRow::new(key, says(label), sidebar.to(target.clone()));
+            rows.push(SidePart::Row(row.lead(SideMark::Icon(icon)).selected(is_selected)));
         }
-        SidebarTarget::Section(tab) => {
-            (tab.tab_key(), tab.message(), section_icon(*tab), surface == Surface::Settings && section == *tab)
-        }
-        SidebarTarget::Chat(_) => return None,
-    };
-    let entry = NavEntry { key: Some(key), label: ChoiceLabel::Message(label.key()), icon: Some(icon), is_selected };
-    Some((entry, target.clone()))
+        sidebar.drawn.parts.push(SidePart::Section(SideSection::new(key, says(label), rows)));
+    }
+    sidebar
 }
 
 const fn section_icon(section: SettingsSectionTab) -> IconName {
@@ -163,35 +359,4 @@ const fn section_icon(section: SettingsSectionTab) -> IconName {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_section_of_the_settings_has_one_entry_and_the_one_shown_is_selected() {
-        let sidebar = settings(Surface::Settings, SettingsSectionTab::Memory);
-        let entries: Vec<_> = sidebar.lists.iter().flat_map(|list| &list.entries).collect();
-        for section in SettingsSectionTab::ALL {
-            let to = SidebarTarget::Section(section);
-            let found: Vec<_> = entries.iter().filter(|(_, target)| *target == to).collect();
-            assert_eq!(found.len(), 1, "{section:?}");
-            assert_eq!(found[0].0.is_selected, section == SettingsSectionTab::Memory, "{section:?}");
-        }
-        view(&sidebar).validate().unwrap();
-
-        let account = settings(Surface::Account, SettingsSectionTab::Memory);
-        let selected = account.lists.iter().flat_map(|list| &list.entries).filter(|(entry, _)| entry.is_selected);
-        let targets: Vec<_> = selected.map(|(_, target)| target.clone()).collect();
-        assert_eq!(targets, [SidebarTarget::Page(Surface::Account)], "the settings page is not shown then");
-    }
-
-    #[test]
-    fn an_entry_leads_where_it_was_drawn_to() {
-        let chat = |id: &str| ChatView { session: SessionId::new(id).unwrap(), title: id.to_owned() };
-        let sidebar = chats(vec![chat("ses_new"), chat("ses_old")], Some(&SessionId::new("ses_old").unwrap()));
-        let target = |index| sidebar.target(CHATS_KEY, index).cloned();
-        assert_eq!(target(1), Some(SidebarTarget::Chat(SessionId::new("ses_old").unwrap())));
-        assert_eq!(target(2), None);
-        assert_eq!(sidebar.target("settings/nav-data", 0), None, "a list that is not in it");
-        view(&sidebar).validate().unwrap();
-    }
-}
+mod tests;

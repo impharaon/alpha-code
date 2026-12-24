@@ -9,24 +9,26 @@
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{AccountEpoch, SessionId, SurfaceMode, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent, KeyPlatform, MenuItem,
-    Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
+    KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
+use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Column, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message, ModeButton,
-    NativeSlots, Node, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts, dress_app, name_menus,
-    press_scope, render_node, render_node_in, window_frame,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
+    ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
+    dress_app, name_menus, press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -40,6 +42,29 @@ use crate::windows::{PageTextField, WINDOW_SIZE};
 mod wallet;
 
 pub use self::wallet::{WALLET_SIZE, WalletShell};
+
+/// What only the window itself can have the system do. The application leaves it for its next poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemAsk {
+    /// This text goes to the clipboard. Of what was said in a chat the window says what became of it.
+    Copy { text: String, is_chat: bool },
+    /// The version of this build goes to the clipboard; the menu of the account says so.
+    CopyVersion(String),
+    /// The browser opens this address.
+    OpenLink(String),
+    /// What is keyed so gets the keyboard, as soon as it is shown.
+    Focus(&'static str),
+    /// What is keyed so is scrolled into view.
+    Reveal(String),
+    /// The picture goes on the clipboard, as the PNG it is.
+    CopyPicture(Vec<u8>),
+    /// The user chooses a folder, beginning in `start`.
+    ChooseFolder { start: Option<PathBuf> },
+    /// The user says where a copy of `file` goes, which is called `name` to begin with.
+    SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
+    /// The user says where a file called `name` goes, and it holds `text`.
+    SaveText { name: String, text: String },
+}
 
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
@@ -228,6 +253,8 @@ pub(crate) struct TextEditing {
     /// The text as the last edit left it.
     text: String,
     selected: bool,
+    /// The key of the field that was written in last, whatever has the focus since.
+    written: Option<String>,
     /// The text before each step, oldest first.
     steps: Vec<String>,
     last: Option<LastEdit>,
@@ -257,7 +284,7 @@ impl TextEditing {
         let (field, text) = now.map(|(key, field, text)| ((key, field), text)).unzip();
         let text = text.unwrap_or_default();
         if self.field != field || self.text != text {
-            *self = Self { field, text, ..Self::default() };
+            *self = Self { field, text, written: self.written.take(), ..Self::default() };
         }
     }
 
@@ -299,13 +326,14 @@ impl TextEditing {
     /// next space, and so are characters erased. Several characters an input method writes at once
     /// start a step, and what was pasted is a step of its own, a single character too.
     pub(crate) fn edited(&mut self, now: Option<FocusedText>, origin: EditOrigin) {
-        let text = match now {
-            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => text,
+        let (key, text) = match now {
+            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => (key, text),
             other => return self.follow(other),
         };
         if text == self.text {
             return;
         }
+        self.written = Some(key);
         let edit = match text.strip_prefix(self.text.as_str()) {
             Some(added) => {
                 let mut typed = added.chars();
@@ -336,8 +364,8 @@ pub(crate) struct DropTarget {
     /// The draft of its chat; `None` while it had no folder open.
     pub(crate) draft: Option<DraftKey>,
     pub(crate) account_epoch: AccountEpoch,
-    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
-    pub(crate) sessions: BTreeSet<SessionId>,
+    /// How many new chats had become sessions by then. One that has since may be the one of `draft`.
+    pub(crate) started: usize,
 }
 
 /// The folders and the files among dropped paths, each in the order they were dropped.
@@ -368,12 +396,12 @@ pub struct WindowShell {
     dropped: DropInbox,
     /// Where the views of the operating system go in the window.
     slots: NativeSlots,
+    /// A dialog for a file or a folder is open. The system has one at a time.
+    has_dialog: bool,
     /// The window was drawn.
     drawn: Cell<bool>,
     /// What runs beside it from then on, and since when it waits.
     once_drawn: Option<(Instant, Arc<dyn Fn() + Send + Sync>)>,
-    /// A dialog of the system is open that asks for a file or a place.
-    has_dialog: bool,
 }
 
 impl WindowShell {
@@ -387,9 +415,9 @@ impl WindowShell {
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
             slots: NativeSlots::default(),
+            has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
-            has_dialog: false,
         }
     }
 
@@ -438,6 +466,8 @@ impl WindowShell {
         }
         let reached = screen.clone();
         self.host.wake_on_launch(move || reached.wake());
+        let worked = screen.clone();
+        self.host.wake_on_news(move || worked.wake());
         let ticked = screen.clone();
         // Without the thread the schedule still runs whenever a window draws.
         self.host.start_background_schedule_ticker(TICK_EVERY, move || ticked.wake()).ok();
@@ -475,6 +505,13 @@ impl WindowShell {
                 quits(&shell.host, shell.screen.as_ref(), || finished.finish());
             })
             .args(Vec::new())
+    }
+
+    /// The field the next letter belongs in once what has the focus is gone with `place`: the one that was
+    /// written in last, and in a chat the message.
+    fn writes_beside(&self, place: Place, places: &BTreeMap<Place, Node>) -> Option<&str> {
+        let is_beside = |key: &&str| places.iter().any(|(other, node)| *other != place && node.find(key).is_some());
+        self.editing.written.as_deref().into_iter().chain([feature_conversation::COMPOSER]).find(is_beside)
     }
 
     /// The menu entries of this window, in its language and with the user's shortcuts.
@@ -697,7 +734,21 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 label: catalog.text(if rail_open { Message::FrameRailHide } else { Message::FrameRailShow }),
                 is_open: rail_open,
             };
-            let sidebar = drawn.remove(&Place::Sidebar).filter(|_| columns.shows(Column::Sidebar, in_chat));
+            let mut beside = |place, column, label, edge_label| {
+                let body = drawn.remove(&place).filter(|_| columns.shows(column, in_chat))?;
+                let (label, edge_label) = (catalog.text(label), catalog.text(edge_label));
+                let (width, most) = (columns.width(column, in_chat), columns.most(column, in_chat));
+                Some(ColumnSlot {
+                    body,
+                    width,
+                    most,
+                    label,
+                    edge_label,
+                    focus_return: shell.writes_beside(place, &places),
+                })
+            };
+            let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
+            let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
@@ -706,21 +757,33 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 title: &title,
                 tools: drawn.remove(&Place::Tools),
                 rail_toggle: in_chat.then_some(toggle),
-                sidebar: sidebar.map(|sidebar| (sidebar, columns.width(Column::Sidebar, in_chat))),
+                sidebar,
                 page: PageSlot {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
                 },
-                rail: drawn.remove(&Place::Rail).map(|rail| (rail, columns.width(Column::Rail, in_chat))),
-                notice: drawn.remove(&Place::Notices).map(|notice| (notice, catalog.text(Message::FrameNoticeClose))),
+                rail,
+                notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
+                    body,
+                    close_label: catalog.text(Message::FrameNoticeClose),
+                    focus_return: shell.writes_beside(Place::Notices, &places),
+                }),
                 dialog: drawn.remove(&Place::Dialog),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
-            .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
+            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
+            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
+                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+                    return;
+                }
+                // Everything else hears of text only.
+                let text = content.text();
+                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+                    return;
+                }
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
             })
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
@@ -737,27 +800,75 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     }
 }
 
-/// What only the window itself can have the system do. The host leaves it here for the window's next poll.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SystemAsk {
-    /// Puts the version of this build on the clipboard; the menu of the account says so.
-    CopyVersion(String),
-    /// Opens the address in the browser.
-    OpenLink(String),
-    /// Asks where a file called `name` goes and puts `text` there.
-    SaveText { name: String, text: String },
-}
-
 impl WindowShell {
+    /// Hands a key to what has the focus: a terminal, the composer or another text. It hears the key first:
+    /// Rune makes a press of the space bar and Return on what has the focus.
+    fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
+        let focused = tx.focused();
+        // A terminal hears every key that is not the window's own, Escape too.
+        if self.host.key_in_terminal(self.window, event, focused) {
+            return true;
+        }
+        // The list over the composer is on top of everything else a key could be for.
+        if self.host.composer_key(self.window, event, focused) {
+            self.host.edit_done(self.window, focused, EditOrigin::Typed, &mut self.editing);
+            return true;
+        }
+        if self.host.edit_before_key(self.window, event, focused, &mut self.editing) {
+            return true;
+        }
+        let taken = self.host.handle_key(self.window, event, focused);
+        let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
+        self.host.edit_done(self.window, focused, origin, &mut self.editing);
+        taken
+    }
+
+    /// Has the system do `ask` for the window. While a dialog is open another one is not asked for: the
+    /// first press is what it answers.
     fn have_done(&mut self, ask: SystemAsk, tx: &mut Tx) {
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         match ask {
+            SystemAsk::Copy { text, is_chat: false } => tx.copy(text),
+            SystemAsk::Copy { text, is_chat: true } => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.chat_copied(shell.window, copied.is_ok());
+            }),
+            SystemAsk::CopyPicture(png) => {
+                let copied = |shell: &mut Self, copied: Result<(), SystemFailure>, _: &mut Tx| {
+                    if let Err(failure) = copied {
+                        shell.host.picture_not_copied(shell.window, failure);
+                    }
+                };
+                if let Err(failure) = copy_png(tx, png, copied) {
+                    self.host.picture_not_copied(self.window, failure);
+                }
+            }
             SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
                 shell.host.version_copied(shell.window, copied.is_ok());
             }),
             // An address the system may not be given is none.
             SystemAsk::OpenLink(link) => drop(tx.open_url(&link)),
-            // The first press is what the open dialog answers.
-            SystemAsk::SaveText { .. } if self.has_dialog => {}
+            // A terminal says by its cursor that it has the keyboard.
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
+            SystemAsk::Reveal(key) => tx.scroll_into_view(key),
+            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
+                if self.has_dialog => {}
+            SystemAsk::ChooseFolder { start } => {
+                let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, directory: start, ..FileDialogOptions::default() };
+                tx.open_folder(options, |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.folder_chosen(shell.window, chosen.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::SaveCopy { file, name } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
+                });
+            }
             SystemAsk::SaveText { name, text } => {
                 self.has_dialog = true;
                 let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
@@ -773,6 +884,35 @@ impl WindowShell {
             }
         }
     }
+
+    /// Shows the dialogs and the page the chat of the window wants. While a dialog is open, whichever page asked
+    /// for it, another one is not asked for, as in [`Self::have_done`].
+    fn show_for_chat(&mut self, tx: &mut Tx) {
+        if let Some(target) = self.host.take_choosing(self.window).filter(|_| !self.has_dialog) {
+            self.has_dialog = true;
+            let title = self.host.choosing_title().to_owned();
+            choose_files(tx, title, move |shell: &mut Self, chosen, _| {
+                shell.has_dialog = false;
+                shell.host.files_chosen(shell.window, target, chosen, &shell.dropped);
+            });
+        }
+        match self.host.take_export(self.window) {
+            // It goes nowhere, as when its dialog is closed without a place.
+            Some((export, _)) if self.has_dialog => self.host.export_placed(self.window, export, Ok(None)),
+            Some((export, title)) => {
+                self.has_dialog = true;
+                let (directory, name) = (export.directory.clone(), export.name.clone());
+                choose_place(tx, title.to_owned(), directory, name, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.export_placed(shell.window, export, place);
+                });
+            }
+            None => {}
+        }
+        if self.host.take_page(self.window).is_some_and(|address| !open_page(tx, &address)) {
+            self.host.page_not_opened(self.window);
+        }
+    }
 }
 
 /// Redraws a window when another window, a background write or a memory read changed what it
@@ -785,10 +925,13 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.follow_terminal_focus(shell.window, tx.focused());
+    shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
     for ask in shell.host.take_asks(shell.window) {
         shell.have_done(ask, tx);
     }
+    shell.show_for_chat(tx);
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
@@ -802,15 +945,19 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
 /// Input method events for the text fields the window draws itself.
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let focused = tx.focused();
+    if shell.host.ime_in_terminal(shell.window, event, focused) {
+        return true;
+    }
     shell.host.edit_before_ime(shell.window, event, focused, &mut shell.editing);
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
     taken
 }
 
-/// Keys no focused control handled, or every key while nothing has focus.
+/// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
+    // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
+    // it closes the notice.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {
             Some(ApprovalEscapeOutcome::ReturnFocusToComposer) => {
@@ -822,16 +969,16 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
                 shell.host.record_intent_result(shell.window, taken);
                 return true;
             }
+            None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
     }
-    let focused = tx.focused();
-    if shell.host.edit_before_key(shell.window, event, focused, &mut shell.editing) {
+    // A dialog keeps its keys from the page behind it, where a text would have heard them.
+    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
         return true;
     }
-    let taken = shell.host.handle_key(shell.window, event, focused);
-    let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
-    shell.host.edit_done(shell.window, focused, origin, &mut shell.editing);
+    let taken = shell.host.run_key(shell.window, event);
+    shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
     shell.show_new_windows();
     taken
 }

@@ -91,7 +91,7 @@ impl HostCore {
     }
 
     /// Lands a link in a ready window, after whatever the window is still opening.
-    fn deliver(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
+    pub(super) fn deliver(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
         let link = Opening::Link(route);
         match self.windows.get_mut(&window) {
             Some(state) if self.start.is_staged() && (!state.opening.is_empty() || link.folder().is_some()) => {

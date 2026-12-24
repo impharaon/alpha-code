@@ -113,7 +113,7 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     go(rt, Surface::Workspace);
     assert_text_fields(rt, "workspace/folder-input");
     fill(rt, "workspace/folder-input", world.directory().as_str());
-    press(rt, "workspace/choose");
+    press(rt, "workspace/open-folder");
     until(rt, "the folder", |rt| offers(rt, "workspace/file", "contract.docx").is_some());
     choose(rt, "workspace/file", "contract.docx");
     until(rt, "the document", |rt| node(rt, "workspace/preview-pages").is_some());

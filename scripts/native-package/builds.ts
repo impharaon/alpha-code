@@ -10,6 +10,8 @@ import type { RuntimeManifest } from "./sbom"
 export const BUILDS = { native267: "ts", native267RustAi: "rust" } as const
 export type BuildId = keyof typeof BUILDS
 export type SdkMode = (typeof BUILDS)[BuildId]
+/** The build that is shipped (ADR-061#rust). What another one shows is no proof of it. */
+export const SHIPPED: BuildId = "native267"
 /** The official OpenCode both are made of. */
 export const ENGINE_VERSION = "2.6.7"
 /** Where the engine says which build it is, for whoever asks the process that runs it. */
@@ -24,7 +26,7 @@ export interface SourceTree {
 
 /** The build of `tree` that `asked` names; without a name it is the one that asks models through TypeScript. */
 export function chooseBuild(asked: string | undefined, tree: SourceTree): BuildId {
-  const buildId = (Object.keys(BUILDS) as BuildId[]).find((name) => name === (asked ?? "native267"))
+  const buildId = (Object.keys(BUILDS) as BuildId[]).find((name) => name === (asked ?? SHIPPED))
   if (!buildId) throw new Error(`--build is one of ${Object.keys(BUILDS).join(", ")}`)
   if (tree.engine !== ENGINE_VERSION) throw new Error(`${buildId} is made of OpenCode ${ENGINE_VERSION}, and this tree has ${tree.engine}`)
   if (BUILDS[buildId] === "rust" && !tree.rustSdk) throw new Error(`${buildId} needs the Rust AI SDK, and none is registered in this tree`)
@@ -49,17 +51,15 @@ export interface RunningEngine {
   mark: EngineMark | null
   /** Every native file it loaded; one of the operating system keeps its absolute path. */
   libraries: string[]
+  /** How many requests the Rust AI SDK was asked for in it, by its own count; `null` where its module is not loaded. */
+  asked: number | null
 }
 
 /** One request for an answer as the server of a model got it. */
 export interface SeenRequest {
   request: string
   userAgent: string
-  sentBy: SdkMode
 }
-
-/** Who sent a request: the `fetch` of Node writes this header itself, and only the TypeScript SDK sends with that. */
-export const senderOf = (headers: Record<string, unknown>): SdkMode => (headers["sec-fetch-mode"] === undefined ? "rust" : "ts")
 
 /** What one request for an answer ends with: what the model is to react to. */
 function endOf(body: string, told: Told) {
@@ -124,11 +124,11 @@ export function runningProblems(manifest: RuntimeManifest, running: RunningEngin
       if (!own.has(file)) problems.push(`${file} was loaded, and the manifest names no such file`)
     const rust = libraries.find((name) => RUST_SDK.test(name))
     if ((rust !== undefined) !== (sdkMode === "rust")) problems.push(rust ? `${rust} was loaded into a build that asks models through ${sdkMode}` : "the Rust AI SDK was not loaded")
+    // Both send through the `fetch` of the engine, so a request does not show who made it. The module counts its own.
+    else if (rust && running.asked !== requests.length) problems.push(`the Rust AI SDK was asked for ${running.asked} requests, and the model got ${requests.length}`)
   }
   if (requests.length === 0) problems.push("no request reached the model")
-  for (const { request, sentBy, userAgent } of requests) {
-    if (sentBy !== sdkMode) problems.push(`${request} was sent through ${sentBy}, and ${buildId} asks through ${sdkMode}`)
+  for (const { request, userAgent } of requests)
     if (!userAgent.split("/").includes(manifest.engine)) problems.push(`${request} came from ${userAgent}, and not from OpenCode ${manifest.engine}`)
-  }
   return problems
 }

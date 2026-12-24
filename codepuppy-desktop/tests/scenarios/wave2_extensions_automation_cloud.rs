@@ -751,7 +751,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     use codepuppy_desktop::application::approval_desk::{
         ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, DecisionContext, DecisionStores,
     };
-    use codepuppy_desktop::composition::local::{EngineProjects, LocalDirectoryApprovals};
+    use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
     use codepuppy_permissions::DomainError;
     use codepuppy_permissions::directory_fence::ProtectedRoots;
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -762,13 +762,12 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let replies = RecordingReplies::new(&composition);
     let port: Arc<dyn ApprovalReplyPort> = replies.clone();
     let directory = LocalDirectoryApprovals { stores: &composition.policy, account: None };
-    let (protected, projects) = (ProtectedRoots::default(), EngineProjects::default());
+    let protected = ProtectedRoots::default();
     let stores = DecisionStores {
         policy: &composition.policy,
         replies: Some(&port),
         directory: &directory,
         protected: &protected,
-        projects: &projects,
     };
     let fence = EpochFence {
         account_epoch: codepuppy_contracts::entities::AccountEpoch::new(1),
@@ -932,7 +931,8 @@ mod on_a_managed_engine {
             let activator =
                 Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
             let instance = Mutex::new(Some(instance));
-            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
+            // Apart from those of the host it belongs to.
+            Self { root, app, activator, instance, generation: AtomicU64::new(100) }
         }
 
         fn host(&self, outside: &Outside) -> DesktopHost {
@@ -1050,13 +1050,15 @@ mod on_a_managed_engine {
         path.to_str().unwrap().to_owned()
     }
 
-    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`.
+    /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`. Its own engine is gone
+    /// for want of work.
     fn signed_in(bench: &Bench, outside: &Outside, ids: &[&str]) -> (DesktopHost, WindowId) {
         let host = bench.host(outside);
         let (window, _rt) = open_drawn(&host, Surface::Settings);
         poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         sign_in(&host, outside, window, "user-7");
         host.install_package(&install(&with_secrets(ids), false, false)).unwrap();
+        production::engine_idles_out(&host, outside);
         (host, window)
     }
 
@@ -1070,7 +1072,7 @@ mod on_a_managed_engine {
         bench.record("acme:notes", &[("token", &own)]);
         change_something(&host, "first");
         let engine = bench.run(&host);
-        let started = bench.heard("start")[0]["credentials"].as_object().unwrap().clone();
+        let started = bench.heard("start").pop().unwrap()["credentials"].as_object().unwrap().clone();
         let folder = bench.credentials_of("acme:notes").file_name().unwrap().to_str().unwrap().to_owned();
         assert_eq!(started.len(), 2);
         assert_eq!(started[&own], json!({ "value": "FAKE-one", "use": { "kind": "package", "key": folder } }));
@@ -1538,7 +1540,7 @@ mod with_the_engine_of_this_repository {
         wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
-        press(&mut rt, "workspace/choose");
+        press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
         machine.gateway.says_next("hello");
         asks(&mut rt, "hi", "hello");

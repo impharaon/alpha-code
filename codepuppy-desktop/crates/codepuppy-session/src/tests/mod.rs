@@ -2,17 +2,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod chats;
+mod checkpoint;
+mod composer;
 mod dock;
 mod elicitation;
 mod media_prefetch;
 mod model;
 mod prompt;
+mod record;
 mod recovery;
 mod rows;
 mod service;
 mod tier;
 mod timeline;
 mod tool_display;
+mod unsent;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;

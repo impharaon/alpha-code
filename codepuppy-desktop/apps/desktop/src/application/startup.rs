@@ -4,7 +4,7 @@
 //! L0/L1  settings document, window, first frame, input
 //! L2     models of the last run and custom endpoints     folders the windows open
 //!        stored sign-in → pending cloud runs     automations     extensions ledger, metadata index
-//! L3     the engine and everything else, each when something needs it
+//! L3     the engine, once all of that was read     everything else when something needs it
 //! ```
 //!
 //! L2 runs on the background lanes and only starts once the first frame is drawn, or when the
@@ -23,6 +23,7 @@ use codepuppy_storage::CredentialFileStore;
 use super::*;
 use crate::bootstrap::LaterLaunch;
 use crate::composition::CompositionError;
+use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 use crate::runtime::{DROP_GRACE, ResourceKind, ShutdownReport};
 
 /// How long the schedule without a window rests between two looks while work is on its way, and while
@@ -48,10 +49,20 @@ pub enum BackgroundResume {
     NothingScheduled,
 }
 
+/// Where the start of the engine nobody asked for yet stands.
+enum WarmUp {
+    Over,
+    Due,
+    /// Once what a sign-in has fetched is there: an engine started before would be of no use after it.
+    DueAfterSignIn,
+    Starting(StartingEngine),
+}
+
 /// What a staged start still has to restore.
 pub(super) struct StagedStart {
     order: StartOrder,
     models_due: bool,
+    layout_due: bool,
     schedule_due: bool,
     extensions_due: bool,
     /// Where the stored sign-in is read from, until it is.
@@ -59,6 +70,8 @@ pub(super) struct StagedStart {
     /// The sign-in is restored; the cloud runs are read under its epoch.
     account_known: bool,
     cloud_due: bool,
+    warm_up: WarmUp,
+    unsent_due: bool,
     /// Why the parts are restored: a drawn frame, or a resumed schedule.
     trigger: (ActivationPolicy, ActivationReason),
     /// The latest revision of each background plan that was resumed.
@@ -71,11 +84,14 @@ impl StagedStart {
         Self {
             order,
             models_due: staged,
+            layout_due: staged,
             schedule_due: staged,
             extensions_due: staged,
             account_due: staged.then_some(credentials),
             account_known: !staged,
             cloud_due: staged,
+            warm_up: if staged { WarmUp::Due } else { WarmUp::Over },
+            unsent_due: staged,
             trigger: (ActivationPolicy::AfterFirstFrame, ActivationReason::FirstFrameReady),
             resumed: BTreeMap::new(),
         }
@@ -92,7 +108,12 @@ impl StagedStart {
 
     /// Whether a part is still to be read. The cloud runs follow the sign-in by themselves.
     const fn is_due(&self) -> bool {
-        self.models_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
+        self.models_due
+            || self.layout_due
+            || self.schedule_due
+            || self.extensions_due
+            || self.unsent_due
+            || self.account_due.is_some()
     }
 
     /// Whether it was read who is signed in.
@@ -116,6 +137,11 @@ impl StagedStart {
     pub(super) const fn account_restored(&mut self) {
         self.account_known = true;
     }
+
+    /// Whether an engine starts that nobody asked for yet.
+    pub(super) const fn is_warming_up(&self) -> bool {
+        matches!(self.warm_up, WarmUp::Starting(_))
+    }
 }
 
 impl HostCore {
@@ -136,12 +162,14 @@ impl HostCore {
             LaneName::Host => self.restore_extensions(),
             LaneName::Automation => self.restore_schedule(),
             LaneName::Account => self.restore_account(),
-            LaneName::Decision
+            LaneName::Request(_)
+            | LaneName::Decision
             | LaneName::Prompt
             | LaneName::Control
             | LaneName::Cloud
             | LaneName::Files
             | LaneName::Folder
+            | LaneName::Terminal
             | LaneName::Engine
             | LaneName::ConnectorSignIn
             | LaneName::ExtensionIo => Ok(()),
@@ -157,6 +185,26 @@ impl HostCore {
         self.read_stored_endpoints()?;
         self.start.models_due = false;
         self.note_restore("model-catalog");
+        Ok(())
+    }
+
+    /// Reads how the windows were arranged, on the host lane.
+    fn restore_layout(&mut self) -> Result<(), TaskSubmitError> {
+        if !self.start.layout_due {
+            return Ok(());
+        }
+        self.read_arrangement()?;
+        self.start.layout_due = false;
+        self.note_restore("window-layout");
+        Ok(())
+    }
+
+    /// Reads what was typed and not sent before, on the host lane.
+    fn restore_unsent(&mut self) -> Result<(), TaskSubmitError> {
+        if self.start.unsent_due {
+            self.read_unsent()?;
+            self.start.unsent_due = false;
+        }
         Ok(())
     }
 
@@ -229,13 +277,77 @@ impl HostCore {
             return;
         }
         if self.start.is_due() {
-            // A part a lane refuses stays due. The models go first: a page is waiting for them.
+            // A part a lane refuses stays due. What a page is waiting for goes first: its text and the models.
+            self.restore_unsent().ok();
             self.restore_models().ok();
+            self.restore_layout().ok();
             self.restore_account().ok();
             self.restore_schedule().ok();
             self.restore_extensions().ok();
         }
         self.restore_cloud();
+        self.start_warm_up();
+    }
+
+    /// Starts the engine as soon as it is known what it starts with: the projects and chats come from it, and
+    /// the first message finds it running. It signs nobody in, asks no model and takes no lane away from what
+    /// the user does, whose own work joins the same start.
+    fn start_warm_up(&mut self) {
+        let is_due = match self.start.warm_up {
+            WarmUp::Due => true,
+            WarmUp::DueAfterSignIn => !self.is_fetching(),
+            WarmUp::Over | WarmUp::Starting(_) => false,
+        };
+        let is_known = !self.start.is_due() && self.start.account_known && self.models.is_known();
+        if !is_due || !is_known || self.data_clear.is_running() {
+            return;
+        }
+        self.start.warm_up = WarmUp::Over;
+        let Some(engine) = self.server.engine().cloned() else { return };
+        self.server.chats_are_due();
+        match engine.request(LeaseOwner::Application, EngineDemand::PREWARM) {
+            Ok(EngineAnswer::Ready(held)) => drop(EngineHold::new(engine, held)),
+            Ok(EngineAnswer::Starting(starting)) => self.start.warm_up = WarmUp::Starting(starting),
+            Err(_) => self.chats_unlisted(None),
+        }
+    }
+
+    /// The engine that was warmed up is of no use any more, and nobody said yet which chats there are: the
+    /// next one is warmed up as the first was.
+    pub(super) fn warm_up_again(&mut self) {
+        let next = if self.start.is_staged() { WarmUp::DueAfterSignIn } else { WarmUp::Over };
+        if let WarmUp::Starting(starting) = std::mem::replace(&mut self.start.warm_up, next)
+            && let Some(engine) = self.server.engine()
+        {
+            engine.cancel(&starting);
+        }
+    }
+
+    /// Lets go of the engine that was warmed up once it runs. No window is told when it does not, which the
+    /// list of the chats says.
+    pub(super) fn follow_warm_up(&mut self, engine: &Arc<LazyEngine>) {
+        let WarmUp::Starting(starting) = &self.start.warm_up else { return };
+        let answer = engine.poll(starting);
+        self.warmed_up(engine, answer);
+    }
+
+    /// Waits for the engine that is warmed up. Off the frame only.
+    pub(super) fn finish_warm_up(&mut self) {
+        let Some(engine) = self.server.engine().cloned() else { return };
+        let WarmUp::Starting(starting) = &self.start.warm_up else { return };
+        let answer = engine.wait(starting).map_or_else(EnginePoll::Failed, EnginePoll::Ready);
+        self.warmed_up(&engine, answer);
+        self.follow_engine();
+    }
+
+    fn warmed_up(&mut self, engine: &Arc<LazyEngine>, answer: EnginePoll) {
+        match answer {
+            EnginePoll::Starting => return,
+            EnginePoll::Ready(held) => drop(EngineHold::new(Arc::clone(engine), held)),
+            EnginePoll::Failed(_) => self.chats_unlisted(None),
+        }
+        self.start.warm_up = WarmUp::Over;
+        self.kernel.redraw();
     }
 
     /// Both ledgers, restored here when their lanes cannot take them. Off the frame only.
@@ -267,6 +379,9 @@ impl HostCore {
         self.kernel.has_ended = true;
         let mut left = LeftWork::default();
         self.end_settings(&mut left);
+        let waiting = self.end_look_ups();
+        left.count(&waiting);
+        self.absorb_jobs(waiting);
         for lane in LaneName::ALL {
             let ended = self.lane(lane).end();
             left.count(&ended);
@@ -294,6 +409,7 @@ impl HostCore {
         if !self.start.is_staged() {
             return;
         }
+        self.restore_unsent().ok();
         self.finish_models().ok();
         self.finish_jobs();
         self.restore_account().ok();
@@ -319,7 +435,8 @@ impl DesktopHost {
     pub fn schedule_l2_restore(&self) -> bool {
         let mut core = self.core.borrow_mut();
         core.restore_after_frame();
-        !core.start.is_due() && !core.start.cloud_due
+        let is_warm_up_due = matches!(core.start.warm_up, WarmUp::Due | WarmUp::DueAfterSignIn);
+        !core.start.is_due() && !core.start.cloud_due && !is_warm_up_due
     }
 
     /// Resumes an existing background schedule without a window: the automations and the extensions
@@ -382,6 +499,17 @@ impl DesktopHost {
         }
     }
 
+    /// Has `wake` called, on any thread, when a lane has finished something or a terminal has output: a
+    /// window nobody touches draws nothing by itself.
+    pub(crate) fn wake_on_news(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let core = self.core.borrow();
+        core.kernel.waker.wakes(wake);
+        if let Some(pty) = core.workspace.terminals() {
+            let waker = core.kernel.waker.clone();
+            pty.wake_on_output(Arc::new(move || waker.wake()));
+        }
+    }
+
     /// The later launches that arrived since the last look, in order.
     pub(crate) fn later_launches(&self) -> Vec<LaterLaunch> {
         let launches = self.core.borrow().kernel.instance.as_ref().map(RunningInstance::take_launches);
@@ -404,6 +532,7 @@ impl DesktopHost {
         // Nothing due starts any more.
         core.kernel.ticker = None;
         core.take_back_sends(|_| true);
+        core.store_unsent();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core
@@ -414,6 +543,10 @@ impl DesktopHost {
         let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         end_terminals();
         core.finish_lanes(deadline);
+        // What the end of that work left unsent is written, too.
+        if core.store_unsent() {
+            core.finish_lanes(deadline);
+        }
         let unwiped = core.finish_epoch_wipe(deadline);
         core.stop_lanes(deadline);
         // A lane may have opened one that was asked for before.

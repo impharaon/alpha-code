@@ -226,7 +226,7 @@ impl App<'_> {
     /// The folder, the look, the account and the model of somebody who has used the application before.
     fn begins(&mut self, dark: bool) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
-        self.press("workspace/choose");
+        self.press("workspace/open-folder");
         self.until("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
         go(&mut self.rt, Surface::Settings);
         self.press("settings/tab-appearance");

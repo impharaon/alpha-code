@@ -168,7 +168,7 @@ impl Part for Text {
         let shown = draw.say(&self.words);
         let mut style = draw.style(self.size, self.weight);
         if self.is_code {
-            style = style.family(draw.theme.typography.mono);
+            style = draw.theme.typography.as_code(style);
         }
         let large = self.size.is_large();
         if large {

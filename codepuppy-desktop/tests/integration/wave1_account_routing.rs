@@ -86,6 +86,7 @@ use codepuppy_platform::{
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Message, format_money};
+use codepuppy_workspace::ClearPhase;
 use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
@@ -1095,6 +1096,46 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
 }
 
+/// Once the data root was emptied nothing says any more who was signed in: neither where the services of that
+/// account were found nor which models it was offered. A credentials clear leaves both, as a sign-out does.
+#[test]
+fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
+    for (action, is_data) in [(SettingsAction::ClearCredentials, false), (SettingsAction::ClearData, true)] {
+        let root = TempRoot::new("w1-traces", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let website = Arc::new(Website::default());
+        website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&["deepseek-v4-flash"])));
+        let host = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
+        let known = |host: &DesktopHost| {
+            let models = host.models_snapshot().choices.into_iter();
+            let platform = models.filter(|choice| choice.key.source == ModelSource::Platform);
+            let names: Vec<_> = platform.map(|choice| choice.key.model_id.as_str().to_owned()).collect();
+            (host.resolve_endpoints().unwrap(), names)
+        };
+        let first = known(&host);
+        let mut rt = runtime(host.open_window(Surface::Account), false);
+        website.browser.will_grant(grant("a", Edition::Cn, Some(found())));
+        website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
+        website.cloud.answer(CloudRoute::ArchiveKeywords, sample(KEYWORDS, |_| ()));
+        browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code-a");
+        let of_account = known(host_of(&rt));
+        assert_eq!(of_account.0.source, EndpointSource::Discovery);
+        assert!(first.0 != of_account.0 && first.1 != of_account.1, "{first:?} {of_account:?}");
+
+        host.settings_action(rt.state.window(), action).unwrap();
+        let deadline = std::time::Instant::now() + StepGate::PATIENCE;
+        while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
+            assert!(std::time::Instant::now() < deadline, "{:?}", host.clear_phase());
+            host.poll_background();
+            std::thread::yield_now();
+        }
+        host.flush_background();
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
+        assert_eq!(known(&host), if is_data { first } else { of_account });
+    }
+}
+
 #[test]
 fn a_sign_in_that_could_not_be_stored_says_so() {
     let root = TempRoot::new("w1-unsealed", BuildChannel::Dev);
@@ -1110,7 +1151,7 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
     let link = format!("codepuppy://auth/callback?state={nonce}&code=code-a");
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: false });
     refresh(&mut rt);
-    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::SettingsErrorWriteFailed)));
+    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountNotKeptKeychain)));
     assert!(!composition.layout.path(LayoutKey::Auth).exists());
 }
 

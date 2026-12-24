@@ -3,7 +3,18 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use rune::StateAccess;
+
+use super::changes::Changes;
+use super::code::Document;
+use crate::DiffRow;
+use crate::render::UiIntent;
+
+/// The way a press leaves the page.
+pub(crate) type Send = Rc<dyn Fn(StateAccess<'_>, UiIntent)>;
 
 /// The memory of one window. Cloning shares it.
 #[derive(Clone, Default)]
@@ -26,6 +37,15 @@ struct Held {
     widths: BTreeMap<String, f32>,
     /// The column a table is sorted by, and whether from the last to the first.
     sorted: BTreeMap<String, (usize, bool)>,
+    /// The copy buttons that say so, with a digest of what they copied: another text may get the same key.
+    copied: BTreeMap<String, u64>,
+    /// The files that are shown, made ready line by line.
+    documents: BTreeMap<String, Rc<Document>>,
+    /// The changed files that are shown, made ready row by row.
+    changes: BTreeMap<String, Rc<Changes>>,
+    /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
+    /// way out of a popup holds this memory.
+    senders: BTreeMap<String, Weak<RefCell<Send>>>,
 }
 
 thread_local! {
@@ -86,6 +106,75 @@ impl Memory {
             Some(by) => held.sorted.insert(key.to_owned(), by),
             None => held.sorted.remove(key),
         };
+    }
+
+    /// Whether the button `key` copied the words with this digest a moment ago.
+    pub fn is_copied(&self, key: &str, digest: u64) -> bool {
+        self.0.borrow().copied.get(key) == Some(&digest)
+    }
+
+    pub fn copied(&self, key: &str, digest: Option<u64>) {
+        let mut held = self.0.borrow_mut();
+        match digest {
+            Some(digest) => held.copied.insert(key.to_owned(), digest),
+            None => held.copied.remove(key),
+        };
+    }
+
+    /// The buttons in `key` that copied something a moment ago.
+    pub fn copied_in(&self, key: &str) -> Vec<(String, u64)> {
+        let held = self.0.borrow();
+        let copied = held.copied.iter().filter(|(button, _)| button.starts_with(key));
+        copied.map(|(button, digest)| (button.clone(), *digest)).collect()
+    }
+
+    /// The file `key` shows, made ready once for as long as it is the same.
+    pub fn document(&self, key: &str, source: &Arc<str>, language: Option<&str>) -> Rc<Document> {
+        let mut held = self.0.borrow_mut();
+        match held.documents.get(key) {
+            Some(document) if document.is_of(source, language) => Rc::clone(document),
+            _ => {
+                let document = Rc::new(Document::new(source, language));
+                held.documents.insert(key.to_owned(), Rc::clone(&document));
+                document
+            }
+        }
+    }
+
+    pub fn forget_document(&self, key: &str) {
+        self.0.borrow_mut().documents.remove(key);
+    }
+
+    /// The changes `key` shows, made ready once for as long as they are the same.
+    pub fn changes(&self, key: &str, rows: &Arc<[DiffRow]>) -> Rc<Changes> {
+        let mut held = self.0.borrow_mut();
+        let before = held.changes.get(key);
+        match before {
+            Some(changes) if changes.is_of(rows) => Rc::clone(changes),
+            _ => {
+                let version = before.map_or(0, |changes| changes.version() + 1);
+                let changes = Rc::new(Changes::new(rows, version));
+                held.changes.insert(key.to_owned(), Rc::clone(&changes));
+                changes
+            }
+        }
+    }
+
+    pub fn forget_changes(&self, key: &str) {
+        self.0.borrow_mut().changes.remove(key);
+    }
+
+    /// Sends as `newest` does, also from what was made when the page sent another way.
+    pub fn sender(&self, key: &str, newest: &Send) -> Send {
+        let mut held = self.0.borrow_mut();
+        let sender = held.senders.get(key).and_then(Weak::upgrade);
+        let sender = sender.unwrap_or_else(|| Rc::new(RefCell::new(Rc::clone(newest))));
+        sender.replace(Rc::clone(newest));
+        held.senders.insert(key.to_owned(), Rc::downgrade(&sender));
+        Rc::new(move |state, intent| {
+            let send = Rc::clone(&sender.borrow());
+            send(state, intent);
+        })
     }
 
     pub fn dragged(&self, key: &str) -> Option<i32> {

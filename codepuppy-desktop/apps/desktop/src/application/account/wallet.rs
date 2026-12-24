@@ -112,7 +112,7 @@ impl HostCore {
                 Err(AccountError::Gateway(GatewayError::Refused) | AccountError::ReauthRequired) => {
                     (None, Some(WalletTrouble::SignInOver))
                 }
-                Err(_) => (None, failed(Message::AccountUnreachable)),
+                Err(refused) => (None, failed(status::window_error(&refused.into()))),
             };
             Box::new(move |own, standing, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(Some(held)));
@@ -164,7 +164,7 @@ impl HostCore {
     /// says why the sign-in failed.
     pub(super) fn tell_asker(&mut self, window: Option<WindowId>, error: HostError) {
         if let Some(wallet) = window.and_then(|window| self.account.wallet_in(window)) {
-            return wallet.tell(WalletTrouble::Failed(status_binding::window_error(&error)));
+            return wallet.tell(WalletTrouble::Failed(status::window_error(&error)));
         }
         if let Some(window) = window.or_else(|| self.windows.newest()) {
             self.windows.tell(window, error);

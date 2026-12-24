@@ -116,7 +116,7 @@ fn hex(byte: u8) -> Option<u8> {
 }
 
 /// Strict percent-decoding into UTF-8; `+` stays a plus sign.
-fn percent_decode(text: &str) -> Result<String, DeepLinkError> {
+pub(crate) fn percent_decode(text: &str) -> Result<String, DeepLinkError> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

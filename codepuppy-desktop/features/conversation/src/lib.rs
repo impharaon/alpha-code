@@ -14,15 +14,18 @@ mod elicitation;
 
 use std::ops::Range;
 
-use codepuppy_contracts::entities::{InboxItemId, PartId, PreviewResourceRef, RiskClassification, SessionId};
+use codepuppy_contracts::entities::{
+    InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
+};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_ui::components::{Markdown, markdown_link};
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
 
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
     ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
-    elicitation_options,
+    elicitation_options, elicitation_page,
 };
 
 /// Rows of the timeline mounted at once.
@@ -51,12 +54,27 @@ pub const ATTACH: &str = "conversation/attach";
 pub const ATTACHED_FILES: &str = "conversation/attached-files";
 /// This page's own command, not one of the application's: attach the file the path field names.
 pub const ATTACH_COMMAND: &str = "conversation.attachment.add";
+/// The button that opens the file dialog of the system.
+pub const CHOOSE_FILES: &str = "conversation/choose-files";
+const CHOOSE_FILES_COMMAND: &str = "conversation.attachment.choose";
 const ATTACH_ROW: &str = "conversation/attach-row";
+/// The list the composer opened, and the line of it the keys are on.
+pub const OFFERS: &str = "conversation/offers";
+pub const OFFERS_MARKED: &str = "conversation/offers-marked";
+pub const OFFERS_NONE: &str = "conversation/offers-none";
 const DOCK: &str = "conversation/dock";
 /// Says that the message waits for the engine and goes out by itself.
 pub const HELD: &str = "conversation/held";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
+const REVERTED_BAR: &str = "conversation/reverted-bar";
+/// Says that the chat goes on from before one of its messages.
+pub const REVERTED: &str = "conversation/reverted";
+/// How much of the chat the next message discards.
+pub const REVERTED_DETAIL: &str = "conversation/reverted-detail";
+/// The button that leaves the chat as it was before it was taken back.
+pub const UNDO_EDIT: &str = "conversation/reverted-undo";
+const UNDO_EDIT_COMMAND: &str = "conversation.reverted.undo";
 const TIER_BAR: &str = "conversation/tier-bar";
 /// The button next to the chat's tier; it opens and closes the selector.
 pub const TIER_BUTTON: &str = "conversation/tier-button";
@@ -68,6 +86,31 @@ pub const TIER_BADGE: &str = "conversation/tier-current";
 pub const TIERS: &str = "conversation/tiers";
 /// Says that this system has no sandbox, whatever the tier.
 pub const NO_OS_SANDBOX: &str = "conversation/no-os-sandbox";
+
+/// How full the context of the chat is, and the button that shows with what.
+pub const CONTEXT_BUTTON: &str = "conversation/context";
+const CONTEXT_COMMAND: &str = "conversation.context";
+pub const CONTEXT_AMOUNT: &str = "conversation/context-amount";
+const CONTEXT_DETAIL: &str = "conversation/context-detail";
+/// What fills the context, and what was brought along.
+pub const CONTEXT_GROUPS: &str = "conversation/context-groups";
+pub const CONTEXT_SOURCES: &str = "conversation/context-sources";
+/// The button that has the chat summed up.
+pub const COMPACT: &str = "conversation/context-compact";
+const COMPACT_COMMAND: &str = "conversation.context.compact";
+/// The button that shows the figures of the chat.
+pub const INFO_BUTTON: &str = "conversation/info";
+const INFO_COMMAND: &str = "conversation.info";
+const INFO_DETAIL: &str = "conversation/info-detail";
+pub const INFO_FIGURES: &str = "conversation/info-figures";
+pub const EXPORT_MARKDOWN: &str = "conversation/export-markdown";
+const EXPORT_MARKDOWN_COMMAND: &str = "conversation.export.markdown";
+pub const EXPORT_JSON: &str = "conversation/export-json";
+const EXPORT_JSON_COMMAND: &str = "conversation.export.json";
+/// Where the last export is now.
+pub const EXPORTED: &str = "conversation/exported";
+const RECORD_BAR: &str = "conversation/record-bar";
+const EXPORT_BAR: &str = "conversation/export-bar";
 
 const CHATS_BAR: &str = "conversation/sessions-bar";
 /// The button that starts a new chat.
@@ -217,10 +260,13 @@ pub struct AttachmentChipView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimelineItemView {
     UserText {
+        message: MessageId,
         text: String,
     },
     AssistantText {
         text: String,
+        /// Whether the turn that runs still writes it.
+        is_streaming: bool,
     },
     /// Among the rows only while reasoning summaries are shown.
     Reasoning {
@@ -269,6 +315,15 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
 }
 
+/// The chat was taken back to one of its messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointView {
+    /// How many messages of the user the next prompt discards, as far as it is known here.
+    pub discards: Option<usize>,
+    /// The words for that; `None` when there is nothing to say.
+    pub detail: Option<String>,
+}
+
 /// The approval request shown in the non-modal bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineApprovalView {
@@ -276,6 +331,62 @@ pub struct InlineApprovalView {
     pub scope_detail: String,
     pub risk: RiskClassification,
     pub allow_always: bool,
+}
+
+/// One line of the list the composer opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferLineView {
+    pub name: String,
+    pub detail: String,
+    /// Whether it can be picked.
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferGroupView {
+    /// `None` for what a search left, in the order of how well it fits.
+    pub title: Option<Message>,
+    /// How to find more of them.
+    pub hint: Option<Message>,
+    pub lines: Vec<OfferLineView>,
+}
+
+/// The list the composer opened for a `/` or an `@`. Its lines count through all the groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffersView {
+    pub groups: Vec<OfferGroupView>,
+    /// The line the keys are on.
+    pub marked: usize,
+}
+
+/// How full the context of the chat is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextView {
+    /// `None` when it is not known how much its model takes.
+    pub percent: Option<u64>,
+    pub amount: String,
+    /// What it is filled with; `None` while that is closed.
+    pub detail: Option<ContextDetailView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextDetailView {
+    /// What fills it, and what is left, each with its amount.
+    pub groups: Vec<(String, String)>,
+    /// What the chat was given besides what was said in it, each with its kind.
+    pub sources: Vec<(String, String)>,
+    /// Whether summing up the chat makes room.
+    pub can_compact: bool,
+}
+
+/// The figures of the chat, and its export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatInfoView {
+    /// `None` while they are read. The reason when they cannot be.
+    pub figures: Option<Result<Vec<(String, String)>, Message>>,
+    pub exporting: bool,
+    /// Where the last export is, in words.
+    pub exported: Option<String>,
 }
 
 /// A past chat to go back to.
@@ -297,11 +408,21 @@ pub struct ViewProps {
     pub show_reasoning_summaries: bool,
     pub execution: ExecutionView,
     pub queued: Vec<QueuedPromptView>,
+    /// Where the chat goes on from when that is not its end.
+    pub checkpoint: Option<CheckpointView>,
+    /// Whether the engine is being asked to take the chat back or forward again.
+    pub moving: bool,
     pub approval: Option<InlineApprovalView>,
     pub draft: String,
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// The list over the composer; `None` while it is closed.
+    pub offers: Option<OffersView>,
+    /// `None` while it is not known.
+    pub context: Option<ContextView>,
+    /// `None` while they are closed.
+    pub info: Option<ChatInfoView>,
     /// The path typed into the attachment field.
     pub attachment_input: String,
     pub submission: SubmissionState,
@@ -332,10 +453,15 @@ impl ViewProps {
             show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
             queued: Vec::new(),
+            checkpoint: None,
+            moving: false,
             approval: None,
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            offers: None,
+            context: None,
+            info: None,
             attachment_input: String::new(),
             submission: SubmissionState::Idle,
             tier: Some(PermissionTier::default()),
@@ -464,10 +590,28 @@ pub enum FeatureAction {
     SteerQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
+    /// Take the chat back to before this message and put its text into the composer.
+    EditMessage(MessageId),
+    /// Leave the chat as it was before it was taken back.
+    UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Open what a link of an answer names.
+    OpenLink(String),
     AnswerApproval(ApprovalAnswer),
     /// Attach the file the path field names.
     Attach,
+    /// Ask the system for files to attach.
+    ChooseFiles,
+    /// Pick this line of [`ViewProps::offers`].
+    PickOffer(usize),
+    /// Show what fills the context, or close that again.
+    ToggleContext,
+    /// Sum up the chat to make room.
+    Compact,
+    /// Show the figures of the chat, or close them again.
+    ToggleInfo,
+    ExportMarkdown,
+    ExportJson,
     /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
     RemoveAttachment(usize),
     /// Open the tier selector, or close it again.
@@ -487,6 +631,10 @@ pub enum FeatureAction {
         field: usize,
         option: usize,
     },
+    /// Open the page the field of the question points to, by its index.
+    OpenElicitationPage {
+        field: usize,
+    },
     /// Send what was filled in as the answer of the question.
     SubmitElicitation,
     /// Take the question back unanswered.
@@ -503,6 +651,8 @@ struct SlotKeys {
     body: &'static str,
     detail: &'static str,
     actions: &'static str,
+    /// The button that edits the message, and the command only it has.
+    edit: &'static str,
 }
 
 macro_rules! slot_keys {
@@ -516,6 +666,7 @@ macro_rules! slot_keys {
             body: concat!("conversation/item-", $slot, ":body"),
             detail: concat!("conversation/item-", $slot, ":detail"),
             actions: concat!("conversation/item-", $slot, ":actions"),
+            edit: concat!("conversation/item-", $slot, ":edit"),
         },)+]
     };
 }
@@ -594,13 +745,24 @@ const fn chip_tone(status: ChipStatus) -> Tone {
     }
 }
 
-fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
+fn row_node(keys: &'static SlotKeys, item: &TimelineItemView, moving: bool) -> Node {
     let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
     let children = match item {
-        TimelineItemView::UserText { text: content }
-        | TimelineItemView::AssistantText { text: content }
-        | TimelineItemView::Reasoning { summary: content }
-        | TimelineItemView::CompactionSummary { summary: content } => vec![text(content)],
+        TimelineItemView::AssistantText { text: content, is_streaming } => {
+            vec![Markdown::new(keys.body, content).streaming(*is_streaming).into()]
+        }
+        TimelineItemView::UserText { text: content, .. } => vec![
+            text(content),
+            Node::Button {
+                key: keys.edit,
+                message: Message::ConversationEditResend.key(),
+                command: keys.edit,
+                enabled: !moving,
+            },
+        ],
+        TimelineItemView::Reasoning { summary: content } | TimelineItemView::CompactionSummary { summary: content } => {
+            vec![text(content)]
+        }
         TimelineItemView::ToolCard(card) => {
             let mut badges = vec![
                 message_badge(keys.provenance, card.provenance.tone(), card.provenance.message()),
@@ -646,7 +808,8 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
 
 fn timeline_node(props: &ViewProps) -> Node {
     let start = props.viewport_start();
-    let items = props.timeline.iter().enumerate().map(|(offset, item)| row_node(slot(start + offset), item)).collect();
+    let rows = props.timeline.iter().enumerate();
+    let items = rows.map(|(offset, item)| row_node(slot(start + offset), item, props.moving)).collect();
     Node::VirtualList {
         key: TIMELINE,
         label_message: Message::ConversationTimelineLabel.key(),
@@ -685,6 +848,63 @@ fn attachments_node(props: &ViewProps) -> Option<Node> {
     Some(Node::Row { key: ATTACHMENTS, children })
 }
 
+/// The keys of one group of the open list.
+struct OfferKeys {
+    group: &'static str,
+    hint: &'static str,
+    lines: &'static str,
+}
+
+macro_rules! offer_keys {
+    ($($group:literal)+) => {
+        [$(OfferKeys {
+            group: concat!("conversation/offers-", $group),
+            hint: concat!("conversation/offers-", $group, ":hint"),
+            lines: concat!("conversation/offers-", $group, ":lines"),
+        },)+]
+    };
+}
+
+/// A list has five groups at most.
+const OFFER_GROUPS: [OfferKeys; 5] = offer_keys!("0" "1" "2" "3" "4");
+const PICK_BUTTON: ActionListButton = ActionListButton { part: "pick", message: Message::ComposerPick.key() };
+
+/// The key of the lines of the group at `index` of the open list.
+pub fn offer_lines(index: usize) -> Option<&'static str> {
+    OFFER_GROUPS.get(index).map(|keys| keys.lines)
+}
+
+fn offers_node(offers: &OffersView) -> Node {
+    let line = |line: &OfferLineView| match line.detail.as_str() {
+        "" => line.name.clone(),
+        detail => format!("{}  {detail}", line.name),
+    };
+    let mut children = Vec::new();
+    for (group, keys) in offers.groups.iter().zip(&OFFER_GROUPS) {
+        let mut listed = Vec::new();
+        listed.extend(group.hint.map(|hint| Node::Notice { key: keys.hint, message: hint.key() }));
+        if !group.lines.is_empty() {
+            listed.push(Node::ActionList {
+                key: keys.lines,
+                label_message: group.title.unwrap_or(Message::ComposerOffers).key(),
+                buttons: vec![PICK_BUTTON],
+                entries: group.lines.iter().map(line).collect(),
+                enabled: true,
+            });
+        }
+        children.push(match group.title {
+            Some(title) => Node::Section { key: keys.group, title_message: title.key(), children: listed },
+            None => Node::Column { key: keys.group, children: listed },
+        });
+    }
+    let marked = offers.groups.iter().flat_map(|group| &group.lines).nth(offers.marked);
+    children.push(match marked {
+        Some(marked) => Node::Text { key: OFFERS_MARKED, text: format!("↵ {}", marked.name) },
+        None => Node::Notice { key: OFFERS_NONE, message: Message::ComposerNoMatches.key() },
+    });
+    Node::Column { key: OFFERS, children }
+}
+
 /// The attached files by name, each with its remove button.
 fn attached_files_node(props: &ViewProps) -> Option<Node> {
     (!props.attachments.is_empty()).then(|| Node::ActionList {
@@ -710,7 +930,13 @@ fn attach_node(props: &ViewProps) -> Node {
         command: ATTACH_COMMAND,
         enabled: props.can_attach(),
     };
-    Node::Row { key: ATTACH_ROW, children: vec![field, attach] }
+    let choose = Node::Button {
+        key: CHOOSE_FILES,
+        message: Message::ComposerChooseFiles.key(),
+        command: CHOOSE_FILES_COMMAND,
+        enabled: true,
+    };
+    Node::Row { key: ATTACH_ROW, children: vec![field, attach, choose] }
 }
 
 fn button(command: Command, enabled: bool, key: &'static str) -> Node {
@@ -731,6 +957,20 @@ fn dock_node(props: &ViewProps) -> Node {
         children.push(button(Command::ConversationReconcile, true, "conversation/reconcile"));
     }
     Node::Row { key: DOCK, children }
+}
+
+/// Says that the chat was taken back, what the next prompt does to the rest, and the way back to its end.
+fn checkpoint_node(props: &ViewProps) -> Option<Node> {
+    let checkpoint = props.checkpoint.as_ref()?;
+    let mut children = vec![Node::Notice { key: REVERTED, message: Message::ConversationReverted.key() }];
+    children.extend(checkpoint.detail.iter().map(|detail| Node::Text { key: REVERTED_DETAIL, text: detail.clone() }));
+    children.push(Node::Button {
+        key: UNDO_EDIT,
+        message: Message::ConversationRevertedUndo.key(),
+        command: UNDO_EDIT_COMMAND,
+        enabled: !props.moving,
+    });
+    Some(Node::Row { key: REVERTED_BAR, children })
 }
 
 /// The keys of one tier in the open selector.
@@ -835,6 +1075,58 @@ fn chats_nodes(props: &ViewProps) -> Vec<Node> {
     nodes
 }
 
+/// Whether the open figures offer an export now.
+fn can_export(props: &ViewProps) -> bool {
+    props.info.as_ref().is_some_and(|info| !info.exporting)
+}
+
+/// Each name with what belongs to it, one to a line.
+fn lines(key: &'static str, of: &[(String, String)]) -> Node {
+    let lines: Vec<String> = of.iter().map(|(name, detail)| format!("{name}  {detail}")).collect();
+    Node::Text { key, text: lines.join("\n") }
+}
+
+/// How full the chat is and what it is as a whole, each with what is open of it.
+fn record_nodes(props: &ViewProps) -> Vec<Node> {
+    let own = |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
+    let mut bar = Vec::new();
+    if let Some(context) = &props.context {
+        let percent = context.percent.map(|percent| format!("{percent}%  ")).unwrap_or_default();
+        bar.push(own(CONTEXT_BUTTON, Message::ContextUsed, CONTEXT_COMMAND, true));
+        bar.push(Node::Text { key: CONTEXT_AMOUNT, text: format!("{percent}{}", context.amount) });
+    }
+    if props.session.is_some() {
+        bar.push(own(INFO_BUTTON, Message::ChatInfo, INFO_COMMAND, true));
+    }
+    if bar.is_empty() {
+        return Vec::new();
+    }
+    let mut nodes = vec![Node::Row { key: RECORD_BAR, children: bar }];
+    if let Some(detail) = props.context.as_ref().and_then(|context| context.detail.as_ref()) {
+        let mut children = vec![lines(CONTEXT_GROUPS, &detail.groups)];
+        if !detail.sources.is_empty() {
+            children.push(lines(CONTEXT_SOURCES, &detail.sources));
+        }
+        children.push(own(COMPACT, Message::ContextCompact, COMPACT_COMMAND, detail.can_compact));
+        nodes.push(Node::Section { key: CONTEXT_DETAIL, title_message: Message::ContextFilling.key(), children });
+    }
+    if let Some(info) = &props.info {
+        let mut children = vec![match &info.figures {
+            None => Node::Notice { key: INFO_FIGURES, message: Message::CommonLoading.key() },
+            Some(Ok(figures)) => lines(INFO_FIGURES, figures),
+            Some(Err(why)) => Node::Notice { key: INFO_FIGURES, message: why.key() },
+        }];
+        let exports = vec![
+            own(EXPORT_MARKDOWN, Message::ChatExportMarkdown, EXPORT_MARKDOWN_COMMAND, !info.exporting),
+            own(EXPORT_JSON, Message::ChatExportJson, EXPORT_JSON_COMMAND, !info.exporting),
+        ];
+        children.push(Node::Row { key: EXPORT_BAR, children: exports });
+        children.extend(info.exported.iter().map(|to| Node::Text { key: EXPORTED, text: to.clone() }));
+        nodes.push(Node::Section { key: INFO_DETAIL, title_message: Message::ChatInfo.key(), children });
+    }
+    nodes
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let mut children = chats_nodes(props);
     children.push(timeline_node(props));
@@ -858,6 +1150,7 @@ pub fn view(props: &ViewProps) -> Node {
             enabled: true,
         });
     }
+    children.extend(checkpoint_node(props));
     if let Some(approval) = &props.approval {
         children.push(Node::ApprovalBanner {
             key: APPROVAL,
@@ -884,6 +1177,7 @@ pub fn view(props: &ViewProps) -> Node {
     children.extend(attachments_node(props));
     children.extend(attached_files_node(props));
     children.push(attach_node(props));
+    children.extend(props.offers.as_ref().map(offers_node));
     children.push(Node::Textbox {
         key: COMPOSER,
         message: Message::ConversationComposerLabel.key(),
@@ -891,8 +1185,15 @@ pub fn view(props: &ViewProps) -> Node {
         preedit: props.preedit.clone(),
     });
     children.extend(tier_nodes(props));
+    children.extend(record_nodes(props));
     children.push(dock_node(props));
     Node::Column { key: ROOT, children }
+}
+
+/// The row in view whose keys `are` the ones looked for.
+fn mounted(props: &ViewProps, are: impl Fn(&SlotKeys) -> bool) -> Option<&TimelineItemView> {
+    let start = props.viewport_start();
+    props.timeline.iter().enumerate().find(|(offset, _)| are(slot(start + offset))).map(|(_, item)| item)
 }
 
 /// The page action a press asks for, judged against the props it was drawn from. A press the
@@ -903,9 +1204,29 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     }
     match intent {
         UiIntent::Command(ATTACH_COMMAND) => props.can_attach().then_some(FeatureAction::Attach),
+        UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
+        UiIntent::Command(CONTEXT_COMMAND) => props.context.as_ref().map(|_| FeatureAction::ToggleContext),
+        UiIntent::Command(COMPACT_COMMAND) => {
+            let detail = props.context.as_ref()?.detail.as_ref()?;
+            detail.can_compact.then_some(FeatureAction::Compact)
+        }
+        UiIntent::Command(INFO_COMMAND) => props.session.as_ref().map(|_| FeatureAction::ToggleInfo),
+        UiIntent::Command(EXPORT_MARKDOWN_COMMAND) => can_export(props).then_some(FeatureAction::ExportMarkdown),
+        UiIntent::Command(EXPORT_JSON_COMMAND) => can_export(props).then_some(FeatureAction::ExportJson),
         UiIntent::Command(TIER_COMMAND) => Some(FeatureAction::ToggleTiers),
         UiIntent::Command(NEW_CHAT_COMMAND) => props.session.as_ref().map(|_| FeatureAction::NewChat),
         UiIntent::Command(CHATS_COMMAND) => Some(FeatureAction::ToggleChats),
+        UiIntent::Command(UNDO_EDIT_COMMAND) => {
+            (props.checkpoint.is_some() && !props.moving).then_some(FeatureAction::UndoEdit)
+        }
+        UiIntent::Command(command) if SLOTS.iter().any(|keys| keys.edit == command) => {
+            match mounted(props, |keys| keys.edit == command)? {
+                TimelineItemView::UserText { message, .. } if !props.moving => {
+                    Some(FeatureAction::EditMessage(message.clone()))
+                }
+                _ => None,
+            }
+        }
         UiIntent::Command(_) => match intent.command()? {
             Command::ConversationSend => props.can_send().then_some(FeatureAction::Send),
             Command::ConversationSendQueue => {
@@ -940,6 +1261,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 Some(FeatureAction::CancelQueued(queued.id.clone()))
             }
         }
+        UiIntent::Choose { listbox, index } if OFFER_GROUPS.iter().any(|keys| keys.lines == listbox) => {
+            let groups = &props.offers.as_ref()?.groups;
+            let at = OFFER_GROUPS.iter().position(|keys| keys.lines == listbox)?;
+            groups.get(at)?.lines.get(index).filter(|line| line.enabled)?;
+            let before: usize = groups.iter().take(at).map(|group| group.lines.len()).sum();
+            Some(FeatureAction::PickOffer(before + index))
+        }
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
@@ -952,18 +1280,19 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
-        UiIntent::Choose { listbox, index: 0 } => {
-            let start = props.viewport_start();
-            let mut mounted = props.timeline.iter().enumerate();
-            match mounted.find(|(offset, _)| slot(start + offset).actions == listbox)?.1 {
-                TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
-                TimelineItemView::ToolCard(card) => {
+        UiIntent::Choose { listbox, index } => {
+            match mounted(props, |keys| [keys.body, keys.actions].contains(&listbox))? {
+                TimelineItemView::AssistantText { text, .. } => markdown_link(text, index).map(FeatureAction::OpenLink),
+                TimelineItemView::Artifact { preview, .. } if index == 0 => {
+                    Some(FeatureAction::OpenPreview(preview.clone()))
+                }
+                TimelineItemView::ToolCard(card) if index == 0 => {
                     card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone()))
                 }
                 _ => None,
             }
         }
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
+        UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 
@@ -974,7 +1303,11 @@ pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScro
         UiIntent::Choose { listbox, index } if listbox == HISTORY && props.shows_history() => {
             TimelineScroll::ALL.get(index).copied().filter(|scroll| props.can_scroll(*scroll))
         }
-        UiIntent::Choose { .. } | UiIntent::Command(_) | UiIntent::Placed { .. } => None,
+        UiIntent::Choose { .. }
+        | UiIntent::Command(_)
+        | UiIntent::Placed { .. }
+        | UiIntent::Terminal { .. }
+        | UiIntent::Diff { .. } => None,
     }
 }
 

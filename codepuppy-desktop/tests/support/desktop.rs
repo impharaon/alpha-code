@@ -14,8 +14,10 @@ use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{
     Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, Surface, WindowShell,
 };
@@ -688,13 +690,17 @@ pub fn type_font_size(rt: &mut Runtime<WindowShell>, size: u32) {
     }
 }
 
-/// Every interactive element has an accessible name.
+/// Everything that can have the focus or be operated has an accessible name.
 pub fn assert_accessible(rt: &Runtime<WindowShell>) {
     const INTERACTIVE: [&str; 6] = ["button", "switch", "option", "textbox", "tab", "radio"];
-    for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
-        let name = info.label.clone().or(info.accessible_name.clone()).unwrap_or_default();
-        assert!(!name.trim().is_empty(), "{:?} ({}) has no accessible name", info.key, info.role);
-    }
+    let nameless = |info: &ElementInfo| {
+        let name = info.label.as_ref().or(info.accessible_name.as_ref());
+        name.is_none_or(|name| name.trim().is_empty())
+    };
+    let asked = |info: &ElementInfo| info.focusable || INTERACTIVE.contains(&info.role);
+    let nameless = rt.elements().into_iter().filter(|info| asked(info) && nameless(info));
+    let nameless: Vec<_> = nameless.map(|info| (info.key, info.role)).collect();
+    assert_eq!(nameless, [], "without an accessible name");
 }
 
 /// One drawn element as the tests compare it.
@@ -719,6 +725,13 @@ pub fn rendered(rt: &Runtime<WindowShell>) -> Vec<Drawn> {
             disabled: info.disabled,
         })
         .collect()
+}
+
+/// Why the engines of `host` were started or asked for, in order.
+pub fn engine_asked_for(host: &DesktopHost) -> Vec<ActivationReason> {
+    let activations = host.runtime_diagnostics().activations();
+    let engines = activations.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine));
+    engines.map(|entry| entry.record.reason).collect()
 }
 
 pub fn host_of(rt: &Runtime<WindowShell>) -> &DesktopHost {

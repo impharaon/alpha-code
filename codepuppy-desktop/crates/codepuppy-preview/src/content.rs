@@ -8,13 +8,27 @@
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
 
-/// Office and PDF formats the bundled Office preview port converts into pages.
+/// Office and PDF formats, which a web view lays out or the bundled port converts into pages of text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OfficeFormat {
     Docx,
     Xlsx,
     Pptx,
     Pdf,
+}
+
+impl OfficeFormat {
+    pub const ALL: [Self; 4] = [Self::Docx, Self::Xlsx, Self::Pptx, Self::Pdf];
+
+    /// The extension of its files.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+            Self::Pdf => "pdf",
+        }
+    }
 }
 
 /// Rich blocks of a message that render in the HTML preview sandbox.
@@ -43,7 +57,8 @@ pub enum ContentKind {
 pub enum Carrier {
     /// Drawn by the native UI from verified text or image bytes.
     Native,
-    /// Converted into pages by the bundled Office preview port, then drawn natively.
+    /// Laid out by the HTML preview sandbox where there is one that does. Otherwise converted into pages of
+    /// text by the bundled port, then drawn natively.
     OfficePages,
     /// Hosted in the isolated web surface of this profile.
     Web(WebSurfaceProfile),
@@ -76,10 +91,14 @@ pub struct ContentFacts {
     pub detected_media_type: Option<String>,
 }
 
+/// Those of [`CODE_EXTENSIONS`] that hold words or a table.
+const PROSE_EXTENSIONS: &[&str] = &["txt", "text", "log", "csv", "tsv", "tab"];
+
 const CODE_EXTENSIONS: &[&str] = &[
     "txt", "text", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "toml", "yaml", "yml", "py", "go",
-    "rb", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "css", "scss", "sh", "bash", "zsh", "sql", "xml",
-    "ini", "cfg", "conf", "lock", "diff", "patch", "csv", "tsv", "log", "proto", "graphql", "vue", "svelte",
+    "rb", "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "cs", "php", "lua", "zig", "css", "scss", "less", "sh",
+    "bash", "zsh", "sql", "xml", "ini", "cfg", "conf", "lock", "diff", "patch", "csv", "tsv", "tab", "log", "proto",
+    "graphql", "vue", "svelte", "mdx", "geojson",
 ];
 
 /// The kind of a byte resource, or `None` when it cannot be previewed.
@@ -117,6 +136,26 @@ pub fn kind_of_media_type(media_type: &str) -> Option<ContentKind> {
     }
 }
 
+/// Whether the user's editor opens the file `name` rather than what the system has for it: text and code
+/// do, a table and a drawing do not.
+pub fn opens_in_editor(name: &str) -> bool {
+    let is_table = name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| ["csv", "tsv", "tab"].iter().any(|table| extension.eq_ignore_ascii_case(table)));
+    !is_table && kind_of_extension(name).is_some_and(ContentKind::is_text)
+}
+
+/// Whether the file `name` is a document that was made for somebody to read: an office file, a page, a
+/// picture, a table or prose, and no source or setting.
+pub fn is_document(name: &str) -> bool {
+    match kind_of_extension(name) {
+        Some(ContentKind::PlainCodeOrDiff) => name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| PROSE_EXTENSIONS.iter().any(|prose| extension.eq_ignore_ascii_case(prose))),
+        kind => kind.is_some(),
+    }
+}
+
 /// The kind a file name's extension suggests.
 pub fn kind_of_extension(name: &str) -> Option<ContentKind> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -127,7 +166,7 @@ pub fn kind_of_extension(name: &str) -> Option<ContentKind> {
     let extension = extension.to_ascii_lowercase();
     let office = |format| Some(ContentKind::OfficeDocument { format });
     match extension.as_str() {
-        "html" | "htm" => Some(ContentKind::SandboxedHtml),
+        "html" | "htm" | "xhtml" => Some(ContentKind::SandboxedHtml),
         "md" | "markdown" => Some(ContentKind::MarkdownDoc),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => Some(ContentKind::ImageMedia),
         "pdf" => office(OfficeFormat::Pdf),

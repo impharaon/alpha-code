@@ -25,7 +25,7 @@ use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::Redacted;
-use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::ResourceKind;
@@ -112,28 +112,37 @@ fn the_first_frame_waits_for_nothing_and_each_part_is_restored_once_after_it() {
     assert_eq!(host.pending_background_jobs(), 0);
     assert_eq!(restored(&host), []);
     assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L0);
-    assert_eq!(outside.keys.asked(), 0);
+    assert_eq!((outside.keys.asked(), outside.engine.start_count()), (0, 0));
 
     let rt = runtime(shell, false);
     assert!(host.timeline().elapsed_nanos(StartupMilestone::FirstFrame).is_some());
     poll_until(&host, "the restore", settled);
     let parts = restored(&host);
-    assert_eq!(names(&parts), ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in"]);
+    assert_eq!(
+        names(&parts),
+        ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in", "window-layout"]
+    );
     assert!(parts.iter().all(|(_, why)| *why == AFTER_FRAME), "{parts:?}");
     for _ in 0..5 {
         host.poll_background();
     }
     host.flush_background();
-    assert_eq!(restored(&host).len(), 5, "nothing is restored twice");
+    assert_eq!(restored(&host).len(), 6, "nothing is restored twice");
 
     // A second window is a first frame of its own, not a second start.
     let (_, _rt2) = open_drawn(&host, Surface::Settings);
     host.flush_background();
-    assert_eq!(restored(&host).len(), 5);
+    assert_eq!(restored(&host).len(), 6);
+    // One engine is there for whoever asks first, and nothing else was started by itself.
     for kind in ResourceKind::ALL {
-        assert_eq!(host.resource_states(kind), [], "{kind:?} started without anyone asking for it");
+        let there: &[RuntimeState] = if kind == ResourceKind::Engine { &[RuntimeState::Ready] } else { &[] };
+        assert_eq!(host.resource_states(kind), there, "{kind:?}");
     }
-    assert_eq!(outside.engine.start_count(), 0);
+    assert_eq!(outside.engine.start_count(), 1);
+    let activations = host.runtime_diagnostics().activations();
+    let engine = activations.iter().filter(|entry| entry.kind == Some(ResourceKind::Engine));
+    let why: Vec<_> = engine.map(|entry| (entry.record.policy, entry.record.reason)).collect();
+    assert_eq!(why, [(ActivationPolicy::AfterFirstFrame, ActivationReason::Prewarm)]);
     assert_eq!(outside.http.sent(), []);
     assert!(outside.browser.opened().is_empty());
     let diagnostics = host.runtime_diagnostics();
@@ -141,16 +150,18 @@ fn the_first_frame_waits_for_nothing_and_each_part_is_restored_once_after_it() {
     drop(rt);
 }
 
-/// What an application that ran on `root` before leaves: what `did` stored, and the models its engine
-/// registered after that. The engine of the next run is a new one that registers the same.
+/// What an application that ran on `root` twice before leaves: what `did` stored in the first run, and the
+/// models the engine of the second registered. The engine of the next run is a new one that registers the same.
 fn left_by_a_run(root: &TempRoot, models: &[(&str, &str)], did: impl Fn(&DesktopHost)) -> Outside {
     let mut outside = Outside::new(CountingEngine::managed());
     outside.engine.registers(models);
     let host = outside.start(root);
-    let (window, rt) = open_drawn(&host, Surface::Models);
+    let opened = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", settled);
     did(&host);
-    host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
+    drop((opened, host));
+    let host = outside.start(root);
+    let (_, rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the models of the engine", |host| {
         host.models_snapshot().engine.facts != EngineModelFacts::NotReady && settled(host)
     });
@@ -226,7 +237,6 @@ fn building_the_host_and_drawing_its_first_frame_read_no_stored_file_and_resolve
     assert_eq!(host.draft(window), "carry on");
     assert_eq!(host.workspaces_snapshot().open.len(), 1, "the window left the folder it started in");
     assert_eq!(read_here(&host), (0, 0), "L2");
-    assert_eq!(outside.engine.start_count(), 0);
 }
 
 #[test]
@@ -304,14 +314,18 @@ fn an_endpoint_added_before_the_restore_keeps_the_stored_ones() {
 }
 
 #[test]
-fn asking_for_models_before_the_stored_ones_are_read_starts_no_engine_for_what_is_on_disk() {
+fn asking_for_models_before_the_stored_ones_are_read_asks_no_engine_for_what_is_on_disk() {
     let root = TempRoot::new("c4-early-picker", BuildChannel::Dev);
     let outside = stored_models(&root);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
     host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
     poll_until(&host, "the restore", settled);
-    assert_eq!(outside.engine.start_count(), 0, "the last run said which models there are");
+    let discovered = |host: &DesktopHost| {
+        let asked = host.runtime_diagnostics().separate_activations();
+        asked.get(&ActivationReason::CapabilityDiscovery).copied()
+    };
+    assert_eq!(discovered(&host), None, "the last run said which models there are");
     drop(host);
 
     // Without a run that ever said, the same press asks the engine, once the start knows that.
@@ -319,7 +333,7 @@ fn asking_for_models_before_the_stored_ones_are_read_starts_no_engine_for_what_i
     let host = outside.start(&fresh);
     let (window, _rt) = open_drawn(&host, Surface::Models);
     host.models_action(window, feature_models::FeatureAction::TogglePicker).unwrap();
-    poll_until(&host, "the engine", |_| outside.engine.start_count() == 1);
+    poll_until(&host, "the engine", |host| discovered(host) == Some(1));
 }
 
 #[test]
@@ -434,7 +448,10 @@ fn an_existing_schedule_resumes_without_a_window_once_per_revision() {
     let (_, _rt) = open_drawn(&host, Surface::Automations);
     poll_until(&host, "the restore", settled);
     let parts = restored(&host);
-    assert_eq!(names(&parts), ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in"]);
+    assert_eq!(
+        names(&parts),
+        ["cloud-runs", "model-catalog", "scheduler", "sqlite", "stored-sign-in", "window-layout"]
+    );
     assert_eq!(parts[2].1, AFTER_FRAME);
 }
 

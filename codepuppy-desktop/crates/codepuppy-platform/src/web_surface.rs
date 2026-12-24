@@ -18,7 +18,8 @@
 //! Each session has a partition name of its own, so the next one never waits for that.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AccountId, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_preview::{NativeTarget, NativeView, Snapshot};
+use codepuppy_preview::{NativeTarget, NativeView, OfficeFormat, PageZoom, Snapshot};
 
 use crate::crypto::{OsSecretSource, constant_time_eq, decode_hex, encode_hex, mint_token, sha256};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
@@ -131,6 +132,13 @@ pub fn web_view_storage() -> Option<PathBuf> {
     native::storage()
 }
 
+/// The folders in [`web_view_storage`] of the wallets of one data root, whose partitions are in the folder
+/// `partitions`. They are named without it: it may be gone already.
+/// [`ManagedWebSurfaceCarrier::wipe_ended_wallets`] removes them.
+pub fn web_view_stores(partitions: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(partitioned::stores(partitions)?.into_iter().map(|(_, folder)| folder).collect())
+}
+
 /// Tells the web views from the thread that draws, in every frame, that this is an application that runs its
 /// events, if it is one, and returns that: only events carry out what is asked of a view.
 pub fn application_draws() -> bool {
@@ -158,6 +166,13 @@ pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'none'; conne
      object-src 'none'; form-action 'none'; base-uri 'none'; style-src 'unsafe-inline'; \
      img-src data: codepuppy-artifact-preview:; font-src data: codepuppy-artifact-preview:; media-src 'none'; \
      frame-ancestors 'none'; sandbox";
+/// CSP of the page that lays out an Office document. The only scripts there are the page's own, which come
+/// with the application; the document is data they read and never one of them. As offline as the other
+/// previews.
+pub const OFFICE_LAYOUT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline' 'self'; \
+     img-src data: blob: codepuppy-artifact-preview:; font-src data: codepuppy-artifact-preview:; \
+     connect-src 'self'; worker-src 'self' blob:; media-src 'none'; frame-src 'none'; object-src 'none'; \
+     form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 /// MCP App messages the shell may forward before the host returns a credit.
 pub const MCP_APP_CREDIT_WINDOW: u16 = 1;
 /// Largest offscreen capture edge in CSS pixels.
@@ -378,6 +393,12 @@ pub struct SurfacePolicy {
 }
 
 impl SurfacePolicy {
+    /// Whether its page is the application's own that lays out an Office document. No other page of a
+    /// document runs a script.
+    pub fn lays_out(&self) -> bool {
+        self.document_csp.as_deref() == Some(OFFICE_LAYOUT_CSP)
+    }
+
     /// Whether a top-level navigation to `url` stays inside this surface's scope.
     pub fn admits_navigation(&self, url: &str) -> bool {
         match &self.navigation {
@@ -431,6 +452,8 @@ pub enum SurfaceSpec {
     WalletSession,
     McpAppSandbox(McpAppBinding),
     HtmlPreviewSandbox,
+    /// The preview sandbox with the page of the application that lays out an Office document.
+    OfficeLayout,
     OffscreenHtmlCapture(OffscreenCaptureSpec),
 }
 
@@ -439,7 +462,7 @@ impl SurfaceSpec {
         match self {
             Self::WalletSession => WebSurfaceProfile::WalletSession,
             Self::McpAppSandbox(_) => WebSurfaceProfile::McpAppSandbox,
-            Self::HtmlPreviewSandbox => WebSurfaceProfile::HtmlPreviewSandbox,
+            Self::HtmlPreviewSandbox | Self::OfficeLayout => WebSurfaceProfile::HtmlPreviewSandbox,
             Self::OffscreenHtmlCapture(_) => WebSurfaceProfile::OffscreenHtmlCapture,
         }
     }
@@ -569,11 +592,14 @@ pub fn policy_for(
                 capture: None,
             })
         }
-        SurfaceSpec::HtmlPreviewSandbox => Ok(SurfacePolicy {
+        SurfaceSpec::HtmlPreviewSandbox | SurfaceSpec::OfficeLayout => Ok(SurfacePolicy {
             profile,
             partition: isolated("html-preview"),
             network: NetworkAccess::None,
-            document_csp: Some(String::from(HTML_PREVIEW_CSP)),
+            document_csp: Some(String::from(match spec {
+                SurfaceSpec::OfficeLayout => OFFICE_LAYOUT_CSP,
+                _ => HTML_PREVIEW_CSP,
+            })),
             frame: None,
             frame_csp: None,
             navigation: preview_scope,
@@ -659,6 +685,8 @@ pub trait NativeWebViewBackend: Send + Sync {
     fn host(&self, _handle: WebSurfaceHandle, _container: &dyn ViewContainer) {}
     /// Gives the MCP App of `handle` a `message` as JSON, a credit for the next one of its own, or both.
     fn tell_app(&self, _handle: WebSurfaceHandle, _message: Option<&str>, _credit: bool) {}
+    /// Shows the document of the preview `handle` at `zoom`, now or once it is loaded.
+    fn zoom(&self, _handle: WebSurfaceHandle, _zoom: PageZoom) {}
     /// Keeps `cookie` in the persistent partition of the open surface `handle`, instead of the one that is
     /// there. A backend that has no place for it refuses it.
     fn store_cookie(&self, _handle: WebSurfaceHandle, _cookie: &SessionCookie) -> Result<(), BackendFailure> {
@@ -668,6 +696,11 @@ pub trait NativeWebViewBackend: Send + Sync {
     /// none has none.
     fn stored_partitions(&self) -> Result<Vec<PartitionSpec>, BackendFailure> {
         Ok(Vec::new())
+    }
+    /// Removes what is left of persistent partitions that do not exist any more: a run that crashed or a
+    /// cleared data root leaves it. A backend that keeps nothing else of a partition has none.
+    fn wipe_unnamed(&self) -> Result<(), BackendFailure> {
+        Ok(())
     }
 }
 
@@ -1038,6 +1071,9 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
                 report.failures.push(BackendOperation::WipePartition);
             }
         }
+        if self.backend.wipe_unnamed().is_err() {
+            report.failures.push(BackendOperation::WipePartition);
+        }
         report
     }
 
@@ -1119,6 +1155,17 @@ impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
         Ok(())
     }
 
+    /// Shows the document of a preview at `zoom`.
+    pub fn zoom(&self, handle: WebSurfaceHandle, zoom: PageZoom) -> Result<(), WebSurfaceError> {
+        let state = self.lock();
+        let entry = state.surfaces.get(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if entry.policy.profile != WebSurfaceProfile::HtmlPreviewSandbox {
+            return Err(WebSurfaceError::WrongProfile(entry.policy.profile));
+        }
+        self.backend.zoom(handle, zoom);
+        Ok(())
+    }
+
     /// Gives the MCP App of `handle` a message of the host, as JSON.
     pub fn send_app_message(&self, handle: WebSurfaceHandle, message: &str) -> Result<(), WebSurfaceError> {
         let state = self.lock();
@@ -1176,24 +1223,42 @@ impl<B: NativeWebViewBackend> WebSurfaceCarrier for ManagedWebSurfaceCarrier<B> 
 /// Host of every document URL of the HTML preview scheme.
 const DOCUMENT_HOST: &str = "document";
 
-/// The URL a preview sandbox loads the verified document with `digest` from.
+/// Where the page that lays out Office documents has its files, below [`DOCUMENT_HOST`]. The page asks for
+/// them, and for the document, by these very names (`packages/ui-mac/src/shared/office-preview.ts`).
+const OFFICE_PAGE: &str = "__codepuppy_office__";
+
+/// The URL a preview sandbox loads the verified HTML document with `digest` from.
 pub fn preview_document_url(digest: &Sha256Digest) -> String {
-    format!("{HTML_PREVIEW_SCHEME}://{DOCUMENT_HOST}/{}", encode_hex(digest.as_bytes()))
+    preview_page_url(digest, None)
 }
 
-/// The document `url` asks for, for the backend that answers the scheme: it serves exactly the bytes
-/// the preview domain still holds under this digest and nothing else.
-pub fn preview_document_digest(url: &str) -> Option<Sha256Digest> {
-    let named = url.strip_prefix(HTML_PREVIEW_SCHEME)?.strip_prefix("://")?.strip_prefix(DOCUMENT_HOST)?;
-    let digest: [u8; 32] = decode_hex(named.strip_prefix('/')?)?.try_into().ok()?;
+/// The URL a preview sandbox loads for the verified document with `digest`: the document itself or, for an
+/// Office document, the page that lays it out.
+pub fn preview_page_url(digest: &Sha256Digest, format: Option<OfficeFormat>) -> String {
+    let digest = encode_hex(digest.as_bytes());
+    let root = format!("{HTML_PREVIEW_SCHEME}://{DOCUMENT_HOST}");
+    match format {
+        None => format!("{root}/{digest}"),
+        Some(OfficeFormat::Pdf) => format!("{root}/{digest}.pdf"),
+        Some(office) => format!("{root}/{OFFICE_PAGE}/host.html?kind={}&document={digest}", office.name()),
+    }
+}
+
+/// The document `url` asks for and what it is, for the backend that answers the scheme: it serves exactly
+/// the bytes the preview domain still holds under this digest and nothing else.
+pub fn previewed_document(url: &str) -> Option<(Sha256Digest, Option<OfficeFormat>)> {
+    let named = url.rsplit(['/', '=']).next()?;
+    let digest: [u8; 32] = decode_hex(named.strip_suffix(".pdf").unwrap_or(named))?.try_into().ok()?;
     let digest = Sha256Digest::from_bytes(digest);
-    (preview_document_url(&digest) == url).then_some(digest)
+    let formats = std::iter::once(None).chain(OfficeFormat::ALL.map(Some));
+    formats.into_iter().find(|format| preview_page_url(&digest, *format) == url).map(|format| (digest, format))
 }
 
 #[derive(Clone, Debug)]
 struct ShownPreview {
     handle: WebSurfaceHandle,
     target: NativeTarget,
+    zoom: PageZoom,
     fence: EpochFence,
 }
 
@@ -1243,7 +1308,7 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
             None => {
                 let (target, fence) = (wanted.target.clone(), wanted.fence.clone());
                 let handle = self.open(&target, &fence, binding)?;
-                shown.insert(window, ShownPreview { handle, target, fence });
+                shown.insert(window, ShownPreview { handle, target, zoom: PageZoom::default(), fence });
                 handle
             }
         };
@@ -1254,7 +1319,20 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
             height: wanted.bounds.height,
         });
         self.carrier.set_bounds(handle, bounds)?;
+        if let Some(open) = shown.get_mut(&window).filter(|open| open.zoom != wanted.zoom) {
+            self.carrier.zoom(handle, wanted.zoom)?;
+            open.zoom = wanted.zoom;
+        }
         Ok(Some(handle))
+    }
+
+    /// The window the view `handle` is in, and the document it shows there.
+    pub fn document_in(&self, handle: WebSurfaceHandle) -> Option<(WindowId, Sha256Digest)> {
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        shown.iter().find(|(_, shown)| shown.handle == handle).and_then(|(window, shown)| match &shown.target {
+            NativeTarget::Document { digest, .. } => Some((*window, *digest)),
+            NativeTarget::McpApp { .. } => None,
+        })
     }
 
     /// The view of `window`, if it has one.
@@ -1297,7 +1375,13 @@ impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
         binding: impl FnOnce(&McpAppViewId) -> Option<McpAppBinding>,
     ) -> Result<WebSurfaceHandle, WebSurfaceError> {
         let (spec, url) = match target {
-            NativeTarget::Document { digest, .. } => (SurfaceSpec::HtmlPreviewSandbox, preview_document_url(digest)),
+            NativeTarget::Document { digest, format, .. } => {
+                let spec = match format {
+                    None | Some(OfficeFormat::Pdf) => SurfaceSpec::HtmlPreviewSandbox,
+                    Some(_) => SurfaceSpec::OfficeLayout,
+                };
+                (spec, preview_page_url(digest, *format))
+            }
             NativeTarget::McpApp { view_id } => {
                 let bound = binding(view_id).filter(|bound| bound.view == *view_id);
                 let bound = bound.ok_or(WebSurfaceError::InvalidMcpBinding)?;
@@ -1774,7 +1858,14 @@ mod tests {
             workspace_id: None,
         };
         let bounds = NativeBounds { x: 640, y: 48, width: 480, height: 600 };
-        let placement = ActiveNativePlacement { profile, target, mode: SurfaceMode::Chat, bounds, fence };
+        let placement = ActiveNativePlacement {
+            profile,
+            target,
+            mode: SurfaceMode::Chat,
+            bounds,
+            zoom: PageZoom::default(),
+            fence,
+        };
         NativeView { placement: Some(placement), occlusion }
     }
 
@@ -1783,7 +1874,7 @@ mod tests {
             message_id: MessageId::new("msg_1").unwrap(),
             part_id: PartId::new("prt_1").unwrap(),
         };
-        NativeTarget::Document { resource, digest: crate::crypto::sha256(bytes) }
+        NativeTarget::Document { resource, digest: crate::crypto::sha256(bytes), format: None }
     }
 
     const NOTHING: NativeView = NativeView { placement: None, occlusion: OcclusionState::Visible };
@@ -1873,13 +1964,18 @@ mod tests {
     fn a_document_url_names_exactly_one_digest() {
         let digest = crate::crypto::sha256(b"document");
         let url = preview_document_url(&digest);
-        assert_eq!(preview_document_digest(&url), Some(digest));
+        assert_eq!(previewed_document(&url), Some((digest, None)));
         let mut wrong =
             vec![format!("{url}/"), format!("{url}?x"), url.to_uppercase(), url[..url.len() - 2].to_owned()];
         wrong.push(url.replace("document", "elsewhere"));
         wrong.push(format!("file:///{}", encode_hex(digest.as_bytes())));
         for wrong in wrong {
-            assert_eq!(preview_document_digest(&wrong), None, "{wrong}");
+            assert_eq!(previewed_document(&wrong), None, "{wrong}");
+        }
+        for format in OfficeFormat::ALL {
+            let url = preview_page_url(&digest, Some(format));
+            assert_eq!(previewed_document(&url), Some((digest, Some(format))));
+            assert_eq!(previewed_document(&format!("{url}&more")), None);
         }
     }
 }

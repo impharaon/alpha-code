@@ -1,5 +1,5 @@
 //! Workspace page: the open project directory, its file tree, the changed files with their unified
-//! diff, the terminal strip and the integrated preview pane.
+//! diff, what the last turn of the chat changed, the terminal strip and the integrated preview pane.
 //!
 //! The page is pure. It never sees file bytes it has not been handed: the preview domain decides
 //! what may be shown, and this page only draws the state it reports. A preview that is refused or
@@ -10,18 +10,31 @@
 //! [`Message`].
 #![forbid(unsafe_code)]
 
+mod turn;
+
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
-use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, Tone, UiIntent};
+use codepuppy_contracts::terminal::TerminalView;
+pub use turn::{
+    TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
+};
+
+use codepuppy_ui::{
+    ActionListButton, Choice, ChoiceLabel, CodeFace, Command, Message, Node, TerminalAct, Tone, UiIntent,
+};
 
 /// Key of the tab list choosing the main pane.
 pub const TABS_KEY: &str = "workspace/tabs";
 /// Accessibility key of the page's one typed line; the shell routes typed text to it while focused. It
-/// is the folder path while no folder is open or another one is chosen, the selected line of a file that
-/// is edited, and otherwise what goes to the selected terminal.
+/// is the folder path while no folder is open or another one is chosen, and the selected line of a file
+/// that is edited.
 pub const FOLDER_INPUT_KEY: &str = "workspace/folder-input";
+/// Key of the list of folders the user goes on in.
+pub const FOLDERS_KEY: &str = "workspace/folders";
+/// Shared key of the rows of [`FOLDERS_KEY`].
+pub const FOLDER_OPTION_KEY: &str = "workspace/folder-option";
 /// Key of the file tree listbox.
 pub const FILES_KEY: &str = "workspace/files";
 /// Shared key of the file tree rows (each gets `#<row>` appended when there are several).
@@ -34,8 +47,9 @@ pub const HUNKS_KEY: &str = "workspace/hunks";
 pub const TERMINALS_KEY: &str = "workspace/terminals";
 /// Shared key of the terminal tabs.
 pub const TERMINAL_OPTION_KEY: &str = "workspace/terminal";
-/// Key of what the selected terminal wrote.
-pub const TERMINAL_OUTPUT_KEY: &str = "workspace/terminal-output";
+/// Key of the selected terminal's screen; the shell routes keys, pastes and the input method to its program
+/// while it has the focus.
+pub const TERMINAL_SCREEN_KEY: &str = "workspace/terminal-screen";
 /// Key of the lines of the file that is edited, with the rows that add and remove one.
 pub const DRAFT_KEY: &str = "workspace/draft";
 /// Shared key of the rows of [`DRAFT_KEY`].
@@ -48,15 +62,30 @@ pub const PICTURE_KEY: &str = "workspace/preview-picture";
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
 pub const PREVIEW_RELOAD_COMMAND: &str = "workspace.preview.reload";
+pub const ZOOM_FIT_COMMAND: &str = "workspace.preview.zoom-fit";
+pub const ZOOM_ACTUAL_COMMAND: &str = "workspace.preview.zoom-actual";
+pub const ZOOM_OUT_COMMAND: &str = "workspace.preview.zoom-out";
+pub const ZOOM_IN_COMMAND: &str = "workspace.preview.zoom-in";
+/// Chooses which files the list has.
+pub const FILES_SHOWN_KEY: &str = "workspace/files-shown";
+/// The documents the chat wrote.
+pub const PRODUCED_KEY: &str = "workspace/produced-files";
+pub const PRODUCED_READ_COMMAND: &str = "workspace.produced.read";
+/// Shows the file of the preview in the quick look of macOS.
+pub const QUICK_LOOK_COMMAND: &str = "workspace.file.quick-look";
+/// Copies the picture the preview shows.
+pub const COPY_IMAGE_COMMAND: &str = "workspace.preview.copy-image";
 pub const OPEN_FOLDER_COMMAND: &str = "workspace.folder.open";
 pub const CLOSE_FOLDER_COMMAND: &str = "workspace.folder.close";
 pub const KEEP_FOLDER_COMMAND: &str = "workspace.folder.keep";
+pub const SWITCH_FOLDER_COMMAND: &str = "workspace.folder.switch";
+pub const OPEN_WITH_COMMAND: &str = "workspace.file.open-with";
+pub const REVEAL_FILE_COMMAND: &str = "workspace.file.reveal";
+pub const SAVE_COPY_COMMAND: &str = "workspace.file.save-copy";
 pub const EDIT_FILE_COMMAND: &str = "workspace.file.edit";
 pub const SAVE_FILE_COMMAND: &str = "workspace.file.save";
 pub const OVERWRITE_FILE_COMMAND: &str = "workspace.file.overwrite";
 pub const DISCARD_FILE_COMMAND: &str = "workspace.file.discard";
-pub const SEND_TERMINAL_COMMAND: &str = "workspace.terminal.send";
-pub const INTERRUPT_TERMINAL_COMMAND: &str = "workspace.terminal.interrupt";
 pub const NEW_TERMINAL_COMMAND: &str = "workspace.terminal.new";
 pub const CLOSE_TERMINAL_COMMAND: &str = "workspace.terminal.close";
 
@@ -67,21 +96,32 @@ const CHANGE_BUTTONS: [ActionListButton; 3] = [
     ActionListButton { part: "revert", message: Message::WorkspaceDiffRevert.key() },
 ];
 
+/// A folder the user can go on in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderChoiceView {
+    pub directory: CanonicalDirectory,
+    pub label: String,
+}
+
 /// The pane beside the preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkspaceTab {
     #[default]
     Files,
+    /// What git says of the folder.
     Changes,
+    /// What the last turn of the chat changed.
+    Turn,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [WorkspaceTab; 2] = [WorkspaceTab::Files, WorkspaceTab::Changes];
+    pub const ALL: [WorkspaceTab; 3] = [WorkspaceTab::Files, WorkspaceTab::Changes, WorkspaceTab::Turn];
 
     pub const fn message(self) -> Message {
         match self {
             Self::Files => Message::WorkspaceFileTreeLabel,
             Self::Changes => Message::WorkspaceDiffLabel,
+            Self::Turn => Message::WorkspaceTurnLabel,
         }
     }
 
@@ -89,8 +129,55 @@ impl WorkspaceTab {
         match self {
             Self::Files => "workspace/tab-files",
             Self::Changes => "workspace/tab-changes",
+            Self::Turn => "workspace/tab-turn",
         }
     }
+}
+
+/// Which files the list has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilesShown {
+    #[default]
+    All,
+    /// The documents the chat wrote.
+    Produced,
+}
+
+impl FilesShown {
+    pub const ALL: [FilesShown; 2] = [FilesShown::All, FilesShown::Produced];
+
+    const fn message(self) -> Message {
+        match self {
+            Self::All => Message::WorkspaceFilesAll,
+            Self::Produced => Message::WorkspaceFilesProduced,
+        }
+    }
+
+    const fn option_key(self) -> &'static str {
+        match self {
+            Self::All => "workspace/files-all",
+            Self::Produced => "workspace/files-produced",
+        }
+    }
+}
+
+/// A document the chat wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProducedFileView {
+    /// Workspace-relative path.
+    pub path: String,
+    /// Its name, where it lies and what is known of its check, in the language of the window.
+    pub label: String,
+}
+
+/// What is known of the documents the chat wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProducedState {
+    #[default]
+    Reading,
+    Failed,
+    /// The latest first.
+    Files(Vec<ProducedFileView>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -119,6 +206,8 @@ pub struct FileTreeItemView {
     pub dirty: bool,
     /// Protected from edits by the workspace policy.
     pub protected: bool,
+    /// What the last turn of the chat did to it, in words.
+    pub change: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,6 +266,20 @@ pub struct TerminalTabView {
     pub lease: ResourceLease,
     pub title: String,
     pub running: bool,
+    /// Its program ran and has ended.
+    pub ended: bool,
+}
+
+/// The selected terminal as it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalPane {
+    pub view: Arc<TerminalView>,
+    /// Whether it has the keyboard.
+    pub has_focus: bool,
+    /// The program it was opened with.
+    pub shell: Option<String>,
+    /// That program runs behind a fence, which closes some of the user's own configuration to it.
+    pub fenced: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -267,6 +370,8 @@ pub enum PreviewBodyView {
         pages: Vec<DocumentPageView>,
         /// The document says more than `pages` do.
         more: bool,
+        /// They stand in for the document itself, which no view could lay out.
+        instead: bool,
     },
     /// An image and what is known of it, in [`PREVIEW_SURFACE_KEY`].
     Image(ImageView),
@@ -352,12 +457,34 @@ pub enum PreviewPaneState {
     Failed,
 }
 
+/// How large the document in a native view stands there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoomView {
+    /// In percent; `None` while it is as wide as the view.
+    pub percent: Option<u16>,
+    pub can_shrink: bool,
+    pub can_grow: bool,
+}
+
+/// What the user does to the size of the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZoomStep {
+    FitWidth,
+    ActualSize,
+    Smaller,
+    Larger,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewPaneView {
     pub can_back: bool,
     pub can_forward: bool,
     /// The file of the folder it is on, by its path in it; `None` for anything else.
     pub file: Option<String>,
+    /// What a native view shows can be made larger and smaller.
+    pub zoom: Option<ZoomView>,
+    /// The native view still lays the document out and shows nothing of it.
+    pub laying_out: bool,
     pub state: PreviewPaneState,
 }
 
@@ -366,6 +493,36 @@ impl PreviewPaneView {
     fn to_reload(&self) -> Option<&String> {
         use PreviewPaneState::{Failed, Gone, NoPermission, NotConverted};
         self.file.as_ref().filter(|_| matches!(self.state, Gone | NoPermission | NotConverted | Failed))
+    }
+
+    /// Whether it shows a picture that can be copied.
+    const fn has_picture(&self) -> bool {
+        matches!(
+            &self.state,
+            PreviewPaneState::Ready {
+                body: PreviewBodyView::Image(ImageView { picture: PictureView::Drawn { .. }, .. }),
+                ..
+            }
+        )
+    }
+
+    /// The step `command` asks for, when there is one from here.
+    fn zoom_step(&self, command: &str) -> Option<ZoomStep> {
+        let zoom = self.zoom?;
+        match command {
+            ZOOM_FIT_COMMAND => zoom.percent.map(|_| ZoomStep::FitWidth),
+            ZOOM_ACTUAL_COMMAND => (zoom.percent != Some(100)).then_some(ZoomStep::ActualSize),
+            ZOOM_OUT_COMMAND => zoom.can_shrink.then_some(ZoomStep::Smaller),
+            ZOOM_IN_COMMAND => zoom.can_grow.then_some(ZoomStep::Larger),
+            _ => None,
+        }
+    }
+
+    /// The file for another program, whatever became of its preview. One that may not be shown is handed to
+    /// nobody, and one that is gone cannot be.
+    fn to_hand_on(&self) -> Option<&String> {
+        use PreviewPaneState::{Empty, Gone, IntegrityMismatch, NotAuthorised};
+        self.file.as_ref().filter(|_| !matches!(self.state, Empty | Gone | IntegrityMismatch | NotAuthorised))
     }
 }
 
@@ -473,21 +630,28 @@ impl DraftView {
 pub struct ViewProps {
     pub directory: Option<CanonicalDirectory>,
     pub tab: WorkspaceTab,
+    pub files_shown: FilesShown,
     pub files: Vec<FileTreeItemView>,
+    pub produced: ProducedState,
     pub selected_file: Option<String>,
     pub changes: Vec<ChangedFileView>,
     pub selected_change: Option<String>,
     /// Hunks of `selected_change`.
     pub hunks: Vec<UnifiedDiffHunkView>,
+    pub turn: TurnState,
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
     pub selected_terminal: Option<LeaseId>,
-    /// What the selected terminal wrote; `None` while it wrote nothing.
-    pub terminal_output: Option<String>,
+    /// The selected terminal as it is shown.
+    pub terminal: Option<TerminalPane>,
     /// The line typed into [`FOLDER_INPUT_KEY`].
     pub typed: String,
     /// Another folder is being chosen while `directory` stays open.
     pub switching: bool,
+    /// The folders that can be opened at once, the default one or the last one first.
+    pub folders: Vec<FolderChoiceView>,
+    /// The Finder shows the files of this computer.
+    pub has_finder: bool,
     pub preview: PreviewPaneView,
     /// The file the preview shows can be edited.
     pub editable: bool,
@@ -501,17 +665,22 @@ impl ViewProps {
         Self {
             directory,
             tab: WorkspaceTab::default(),
+            files_shown: FilesShown::default(),
             files: Vec::new(),
+            produced: ProducedState::default(),
             selected_file: None,
             changes: Vec::new(),
             selected_change: None,
             hunks: Vec::new(),
+            turn: TurnState::default(),
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),
             selected_terminal: None,
-            terminal_output: None,
+            terminal: None,
             typed: String::new(),
             switching: false,
+            folders: Vec::new(),
+            has_finder: false,
             preview: PreviewPaneView::default(),
             editable: false,
             draft: None,
@@ -523,9 +692,9 @@ impl ViewProps {
         self.terminals.iter().find(|terminal| terminal.lease.lease_id == selected)
     }
 
-    /// The selected terminal while it runs.
-    fn live_terminal(&self) -> Option<&TerminalTabView> {
-        self.selected_terminal().filter(|terminal| terminal.running)
+    /// Whether the page lists `files` now.
+    fn lists(&self, files: FilesShown) -> bool {
+        self.directory.is_some() && self.tab == WorkspaceTab::Files && self.files_shown == files
     }
 
     /// Whether the typed line names a folder: there is none yet, or another one is chosen.
@@ -536,11 +705,6 @@ impl ViewProps {
     /// Whether the typed line is one of the file that is edited.
     fn types_file(&self) -> bool {
         !self.types_folder() && self.draft.as_ref().is_some_and(|draft| draft.selected.is_some())
-    }
-
-    /// The live terminal while the typed line is its own.
-    fn typed_terminal(&self) -> Option<&TerminalTabView> {
-        self.live_terminal().filter(|_| !self.types_folder() && !self.types_file())
     }
 
     /// The folder path typed so far; blank ones name nothing.
@@ -563,16 +727,21 @@ impl ChangeAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
-    /// Start choosing a folder, or another one than the open one; it opens the one already typed.
+    /// Open the folder already typed, or let the user choose one in the dialog of the system.
     ChooseDirectory,
+    /// Show the folders another one than the open one is chosen from.
+    SwitchDirectory,
     /// Stay in the open folder after all.
     KeepDirectory,
-    /// Open the folder at this typed path.
+    /// Open the folder at this path, as it was typed or picked.
     OpenDirectory {
         path: String,
     },
     CloseWorkspace,
     SelectTab(WorkspaceTab),
+    ShowFiles(FilesShown),
+    /// Read the documents of the chat again, which could not be read.
+    ReadProduced,
     ToggleFolder {
         path: String,
         expand: bool,
@@ -589,6 +758,8 @@ pub enum FeatureAction {
         path: String,
         action: ChangeAction,
     },
+    /// Read what the last turn changed.
+    Review(TurnAction),
     /// Edit the file the preview shows, or go on with it.
     EditFile,
     /// Type in this line of the edited file from now on.
@@ -617,17 +788,32 @@ pub enum FeatureAction {
     CloseTerminal {
         lease: ResourceLease,
     },
-    /// Hand these bytes to the terminal as typed.
-    TypeInTerminal {
+    /// What the pointer did to this terminal, or how much room it has.
+    ActOnTerminal {
         lease: ResourceLease,
-        input: String,
+        act: TerminalAct,
     },
     PreviewBack,
     PreviewForward,
+    Zoom(ZoomStep),
+    /// Put the picture the preview shows on the clipboard.
+    CopyImage,
+    /// Open this file with the user's editor or with what the system has for it.
+    OpenWith {
+        path: String,
+    },
+    /// Show this file in its folder.
+    QuickLook {
+        path: String,
+    },
+    RevealFile {
+        path: String,
+    },
+    /// Copy this file to where the user says.
+    SaveCopy {
+        path: String,
+    },
 }
-
-/// What an interrupt key sends: the terminal hands it on as a signal.
-const INTERRUPT: &str = "\u{3}";
 
 fn header(props: &ViewProps) -> Vec<Node> {
     match &props.directory {
@@ -641,7 +827,7 @@ fn header(props: &ViewProps) -> Vec<Node> {
             Node::Button {
                 key: "workspace/switch",
                 message: Message::WorkspaceSwitchFolder.key(),
-                command: Command::WorkspaceChoose.id_str(),
+                command: SWITCH_FOLDER_COMMAND,
                 enabled: !props.switching,
             },
             Node::Button {
@@ -653,17 +839,28 @@ fn header(props: &ViewProps) -> Vec<Node> {
         ],
         None => vec![Node::Button {
             key: "workspace/choose",
-            message: Message::WorkspaceChoose.key(),
+            message: Message::WorkspaceOpenProject.key(),
             command: Command::WorkspaceChoose.id_str(),
             enabled: true,
         }],
     }
 }
 
-/// The path field and the button that opens the folder it names. A window that has a folder can also
-/// stay in it.
+/// The folders the user goes on in, the dialog for any other, the path field and the button that opens the
+/// folder it names. A window that has a folder can also stay in it.
 fn folder_field(props: &ViewProps) -> Node {
-    let mut children = vec![
+    let mut children = Vec::new();
+    if !props.folders.is_empty() {
+        let is_open = |folder: &FolderChoiceView| props.directory.as_ref() == Some(&folder.directory);
+        let choice =
+            |folder: &FolderChoiceView| Choice::text(FOLDER_OPTION_KEY, folder.label.clone(), is_open(folder), true);
+        children.push(Node::Listbox {
+            key: FOLDERS_KEY,
+            message: Message::WorkspaceFolders.key(),
+            choices: props.folders.iter().map(choice).collect(),
+        });
+    }
+    children.extend([
         typed_line(props, Message::WorkspacePathLabel),
         Node::Button {
             key: "workspace/open-folder",
@@ -671,8 +868,14 @@ fn folder_field(props: &ViewProps) -> Node {
             command: OPEN_FOLDER_COMMAND,
             enabled: props.typed_folder().is_some(),
         },
-    ];
+    ]);
     if props.switching {
+        children.push(Node::Button {
+            key: "workspace/open-project",
+            message: Message::WorkspaceOpenProject.key(),
+            command: Command::WorkspaceChoose.id_str(),
+            enabled: true,
+        });
         children.push(Node::Button {
             key: "workspace/keep-folder",
             message: Message::ModelsCustomCancel.key(),
@@ -722,8 +925,15 @@ fn main_pane(props: &ViewProps) -> Node {
             .collect(),
     }];
     match props.tab {
-        WorkspaceTab::Files => children.extend(file_tree(props)),
+        WorkspaceTab::Files => {
+            children.push(files_shown(props.files_shown));
+            children.extend(match props.files_shown {
+                FilesShown::All => file_tree(props),
+                FilesShown::Produced => produced(props),
+            });
+        }
         WorkspaceTab::Changes => children.extend(changes(props)),
+        WorkspaceTab::Turn => children.extend(turn::view(&props.turn)),
     }
     Node::Column { key: "workspace/main", children }
 }
@@ -736,7 +946,8 @@ fn file_label(item: &FileTreeItemView) -> String {
         FileNodeKind::File | FileNodeKind::Omitted { .. } => "",
     };
     let dirty = if item.dirty { " ●" } else { "" };
-    format!("{indent}{marker}{}{dirty}", item.name)
+    let change = item.change.as_ref().map(|change| format!(" · {change}")).unwrap_or_default();
+    format!("{indent}{marker}{}{dirty}{change}", item.name)
 }
 
 fn file_tree(props: &ViewProps) -> Vec<Node> {
@@ -773,6 +984,41 @@ fn file_tree(props: &ViewProps) -> Vec<Node> {
         nodes.push(Node::Row { key: "workspace/file-detail", children: badges });
     }
     nodes
+}
+
+fn files_shown(shown: FilesShown) -> Node {
+    let choice = |one: FilesShown| Choice::message(one.option_key(), one.message().key(), one == shown, true);
+    Node::Tabs {
+        key: FILES_SHOWN_KEY,
+        label_message: Message::WorkspaceFilesShown.key(),
+        tabs: FilesShown::ALL.into_iter().map(choice).collect(),
+    }
+}
+
+/// The documents the chat wrote. Each opens in the preview.
+fn produced(props: &ViewProps) -> Vec<Node> {
+    let says = |message: Message| Node::Notice { key: "workspace/produced-state", message: message.key() };
+    match &props.produced {
+        ProducedState::Reading => vec![says(Message::CommonLoading)],
+        ProducedState::Failed => vec![
+            Node::Alert { key: "workspace/produced-state", message: Message::WorkspaceProducedFailed.key() },
+            Node::Button {
+                key: "workspace/produced-read",
+                message: Message::WorkspacePreviewReload.key(),
+                command: PRODUCED_READ_COMMAND,
+                enabled: true,
+            },
+        ],
+        ProducedState::Files(files) if files.is_empty() => vec![says(Message::WorkspaceProducedEmpty)],
+        ProducedState::Files(files) => {
+            let choice = |file: &ProducedFileView| {
+                let selected = props.selected_file.as_ref() == Some(&file.path);
+                Choice::text("workspace/produced-file", file.label.clone(), selected, true)
+            };
+            let choices = files.iter().map(choice).collect();
+            vec![Node::Listbox { key: PRODUCED_KEY, message: Message::WorkspaceProducedLabel.key(), choices }]
+        }
+    }
 }
 
 fn change_entry(change: &ChangedFileView) -> String {
@@ -820,7 +1066,16 @@ fn changes(props: &ViewProps) -> Vec<Node> {
 
 fn terminal_strip(props: &ViewProps) -> Node {
     let mut children = Vec::new();
-    if !props.terminals.is_empty() {
+    let new = |key| Node::Button {
+        key,
+        message: Message::WorkspaceTerminalNew.key(),
+        command: NEW_TERMINAL_COMMAND,
+        enabled: true,
+    };
+    if props.terminals.is_empty() {
+        children.push(Node::Notice { key: "workspace/terminal-none", message: Message::WorkspaceTerminalNone.key() });
+        children.push(Node::Row { key: "workspace/terminal-actions", children: vec![new("workspace/terminal-new")] });
+    } else {
         children.push(Node::Tabs {
             key: TERMINALS_KEY,
             label_message: Message::WorkspaceTerminalTab.key(),
@@ -836,58 +1091,46 @@ fn terminal_strip(props: &ViewProps) -> Node {
                 })
                 .collect(),
         });
-    }
-    if let Some(output) = props.selected_terminal().and(props.terminal_output.as_ref()) {
-        children.push(Node::TextInput {
-            key: TERMINAL_OUTPUT_KEY,
-            label_message: Message::WorkspaceTerminalTab.key(),
-            value: output.clone(),
-            placeholder_message: Message::WorkspaceTerminalTab.key(),
-            editable: false,
-        });
-    }
-    if props.live_terminal().is_some() {
-        // Choosing the terminal's tab brings its line back from a file or a folder path.
-        let takes_line = props.typed_terminal().is_some();
-        if takes_line {
-            children.push(typed_line(props, Message::WorkspaceTerminalTab));
-        }
         children.push(Node::Row {
-            key: "workspace/terminal-input-actions",
+            key: "workspace/terminal-actions",
             children: vec![
+                new("workspace/terminal-new"),
                 Node::Button {
-                    key: "workspace/terminal-send",
-                    message: Message::ConversationSend.key(),
-                    command: SEND_TERMINAL_COMMAND,
-                    enabled: takes_line,
-                },
-                Node::Button {
-                    key: "workspace/terminal-interrupt",
-                    message: Message::AutomationCancelRun.key(),
-                    command: INTERRUPT_TERMINAL_COMMAND,
-                    enabled: true,
+                    key: "workspace/terminal-close",
+                    message: Message::WorkspaceTerminalClose.key(),
+                    command: CLOSE_TERMINAL_COMMAND,
+                    enabled: props.selected_terminal().is_some(),
                 },
             ],
         });
     }
-    children.push(Node::Row {
-        key: "workspace/terminal-actions",
-        children: vec![
-            Node::Button {
-                key: "workspace/terminal-new",
-                message: Message::WorkspaceTerminalNew.key(),
-                command: NEW_TERMINAL_COMMAND,
-                enabled: true,
-            },
-            Node::Button {
-                key: "workspace/terminal-close",
-                message: Message::WorkspaceTerminalClose.key(),
-                command: CLOSE_TERMINAL_COMMAND,
-                enabled: props.selected_terminal().is_some(),
-            },
-        ],
-    });
+    if let (Some(terminal), Some(shown)) = (props.selected_terminal(), &props.terminal) {
+        if terminal.ended {
+            children
+                .push(Node::Notice { key: "workspace/terminal-ended", message: Message::WorkspaceTerminalEnded.key() });
+        }
+        children.push(Node::Terminal {
+            key: TERMINAL_SCREEN_KEY,
+            label: terminal.title.clone(),
+            view: Arc::clone(&shown.view),
+            preedit: None,
+            has_focus: shown.has_focus,
+            foot: terminal_foot(terminal, shown),
+        });
+    }
     Node::Section { key: "workspace/terminal-strip", title_message: Message::WorkspaceTerminalTab.key(), children }
+}
+
+/// What the line under a terminal says: whether it runs, what, under which terms and how large it is.
+fn terminal_foot(terminal: &TerminalTabView, shown: &TerminalPane) -> Vec<ChoiceLabel> {
+    let state = if terminal.running { Message::WorkspaceTerminalRunning } else { Message::WorkspaceTerminalIdle };
+    let mut foot = vec![ChoiceLabel::Message(state.key())];
+    foot.extend(shown.shell.clone().map(ChoiceLabel::Text));
+    if shown.fenced {
+        foot.push(ChoiceLabel::Message(Message::WorkspaceTerminalFenced.key()));
+    }
+    foot.push(ChoiceLabel::Text(format!("{}×{}", shown.view.columns, shown.view.rows)));
+    foot
 }
 
 fn preview_bar(props: &ViewProps) -> Node {
@@ -937,6 +1180,13 @@ fn preview_bar(props: &ViewProps) -> Node {
         }),
         _ => {}
     }
+    if preview.laying_out {
+        children.push(Node::Badge {
+            key: "workspace/preview-laying-out",
+            tone: Tone::Info,
+            label: ChoiceLabel::Message(Message::CommonLoading.key()),
+        });
+    }
     // Shown again while the line that is typed goes elsewhere: it brings it back to the file.
     if props.editable && !props.types_file() {
         children.push(Node::Button {
@@ -947,6 +1197,50 @@ fn preview_bar(props: &ViewProps) -> Node {
         });
     }
     Node::Row { key: "workspace/preview-bar", children }
+}
+
+/// How large the document in the view stands, with the ways to change that.
+fn zoom_bar(preview: &PreviewPaneView) -> Option<Node> {
+    let zoom = preview.zoom?;
+    let button = |key, message: Message, command| Node::Button {
+        key,
+        message: message.key(),
+        command,
+        enabled: preview.zoom_step(command).is_some(),
+    };
+    let size = zoom.percent.map_or_else(
+        || ChoiceLabel::Message(Message::WorkspacePreviewZoomFit.key()),
+        |percent| ChoiceLabel::Text(format!("{percent}%")),
+    );
+    let children = vec![
+        Node::Badge { key: "workspace/preview-size", tone: Tone::Neutral, label: size },
+        button("workspace/preview-zoom-out", Message::WorkspacePreviewZoomOut, ZOOM_OUT_COMMAND),
+        button("workspace/preview-zoom-in", Message::WorkspacePreviewZoomIn, ZOOM_IN_COMMAND),
+        button("workspace/preview-zoom-fit", Message::WorkspacePreviewZoomFit, ZOOM_FIT_COMMAND),
+        button("workspace/preview-zoom-actual", Message::WorkspacePreviewZoomActual, ZOOM_ACTUAL_COMMAND),
+    ];
+    Some(Node::Row { key: "workspace/preview-zoom", children })
+}
+
+/// What the system does with the file of the preview.
+fn file_actions(props: &ViewProps) -> Option<Node> {
+    let button = |key, message: Message, command| Node::Button { key, message: message.key(), command, enabled: true };
+    let copy = props.preview.has_picture();
+    let copy = copy.then(|| button("workspace/image-copy", Message::WorkspaceImageCopy, COPY_IMAGE_COMMAND));
+    if props.preview.to_hand_on().is_none() {
+        return copy.map(|copy| Node::Row { key: "workspace/file-actions", children: vec![copy] });
+    }
+    let reveal = if props.has_finder { Message::WorkspaceFileRevealInFinder } else { Message::WorkspaceFileReveal };
+    let look = button("workspace/file-quick-look", Message::WorkspaceFileQuickLook, QUICK_LOOK_COMMAND);
+    let of_file = [
+        button("workspace/file-save-copy", Message::WorkspaceFileSaveCopy, SAVE_COPY_COMMAND),
+        button("workspace/file-reveal", reveal, REVEAL_FILE_COMMAND),
+        button("workspace/file-open-with", Message::WorkspaceFileOpenWith, OPEN_WITH_COMMAND),
+    ];
+    Some(Node::Row {
+        key: "workspace/file-actions",
+        children: copy.into_iter().chain(props.has_finder.then_some(look)).chain(of_file).collect(),
+    })
 }
 
 fn draft_label(row: DraftRow, draft: &DraftView) -> String {
@@ -1038,7 +1332,7 @@ const fn read_only(key: &'static str, value: String) -> Node {
 
 /// The pages one after another, each under a line with its number and title. The badge says that this is
 /// their text, not how they look.
-fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
+fn document(pages: &[DocumentPageView], more: bool, instead: bool) -> Vec<Node> {
     let mut shown: Vec<String> = pages
         .iter()
         .zip(1..)
@@ -1058,7 +1352,9 @@ fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
     };
     // The cells of a table stand under each other only in a font of fixed width.
     let pages = Node::Code { key: "workspace/preview-pages", face: CodeFace::Code, text: shown.join("\n\n") };
-    vec![text_only, pages]
+    let message = Message::WorkspacePreviewNotLaidOut.key();
+    let instead = instead.then_some(Node::Notice { key: "workspace/preview-not-laid-out", message });
+    instead.into_iter().chain([text_only, pages]).collect()
 }
 
 fn byte_size(bytes: u64) -> String {
@@ -1073,7 +1369,7 @@ fn byte_size(bytes: u64) -> String {
     }
 }
 
-fn image(image: &ImageView) -> Vec<Node> {
+fn image(image: &ImageView, is_file: bool) -> Vec<Node> {
     let size = image.size.map(|(width, height)| format!("{width} × {height}"));
     let facts = [image.media_type.map(str::to_owned), size, Some(byte_size(image.bytes))];
     let facts = facts.into_iter().flatten().collect::<Vec<String>>().join(" · ");
@@ -1090,6 +1386,7 @@ fn image(image: &ImageView) -> Vec<Node> {
             width: *width,
             height: *height,
             rgba: Arc::clone(rgba),
+            open: is_file.then_some(OPEN_WITH_COMMAND),
         }),
         PictureView::Unreadable => {
             let message = Message::WorkspacePreviewFailed.key();
@@ -1127,8 +1424,8 @@ fn preview_body(preview: &PreviewPaneView) -> Node {
         }
         PreviewPaneState::Ready { body, .. } => match body {
             PreviewBodyView::Text { text } => read_only("workspace/preview-text", text.clone()),
-            PreviewBodyView::Document { pages, more } => surface(document(pages, *more)),
-            PreviewBodyView::Image(shown) => surface(image(shown)),
+            PreviewBodyView::Document { pages, more, instead } => surface(document(pages, *more, *instead)),
+            PreviewBodyView::Image(shown) => surface(image(shown, preview.to_hand_on().is_some())),
             PreviewBodyView::NativeSurface => Node::NativeRegion { key: PREVIEW_SURFACE_KEY },
         },
         PreviewPaneState::NotAuthorised => {
@@ -1152,10 +1449,11 @@ fn preview_body(preview: &PreviewPaneView) -> Node {
 
 fn preview_pane(props: &ViewProps) -> Node {
     let body = props.draft.as_ref().map_or_else(|| preview_body(&props.preview), |draft| editor(props, draft));
+    let zoom = props.draft.is_none().then(|| zoom_bar(&props.preview)).flatten();
     Node::Section {
         key: "workspace/preview",
         title_message: Message::WorkspacePreviewLabel.key(),
-        children: vec![preview_bar(props), body],
+        children: [Some(preview_bar(props)), zoom, file_actions(props), Some(body)].into_iter().flatten().collect(),
     }
 }
 
@@ -1171,6 +1469,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(PREVIEW_RELOAD_COMMAND) => {
             props.preview.to_reload().map(|path| FeatureAction::OpenFile { path: path.clone() })
         }
+        UiIntent::Command(command @ (ZOOM_FIT_COMMAND | ZOOM_ACTUAL_COMMAND | ZOOM_OUT_COMMAND | ZOOM_IN_COMMAND)) => {
+            props.preview.zoom_step(command).filter(|_| props.draft.is_none()).map(FeatureAction::Zoom)
+        }
+        UiIntent::Command(PRODUCED_READ_COMMAND) => {
+            let has_failed = props.lists(FilesShown::Produced) && props.produced == ProducedState::Failed;
+            has_failed.then_some(FeatureAction::ReadProduced)
+        }
+        UiIntent::Command(COPY_IMAGE_COMMAND) => props.preview.has_picture().then_some(FeatureAction::CopyImage),
         UiIntent::Command(NEW_TERMINAL_COMMAND) => open.then_some(FeatureAction::NewTerminal),
         UiIntent::Command(CLOSE_TERMINAL_COMMAND) => props
             .selected_terminal()
@@ -1180,6 +1486,21 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             props.typed_folder().map(|path| FeatureAction::OpenDirectory { path: path.to_owned() })
         }
         UiIntent::Command(CLOSE_FOLDER_COMMAND) => open.then_some(FeatureAction::CloseWorkspace),
+        UiIntent::Command(SWITCH_FOLDER_COMMAND) => {
+            (open && !props.switching).then_some(FeatureAction::SwitchDirectory)
+        }
+        UiIntent::Command(OPEN_WITH_COMMAND) => {
+            props.preview.to_hand_on().map(|path| FeatureAction::OpenWith { path: path.clone() })
+        }
+        UiIntent::Command(REVEAL_FILE_COMMAND) => {
+            props.preview.to_hand_on().map(|path| FeatureAction::RevealFile { path: path.clone() })
+        }
+        UiIntent::Command(QUICK_LOOK_COMMAND) if props.has_finder => {
+            props.preview.to_hand_on().map(|path| FeatureAction::QuickLook { path: path.clone() })
+        }
+        UiIntent::Command(SAVE_COPY_COMMAND) => {
+            props.preview.to_hand_on().map(|path| FeatureAction::SaveCopy { path: path.clone() })
+        }
         UiIntent::Command(KEEP_FOLDER_COMMAND) => props.switching.then_some(FeatureAction::KeepDirectory),
         UiIntent::Command(EDIT_FILE_COMMAND) => {
             (props.editable && !props.types_file()).then_some(FeatureAction::EditFile)
@@ -1193,23 +1514,38 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
         }
-        // An empty line is one too: it is how a program that waits for the return key goes on.
-        UiIntent::Command(SEND_TERMINAL_COMMAND) => props.typed_terminal().map(|terminal| {
-            FeatureAction::TypeInTerminal { lease: terminal.lease.clone(), input: format!("{}\r", props.typed) }
-        }),
-        UiIntent::Command(INTERRUPT_TERMINAL_COMMAND) => props.live_terminal().map(|terminal| {
-            FeatureAction::TypeInTerminal { lease: terminal.lease.clone(), input: INTERRUPT.to_owned() }
-        }),
+        UiIntent::Command(TURN_ALL_COMMAND | TURN_READ_COMMAND)
+        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY, .. }
+        | UiIntent::Diff { .. }
+            if open && props.tab == WorkspaceTab::Turn =>
+        {
+            turn::intent_action(&props.turn, intent)
+        }
         UiIntent::Command(id) => {
             (Command::from_id_str(id) == Some(Command::WorkspaceChoose)).then_some(FeatureAction::ChooseDirectory)
         }
+        UiIntent::Choose { listbox: FOLDERS_KEY, index } if props.types_folder() => props
+            .folders
+            .get(index)
+            .map(|folder| FeatureAction::OpenDirectory { path: folder.directory.as_str().to_owned() }),
         UiIntent::Choose { listbox: TABS_KEY, index } if open => {
             WorkspaceTab::ALL.get(index).copied().map(FeatureAction::SelectTab)
         }
-        UiIntent::Choose { listbox: FILES_KEY, index } if open && props.tab == WorkspaceTab::Files => {
+        UiIntent::Choose { listbox: FILES_SHOWN_KEY, index } if open && props.tab == WorkspaceTab::Files => {
+            FilesShown::ALL.get(index).copied().map(FeatureAction::ShowFiles)
+        }
+        UiIntent::Choose { listbox: PRODUCED_KEY, index } if props.lists(FilesShown::Produced) => {
+            let ProducedState::Files(files) = &props.produced else { return None };
+            files.get(index).map(|file| FeatureAction::OpenFile { path: file.path.clone() })
+        }
+        UiIntent::Choose { listbox: FILES_KEY, index } if props.lists(FilesShown::All) => {
             props.files.get(index).and_then(|item| match item.kind {
                 FileNodeKind::Folder { expanded } => {
                     Some(FeatureAction::ToggleFolder { path: item.path.clone(), expand: !expanded })
+                }
+                // Of a file the turn changed its changes are looked at first; the whole file is one press on.
+                FileNodeKind::File if item.change.is_some() => {
+                    Some(FeatureAction::Review(TurnAction::ShowFile { path: item.path.as_str().into() }))
                 }
                 FileNodeKind::File => Some(FeatureAction::OpenFile { path: item.path.clone() }),
                 // The row's path is its folder's with nothing after the separator.
@@ -1235,7 +1571,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: TERMINALS_KEY, index } if open => {
             props.terminals.get(index).map(|terminal| FeatureAction::SelectTerminal { lease: terminal.lease.lease_id })
         }
-        UiIntent::Choose { .. } | UiIntent::Placed { .. } => None,
+        UiIntent::Terminal { terminal: TERMINAL_SCREEN_KEY, act } if open => props
+            .selected_terminal()
+            .map(|terminal| FeatureAction::ActOnTerminal { lease: terminal.lease.clone(), act }),
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 

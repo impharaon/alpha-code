@@ -19,6 +19,8 @@ use std::time::Instant;
 use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::WalletOwner;
 use codepuppy_platform::web_surface::WebsiteSession;
 use codepuppy_ui::Message;
@@ -26,6 +28,7 @@ use feature_account::WebPage;
 
 use self::overview::{AccountAnswer, AccountReads};
 use super::*;
+use crate::bindings::status;
 
 pub(crate) mod menu;
 pub(crate) mod overview;
@@ -184,6 +187,11 @@ impl AccountScope {
         self.egress.as_ref()
     }
 
+    /// What must forget an earlier account beside this host.
+    pub(super) const fn web_surfaces(&self) -> Option<&Arc<dyn AccountEpochSink>> {
+        self.web_surfaces.as_ref()
+    }
+
     /// `change`, a change of the sign-in or its restore, for the account lane.
     fn change_job(
         window: Option<WindowId>,
@@ -228,7 +236,7 @@ pub(super) enum AccountDone {
     Started { edition: AccountEditionChoice, nonce: String },
     Cancelled,
     SignedOut,
-    SignedIn { stored: bool },
+    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
 }
 
 /// What a change of the sign-in works with, on whichever thread it runs.
@@ -258,7 +266,7 @@ impl AccountSeams {
                 let exchange = self.service.accept_pkce_callback(callback)?;
                 let grant = self.gateway.exchange(&exchange)?;
                 let applied = self.service.complete_sign_in(exchange.expected_epoch, grant)?;
-                Ok(AccountDone::SignedIn { stored: applied.persisted.is_ok() })
+                Ok(AccountDone::SignedIn { not_kept: applied.persisted.err() })
             }
         }
     }
@@ -373,6 +381,7 @@ impl HostCore {
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
+        let mut not_kept = None;
         let outcome = match ended {
             Ok(AccountDone::Started { edition, nonce }) => {
                 account.edition = edition;
@@ -387,7 +396,10 @@ impl HostCore {
                 self.account.wipe = EpochWipe::Due;
                 None
             }
-            Ok(AccountDone::SignedIn { stored }) => Some(LinkOutcome::SignedIn { stored }),
+            Ok(AccountDone::SignedIn { not_kept: failure }) => {
+                not_kept = failure;
+                Some(LinkOutcome::SignedIn { stored: not_kept.is_none() })
+            }
             Ok(AccountDone::Cancelled) => {
                 account.pending_nonce = None;
                 return Ok(None);
@@ -410,11 +422,11 @@ impl HostCore {
         if restored {
             self.restore_stored_models();
         }
-        if outcome == Some(LinkOutcome::SignedIn { stored: false }) {
+        if let Some(failure) = not_kept {
             // The account works until the application ends; the user hears that it was not kept.
             // The link belongs to no window, so the newest one says it.
             if let Some(window) = self.windows.newest() {
-                self.windows.tell(window, HostError::OperationRefused(Message::SettingsErrorWriteFailed));
+                self.windows.tell(window, HostError::OperationRefused(status::sign_in_not_kept(&failure)));
             }
         }
         if snapshot.auth_state == AuthState::SignedIn {
@@ -496,6 +508,10 @@ impl HostCore {
             // Engines started for the earlier account stop, and prompts waiting for one are not sent.
             if let Some(engine) = self.server.engine() {
                 engine.account_changed(snapshot.epoch);
+            }
+            if !self.conversation.snapshot().projects.is_known() {
+                // Nobody is left to say which chats there are.
+                self.warm_up_again();
             }
             // The start an open picker waits for was among them.
             if self.windows.values().any(|state| state.summary.picker_open) {
@@ -762,6 +778,7 @@ mod tests {
     use feature_account::wallet::WALLET_VIEW_KEY;
 
     use super::*;
+    use crate::application::UserFiles;
     use crate::composition::production::{HostSeams, production_ports};
     use crate::composition::{HostConfig, HostEnvironment, PlatformWriteHardening, compose};
     use crate::runtime::RuntimeDiagnostics;
@@ -910,6 +927,7 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                user_files: UserFiles::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();

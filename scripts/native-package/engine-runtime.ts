@@ -29,8 +29,8 @@ const sidecar = join(ext, "host/main/sidecar.ts")
  */
 const NODE_OF_THE_BOOTSTRAP = "nodeExecutable: bootstrap.launchers?.node,"
 
-async function run(command: string[], cwd = repository) {
-  const child = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" })
+async function run(command: string[], cwd = repository, env: Record<string, string> = {}) {
+  const child = Bun.spawn(command, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" })
   const [out, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   if (code !== 0) throw new Error(`${command.join(" ")} exited ${code}\n${out.slice(-4_000)}\n${error.slice(-4_000)}`)
   return out
@@ -109,8 +109,13 @@ async function bundle(entry: string, out: string, name: string, node: { path: st
 function installExtension(built: string, out: string) {
   mkdirSync(out, { recursive: true })
   const server = readFileSync(join(built, "server.js"), "utf8")
-  // Its CommonJS photon looks for its own module beside `__dirname`; the bundler laid that file beside the bundle.
-  const neutral = server.replace(/var __dirname = "[^"\n]*"/g, "var __dirname = import.meta.dirname").replace(/\n\/\/# sourceMappingURL=.*\n?$/, "\n")
+  const neutral = server
+    // Its CommonJS photon looks for its own module beside `__dirname`; the bundler laid that file beside the bundle.
+    .replace(/var __(dirname|filename) = "[^"\n]*"/g, "var __$1 = import.meta.$1")
+    // A file it looked up while it bundled, as npm does for `node-gyp`. It is not there in a package, wherever that is, and the caller
+    // goes on without it.
+    .replaceAll(`__require.resolve("${repository}/`, `__require.resolve("/source/`)
+    .replace(/\n\/\/# sourceMappingURL=.*\n?$/, "\n")
   writeFileSync(join(out, "server.js"), neutral)
   // The engine compares the module it loads with this digest (`packages/ext/scripts/build.ts`).
   const manifest = JSON.parse(readFileSync(join(built, "bundled-tools.json"), "utf8"))
@@ -126,6 +131,8 @@ export interface EngineRuntimeInput {
   buildId: BuildId
   /** Marks the fence module, so that a build can be told apart. */
   marker: string
+  /** What cargo is told when it makes the Rust AI SDK. A build that holds none asks for nothing of it. */
+  cargo?: Record<string, string>
 }
 
 /** Builds the packaged engine into `out`, on the Node this repository pins. Nothing of it is left anywhere else. */
@@ -139,7 +146,7 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     const placed = await placeNode(platform, at("node"))
     const node = askNode(placed)
     await Promise.all([
-      run([process.execPath, "scripts/build-engine.ts", "--out", builtEngine, "--build", input.buildId], ext),
+      run([process.execPath, "scripts/build-engine.ts", "--out", builtEngine, "--build", input.buildId], ext, input.cargo),
       run([process.execPath, "scripts/build.ts", "--out", builtExt], ext),
     ])
 

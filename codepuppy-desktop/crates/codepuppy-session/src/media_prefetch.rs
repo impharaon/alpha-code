@@ -227,17 +227,15 @@ impl MediaPrefetchCoordinator {
         self.reading.iter().any(|holder| &holder.draft == draft && holder.url == url)
     }
 
-    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the
-    /// same window and workspace its attachment moved to when a new chat became a session.
+    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the same window
+    /// its attachment moved to when a new chat became a session or went to another folder.
     pub fn reading_draft(&self, asked: &DraftKey, url: &str) -> Option<DraftKey> {
         if self.is_reading(asked, url) {
             return Some(asked.clone());
         }
         self.reading
             .iter()
-            .find(|holder| {
-                holder.url == url && holder.draft.window == asked.window && holder.draft.workspace == asked.workspace
-            })
+            .find(|holder| holder.url == url && holder.draft.window == asked.window)
             .map(|holder| holder.draft.clone())
     }
 
@@ -316,6 +314,30 @@ impl MediaPrefetchCoordinator {
             }
             !orphan
         });
+        cancelled
+    }
+
+    /// Goes on with what `since` holds beside what is here. A transcript that was finished here stays, and one that
+    /// a file with other content now has instead lets go of the one before.
+    #[must_use]
+    pub(crate) fn go_on_after(&mut self, since: Self) -> Vec<PrefetchEffect> {
+        let is_held_since = |before: &PrefetchKey, holder: &PrefetchHolder| {
+            since.entries.iter().any(|(key, entry)| key != before && entry.holders.contains(holder))
+        };
+        let cancelled = self.release_where(is_held_since);
+        for (key, entry) in since.entries {
+            match self.entries.get_mut(&key) {
+                Some(had) => {
+                    had.holders.extend(entry.holders);
+                    had.sent_with.extend(entry.sent_with);
+                    if !had.state.is_finished() {
+                        had.state = entry.state;
+                    }
+                }
+                None => drop(self.entries.insert(key, entry)),
+            }
+        }
+        self.reading.extend(since.reading);
         cancelled
     }
 

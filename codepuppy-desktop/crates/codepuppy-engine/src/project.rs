@@ -23,16 +23,23 @@ use crate::session_shapes::text;
 /// The project of every repository the engine cannot tell from another (`ID.global`).
 const SHARED: &str = "global";
 
-/// The id the engine gives the project of `directory`, as `running` says it, and as the next engine will
-/// where that one does not have the folder open or does not answer. `None` where the engine has no project
-/// of its own for it. It may ask the engine and git, so never from a frame.
-pub fn project_of(directory: &CanonicalDirectory, running: Option<&EngineConnectionHandle>) -> Option<ProjectId> {
-    let told = running.and_then(|running| opened_as(running, directory).ok().flatten());
-    told.unwrap_or_else(|| resolved(directory, VersionControl::says))
+/// The id the next engine to open `directory` gives its project. `None` where it will have no project of its
+/// own for it. It looks at the folder and asks git there, which may take long, or for ever where its drive has
+/// gone: never from a frame, and never while an engine is held for it.
+pub fn project_of(directory: &CanonicalDirectory) -> Option<ProjectId> {
+    resolved(directory, VersionControl::says)
 }
 
-/// What `running` calls the project of `directory`: `None` when it does not have the folder open, and no id
-/// in it when it has no project of its own for it. Asking about any other folder would open it with
+/// What `running` calls the project of `directory`: `None` when it does not have the folder open or does not
+/// say, and no id in it when it has no project of its own for it. It asks the engine alone.
+pub fn project_opened_by(
+    running: &EngineConnectionHandle,
+    directory: &CanonicalDirectory,
+) -> Option<Option<ProjectId>> {
+    opened_as(running, directory).ok().flatten()
+}
+
+/// See [`project_opened_by`]. Asking about any other folder than one it has open would open that with
 /// everything it runs.
 fn opened_as(
     running: &EngineConnectionHandle,
@@ -300,7 +307,8 @@ mod tests {
     fn the_engine_that_has_a_folder_open_says_what_its_project_is_called() {
         let (mine, other) = (Folder::with("mine", &[]), Folder::with("other", &[]));
         let known = |folder: &Folder, running: &EngineConnectionHandle| {
-            project_of(&folder.directory(), Some(running)).map(|project| project.as_str().to_owned())
+            let told = project_opened_by(running, &folder.directory());
+            told.unwrap_or_else(|| project_of(&folder.directory())).map(|project| project.as_str().to_owned())
         };
         let (server, _held, engine) = running(&[&mine], "as-it-opened-it");
         assert_eq!(known(&mine, &engine).as_deref(), Some("as-it-opened-it"));

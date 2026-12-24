@@ -23,12 +23,15 @@ pub mod columns;
 pub mod commands;
 pub mod components;
 pub mod csv;
+mod diff;
 pub mod frame;
 pub mod i18n;
 pub mod icons;
 pub mod native_slot;
 pub mod render;
+pub mod sidebar;
 pub mod system;
+pub mod terminal;
 pub mod theme;
 pub mod timeline;
 pub mod tokens;
@@ -39,7 +42,10 @@ pub mod widgets;
 /// re-exports and never names Rune itself.
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
-    pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+    pub use rune::{
+        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, Runtime, Tx,
+        WheelEvent,
+    };
     // Windows, links, later launches and menus of the operating system.
     /// The first statement of a `main` that may run a window: the helper of an update that opened this
     /// process hears that it runs, and with its first frame that it is up.
@@ -50,8 +56,11 @@ pub mod host {
     };
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
-    // Dialogs, the share sheet and the events `system` puts into words.
-    pub use rune::{FileDialogOptions, PowerEvent, Share};
+    // The clipboard, dialogs, the share sheet and the events `system` puts into words.
+    pub use rune::{
+        ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions, PowerEvent,
+        Share,
+    };
     // What the frame of a window is put together from.
     pub use rune::{Chrome, Titlebar, col};
 }
@@ -61,7 +70,10 @@ pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
-pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, page_window, window_frame};
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
+pub use frame::{
+    ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageSlot, RailToggle, WindowFrame, page_window, window_frame,
+};
 pub use i18n::{I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
 pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};
@@ -69,6 +81,8 @@ pub use render::{
     RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
     render_node, render_node_in, section_title_key,
 };
+pub use sidebar::{ContextualSidebar, SideButton, SideLevel, SideMark, SidePart, SideRow, SideSearch, SideSection};
+pub use terminal::{HeldKeys, TerminalAct, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key};
 pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use theme::{dress_app, risk_tone};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
@@ -118,8 +132,11 @@ pub enum Role {
     Meter,
     Progressbar,
     Separator,
+    Tree,
+    TreeItem,
     /// Only room or a line: not read.
     Presentation,
+    Terminal,
 }
 
 impl Role {
@@ -159,7 +176,10 @@ impl Role {
             Self::Meter => "meter",
             Self::Progressbar => "progressbar",
             Self::Separator => "separator",
+            Self::Tree => "tree",
+            Self::TreeItem => "treeitem",
             Self::Presentation => "presentation",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -333,36 +353,47 @@ pub enum Node {
         /// Whether the buttons can be pressed now.
         enabled: bool,
     },
-    /// The head of a column: its name, and buttons with an icon at its right end.
-    Head {
-        key: &'static str,
-        title: ChoiceLabel,
-        buttons: Vec<HeadButton>,
-    },
-    /// Where a sidebar leads: entries one under another (`role="list"`), under the title of the list if it
-    /// has one. It is one Tab stop, and the arrow keys move between the entries. A press arrives as
-    /// [`UiIntent::Choose`] with this node's key and the index of the entry.
-    NavList {
-        key: &'static str,
-        label_message: &'static str,
-        is_titled: bool,
-        entries: Vec<NavEntry>,
-    },
+    /// What stands left of a page.
+    Sidebar(Box<ContextualSidebar>),
     /// Code, a diff or terminal output, in the user's font for it, line breaks as they are.
     Code {
         key: &'static str,
         face: CodeFace,
         text: String,
     },
+    /// Changed files with their lines (`role="list"`), of any length: only the rows in view are drawn, as
+    /// the page around them scrolls. A press on a row arrives as [`UiIntent::Diff`] with this node's key,
+    /// and the room the rows have as [`UiIntent::Placed`].
+    Diff {
+        key: &'static str,
+        label_message: &'static str,
+        rows: std::sync::Arc<[DiffRow]>,
+    },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
     /// while the picture stays the same: its bytes then go to the graphics card once, not every frame.
+    /// `open` is what a double press asks for.
     RasterImage {
+        open: Option<&'static str>,
         key: &'static str,
         alt: String,
         width: u32,
         height: u32,
         rgba: std::sync::Arc<[u8]>,
+    },
+    /// The screen of a terminal, on a stage of its own that fills the room it has. Its keys arrive at the
+    /// window under this node's key, and what the pointer does as [`UiIntent::Terminal`].
+    Terminal {
+        key: &'static str,
+        /// What the terminal is called.
+        label: String,
+        view: std::sync::Arc<codepuppy_contracts::terminal::TerminalView>,
+        /// What the input method composes and has not written.
+        preedit: Option<String>,
+        /// Whether it has the keyboard.
+        has_focus: bool,
+        /// What the line under the screen says.
+        foot: Vec<ChoiceLabel>,
     },
     /// The place of a view the operating system draws: as wide as there is room, and empty here. Where the
     /// layout has it arrives as [`UiIntent::Placed`], again whenever it moved.
@@ -391,26 +422,6 @@ pub struct ActionListButton {
     pub message: &'static str,
 }
 
-/// One button of a [`Node::Head`]: an icon, read as `message`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeadButton {
-    pub key: &'static str,
-    pub icon: IconName,
-    pub message: &'static str,
-    pub command: &'static str,
-}
-
-/// One entry of a [`Node::NavList`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NavEntry {
-    /// The key of the entry. One of a list that changes has none and is keyed by its place in the list.
-    pub key: Option<&'static str>,
-    pub label: ChoiceLabel,
-    pub icon: Option<IconName>,
-    /// The window shows what the entry leads to.
-    pub is_selected: bool,
-}
-
 /// Which key of a node failed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidKey {
@@ -434,17 +445,18 @@ impl Node {
             | Self::Row { key, .. }
             | Self::Section { key, .. }
             | Self::Tabs { key, .. }
-            | Self::Head { key, .. }
-            | Self::NavList { key, .. }
             | Self::Badge { key, .. }
             | Self::TextInput { key, .. }
             | Self::ApprovalBanner { key, .. }
             | Self::VirtualList { key, .. }
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
+            | Self::Diff { key, .. }
             | Self::RasterImage { key, .. }
+            | Self::Terminal { key, .. }
             | Self::NativeRegion { key }
             | Self::NativePage { key } => key,
+            Self::Sidebar(sidebar) => sidebar.key,
             Self::Component(component) => component.part().key(),
         }
     }
@@ -453,8 +465,7 @@ impl Node {
     pub fn role(&self) -> Role {
         match self {
             Self::Column { .. } => Role::Group,
-            Self::Heading { .. } | Self::Head { .. } => Role::Heading,
-            Self::NavList { .. } => Role::List,
+            Self::Heading { .. } => Role::Heading,
             Self::Text { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
@@ -462,15 +473,18 @@ impl Node {
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
             Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
-            Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } | Self::NativeRegion { .. } => {
-                Role::Group
-            }
-            Self::NativePage { .. } => Role::Group,
+            Self::Row { .. }
+            | Self::Section { .. }
+            | Self::Sidebar(_)
+            | Self::ApprovalBanner { .. }
+            | Self::NativeRegion { .. }
+            | Self::NativePage { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
-            Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
+            Self::VirtualList { .. } | Self::ActionList { .. } | Self::Diff { .. } => Role::List,
             Self::RasterImage { .. } => Role::Img,
             Self::Component(component) => component.part().role(),
+            Self::Terminal { .. } => Role::Terminal,
         }
     }
 
@@ -499,6 +513,9 @@ impl Node {
         if self.key() == key {
             return Some(self);
         }
+        if let Self::Sidebar(sidebar) = self {
+            return sidebar.nodes().into_iter().find_map(|node| node.find(key));
+        }
         self.children().iter().find_map(|child| child.find(key))
     }
 
@@ -513,10 +530,13 @@ impl Node {
     /// Shows what the input method is composing after the text of the editable field keyed `field`.
     pub fn show_composition(&mut self, field: &str, composition: &str) {
         if self.key() != field {
+            if let Self::Sidebar(sidebar) = self {
+                return sidebar.nodes_mut().into_iter().for_each(|node| node.show_composition(field, composition));
+            }
             return self.children_mut().iter_mut().for_each(|child| child.show_composition(field, composition));
         }
         match self {
-            Self::Textbox { preedit, .. } => *preedit = Some(composition.to_owned()),
+            Self::Textbox { preedit, .. } | Self::Terminal { preedit, .. } => *preedit = Some(composition.to_owned()),
             // A field that shows a placeholder has no place for a composition, so it is drawn as the text box
             // it is while something is typed.
             Self::TextInput { key, label_message, value, editable: true, .. } => {
@@ -580,21 +600,12 @@ impl Node {
                 check_choices(tabs)
             }
             Self::Badge { label, .. } => check_label(label),
-            Self::Head { title, buttons, .. } => {
-                check_label(title)?;
-                buttons.iter().try_for_each(|button| {
-                    A11yNodeKey::new(button.key).map_err(|error| invalid(button.key, error))?;
-                    check_message(button.message)?;
-                    check_command(button.command)
-                })
-            }
-            Self::NavList { label_message, entries, .. } => {
-                check_message(label_message)?;
-                entries.iter().try_for_each(|entry| {
-                    let own = entry.key.map(|key| A11yNodeKey::new(key).map_err(|error| invalid(key, error)));
-                    own.transpose()?;
-                    check_label(&entry.label)
-                })
+            Self::Sidebar(sidebar) => {
+                if !sidebar.has_keys_of_its_own() {
+                    return Err(invalid(key, IdError::Malformed));
+                }
+                sidebar.messages().into_iter().try_for_each(check_message)?;
+                sidebar.nodes().into_iter().try_for_each(|node| node.validate_into(seen))
             }
             Self::TextInput { label_message, placeholder_message, .. } => {
                 check_message(label_message)?;
@@ -618,11 +629,15 @@ impl Node {
                 check_message(label_message)?;
                 buttons.iter().try_for_each(|button| check_message(button.message))
             }
+            Self::Diff { label_message, rows, .. } => {
+                check_message(label_message)?;
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
+            }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
             }
-            Self::NativeRegion { .. } | Self::NativePage { .. } => Ok(()),
+            Self::NativeRegion { .. } | Self::NativePage { .. } | Self::Terminal { .. } => Ok(()),
             Self::Component(component) => {
                 let mut checked = Ok(());
                 component.part().facts(&mut |fact| {
@@ -632,7 +647,9 @@ impl Node {
                         Fact::Sends(Some(UiIntent::Choose { listbox, .. })) => {
                             A11yNodeKey::new(listbox).map(|_| ()).map_err(|error| invalid(listbox, error))
                         }
-                        Fact::Sends(Some(UiIntent::Placed { .. }) | None) => Ok(()),
+                        Fact::Sends(
+                            Some(UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. }) | None,
+                        ) => Ok(()),
                     };
                     if checked.is_ok() {
                         checked = next;

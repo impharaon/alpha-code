@@ -39,7 +39,7 @@ pub use custom_providers_document::{
 pub use data_wipe::{DataRootWiper, DataWipeError};
 pub use domain_stores::{
     AutomationRunFile, AutomationsFileStore, CloudStateFileStore, CustomProvidersDocumentError,
-    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores,
+    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, UnsentTextsFileStore,
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, engine_xdg_roots, resolve_engine_storage_paths};

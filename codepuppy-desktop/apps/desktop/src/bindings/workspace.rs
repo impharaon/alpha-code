@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
-use codepuppy_contracts::primitives::ResourceLease;
+use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
@@ -39,9 +39,7 @@ pub const fn error_message(error: &DomainError) -> Message {
             Message::WorkspaceGitRefused
         }
         DomainError::TerminalNotStarted => Message::WorkspaceTerminalNotStarted,
-        DomainError::TerminalEnded | DomainError::UnknownLease | DomainError::StaleLease => {
-            Message::WorkspaceTerminalEnded
-        }
+        DomainError::UnknownLease | DomainError::StaleLease => Message::WorkspaceTerminalEnded,
         DomainError::ReleaseFailed => Message::WorkspaceTerminalLeftRunning,
         DomainError::NotOpen
         | DomainError::NotAttached
@@ -105,6 +103,7 @@ fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_work
     feature_workspace::PreviewBodyView::Document {
         pages: rendition.pages.iter().map(page).collect(),
         more: rendition.advisories.iter().any(is_cut),
+        instead: rendition.advisories.contains(&OfficeAdvisory::LayoutFailed),
     }
 }
 
@@ -119,6 +118,21 @@ fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace:
         }
         PictureState::Unreadable => PictureView::Unreadable,
     }
+}
+
+/// How large what the native view shows stands there; an application in it has no size to change.
+fn zoom_view(pane: &codepuppy_preview::PaneSnapshot) -> Option<feature_workspace::ZoomView> {
+    use codepuppy_preview::{NativeTarget, PageZoom, PreviewBody, PreviewStatus};
+    let PreviewStatus::Ready(ready) = &pane.status else { return None };
+    let is_document = matches!(&ready.body, PreviewBody::Web { target: NativeTarget::Document { .. }, .. });
+    is_document.then(|| feature_workspace::ZoomView {
+        percent: match pane.zoom {
+            PageZoom::FitWidth => None,
+            PageZoom::Percent(percent) => Some(percent),
+        },
+        can_shrink: pane.zoom.smaller().is_some(),
+        can_grow: pane.zoom.larger().is_some(),
+    })
 }
 
 /// The preview pane of one window, from the preview domain's pane.
@@ -168,7 +182,14 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewStatus::Failed(PreviewFailure::ConversionFailed) => PreviewPaneState::NotConverted,
         PreviewStatus::Failed(PreviewFailure::FetchFailed | PreviewFailure::Cancelled) => PreviewPaneState::Failed,
     };
-    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), file, state }
+    PreviewPaneView {
+        can_back: pane.can_go_back(),
+        can_forward: pane.can_go_forward(),
+        file,
+        zoom: zoom_view(pane),
+        laying_out: pane.laying_out.is_some(),
+        state,
+    }
 }
 
 /// The rows a listing found, as the page holds them, with the paths of those that are `protected`.
@@ -181,7 +202,7 @@ pub fn tree_items(rows: Vec<TreeRow>, protected: &BTreeSet<String>) -> Vec<FileT
             TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
         };
         let protected = protected.contains(&row.path);
-        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected }
+        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected, change: None }
     };
     rows.into_iter().map(item).collect()
 }
@@ -235,27 +256,37 @@ pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
 }
 
 /// What the workspace page reads besides the window's own choices.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkspaceSources<'a> {
     /// What was read of the workspace's files and changes.
     pub facts: Option<&'a WorkspaceFacts>,
-    /// The terminal leases the window may use.
-    pub terminals: &'a [ResourceLease],
-    /// Leases whose terminal a PTY backend confirmed is running.
-    pub running: &'a std::collections::BTreeSet<codepuppy_contracts::primitives::LeaseId>,
+    /// The terminals the window may use.
+    pub terminals: Vec<feature_workspace::TerminalTabView>,
 }
 
-/// The full workspace page of a window. A terminal shows as running only when a PTY backend
-/// confirmed it; a lease no backend took is shown as not running, never as a live shell.
+/// The one of `terminals` that `window` shows: the one it chose while that is there, and otherwise the
+/// first.
+pub fn selected_terminal(
+    window: &WorkspaceWindow,
+    terminals: impl Iterator<Item = LeaseId> + Clone,
+) -> Option<LeaseId> {
+    window.selected_terminal.filter(|chosen| terminals.clone().any(|lease| lease == *chosen)).or_else(|| {
+        let mut terminals = terminals;
+        terminals.next()
+    })
+}
+
+/// The full workspace page of a window.
 pub fn page_props(
     directory: Option<&CanonicalDirectory>,
     window: &WorkspaceWindow,
     sources: WorkspaceSources<'_>,
     pane: Option<&codepuppy_preview::PaneSnapshot>,
 ) -> feature_workspace::ViewProps {
-    let WorkspaceSources { facts, terminals, running } = sources;
+    let WorkspaceSources { facts, terminals } = sources;
     let mut props = feature_workspace::ViewProps::for_directory(directory.cloned());
     props.tab = window.tab;
+    props.files_shown = window.files_shown;
     props.selected_file.clone_from(&window.selected_file);
     props.selected_change.clone_from(&window.selected_change);
     if let Some(facts) = facts {
@@ -265,18 +296,8 @@ pub fn page_props(
             props.hunks = facts.hunks.get(change).cloned().unwrap_or_default();
         }
     }
-    props.terminals = terminals
-        .iter()
-        .enumerate()
-        .map(|(index, lease)| feature_workspace::TerminalTabView {
-            lease: lease.clone(),
-            title: format!("{}", index + 1),
-            running: running.contains(&lease.lease_id),
-        })
-        .collect();
-    let leases = || terminals.iter().map(|lease| lease.lease_id);
-    let chosen = window.selected_terminal.filter(|chosen| leases().any(|lease| lease == *chosen));
-    props.selected_terminal = chosen.or_else(|| leases().next());
+    props.selected_terminal = selected_terminal(window, terminals.iter().map(|terminal| terminal.lease.lease_id));
+    props.terminals = terminals;
     props.preview = preview_pane(pane);
     props
 }
@@ -342,25 +363,7 @@ pub fn show_work(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
-
     use super::*;
-
-    #[test]
-    fn a_terminal_shows_as_running_only_once_its_backend_confirmed_it() {
-        let lease = |id: u64| ResourceLease {
-            lease_id: LeaseId::new(id),
-            owner: LeaseOwner::Application,
-            generation: LeaseGeneration::new(1),
-        };
-        let terminals = [lease(1), lease(2)];
-        let running: BTreeSet<LeaseId> = [LeaseId::new(2)].into();
-        let sources = WorkspaceSources { facts: None, terminals: &terminals, running: &running };
-        let props = page_props(None, &WorkspaceWindow::default(), sources, None);
-        let shown: Vec<(u64, bool)> =
-            props.terminals.iter().map(|tab| (tab.lease.lease_id.get(), tab.running)).collect();
-        assert_eq!(shown, [(1, false), (2, true)], "a lease no backend took is not a live shell");
-    }
 
     #[test]
     fn each_window_sees_the_folders_it_opened_itself() {

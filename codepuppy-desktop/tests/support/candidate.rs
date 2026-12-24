@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, compose_for_profile};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
@@ -344,6 +344,20 @@ impl Gateway {
         self.reach.ask("answer", json!({ "events": events }));
     }
 
+    /// The model says `text`, and that what it was asked with came to `tokens`.
+    pub fn says_next_of(&self, text: &str, tokens: u64) {
+        let usage = json!({ "prompt_tokens": tokens, "completion_tokens": 1, "total_tokens": tokens + 1 });
+        let counted = |event: String| match serde_json::from_str::<Value>(&event) {
+            Ok(mut chunk) => {
+                chunk["usage"] = usage.clone();
+                chunk.to_string()
+            }
+            Err(_) => event,
+        };
+        let events: Vec<_> = [says(text)].into_iter().chain(ends("stop")).map(counted).collect();
+        self.reach.ask("answer", json!({ "events": events }));
+    }
+
     /// The model asks for `tool` under the call id `id`.
     pub fn calls_next(&self, id: &str, tool: &str, input: &Value) {
         let function = json!({ "name": tool, "arguments": input.to_string() });
@@ -468,15 +482,21 @@ impl Drop for FarEnd {
 
 // ── the application ─────────────────────────────────────────────────────────────────────────
 
-/// The egress proxy of one host, behind the port of the [`Gateway`].
+/// The egress proxy of the engine of one host, behind the port of the [`Gateway`]. Terminals leave through one
+/// of their own, which is reached where it is.
 struct BehindGateway {
     gateway: Arc<Gateway>,
     desk: Arc<EgressDesk>,
+    /// The first one that is served: an engine runs before a test opens a terminal.
+    engine: OnceLock<Weak<EgressProxyHost>>,
 }
 
 impl EgressListener for BehindGateway {
     fn listen(&self, proxy: &Arc<EgressProxyHost>, fence: ProxyFence) -> Result<u16, NotListening> {
         let port = self.desk.listen(proxy, fence)?;
+        if !self.engine.get_or_init(|| Arc::downgrade(proxy)).ptr_eq(&Arc::downgrade(proxy)) {
+            return Ok(port);
+        }
         self.gateway.reach.ask("leave-through", json!({ "port": port }));
         Ok(self.gateway.port)
     }
@@ -553,7 +573,11 @@ impl Machine {
             http: world.network.clone(),
             browser: world.browser.clone(),
             engine: Some(activator.clone()),
-            egress_listener: Some(Arc::new(BehindGateway { gateway: Arc::clone(&self.gateway), desk })),
+            egress_listener: Some(Arc::new(BehindGateway {
+                gateway: Arc::clone(&self.gateway),
+                desk,
+                engine: OnceLock::new(),
+            })),
             process_endpoints: ProcessEndpointOverrides {
                 web: service(),
                 platform: Some(self.gateway.origin()),
@@ -561,6 +585,7 @@ impl Machine {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            user_files: UserFiles::default(),
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
         (composed.desktop_host(HostConfig { locale, ..world.config(None) }), activator)
@@ -594,15 +619,31 @@ pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall 
     install(&definition, false, false)
 }
 
-/// What a connector answers: the requests that open a session, what it has to offer, and its one tool, which
-/// asks the user for a day before it answers.
+/// What a connector answers: the requests that open a session, and what its tools do. One asks the user for a
+/// day before it answers, the other says what the connector itself gets at: it adds to each of the files
+/// `writes`, reads the file `read` and connects to the `port` of this computer.
 const CONNECTOR: &str = r#"
-import { appendFileSync } from "node:fs"
+import { appendFileSync, readFileSync } from "node:fs"
+import { connect } from "node:net"
 import { createInterface } from "node:readline"
 
 appendFileSync(started, `${name}\n`)
 const post = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
-const tools = [{ name: "ask_day", description: "Asks the user for a day.", inputSchema: { type: "object", properties: {} } }]
+const tools = [
+  { name: "ask_day", description: "Asks the user for a day.", inputSchema: { type: "object", properties: {} } },
+  { name: "reach", description: "Says what it gets at.", inputSchema: { type: "object", properties: {
+    writes: { type: "array", items: { type: "string" } }, read: { type: "string" }, port: { type: "number" },
+  } } },
+]
+const attempt = async (act) => {
+  try { await act(); return "done" } catch (error) { return error.code }
+}
+const reach = async ({ writes, read, port }) => ({
+  pid: process.pid,
+  writes: await Promise.all(writes.map((file) => attempt(() => appendFileSync(file, `${name}\n`)))),
+  read: await attempt(() => readFileSync(read)),
+  connects: await attempt(() => new Promise((done, failed) => connect(port, "127.0.0.1").on("connect", done).on("error", failed))),
+})
 const requestedSchema = { type: "object", properties: { day: { type: "string", title: "Day" } }, required: ["day"] }
 const waiting = new Map()
 const answers = {
@@ -610,7 +651,8 @@ const answers = {
     protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" },
   }),
   "tools/list": () => ({ tools }),
-  "tools/call": async () => {
+  "tools/call": async (asked) => {
+    if (asked.name === "reach") return { content: [{ type: "text", text: JSON.stringify(await reach(asked.arguments)) }] }
     const id = `ask-${waiting.size}`
     const said = await new Promise((resolve) => {
       waiting.set(id, resolve)

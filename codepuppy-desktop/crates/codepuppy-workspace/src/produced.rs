@@ -1,0 +1,167 @@
+//! The files a chat made: the documents its tools wrote below the open folder, with the check a document
+//! tool made of them. Only what the record of a call says counts, never what the model says.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::Sha256Digest;
+
+use crate::files::FolderDisk;
+
+/// The folder document tools work in. What lies there is not finished.
+const WORK_FOLDER: &str = ".document-output";
+
+/// A file a tool call wrote, as the record of the call has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolWrite {
+    /// Absolute, or from the folder of the chat.
+    pub path: String,
+    /// When the call ended, in milliseconds since 1970.
+    pub at: i64,
+    pub kind: WriteKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteKind {
+    /// Lines of a file that was there.
+    Changed,
+    /// The file as a whole.
+    Whole,
+    /// A document, made by the tool for it. `passed` is the file that passed its check.
+    Document { passed: Option<Sha256Digest> },
+}
+
+/// A document the chat made, as the records have it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProducedFile {
+    path: String,
+    at: i64,
+    /// The file as it passed the check of its tool, if no tool wrote it since.
+    passed: Option<Sha256Digest>,
+}
+
+/// A document the chat made, as it lies in its folder now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedFile {
+    /// Below the open folder.
+    pub path: String,
+    /// It is still the file that passed the check of its tool.
+    pub is_checked: bool,
+}
+
+impl FolderDisk {
+    /// The documents `writes` left in `root`, the latest first. A file that cannot be read is listed all
+    /// the same: opening it says why.
+    pub fn finished(
+        &self,
+        root: &CanonicalDirectory,
+        writes: Vec<ToolWrite>,
+        is_document: impl Fn(&str) -> bool,
+    ) -> Vec<FinishedFile> {
+        let look = |file: ProducedFile| {
+            let holds =
+                |passed| self.files.read(root, &file.path).is_ok_and(|now| Sha256Digest::hash_bytes(&now) == passed);
+            FinishedFile { is_checked: file.passed.is_some_and(holds), path: file.path }
+        };
+        produced_files(root, writes, is_document).into_iter().map(look).collect()
+    }
+}
+
+/// The documents `writes` left in `folder`, the latest first and each of them once. `is_document` tells
+/// them from sources and settings, which are reviewed as changes.
+fn produced_files(
+    folder: &CanonicalDirectory,
+    writes: Vec<ToolWrite>,
+    is_document: impl Fn(&str) -> bool,
+) -> Vec<ProducedFile> {
+    let mut found: BTreeMap<String, ProducedFile> = BTreeMap::new();
+    let mut written: BTreeMap<String, i64> = BTreeMap::new();
+    for ToolWrite { path, at, kind } in writes {
+        let Some(path) = below(folder, &path) else { continue };
+        let passed = match kind {
+            WriteKind::Document { passed } => passed,
+            WriteKind::Changed | WriteKind::Whole => {
+                let last = written.entry(path.clone()).or_insert(at);
+                *last = at.max(*last);
+                if kind == WriteKind::Changed || !is_document(&path) {
+                    continue;
+                }
+                None
+            }
+        };
+        let is_latest = found.get(&path).is_none_or(|known| known.at < at);
+        if is_latest && !path.split('/').any(|part| part == WORK_FOLDER) {
+            found.insert(path.clone(), ProducedFile { path, at, passed });
+        }
+    }
+    let mut files: Vec<ProducedFile> = found.into_values().collect();
+    for file in &mut files {
+        if written.get(&file.path).is_some_and(|last| *last > file.at) {
+            file.passed = None;
+        }
+    }
+    files.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+    files
+}
+
+/// `path` from `folder` on, or nothing when it does not lie below it.
+fn below(folder: &CanonicalDirectory, path: &str) -> Option<String> {
+    let root = folder.as_str().trim_end_matches('/');
+    let path = match path.strip_prefix('/') {
+        Some(_) => path.strip_prefix(root)?.strip_prefix('/')?,
+        None => path,
+    };
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()?),
+            part => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn write(path: &str, at: i64, kind: WriteKind) -> ToolWrite {
+        ToolWrite { path: path.to_owned(), at, kind }
+    }
+
+    fn made(writes: Vec<ToolWrite>) -> Vec<(String, bool)> {
+        let folder = CanonicalDirectory::new("/Users/a/plan").unwrap();
+        let files = produced_files(&folder, writes, |path| path.ends_with(".md"));
+        files.into_iter().map(|file| (file.path, file.passed.is_some())).collect()
+    }
+
+    #[test]
+    fn the_documents_of_a_chat_are_listed_once_and_the_latest_first() {
+        let passed = || WriteKind::Document { passed: Some(Sha256Digest::hash_bytes(b"plan")) };
+        let files = made(vec![
+            write("notes.md", 1, WriteKind::Whole),
+            write("/Users/a/plan/out/plan.docx", 2, passed()),
+            write("src/main.rs", 3, WriteKind::Whole),
+            write("readme.md", 4, WriteKind::Changed),
+            write("./notes.md", 5, WriteKind::Whole),
+        ]);
+        assert_eq!(files, [(String::from("notes.md"), false), (String::from("out/plan.docx"), true)]);
+    }
+
+    #[test]
+    fn a_check_ends_with_the_next_write_and_a_document_elsewhere_or_unfinished_is_none() {
+        let passed = || WriteKind::Document { passed: Some(Sha256Digest::hash_bytes(b"plan")) };
+        for (kind, holds) in [(WriteKind::Changed, false), (WriteKind::Document { passed: None }, false)] {
+            let files = made(vec![write("plan.docx", 1, passed()), write("plan.docx", 2, kind)]);
+            assert_eq!(files, [(String::from("plan.docx"), holds)]);
+        }
+        let checked_again = vec![write("plan.docx", 1, WriteKind::Whole), write("plan.docx", 2, passed())];
+        assert_eq!(made(checked_again), [(String::from("plan.docx"), true)]);
+        let elsewhere = ["/Users/a/other/plan.docx", "../plan.docx", "/Users/a/planning/x.docx", ".", ""];
+        assert_eq!(made(elsewhere.map(|path| write(path, 1, passed())).to_vec()), []);
+        assert_eq!(made(vec![write(".document-output/x/plan.docx", 1, passed())]), []);
+    }
+}

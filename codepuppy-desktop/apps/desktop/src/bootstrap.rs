@@ -29,7 +29,7 @@ use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_lef
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
-use crate::navigation::Surface;
+use crate::navigation::{FIRST_PAGE, Surface};
 use crate::runtime::resource_registry::CancelFlag;
 use crate::runtime::{StartFailure, StopReport};
 use crate::shell::WindowShell;
@@ -323,6 +323,12 @@ fn channel_layout(data_root: Option<&Path>) -> Result<DataRootLayout, Compositio
     })
 }
 
+/// The layout of the data root this process claimed. The path it was given is not followed a second time:
+/// that may lead to another folder by then.
+fn claimed_layout(ownership: &RootOwnership) -> Result<DataRootLayout, CompositionError> {
+    channel_layout(Some(ownership.directory()))
+}
+
 /// A variable of this process's environment. Only the switches of the operator are read from it.
 fn process_variable(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -340,19 +346,23 @@ fn engine_activator(
 }
 
 /// Builds the desktop host of a real window: the Production profile on this computer's key store,
-/// browser and network, for `instance`, this process as the one of the data root. Nothing of them is used
+/// browser and network, on the data root `instance` is this process's place on. Nothing of them is used
 /// before the first frame.
-pub fn production_host(
-    data_root: Option<&Path>,
-    workspace: Option<&Path>,
-    instance: RunningInstance,
-) -> Result<DesktopHost, LaunchError> {
-    let layout = channel_layout(data_root)?;
+pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> Result<DesktopHost, LaunchError> {
+    let layout = claimed_layout(instance.ownership())?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let engine = engine_activator(&layout, &roots, instance.ownership())?;
-    let seams = HostSeams::system(&layout, engine, |_| None)?;
+    let mut seams = HostSeams::system(&layout, engine, |_| None)?;
+    seams.user_files.default_folder = user_folder(process_variable);
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
     Ok(composed.desktop_host(launch_config(workspace)?))
+}
+
+/// Where the user works while they have no project: `code-puppy` in their home folder, unless a variable
+/// names another place.
+fn user_folder(variable: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let named = variable("CODEPUPPY_USER_WORKSPACE_DIR").filter(|path| !path.is_empty()).map(PathBuf::from);
+    named.or_else(|| Some(codepuppy_platform::xdg_environment().ok()?.home.join("code-puppy")))
 }
 
 /// The application of a real window, for this process as the one of its data root: the host with the folder
@@ -366,11 +376,11 @@ pub(crate) fn application(
     // this process has ended, not before.
     let ownership = instance.ownership().clone();
     std::mem::forget(ownership.clone());
-    let host = production_host(options.data_root.as_deref(), options.workspace.as_deref(), instance)?;
+    let host = production_host(options.workspace.as_deref(), instance)?;
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
-    let mut window = host.open_window(Surface::Models);
+    let mut window = host.open_window(FIRST_PAGE);
     // Nobody waits for it: a start of an engine tries again.
     window.once_drawn(move || {
         end_engines_left_behind(&ownership);
@@ -434,11 +444,11 @@ fn hand_over_links(host: &DesktopHost, links: &[String]) -> usize {
 /// Runs one headless frame of this build at the options' data root, with the options' links.
 /// It writes there, so it runs only while no other process does.
 pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, LaunchError> {
-    let _owned = own_data_root(options)?;
-    let composition = run_at(options.data_root.as_deref())?;
+    let ownership = own_data_root(options)?;
+    let composition = compose(&claimed_layout(&ownership)?, &EngineStorageRoots::IsolatedUnderDataRoot)?;
     let host = desktop_host(&composition, options.workspace.as_deref())?;
     let refused_links = hand_over_links(&host, &options.deep_links);
-    let window = host.open_window(Surface::Models);
+    let window = host.open_window(FIRST_PAGE);
     let id = window.window();
     let mut runtime = window.headless(WINDOW_SIZE, Env::new(false, 2.0));
     runtime.frame(0.0);
@@ -450,7 +460,7 @@ pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, Launch
     if elements == 0 {
         return Err(LaunchError::EmptyFrame);
     }
-    let summary = host.window(id).map_or(Surface::Models, |summary| summary.surface);
+    let summary = host.window(id).map_or(FIRST_PAGE, |summary| summary.surface);
     Ok(HeadlessSummary {
         window: id,
         surface: summary,
@@ -490,7 +500,7 @@ impl std::fmt::Display for EngineSummary {
 /// started beside the one of another process.
 pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchError> {
     let ownership = own_data_root(options)?;
-    let layout = channel_layout(options.data_root.as_deref())?;
+    let layout = claimed_layout(&ownership)?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let activator = ManagedEngineActivator::bundled(&layout, &roots, process_variable, &ownership)?;
     let start = EngineStart {

@@ -25,7 +25,12 @@ pub(crate) struct AccountWindow {
     copied_at: Option<MonotonicInstant>,
 }
 
-impl WindowPart for AccountWindow {}
+impl WindowPart for AccountWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.is_menu_open |= left.is_menu_open;
+        self.copied_at = self.copied_at.or(left.copied_at);
+    }
+}
 
 impl HostCore {
     /// What the picture of `state`'s window and its menu show.

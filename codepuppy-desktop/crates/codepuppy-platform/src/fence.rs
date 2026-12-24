@@ -58,6 +58,11 @@ pub fn real_path(path: &str) -> Option<String> {
     real.to_str().map(str::to_owned)
 }
 
+/// Whether anything goes by the name `path` now, a link that leads nowhere included.
+pub fn is_there(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Write carve-outs inside a writable workspace. Every flag is the policy owner's choice;
 /// the default protects nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

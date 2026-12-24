@@ -1,0 +1,454 @@
+//! What the composer offers while a message is typed: the commands of the folder behind a `/` that begins it,
+//! and behind an `@` what else a message can name. One decision each: what the end of the text asks for, what
+//! is listed for it and in which order, what a pick makes of the text, and what of the picks is still in the
+//! message that is sent.
+//!
+//! Typing goes on at the end of the text, so what is asked for is always the last word of it.
+
+use codepuppy_contracts::session::PromptPartSnapshotV1;
+
+/// Files listed for one search.
+pub const FILES_LISTED: usize = 20;
+/// Changed files listed before anything is searched for.
+pub const CHANGED_FILES_LISTED: usize = 10;
+/// Resources of the connectors listed at once.
+pub const RESOURCES_LISTED: usize = 20;
+
+/// The agent the engine works as by itself, inside the sandbox and without a tier of its own.
+pub const ENGINE_AGENT: &str = "build";
+/// The commands every engine has. A command of the folder under one of their names takes its place.
+const ENGINE_COMMANDS: [&str; 2] = ["init", "review"];
+/// The agents an engine always has: it works as the first, and plans as the second.
+const ENGINE_AGENTS: [&str; 2] = [ENGINE_AGENT, PLAN_AGENT];
+/// The agent that makes a plan before anything is changed.
+pub const PLAN_AGENT: &str = "plan";
+/// The command that leads to the agents instead of being sent, unless the folder has one of its own.
+pub const AGENTS_COMMAND: &str = "agents";
+
+/// What the end of a text asks the composer for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked<'a> {
+    /// The text is one word that begins with `/`.
+    Command { query: &'a str },
+    /// The last word begins with `@`, at the byte `start` of the text.
+    Mention { query: &'a str, start: usize },
+}
+
+impl<'a> Asked<'a> {
+    pub fn of(text: &'a str) -> Option<Self> {
+        let is_word = |word: &str| !word.contains(char::is_whitespace);
+        if let Some(query) = text.strip_prefix('/').filter(|query| is_word(query)) {
+            return Some(Self::Command { query });
+        }
+        let start =
+            text.rfind(char::is_whitespace).map_or(0, |at| at + text[at..].chars().next().map_or(1, char::len_utf8));
+        text[start..].strip_prefix('@').map(|query| Self::Mention { query, start })
+    }
+
+    /// What was typed after the sign.
+    pub const fn query(&self) -> &'a str {
+        match self {
+            Self::Command { query } | Self::Mention { query, .. } => query,
+        }
+    }
+}
+
+/// Where a command is from, which is the part of the list it stands in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommandOrigin {
+    /// The engine's own, or this application's.
+    Builtin,
+    Skill,
+    /// Of the folder or the user's configuration.
+    Project,
+    /// A prompt of a connector.
+    Connector,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderCommand {
+    pub name: String,
+    pub description: Option<String>,
+    pub origin: CommandOrigin,
+}
+
+/// An agent of the folder, as the engine lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderAgent {
+    pub name: String,
+    pub description: Option<String>,
+    pub role: AgentRole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentRole {
+    /// It works for another agent, which a message can ask for.
+    Subagent,
+    /// A chat works as it.
+    Primary,
+    Both,
+}
+
+/// Something a connector lets a model read. The address of a template has gaps to fill in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderResource {
+    pub server: String,
+    pub name: String,
+    pub uri: String,
+}
+
+/// What the engine has in a folder for a message to name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderOffers {
+    pub commands: Vec<FolderCommand>,
+    pub agents: Vec<FolderAgent>,
+    pub resources: Vec<FolderResource>,
+    /// The files with changes that were not committed, by their paths in the folder.
+    pub changed_files: Vec<String>,
+}
+
+impl FolderOffers {
+    /// The commands of a folder with `skills`, of which `connectors` are signed in and running. A connector's
+    /// prompt is called `<connector>:<prompt>`, with an underscore for what a name may not have.
+    pub fn commands_of(
+        commands: impl IntoIterator<Item = (String, Option<String>)>,
+        skills: impl IntoIterator<Item = (String, Option<String>)>,
+        connectors: &[String],
+    ) -> Vec<FolderCommand> {
+        let plain = |c: char| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' };
+        let servers: Vec<String> = connectors.iter().map(|name| name.chars().map(plain).collect()).collect();
+        let origin = |name: &str| match name.split_once(':') {
+            _ if ENGINE_COMMANDS.contains(&name) => CommandOrigin::Builtin,
+            Some((server, prompt))
+                if !prompt.is_empty() && !prompt.contains(':') && servers.iter().any(|known| known == server) =>
+            {
+                CommandOrigin::Connector
+            }
+            _ => CommandOrigin::Project,
+        };
+        let commands = commands.into_iter().map(|(name, description)| {
+            let origin = origin(&name);
+            FolderCommand { name, description, origin }
+        });
+        let skills = skills.into_iter();
+        let skills =
+            skills.map(|(name, description)| FolderCommand { name, description, origin: CommandOrigin::Skill });
+        commands.chain(skills).collect()
+    }
+}
+
+/// One line of the open list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Puts `/name ` into the composer, for what it is to do.
+    Command(FolderCommand),
+    /// Leads to where the agents are managed.
+    ManageAgents,
+    Attach,
+    OpenTerminal,
+    /// Whether the chat plans before it changes anything. It cannot be chosen while the tier has an agent of
+    /// its own.
+    Plan {
+        on: bool,
+        enabled: bool,
+    },
+    /// The chat works as this agent of the user's.
+    Agent {
+        name: String,
+        on: bool,
+    },
+    /// The message asks this subagent.
+    Subagent {
+        name: String,
+        description: Option<String>,
+    },
+    File {
+        path: String,
+    },
+    Resource(FolderResource),
+    Extensions,
+}
+
+impl Offer {
+    /// Whether a press on it does something.
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Plan { enabled: false, .. })
+    }
+}
+
+/// The part of the list a group of offers stands under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferSection {
+    BuiltinCommands,
+    Skills,
+    ProjectCommands,
+    ConnectorCommands,
+    Add,
+    Subagents,
+    Files,
+    Resources,
+    Extensions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferGroup {
+    /// `None` for what a search found, in the order of how well it fits.
+    pub section: Option<OfferSection>,
+    pub offers: Vec<Offer>,
+}
+
+/// How well a command fits `query`: its name begins with it, has it, or its description has it.
+fn fit(name: &str, description: &str, query: &str) -> Option<u8> {
+    let (name, description) = (name.to_lowercase(), description.to_lowercase());
+    if name.starts_with(query) {
+        Some(0)
+    } else if name.contains(query) {
+        Some(1)
+    } else {
+        description.contains(query).then_some(2)
+    }
+}
+
+/// The commands for `query`: all of them by where they are from and then by name, or what fits, the best
+/// first. `says` is what the page shows as the description of a command, in which is searched too.
+pub fn commands_for(offers: &FolderOffers, query: &str, says: impl Fn(&FolderCommand) -> String) -> Vec<OfferGroup> {
+    let query = query.to_lowercase();
+    let manages =
+        FolderCommand { name: String::from(AGENTS_COMMAND), description: None, origin: CommandOrigin::Builtin };
+    let has_own = offers.commands.iter().any(|command| command.name == AGENTS_COMMAND);
+    let own = (!has_own).then(|| (manages.clone(), Offer::ManageAgents));
+    let folder = offers.commands.iter().map(|command| (command.clone(), Offer::Command(command.clone())));
+    let mut listed: Vec<(FolderCommand, Offer)> = folder.chain(own).collect();
+    if query.is_empty() {
+        listed.sort_by(|(a, _), (b, _)| (a.origin, &a.name).cmp(&(b.origin, &b.name)));
+        let sections = [
+            (CommandOrigin::Builtin, OfferSection::BuiltinCommands),
+            (CommandOrigin::Skill, OfferSection::Skills),
+            (CommandOrigin::Project, OfferSection::ProjectCommands),
+            (CommandOrigin::Connector, OfferSection::ConnectorCommands),
+        ];
+        let groups = sections.into_iter().map(|(origin, section)| OfferGroup {
+            section: Some(section),
+            offers: listed
+                .iter()
+                .filter(|(command, _)| command.origin == origin)
+                .map(|(_, offer)| offer.clone())
+                .collect(),
+        });
+        return groups.filter(|group| !group.offers.is_empty()).collect();
+    }
+    let mut fitting: Vec<(u8, String, Offer)> = listed
+        .into_iter()
+        .filter_map(|(command, offer)| {
+            let description = format!("{} {}", command.description.as_deref().unwrap_or_default(), says(&command));
+            Some((fit(&command.name, &description, &query)?, command.name, offer))
+        })
+        .collect();
+    fitting.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let offers: Vec<Offer> = fitting.into_iter().map(|(_, _, offer)| offer).collect();
+    if offers.is_empty() { Vec::new() } else { vec![OfferGroup { section: None, offers }] }
+}
+
+/// What an `@` can change of a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MentioningChat<'a> {
+    /// The agent the next message goes to.
+    pub agent: &'a str,
+    /// Whether its tier has that agent for it, so that no other can be picked.
+    pub is_of_tier: bool,
+    /// Whether anything was sent in it, so that it has a terminal of its own.
+    pub is_begun: bool,
+}
+
+/// What a message can name for `query`, by its kind. `found` are the files the engine found for it, and `says`
+/// is what the page shows of an offer, in which is searched.
+pub fn mentions_for(
+    offers: &FolderOffers,
+    chat: MentioningChat<'_>,
+    query: &str,
+    found: &[String],
+    says: impl Fn(&Offer) -> String,
+) -> Vec<OfferGroup> {
+    let query = query.to_lowercase();
+    let fits = |text: &str| text.to_lowercase().contains(&query);
+    let is_own = |agent: &&FolderAgent| {
+        let of_a_tier = codepuppy_contracts::permissions::PermissionTier::ALL;
+        !of_a_tier.into_iter().any(|tier| tier.agent_name() == Some(agent.name.as_str()))
+    };
+    let agents = || offers.agents.iter().filter(is_own);
+
+    let mut add = vec![Offer::Attach];
+    add.extend(chat.is_begun.then_some(Offer::OpenTerminal));
+    add.push(Offer::Plan { on: chat.agent == PLAN_AGENT, enabled: !chat.is_of_tier });
+    add.extend(
+        agents()
+            .filter(|agent| agent.role == AgentRole::Primary && !ENGINE_AGENTS.contains(&&*agent.name))
+            .map(|agent| Offer::Agent { name: agent.name.clone(), on: chat.agent == agent.name }),
+    );
+    add.retain(|offer| fits(&says(offer)));
+    let subagents = agents()
+        .filter(|agent| agent.role != AgentRole::Primary)
+        .map(|agent| Offer::Subagent { name: agent.name.clone(), description: agent.description.clone() });
+    let subagents = subagents.filter(|offer| fits(&says(offer))).collect();
+    let files: Vec<&String> = if query.is_empty() {
+        offers.changed_files.iter().take(CHANGED_FILES_LISTED).collect()
+    } else {
+        found.iter().filter(|path| fits(path)).take(FILES_LISTED).collect()
+    };
+    let files = files.into_iter().map(|path| Offer::File { path: path.clone() }).collect();
+    let resources =
+        offers.resources.iter().filter(|known| [&known.name, &known.uri, &known.server].iter().any(|t| fits(t)));
+    let resources = resources.take(RESOURCES_LISTED).cloned().map(Offer::Resource).collect();
+    let extensions = Some(Offer::Extensions).filter(|offer| fits(&says(offer))).into_iter().collect();
+
+    let groups = [
+        (OfferSection::Add, add),
+        (OfferSection::Subagents, subagents),
+        (OfferSection::Files, files),
+        (OfferSection::Resources, resources),
+        (OfferSection::Extensions, extensions),
+    ];
+    let groups = groups.into_iter().map(|(section, offers)| OfferGroup { section: Some(section), offers });
+    // Before anything is searched for, the files say how to find one.
+    groups
+        .filter(|group| !group.offers.is_empty() || (query.is_empty() && group.section == Some(OfferSection::Files)))
+        .collect()
+}
+
+/// Something the user picked from the list for a message, which its text shows as `written`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mention {
+    pub written: String,
+    pub of: Mentioned,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mentioned {
+    Subagent {
+        name: String,
+    },
+    /// By its address.
+    File {
+        url: String,
+        name: String,
+    },
+}
+
+/// The parts `mentions` add to a prompt that says `text`. What was taken out of the text again is not sent.
+pub fn mention_parts(text: &str, mentions: &[Mention]) -> Vec<PromptPartSnapshotV1> {
+    let part = |mention: &Mention| {
+        let before = &text[..text.find(&mention.written)?];
+        // The engine counts as JavaScript does.
+        let start = before.encode_utf16().count();
+        Some(match &mention.of {
+            Mentioned::Subagent { name } => PromptPartSnapshotV1::Agent {
+                name: name.clone(),
+                start,
+                end: start + mention.written.encode_utf16().count(),
+                text: mention.written.clone(),
+            },
+            Mentioned::File { url, name } => PromptPartSnapshotV1::File {
+                mime: String::from("text/plain"),
+                url: url.clone(),
+                filename: Some(name.clone()),
+            },
+        })
+    };
+    let mut parts: Vec<PromptPartSnapshotV1> = Vec::new();
+    for found in mentions.iter().filter_map(part) {
+        if !parts.contains(&found) {
+            parts.push(found);
+        }
+    }
+    parts
+}
+
+/// What a pick makes of the text, and what it does besides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picked {
+    pub text: String,
+    pub mention: Option<Mention>,
+    pub then: Then,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// The user goes on typing.
+    Type,
+    /// The next messages of the chat go to this agent.
+    WorkAs(String),
+    Attach,
+    OpenTerminal,
+    ManageAgents,
+    ManageExtensions,
+}
+
+/// The user picks `offer` for `text`. `address` is the address of a file by its path in the folder. `None` for
+/// an offer that cannot be picked.
+pub fn pick(text: &str, offer: &Offer, address: impl Fn(&str) -> String) -> Option<Picked> {
+    let does = |then| Picked { text: without_question(text), mention: None, then };
+    let says = |written: String, of: Option<Mentioned>| Picked {
+        text: with_mention(text, &written),
+        mention: of.map(|of| Mention { written, of }),
+        then: Then::Type,
+    };
+    let turned = |name: &str, on: bool| Then::WorkAs(String::from(if on { ENGINE_AGENT } else { name }));
+    Some(match offer {
+        Offer::Command(command) => Picked { text: format!("/{} ", command.name), mention: None, then: Then::Type },
+        Offer::ManageAgents => does(Then::ManageAgents),
+        Offer::Attach => does(Then::Attach),
+        Offer::OpenTerminal => does(Then::OpenTerminal),
+        Offer::Plan { enabled: false, .. } => return None,
+        Offer::Plan { on, .. } => does(turned(PLAN_AGENT, *on)),
+        Offer::Agent { name, on } => does(turned(name, *on)),
+        Offer::Subagent { name, .. } => says(format!("@{name}"), Some(Mentioned::Subagent { name: name.clone() })),
+        Offer::File { path } => {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path).to_owned();
+            says(format!("@{path}"), Some(Mentioned::File { url: address(path), name }))
+        }
+        // The model reads it by its connector and its address, which is all the message says.
+        Offer::Resource(resource) => says(format!("@{}:{}", resource.server, resource.uri), None),
+        Offer::Extensions => does(Then::ManageExtensions),
+    })
+}
+
+/// `text` with `written` and a space in the place of the word that asked for it.
+fn with_mention(text: &str, written: &str) -> String {
+    match Asked::of(text) {
+        Some(Asked::Mention { start, .. }) => format!("{}{written} ", &text[..start]),
+        Some(Asked::Command { .. }) | None => format!("{text}{written} "),
+    }
+}
+
+/// `text` without the word that asked for the list.
+fn without_question(text: &str) -> String {
+    match Asked::of(text) {
+        Some(Asked::Mention { start, .. }) => text[..start].to_owned(),
+        Some(Asked::Command { .. }) => String::new(),
+        None => text.to_owned(),
+    }
+}
+
+/// What a message calls by the name after its `/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallKind {
+    /// The model reads it, and what is said to it is the message.
+    Skill,
+    /// The engine makes the message of it.
+    Command,
+}
+
+/// A message that calls something instead of being sent as it was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashCall<'a> {
+    pub kind: CallKind,
+    pub name: &'a str,
+    pub said: &'a str,
+}
+
+/// What `text` would call and what it says to it, when its folder has something of that name.
+pub fn slash_call(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim().strip_prefix('/')?;
+    let (name, said) = text.split_once(' ').unwrap_or((text, ""));
+    (!name.is_empty()).then_some((name, said))
+}

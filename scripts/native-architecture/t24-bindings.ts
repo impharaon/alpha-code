@@ -36,7 +36,18 @@ export type Binding = {
 }
 
 export const SURFACES: Record<string, Binding> = {
-  "route.home": { action: "Surface::Home", seen: ["NoWorkspace"], absent: ["Surface::Home"], says: { gap: "首页" } },
+  "route.home": {
+    action: "FIRST_PAGE",
+    proof: {
+      says: [
+        "assert_eq!(headless_smoke(&options).unwrap().surface, Surface::Conversation);",
+        "let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);",
+        'assert_eq!(text_of(&rt, GREETING_KEY).as_deref(), Some("What shall we work on?"));',
+      ],
+    },
+    seen: ["NoWorkspace"],
+    says: { gap: "首页" },
+  },
   "route.directory": {
     action: "DeepLinkRoute",
     proof: {
@@ -87,13 +98,13 @@ export const SURFACES: Record<string, Binding> = {
     action: "Sidebar",
     proof: {
       says: [
-        "go_by_keyboard(&mut rt, surface);",
-        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
+        'press(&mut rt, &chat("ses_notes"));',
+        'assert_eq!((shown.directory, title(&rt).as_str()), (notes.clone(), "Minutes of Monday"));',
+        'assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");',
       ],
     },
-    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "CHATS_KEY"],
-    absent: ["rename_session", "delete_session"],
-    says: { gap: "会话树" },
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key"],
+    says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {
     action: "prepare_channel_root",
@@ -141,8 +152,7 @@ export const SURFACES: Record<string, Binding> = {
       ],
     },
     seen: ["TIER_BUTTON", "attachment_input"],
-    absent: ["SlashCommand", "NSOpenPanel"],
-    says: { gap: "斜杠命令" },
+    says: { gap: "输入框旁" },
   },
   "overlay.model-picker": {
     action: "PickerAction",
@@ -163,8 +173,8 @@ export const SURFACES: Record<string, Binding> = {
       in: "a_stream_is_shown_and_stopped",
       says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
     },
-    seen: ["conversation/item-"],
-    absent: ["pulldown_cmark"],
+    seen: ["conversation/item-", "Markdown"],
+    absent: ["DiagramFrame"],
     says: { gap: "Markdown" },
   },
   "overlay.settings": {
@@ -204,17 +214,16 @@ export const SURFACES: Record<string, Binding> = {
     seen: ["conversation/approval"],
   },
   "overlay.dialog": {
-    action: "ApprovalBanner",
+    action: "ChatDialog",
     proof: {
-      in: "a_chat_about_a_clip_that_may_use_the_computer",
       says: [
-        'press(rt, &card("allow-once"));',
-        'until(rt, "the upload", |_| world.platform.state().uploaded.len() == 1);',
+        'press(&mut rt, &part("ses_shop0", "rename"));',
+        'assert!(shows_words(&rt, "The chat was not renamed. Try again."));',
+        'assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));',
       ],
     },
-    seen: ["settings/clear-data", "ClearData"],
-    absent: ["DialogNode", "ConfirmDialog"],
-    says: { gap: "没有对话框" },
+    seen: ["settings/clear-data", "ClearData", "allow-once"],
+    says: { gap: "对话框" },
   },
   "boot.recovery": {
     action: "repair",
@@ -337,7 +346,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.session": {
     action: "chats_in",
-    unserved: 8,
+    unserved: 3,
     proof: {
       in: "the_next_start",
       says: [
@@ -346,14 +355,13 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
       ],
     },
-    seen: ["CHAT_SEARCH", "ListedChat", "open_chat_session"],
-    absent: ["session_stats", "export_session", "UNUserNotificationCenter"],
-    says: { gap: "八个通道" },
+    seen: ["CHAT_SEARCH", "ListedChat", "open_chat_session", "EXPORT_MARKDOWN", "chat_part_key"],
+    absent: ["UNUserNotificationCenter"],
+    says: { gap: "三个通道", justification: "Markdown" },
     published: /^(session-.+|plugin-session-.+|show-notification|parse-markdown)$/,
   },
   "ipc.turn": {
     action: "EngineControl",
-    unserved: 3,
     proof: {
       in: "a_stream_is_shown_and_stopped",
       says: [
@@ -371,7 +379,7 @@ export const IPC: Record<string, Binding> = {
       in: "a_connector_asks_the_user",
       says: ["press(&mut run.rt, ELICITATION_SUBMIT);", 'assert!(run.told().contains("the user said friday"),'],
     },
-    seen: ["ELICITATION_SUBMIT", "ElicitationView"],
+    seen: ["ELICITATION_SUBMIT", "ElicitationView", "elicitation_page"],
     says: { gap: "表单能填写" },
     published: /elicitation\.ts$/,
   },
@@ -454,37 +462,38 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["ComputerUse", "computer_use"],
-    says: { gap: "屏幕" },
+    says: { gap: "电脑操作驱动" },
     published: /\/cua-daemon-host\.ts$/,
   },
   "ipc.workspace": {
     action: "WorkspaceRegistry",
-    unserved: 17,
+    unserved: 14,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'press(&mut run.rt, "workspace/choose");',
+        'press(&mut run.rt, "workspace/open-folder");',
         'run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());',
       ],
     },
-    seen: ["workspace/directory", "workspace/choose", "drop_paths", "OpenDirectory", "last_active_workspace"],
-    absent: ["install_wsl", "default_workspace"],
-    says: { gap: "默认工作区" },
+    seen: ["workspace/directory", "workspace/open-project", "drop_paths", "OpenDirectory", "last_active_workspace"],
+    absent: ["install_wsl"],
+    says: { gap: "WSL" },
     published:
       /^(open-directory-picker|workspace-open-record|codepuppy-workspace-.+|codepuppy-engine-internal-directories|wsl-servers-.+)$/,
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 11,
+    unserved: 4,
     proof: {
       says: [
-        'choose(&mut rt, "workspace/file", "README.md");',
-        'assert_eq!(value(&rt, "workspace/preview-text"), "# read me\\n");',
+        'choose(&mut rt, "workspace/file", "main.rs");',
+        'assert_eq!(taken(&mut rt, "workspace/file-open-with"), [by("main.rs", EDITOR)]);',
+        "assert_eq!((fs::read(&copy).unwrap(), error(&rt)), (vec![0, 1, 2], None));",
       ],
     },
-    seen: ["FILES_KEY", "SaveFile"],
-    absent: ["NSWorkspace", "installed_editors", "reveal_file"],
-    says: { gap: "访达" },
+    seen: ["FILES_KEY", "SaveFile", "workspace/file", "workspace/preview-text"],
+    absent: ["installed_editors"],
+    says: { gap: "编辑器" },
     published:
       /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,
   },
@@ -498,7 +507,7 @@ export const IPC: Record<string, Binding> = {
         '"git has it staged"',
       ],
     },
-    seen: ["porcelain"],
+    seen: ["porcelain", "workspace/turn-state"],
     says: { gap: "Git 改动" },
     published: /\/review-turn-diffs\.ts$/,
   },
@@ -506,12 +515,13 @@ export const IPC: Record<string, Binding> = {
     action: "SystemPtySupervisor",
     proof: {
       says: [
-        "let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));",
-        'assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);',
+        "rt.set_viewport((1150.0, 1800.0), 2.0);",
+        'run(&mut rt, ":wq", has_shell);',
+        'assert_eq!(written, "你好 vim\\n\\tpasted\\n  as it is\\n");',
       ],
     },
-    seen: ["WayOut", "PtySize"],
-    says: { gap: "真实 shell" },
+    seen: ["WayOut", "PtySize", "terminal(&mut rt)"],
+    says: { gap: "macOS 的规定" },
     published: /\/terminal-rail-panel\.tsx$/,
   },
   "ipc.memory": {
@@ -529,7 +539,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.preview": {
     action: "PreviewService",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -538,12 +547,12 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["preview_pane", "workspace/preview", "PreviewResourceRef"],
-    says: { gap: "运行产物", justification: "系统网页视图" },
+    says: { gap: "云端运行产物", justification: "系统网页视图" },
     published: /^rail-preview-(?!plan$|open-high-fidelity$)/,
   },
   "ipc.office": {
     action: "OfficeRendition",
-    unserved: 3,
+    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -551,13 +560,12 @@ export const IPC: Record<string, Binding> = {
         'assert!(text.contains("First bold & plain text")',
       ],
     },
-    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages"],
-    says: { gap: "PowerPoint" },
+    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages", "OfficeLayout"],
+    says: { gap: "LibreOffice" },
     published: /^(rail-preview-(plan|open-high-fidelity)|ext-office-runtime)$/,
   },
   "ipc.raster": {
     action: "PictureJob",
-    unserved: 2,
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
@@ -566,8 +574,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["RasterImage", "workspace/preview-picture"],
-    absent: ["write_clipboard", "set_clipboard"],
-    says: { gap: "WebP" },
+    says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },
   "ipc.web-surface": {
@@ -622,7 +629,7 @@ export const IPC: Record<string, Binding> = {
     action: "LocalFile",
     unserved: 5,
     proof: {
-      in: "a_connector_asks_the_user",
+      in: "a_connector_is_imported",
       says: [
         'fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());',
         'press(&mut run.rt, "customization/import-start");',
@@ -641,7 +648,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_connector_asks_the_user",
       says: [
-        '("call_day", "execute", json!({ "code": code }))',
+        '(call, "execute", json!({ "code": code }))',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
@@ -753,21 +760,24 @@ const MENUS = ["menu_label"]
 const EVERY_PAGE = ["Surface::ALL", "{surface:?}"]
 export const COMMANDS: Record<string, Binding> = {
   "session.new": {
-    action: "NEW_CHAT",
+    action: "SessionNew",
     proof: {
       says: [
-        "press(&host, window, feature_conversation::NEW_CHAT);",
-        "assert_eq!((host.chat(window).unwrap().session, host.draft(window)), (None, String::new()));",
+        "key(&mut rt, Key::Command(pressed), mods);",
+        "assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);",
+        'assert_eq!(host.open_windows().len(), 1, "it is the same window");',
       ],
     },
-    says: { gap: "新建对话" },
+    seen: ["DesktopMenu", "Command::from_id_str"],
+    says: { gap: "`mod+n`" },
   },
   "project.open": {
     action: "WorkspaceChoose",
     proof: {
       says: [
-        'press(&mut rt, "workspace/choose");',
-        'assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));',
+        "key(&mut rt, Key::Command('o'), Mods::CMD);",
+        "answer(&mut rt, Some(&project));",
+        'assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Conversation, "a new chat begins in it");',
       ],
     },
     native: /^workspace\.choose$/,
@@ -786,7 +796,7 @@ export const COMMANDS: Record<string, Binding> = {
   "window.new": {
     action: "WindowNew",
     proof: {
-      says: ["live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });", '"one press opens one window"'],
+      says: ["live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD.union(Mods::SHIFT) });", '"one press opens one window"'],
     },
   },
   "window.close": {
@@ -807,7 +817,7 @@ export const COMMANDS: Record<string, Binding> = {
       says: ["type_font_size(&mut other, 17);", "assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);"],
     },
     seen: ["font_size"],
-    absent: ["zoom_in", "ZoomIn"],
+    absent: ["zoom_in", "view.zoomIn"],
     says: { gap: "缩小" },
     published: /^view\.(resetZoom|zoomIn|zoomOut)$/,
   },
@@ -839,12 +849,12 @@ export const COMMANDS: Record<string, Binding> = {
     action: "Columns",
     proof: {
       says: [
-        "go_by_keyboard(&mut rt, surface);",
-        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
+        "key(&mut rt, Key::Command('b'), mods);",
+        'assert_eq!(columns(&rt), shown, "{mods:?}");',
       ],
     },
     seen: ["columns("],
-    says: { gap: "左栏" },
+    native: /^(sidebar|rail)\.toggle$/,
     published: /^(sidebar|rail)\.toggle$/,
   },
   "command.palette": {
@@ -868,8 +878,7 @@ export const COMMANDS: Record<string, Binding> = {
         'run.wait("the end of the request to the model", |_| held.hung_up());',
       ],
     },
-    seen: ["EngineControl"],
-    says: { gap: "mod+period" },
+    seen: ["EngineControl", "STOP"],
     native: /^conversation\.stop$/,
   },
   "mode.chat": {
@@ -881,13 +890,11 @@ export const COMMANDS: Record<string, Binding> = {
     action: "SurfaceCustomization",
     proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
     seen: EVERY_PAGE,
-    says: { gap: "mod+2" },
   },
   "mode.automations": {
     action: "SurfaceAutomations",
     proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
     seen: EVERY_PAGE,
-    says: { gap: "mod+4" },
   },
   "app.checkForUpdates": {
     action: "ReleaseManifestV1",
@@ -967,12 +974,12 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       in: "journey",
       says: [
-        "key(&mut rt1, Key::Command('2'), Mods::CMD);",
+        "press(&mut rt1, Surface::Models.tab_key());",
         "assert_eq!(host.window(id1).unwrap().surface, Surface::Models);",
       ],
     },
     seen: EVERY_PAGE,
-    native: /^(mode\.(models|workspace)|account\.open)$/,
+    native: /^(mode\.models|account\.open)$/,
     published: /(?!)/,
   },
   "native.conversation": {
@@ -983,7 +990,7 @@ export const COMMANDS: Record<string, Binding> = {
         'until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);',
       ],
     },
-    seen: ["ConversationSendSteer"],
+    seen: ["ConversationSendSteer", "conversation/send-steer"],
     says: { gap: "插入" },
     native: /^(models\.picker\.toggle|conversation\.(send.*|reconcile))$/,
     published: /(?!)/,
@@ -1192,7 +1199,9 @@ export const COMPONENTS: Record<(typeof PLAN_COMPONENTS)[number], { group: Group
 const PROBE_267 = `${dirname(receiptOf("probe-manifest.json"))}/`
 /** What the probe of 2.6.7 recorded of one part of the engine. */
 const of267 = (recorded: string) => `^${PROBE_267}probe-manifest\\.json#/t06/(${recorded})$`
-const MERGE = "trialMerge/(conflictedPaths|takeoverPathsConflicting)"
+const PORT_267 = `${dirname(receiptOf("t06-evidence.json"))}/`
+/** That 2.6.7 came in by its own commit, and that nothing upstream was changed without being on the list. */
+const TAKEN_267 = `^${PORT_267}t06-evidence\\.json#/(upstream/ancestryRecorded|takeovers/unregistered)$`
 /** A file of this checkout and what stands in it. */
 type Source = { file: string; contains: string[] }
 export type UpstreamBinding = Binding & {
@@ -1235,14 +1244,14 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       ],
     },
     seen: ["RuntimeState"],
-    says: { hold: "回合编排", gap: "引擎是 2.2.5" },
+    says: { hold: "回合编排" },
     component: "回合编排",
     consumers: [
       { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream"] },
       { file: "packages/ext/engine/engine-embed.ts", contains: ["@opencode/server/process"] },
     ],
-    probes: new RegExp(`^${PROBE_267}README\\.md$`),
-    facts: new RegExp(`${of267(`${MERGE}|runtimeProbe/notCovered/5`)}|/readiness-report\\.json#/candidate/engine$`),
+    probes: new RegExp(`^${PORT_267}README\\.md$`),
+    facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/engine$`),
   },
   "model-protocol-streaming": {
     action: "SseParser",
@@ -1317,7 +1326,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
     proof: {
       in: "a_connector_asks_the_user",
       says: [
-        'let code = "return await tools.calendar.ask_day({})";',
+        '("return await tools.calendar.ask_day({})", format!("answer to {call}"));',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
@@ -1403,17 +1412,15 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
       ],
     },
     seen: ["SseParser", "EngineHttpClient", "StartFailed", "disconnected", "the event stream"],
-    says: { hold: "HTTP、SSE", gap: "断开事件流" },
+    says: { hold: "断开事件流" },
     component: "事件流",
     consumers: [
       { file: "packages/ext/host/main/sidecar.ts", contains: ["installExecutionHost"] },
       { file: "packages/server/src/process.ts", contains: ["ServerProcess.start"] },
       { file: "packages/server/src/event-feed.ts", contains: ["EventFeed"] },
     ],
-    probes: new RegExp(`^${PROBE_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
-    facts: new RegExp(
-      `${of267(`${MERGE}|takeoverSurvival/count|runtimeProbe/notCovered/5`)}|^${PROBE_267}probe-manifest\\.json#/inputs/runtimes/|/readiness-report\\.json#/candidate/node$`,
-    ),
+    probes: new RegExp(`^${PORT_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
+    facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/node$`),
   },
   "rust-ai-sdk-candidate": {
     action: "LocalModelStream",
@@ -1743,7 +1750,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
   "plugin-local-mcp": {
     action: "LocalProcess",
     proof: {
-      in: "a_connector_asks_the_user",
+      in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
         'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
@@ -1846,7 +1853,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'counted.add(Z::UnusedPluginProcesses, "connector programs that ran", count(started));',
       ],
     },
-    seen: ["EngineConnectors", "capability_counters"],
+    seen: ["EngineConnectors", "manifest_scans"],
     crate: "codepuppy-desktop",
   },
   "location-viewed-not-idle": {

@@ -50,6 +50,7 @@ use codepuppy_session::tool_display::{
 };
 use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetchState};
 use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::components::Markdown;
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, approval_part_key};
 use feature_conversation::{COMPOSER, TimelineScroll};
@@ -83,11 +84,17 @@ fn badge(page: &Node, key: &str) -> Option<String> {
     }
 }
 
+/// What the body or title of a timeline row reads. An answer is Markdown.
+fn said<'a>(page: &'a Node, row: &str) -> Option<&'a str> {
+    match page.find(&format!("{row}:body")) {
+        Some(Node::Text { text, .. }) => Some(text),
+        other => <&Markdown>::try_from(other?).ok().map(|answer| answer.text.as_str()),
+    }
+}
+
 /// The slot of the first timeline row whose body or title reads `text`.
 fn row_with(page: &Node, text: &str) -> Option<String> {
-    (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text: shown, .. }) if shown == text))
+    (0..24).map(|slot| format!("conversation/item-{slot:02}")).find(|row| said(page, row) == Some(text))
 }
 
 fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary: &str) -> ReportedToolCall {
@@ -517,6 +524,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         ],
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
+        checkpoint: None,
         last_agent: None,
         last_model: None,
     };
@@ -560,19 +568,15 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     press(&mut rt, "conversation/history-older");
     let scrolled = host_of(&rt).page(window).unwrap();
     assert!(row_with(&scrolled, "第29条").is_none(), "scrolling back leaves the newest message");
-    let first_shown = (0..24)
-        .find_map(|slot| match scrolled.find(&format!("conversation/item-{slot:02}:body")) {
-            Some(Node::Text { text, .. }) => Some(text.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let first_shown = (0..24).find_map(|slot| said(&scrolled, &format!("conversation/item-{slot:02}"))).unwrap();
     host_of(&rt).set_surface(window, Surface::Settings);
     refresh(&mut rt);
     host_of(&rt).set_surface(window, Surface::Conversation);
     refresh(&mut rt);
     let back = host_of(&rt).page(window).unwrap();
-    assert!(
-        matches!(back.find("conversation/item-00:body"), Some(Node::Text { text, .. }) if text == &first_shown),
+    assert_eq!(
+        said(&back, "conversation/item-00"),
+        Some(first_shown),
         "the place in the history outlives the page switch"
     );
     assert!(row_with(&back, "第29条").is_none());

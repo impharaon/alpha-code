@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, EngineGeneration, PreviewResourceRef, WebSurfaceProfile, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
-use crate::content::{Carrier, ContentKind, classify};
+use crate::content::{Carrier, ContentKind, OfficeFormat, classify};
 use crate::image::{ImageSummary, PictureJob, PictureState};
 use crate::integrity::{IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
@@ -20,7 +22,9 @@ use crate::office::{
     RenderedPage,
 };
 use crate::path::{WorkspaceRelativePath, lies_within};
-use crate::placement::{ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView};
+use crate::placement::{
+    ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, PageZoom,
+};
 use crate::{
     AuthorisedResource, Command, DomainError, Effect, Outcome, PaneSnapshot, Ports, PreviewBody, PreviewDescriptor,
     PreviewFailure, PreviewReadError, PreviewRequestId, PreviewStatus, ReadGrant, ReadPlan, ReadyPreview, Snapshot,
@@ -62,6 +66,9 @@ struct Pane {
     load: Option<Load>,
     /// The pixels being decoded of the image that is shown.
     decoding: Option<PictureJob>,
+    zoom: PageZoom,
+    /// The document its view has laid out.
+    laid_out: Option<Sha256Digest>,
 }
 
 impl Pane {
@@ -87,7 +94,18 @@ impl Pane {
         self.cursor.and_then(|cursor| self.history.get(cursor)).map(|entry| &entry.resource)
     }
 
-    fn ready_web(&self) -> Option<(codepuppy_contracts::entities::WebSurfaceProfile, &NativeTarget)> {
+    /// The document its view lays out, as it stands there or is about to.
+    fn layout(&self) -> Option<(&PreviewResourceRef, OfficeFormat, VerifiedContent)> {
+        let PreviewStatus::Ready(ReadyPreview { content: Some(content), body, .. }) = &self.status else { return None };
+        match body {
+            PreviewBody::Web { target: NativeTarget::Document { resource, format: Some(format), .. }, .. } => {
+                Some((resource, *format, *content))
+            }
+            _ => None,
+        }
+    }
+
+    fn ready_web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
         match &self.status {
             PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { profile, target }, .. }) => {
                 Some((*profile, target))
@@ -140,6 +158,8 @@ pub struct PreviewService {
     placement: NativePlacementCoordinator,
     office_cache: OfficeRenditionCache,
     office_limits: OfficeLimits,
+    /// The documents the native views lay out.
+    laid_out: Vec<OfficeFormat>,
     next_request: u64,
 }
 
@@ -161,8 +181,14 @@ impl PreviewService {
             placement: NativePlacementCoordinator::default(),
             office_cache: OfficeRenditionCache::default(),
             office_limits,
+            laid_out: Vec::new(),
             next_request: 0,
         }
+    }
+
+    /// The native views lay out documents of these `formats`. The text is shown of the others.
+    pub fn lay_out_documents(&mut self, formats: Vec<OfficeFormat>) {
+        self.laid_out = formats;
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -177,6 +203,8 @@ impl PreviewService {
             cursor: pane.cursor,
             status: pane.status.clone(),
             native: self.placement.view(window),
+            zoom: pane.zoom,
+            laying_out: pane.layout().map(|(_, _, of)| of.digest).filter(|digest| pane.laid_out != Some(*digest)),
             fence: self.fence_of(pane),
         })
     }
@@ -290,6 +318,15 @@ impl PreviewService {
                     self.set_status(window, PreviewStatus::Failed(PreviewFailure::ConversionFailed));
                 }
             }
+            Command::LayoutEnded { window, source_digest, is_drawn } => {
+                self.layout_ended(window, source_digest, is_drawn, out);
+            }
+            Command::Zoom { window, zoom } => {
+                if let Some(pane) = self.panes.get_mut(&window) {
+                    pane.zoom = zoom;
+                }
+                self.placement.zoom(window, zoom);
+            }
             Command::PictureDecoded { window, request, source_digest, picture } => {
                 if let Some(pane) = self.panes.get_mut(&window)
                     && pane.waits_for_picture(request)
@@ -350,6 +387,7 @@ impl PreviewService {
     fn open(&mut self, window: WindowId, resource: PreviewResourceRef, ports: &dyn Ports, out: &mut Outcome) {
         let pane = self.panes.entry(window).or_default();
         if pane.current() != Some(&resource) {
+            pane.zoom = PageZoom::default();
             let keep = pane.cursor.map_or(0, |cursor| cursor.saturating_add(1));
             pane.history.truncate(keep);
             // No count or age limit (`preview-history.ts`): every entry stays reopenable, and each
@@ -372,6 +410,7 @@ impl PreviewService {
         let target = if forward { cursor.checked_add(1) } else { cursor.checked_sub(1) };
         let target = target.filter(|target| *target < pane.history.len()).ok_or(DomainError::NoHistory)?;
         pane.cursor = Some(target);
+        pane.zoom = PageZoom::default();
         self.navigate(window, ports, out);
         Ok(())
     }
@@ -382,6 +421,7 @@ impl PreviewService {
         self.abort_load(window, out);
         let Some(pane) = self.panes.get_mut(&window) else { return };
         pane.status = PreviewStatus::Empty;
+        pane.laid_out = None;
         let Some(resource) = pane.current().cloned() else { return };
         let workspace = pane.workspace.clone();
         let fence = self.fence_for(workspace);
@@ -428,7 +468,7 @@ impl PreviewService {
         let (kind, integrity) = match grant.plan {
             ReadPlan::McpApp { view_id } => {
                 let body = PreviewBody::Web {
-                    profile: codepuppy_contracts::entities::WebSurfaceProfile::McpAppSandbox,
+                    profile: WebSurfaceProfile::McpAppSandbox,
                     target: NativeTarget::McpApp { view_id },
                 };
                 let ready = ReadyPreview { kind: ContentKind::McpInteractiveApp, content: None, body };
@@ -445,7 +485,7 @@ impl PreviewService {
             },
         };
         if let ContentKind::OfficeDocument { format } = kind
-            && let Some(digest) = integrity.final_digest
+            && let Some(digest) = integrity.final_digest.filter(|_| !self.laid_out.contains(&format))
             && let Some(rendition) = self.office_cache.get(&digest, format)
         {
             // The recorded digest of the current bytes already has pages: nothing is read again.
@@ -528,6 +568,10 @@ impl PreviewService {
             self.documents.held().insert(window, (content.digest, Arc::from(kept)));
         }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
+        let shown = |profile, format| {
+            let target = NativeTarget::Document { resource: resource.clone(), digest: content.digest, format };
+            ready(PreviewBody::Web { profile, target })
+        };
         let status = match kind.carrier() {
             Carrier::Native if kind.is_text() => match decode_text(text, truncated) {
                 Some(text) => ready(PreviewBody::Text { text, truncated }),
@@ -541,37 +585,73 @@ impl PreviewService {
                 };
                 ready(PreviewBody::Image { summary: image, picture })
             }
-            Carrier::Web(profile) => {
-                ready(PreviewBody::Web { profile, target: NativeTarget::Document { resource, digest: content.digest } })
-            }
+            Carrier::Web(profile) => shown(profile, None),
             Carrier::OfficePages => {
                 let ContentKind::OfficeDocument { format } = kind else {
                     self.set_status(window, PreviewStatus::Unsupported);
                     return;
                 };
-                if let Some(rendition) = self.office_cache.get(&content.digest, format) {
-                    ready(PreviewBody::Office(rendition))
+                if self.laid_out.contains(&format) {
+                    shown(WebSurfaceProfile::HtmlPreviewSandbox, Some(format))
                 } else {
-                    let request = self.mint_request();
-                    let job = OfficeConversionJob {
-                        window,
-                        request,
-                        format,
-                        source_digest: content.digest,
-                        source_bytes: content.byte_len,
-                        limits: self.office_limits,
-                        cancel: CancellationToken::new(),
-                    };
-                    out.effects.push(Effect::ConvertOffice(job.clone()));
-                    if let Some(pane) = self.panes.get_mut(&window) {
-                        let stage = Stage::Converting { job, content, pages: Vec::new(), advisories: Vec::new() };
-                        pane.load = Some(Load { request, resource, kind, stage });
-                    }
-                    PreviewStatus::Converting { request, format, pages_ready: 0 }
+                    self.convert(window, resource, format, content, Vec::new(), out)
                 }
             }
         };
         self.set_status(window, status);
+    }
+
+    /// The text of the document `content`, which has to be converted when that was not done before.
+    /// `advisories` are what there is to say of it already.
+    fn convert(
+        &mut self,
+        window: WindowId,
+        resource: PreviewResourceRef,
+        format: OfficeFormat,
+        content: VerifiedContent,
+        advisories: Vec<OfficeAdvisory>,
+        out: &mut Outcome,
+    ) -> PreviewStatus {
+        let kind = ContentKind::OfficeDocument { format };
+        if let Some(rendition) = self.office_cache.get(&content.digest, format) {
+            return PreviewStatus::Ready(ReadyPreview {
+                kind,
+                content: Some(content),
+                body: PreviewBody::Office(rendition),
+            });
+        }
+        let request = self.mint_request();
+        let job = OfficeConversionJob {
+            window,
+            request,
+            format,
+            source_digest: content.digest,
+            source_bytes: content.byte_len,
+            limits: self.office_limits,
+            cancel: CancellationToken::new(),
+        };
+        out.effects.push(Effect::ConvertOffice(job.clone()));
+        if let Some(pane) = self.panes.get_mut(&window) {
+            let stage = Stage::Converting { job, content, pages: Vec::new(), advisories };
+            pane.load = Some(Load { request, resource, kind, stage });
+        }
+        PreviewStatus::Converting { request, format, pages_ready: 0 }
+    }
+
+    /// The view of `window` has laid out its document, or its text is shown because it could not. News of
+    /// another one than it shows now changes nothing here.
+    fn layout_ended(&mut self, window: WindowId, source_digest: Sha256Digest, is_drawn: bool, out: &mut Outcome) {
+        let Some(pane) = self.panes.get_mut(&window) else { return };
+        let shown = pane.layout().filter(|(_, _, content)| content.digest == source_digest);
+        let Some((resource, format, content)) = shown.map(|(of, format, content)| (of.clone(), format, content)) else {
+            return;
+        };
+        if is_drawn {
+            pane.laid_out = Some(source_digest);
+        } else {
+            let status = self.convert(window, resource, format, content, vec![OfficeAdvisory::LayoutFailed], out);
+            self.set_status(window, status);
+        }
     }
 
     /// Has the pixels of the image with `source_digest` decoded; its facts are shown meanwhile.
@@ -668,7 +748,8 @@ impl PreviewService {
         let fence = self.fence_of(pane);
         match pane.ready_web() {
             Some((profile, target)) => {
-                let placement = ActiveNativePlacement { profile, target: target.clone(), mode, bounds, fence };
+                let placement =
+                    ActiveNativePlacement { profile, target: target.clone(), mode, bounds, zoom: pane.zoom, fence };
                 self.placement.place(window, placement)?;
             }
             None => {

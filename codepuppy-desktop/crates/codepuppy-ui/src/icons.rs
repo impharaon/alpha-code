@@ -60,7 +60,7 @@ macro_rules! stroked {
         }
     };
 }
-use stroked;
+pub(crate) use stroked;
 
 macro_rules! icons {
     ($($name:ident = $id:literal $body:literal)+) => {

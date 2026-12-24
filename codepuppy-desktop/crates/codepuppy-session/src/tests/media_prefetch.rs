@@ -2,11 +2,13 @@
 //! first prompt that carries the file, cancelled when removed before any send.
 
 use codepuppy_contracts::entities::{CloudJobId, WorkspaceId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptPartSnapshotV1};
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
+use crate::composer::{Mention, Mentioned, Picked, Then};
 use crate::media_prefetch::{
     AttachmentClass, MediaKind, PrefetchEffect, PrefetchKey, TranscriptPrefetchState, classify_attachment,
 };
@@ -255,4 +257,46 @@ fn a_file_attached_again_with_other_content_lets_go_of_its_earlier_transcript() 
     assert_eq!(sessions.take_effects(), [cancelled, start(0x0a, &video(), MediaKind::Video)]);
     let (held, _) = sessions.snapshot().media.held_by(&a, &video().url).unwrap();
     assert_eq!(held, &prefetch(0x0a), "the transcript bound to the send is of the file as it is now");
+}
+
+/// A clear that puts the chats aside and removes nothing gives them back with what was done meanwhile.
+#[test]
+fn what_was_done_while_the_chats_were_put_aside_is_added_to_them() {
+    let (mut before, mut since) = (SessionService::new(), SessionService::new());
+    let (draft, other) = (key(1, None), key(2, None));
+    let write = |sessions: &mut SessionService, text: &str, file: &str| {
+        let of = Mentioned::File { url: format!("file:///{file}"), name: file.to_owned() };
+        let mention = Some(Mention { written: format!("@{file}"), of });
+        let picked = Picked { text: format!("{text} @{file}"), mention, then: Then::Type };
+        sessions.apply(Command::PickOffer { key: draft.clone(), picked }).unwrap();
+    };
+    write(&mut before, "先写的", "a.rs");
+    attach(&mut before, &draft, video(), 0x01);
+    attach(&mut before, &draft, audio(), 0x02);
+    let ready = TranscriptPrefetchState::Ready { transcript_summary: String::from("开场"), segment_count: 2 };
+    before.apply(Command::TranscriptProgress { prefetch: prefetch(0x02), state: ready.clone() }).unwrap();
+    before.apply(Command::SelectTier { key: draft.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+    before.take_effects();
+
+    // The clip has other words by now, the recording is the one that was heard already, and a third is new.
+    write(&mut since, "后写的", "b.rs");
+    attach(&mut since, &draft, video(), 0x03);
+    attach(&mut since, &draft, audio(), 0x02);
+    since.apply(Command::AttachUnread { key: other.clone(), attachment: video() }).unwrap();
+    since.apply(Command::SelectTier { key: draft.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    let begun = since.take_effects().len();
+    assert_eq!(begun, 2);
+
+    before.go_on_after(since);
+    let now = before.snapshot();
+    assert_eq!(now.drafts[&draft].text, "先写的 @a.rs\n\n后写的 @b.rs");
+    let named: Vec<_> = now.drafts[&draft].mentions.iter().map(|mention| mention.written.as_str()).collect();
+    assert_eq!(named, ["@a.rs", "@b.rs"]);
+    assert_eq!(now.drafts[&draft].attachments, [video(), audio()]);
+    assert_eq!(now.media.held_by(&draft, &video().url).map(|(key, _)| key), Some(&prefetch(0x03)));
+    assert_eq!(now.media.held_by(&draft, &audio().url).map(|(_, entry)| &entry.state), Some(&ready));
+    assert!(now.media.is_reading(&other, &video().url));
+    assert_eq!(now.tier(&draft), Some(PermissionTier::ReadOnly));
+    let cancelled = SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x01), job_id: None });
+    assert_eq!(before.take_effects(), [cancelled], "nobody has the clip as it was before");
 }

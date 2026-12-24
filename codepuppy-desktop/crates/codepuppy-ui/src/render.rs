@@ -12,16 +12,17 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 use crate::commands::Command;
 use crate::components::{
     ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    listbox_option,
+    diff_rows, listbox_option,
 };
-use crate::frame::{column_head, icon_button, nav_entry, nav_list};
+use crate::diff::DiffPress;
 use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
+use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
     BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
 };
-use crate::{Choice, ChoiceLabel, CodeFace, NavEntry, Node, Role};
+use crate::{Choice, ChoiceLabel, CodeFace, Node, Role};
 
 /// Key of the heading inside a [`Node::Section`] keyed `key`.
 pub fn section_title_key(key: &str) -> String {
@@ -55,7 +56,12 @@ pub enum UiIntent {
     Command(&'static str),
     /// Pick the choice at `index` of the listbox keyed `listbox`.
     Choose { listbox: &'static str, index: usize },
-    /// No press: the layout has the native region keyed `region` here, in logical pixels of the window.
+    /// What became of the terminal keyed `terminal`.
+    Terminal { terminal: &'static str, act: TerminalAct },
+    /// What was pressed on row `row` of the diff keyed `diff`.
+    Diff { diff: &'static str, row: usize, press: DiffPress },
+    /// No press: the layout has the native region or the diff keyed `region` here, in logical pixels of
+    /// the window.
     Placed { region: &'static str, x: i32, y: i32, width: u32, height: u32 },
 }
 
@@ -64,7 +70,7 @@ impl UiIntent {
     pub fn command(&self) -> Option<Command> {
         match self {
             Self::Command(id) => Command::from_id_str(id),
-            Self::Choose { .. } | Self::Placed { .. } => None,
+            Self::Choose { .. } | Self::Placed { .. } | Self::Terminal { .. } | Self::Diff { .. } => None,
         }
     }
 }
@@ -81,7 +87,7 @@ pub fn choice_text(choice: &Choice, catalog: &I18nCatalog) -> String {
     label_text(&choice.label, catalog)
 }
 
-fn label_text(label: &ChoiceLabel, catalog: &I18nCatalog) -> String {
+pub(crate) fn label_text(label: &ChoiceLabel, catalog: &I18nCatalog) -> String {
     match label {
         ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
         ChoiceLabel::Text(text) => text.clone(),
@@ -255,7 +261,12 @@ where
     })
 }
 
-fn render_with<S, F>(node: &Node, context: &RenderContext<'_>, parts: WindowParts<'_>, dispatch: &Rc<F>) -> El
+pub(crate) fn render_with<S, F>(
+    node: &Node,
+    context: &RenderContext<'_>,
+    parts: WindowParts<'_>,
+    dispatch: &Rc<F>,
+) -> El
 where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
@@ -284,13 +295,33 @@ where
             })
             .color(palette.text_primary.color())
             .wrap(),
-        Node::RasterImage { key, alt, width, height, rgba } => el()
-            .key(*key)
-            .role(Role::Img.aria())
-            .label(alt.clone())
-            .w_full()
-            .max_w(*width as f32)
-            .pixels(&raster_pixels(*width, *height, rgba)),
+        Node::Diff { key, label_message, rows } => {
+            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows))
+        }
+        Node::RasterImage { key, alt, width, height, rgba, open } => {
+            let picture = el()
+                .key(*key)
+                .role(Role::Img.aria())
+                .label(alt.clone())
+                .w_full()
+                .max_w(*width as f32)
+                .pixels(&raster_pixels(*width, *height, rgba));
+            let Some(command) = *open else { return picture };
+            let dispatch = Rc::clone(dispatch);
+            picture.on_double_press(move |state: &mut S| dispatch(state, UiIntent::Command(command)))
+        }
+        Node::Terminal { key, label, view, preedit, has_focus, foot } => {
+            let foot: Vec<&str> = foot
+                .iter()
+                .map(|part| match part {
+                    ChoiceLabel::Message(message) => say(message),
+                    ChoiceLabel::Text(text) => text,
+                })
+                .collect();
+            let shown =
+                TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot: foot.join(" · ") };
+            terminal_screen(key, view, &shown, theme, dispatch)
+        }
         Node::NativeRegion { key } | Node::NativePage { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
             let place = el().key(region).role(Role::Group.aria()).w_full();
@@ -372,27 +403,7 @@ where
             on_page(context, parts, dispatch, |draw| tabs.draw(draw))
         }
         Node::Badge { key, tone, label } => status_badge(key, &label_text(label, context.catalog), *tone, theme),
-        Node::Head { key, title, buttons } => {
-            let buttons = buttons.iter().map(|button| {
-                let (dispatch, command) = (Rc::clone(dispatch), button.command);
-                icon_button(button.key, button.icon, say(button.message), theme, move |state: &mut S| {
-                    dispatch(state, UiIntent::Command(command));
-                })
-            });
-            column_head(key, &label_text(title, context.catalog), buttons.collect(), theme)
-        }
-        Node::NavList { key, label_message, is_titled, entries } => {
-            let row_key =
-                |index: usize, entry: &NavEntry| entry.key.map_or_else(|| list_item_key(key, index), str::to_owned);
-            let rows = entries.iter().enumerate().map(|(index, entry)| {
-                let (dispatch, listbox) = (Rc::clone(dispatch), *key);
-                let label = label_text(&entry.label, context.catalog);
-                nav_entry(&row_key(index, entry), &label, entry.icon, entry.is_selected, theme, move |state: &mut S| {
-                    dispatch(state, UiIntent::Choose { listbox, index });
-                })
-            });
-            nav_list(key, say(label_message), *is_titled, rows.collect(), theme)
-        }
+        Node::Sidebar(sidebar) => crate::sidebar::draw(sidebar, context, parts, dispatch),
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {
                 let selected = parts.selected == Some(*key);

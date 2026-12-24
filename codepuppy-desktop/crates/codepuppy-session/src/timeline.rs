@@ -176,15 +176,42 @@ pub enum ExecutionStatus {
 /// One change reported on the live stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimelineEvent {
-    MessageStarted { message_id: MessageId, role: MessageRole, turn_id: Option<TurnId> },
-    PartUpserted { message_id: MessageId, part_id: PartId, part: PartPayload },
-    TextDelta { message_id: MessageId, part_id: PartId, delta: String },
-    PartRemoved { message_id: MessageId, part_id: PartId },
-    MessageRemoved { message_id: MessageId },
-    ExecutionStarted { turn_id: Option<TurnId> },
+    MessageStarted {
+        message_id: MessageId,
+        role: MessageRole,
+        turn_id: Option<TurnId>,
+    },
+    PartUpserted {
+        message_id: MessageId,
+        part_id: PartId,
+        part: PartPayload,
+    },
+    TextDelta {
+        message_id: MessageId,
+        part_id: PartId,
+        delta: String,
+    },
+    PartRemoved {
+        message_id: MessageId,
+        part_id: PartId,
+    },
+    MessageRemoved {
+        message_id: MessageId,
+    },
+    ExecutionStarted {
+        turn_id: Option<TurnId>,
+    },
     ExecutionIdle,
     ExecutionInterrupted,
     Inbox(InboxEvent),
+    /// The chat goes on from before `message_id` with its next prompt, or from its end again.
+    CheckpointMoved {
+        message_id: Option<MessageId>,
+    },
+    /// `message_id` and everything after it is gone for good.
+    HistoryCut {
+        message_id: MessageId,
+    },
 }
 
 /// A live event with its place in the stream.
@@ -224,11 +251,37 @@ pub struct HistorySnapshot {
     pub messages: Vec<HistoryMessage>,
     pub execution: HistoryExecution,
     pub inbox: Vec<QueuedPrompt>,
+    /// The message the chat was taken back to, until the next prompt; it goes on from before that one.
+    pub checkpoint: Option<MessageId>,
     /// The agent the user's last prompt went to. `None` when there is none, or the engine does not say.
     pub last_agent: Option<LastAgent>,
     /// The model the session works with, as of that prompt. `None` when there is none, or the engine does
     /// not say.
     pub last_model: Option<LastModel>,
+}
+
+impl HistorySnapshot {
+    /// What was said in the session, for another program: each message under who said it, `user` or
+    /// `assistant`, and what still waits to be sent at the end. `None` when nobody said anything.
+    pub fn said(&self, user: &str, assistant: &str) -> Option<String> {
+        let delivered = self.messages.iter().map(|message| {
+            let texts = message.parts.iter().filter_map(|part| match &part.payload {
+                PartPayload::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            });
+            (message.role, texts.collect::<Vec<_>>().join("\n"))
+        });
+        let waiting = self.inbox.iter().map(|item| (MessageRole::User, item.text.clone()));
+        let blocks: Vec<String> = delivered
+            .chain(waiting)
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(role, text)| {
+                let name = if role == MessageRole::User { user } else { assistant };
+                format!("## {name}\n{}", text.trim())
+            })
+            .collect();
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    }
 }
 
 /// What happened to one live event.
@@ -301,6 +354,8 @@ pub struct SessionTimeline {
     removed: BTreeMap<(MessageId, Option<PartId>), EventSeq>,
     inbox_seq: BTreeMap<InboxItemId, EventSeq>,
     dock: SessionDock,
+    checkpoint: Option<MessageId>,
+    checkpoint_seq: Option<EventSeq>,
     awaiting_snapshot: bool,
     /// The generation a reconnect announced, before its snapshot arrived.
     pending_generation: Option<EngineGeneration>,
@@ -322,6 +377,8 @@ impl SessionTimeline {
             removed: BTreeMap::new(),
             inbox_seq: BTreeMap::new(),
             dock: SessionDock::default(),
+            checkpoint: None,
+            checkpoint_seq: None,
             awaiting_snapshot: false,
             pending_generation: None,
             buffer: Vec::new(),
@@ -348,6 +405,33 @@ impl SessionTimeline {
 
     pub const fn status(&self) -> &ExecutionStatus {
         &self.status
+    }
+
+    /// Whether a turn runs that nobody asked to stop yet.
+    pub const fn is_running(&self) -> bool {
+        matches!(self.status, ExecutionStatus::Running { .. })
+    }
+
+    /// The message the chat was taken back to: its next prompt goes on from before that one.
+    pub const fn checkpoint(&self) -> Option<&MessageId> {
+        self.checkpoint.as_ref()
+    }
+
+    /// How many messages of the user the next prompt discards. `None` for a chat that was not taken back,
+    /// and for one whose history here does not reach back to where it was.
+    pub fn discards(&self) -> Option<usize> {
+        let from = self.messages.place(self.checkpoint.as_ref()?)?;
+        Some(self.messages.since(from).iter().filter(|message| message.role == MessageRole::User).count())
+    }
+
+    /// What the user wrote in the message `id`; `None` when that is nothing, or no message of the user.
+    pub fn written_in(&self, id: &MessageId) -> Option<String> {
+        let message = self.message(id).filter(|message| message.role == MessageRole::User)?;
+        let texts = message.parts.iter().filter_map(|part| match &part.content {
+            PartContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        });
+        Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
     }
 
     /// The highest sequence applied in the current generation; it never moves back within one.
@@ -505,6 +589,9 @@ impl SessionTimeline {
         }
         let inbox = self.merge_inbox(snapshot.inbox, floor);
         self.dock.reset(inbox);
+        if !same_generation || self.checkpoint_seq.is_none_or(|last| last <= floor) {
+            (self.checkpoint, self.checkpoint_seq) = (snapshot.checkpoint, Some(floor));
+        }
 
         if same_generation {
             self.floor = self.floor.max(Some(floor));
@@ -690,6 +777,20 @@ impl SessionTimeline {
                 }
                 outcome
             }
+            TimelineEvent::CheckpointMoved { message_id } => self.move_checkpoint(seq, message_id),
+            TimelineEvent::HistoryCut { message_id } => {
+                let outcome = self.move_checkpoint(seq, None);
+                if outcome == LiveOutcome::Applied {
+                    let from = self.messages.place(&message_id);
+                    let gone = from.map(|from| self.messages.since(from)).unwrap_or_default();
+                    let gone: Vec<MessageId> = gone.iter().rev().map(|message| message.id.clone()).collect();
+                    for id in gone {
+                        self.messages.remove(&id);
+                        self.removed.insert((id, None), seq);
+                    }
+                }
+                outcome
+            }
             TimelineEvent::Inbox(inbox) => {
                 let id = match &inbox {
                     InboxEvent::Enqueued { item } => &item.id,
@@ -705,6 +806,14 @@ impl SessionTimeline {
                 LiveOutcome::Applied
             }
         }
+    }
+
+    fn move_checkpoint(&mut self, seq: EventSeq, to: Option<MessageId>) -> LiveOutcome {
+        if self.checkpoint_seq.is_some_and(|last| last >= seq) {
+            return LiveOutcome::DroppedOutOfOrder;
+        }
+        (self.checkpoint, self.checkpoint_seq) = (to, Some(seq));
+        LiveOutcome::Applied
     }
 
     fn set_status(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {

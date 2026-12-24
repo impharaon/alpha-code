@@ -30,7 +30,9 @@ pub mod bindings {
     pub mod automation;
     pub mod conversation;
     pub mod customization;
+    pub mod dialog;
     pub mod models;
+    pub mod review;
     pub mod settings;
     pub mod sidebar;
     pub mod status;
@@ -40,7 +42,7 @@ pub mod bindings {
 
 pub use application::pages::Place;
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, UserFiles,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{

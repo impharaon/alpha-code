@@ -12,6 +12,9 @@ use super::*;
 use crate::FeatureAction;
 use crate::form::{CustomProviderField, FormProblem};
 
+/// A save that failed, for a reason that has words of its own.
+const NOT_SAVED: FormProblem = FormProblem::NotSaved(Message::AppKeychainUnavailable);
+
 fn key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
     ModelKey { source, provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
 }
@@ -115,20 +118,14 @@ fn every_state_validates_and_every_key_resolves_in_both_locales() {
         PickerProps { variant_choices: Vec::new(), variant: None, custom_providers: Vec::new(), ..props() },
         PickerProps { form: Some(CustomProviderForm::default()), ..props() },
         PickerProps { form: Some(editing_lab()), ..props() },
-        PickerProps {
-            form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..editing_lab() }),
-            ..props()
-        },
+        PickerProps { form: Some(CustomProviderForm { problem: Some(NOT_SAVED), ..editing_lab() }), ..props() },
         PickerProps {
             form: Some(CustomProviderForm { problem: Some(FormProblem::Unconfirmed), ..editing_lab() }),
             ..props()
         },
         PickerProps { is_custom_damaged: true, custom_providers: Vec::new(), ..props() },
         PickerProps { form: Some(key_of("zhipuai")), ..props() },
-        PickerProps {
-            form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..key_of("deepseek") }),
-            ..props()
-        },
+        PickerProps { form: Some(CustomProviderForm { problem: Some(NOT_SAVED), ..key_of("deepseek") }), ..props() },
     ];
     for state in &states {
         let tree = view_picker(state);
@@ -675,8 +672,7 @@ fn the_key_form_takes_one_key_shows_it_as_dots_and_asks_for_its_own_save() {
     let saving = PickerProps { form: Some(CustomProviderForm { saving: Some(1), ..form.clone() }), ..props() };
     assert_eq!(picker_intent_action(&saving, save), None, "it is on its way");
     assert!(matches!(view_picker(&saving).find("models/byok-save"), Some(Node::Button { enabled: false, .. })));
-    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), FormProblem::NotSaved, FormProblem::Unconfirmed]
-    {
+    for problem in [FormProblem::Refused(CustomProviderField::ApiKey), NOT_SAVED, FormProblem::Unconfirmed] {
         let mut refused = CustomProviderForm { problem: Some(problem), ..form.clone() };
         assert!(view_form(&refused).find("models/custom-problem").is_some(), "{problem:?}");
         refused.set_text(CustomProviderField::ApiKey, String::from("sk-2"));
@@ -744,9 +740,8 @@ fn a_form_tells_a_save_that_failed_from_one_nobody_confirmed() {
         }
     };
     for form in [editing_lab(), key_of("deepseek")] {
-        let [failed, unconfirmed] =
-            [FormProblem::NotSaved, FormProblem::Unconfirmed].map(|problem| said(form.clone(), problem));
-        assert_eq!(failed, Message::SettingsErrorWriteFailed.key());
+        let [failed, unconfirmed] = [NOT_SAVED, FormProblem::Unconfirmed].map(|problem| said(form.clone(), problem));
+        assert_eq!(failed, Message::AppKeychainUnavailable.key());
         assert_ne!(unconfirmed, failed);
     }
     assert_eq!(said(editing_lab(), FormProblem::Unconfirmed), Message::ModelsCustomUnconfirmed.key());

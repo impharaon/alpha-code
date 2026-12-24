@@ -659,6 +659,7 @@ mod conversation {
             }],
             execution: HistoryExecution::Idle,
             inbox: Vec::new(),
+            checkpoint: None,
             last_agent: None,
             last_model: None,
         }
@@ -1428,7 +1429,8 @@ mod launch_inputs {
             let activator =
                 Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
             let instance = Mutex::new(Some(instance));
-            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
+            // Later than any engine its host warms up by itself.
+            Self { root, app, activator, instance, generation: AtomicU64::new(1_000) }
         }
 
         fn layout(&self) -> ResolvedDataLayout {
@@ -1788,13 +1790,16 @@ mod launch_inputs {
         });
         let user = PolicyPartition { account: AccountPartition::Anonymous, workspace: WorkspacePartition::UserGlobal };
         bench.root.compose().policy.save_rules(&[user], &rules).unwrap();
-        let profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
-        let run = |script: String| {
+        let profile = || bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
+        let run_in = |profile: &str, script: &[&str]| {
             let command = std::process::Command::new("/usr/bin/sandbox-exec")
-                .args(["-p", &profile, "/bin/sh", "-c", &script])
+                .args(["-p", profile, "/bin/sh"])
+                .args(script)
                 .output();
             command.unwrap()
         };
+        let before = profile();
+        let run = |script: String| run_in(&before, &["-c", &script]);
         let probe = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
             .status();
@@ -1825,6 +1830,26 @@ mod launch_inputs {
         for closed in in_home {
             assert!(!writes(&home.join(closed)), "{closed}");
         }
+        // The command of the application is not there yet, and whoever has the home may make its folder.
+        for open in [".zshrc", ".local/bin/other"] {
+            assert!(writes(&home.join(open)), "{open}");
+        }
+        std::fs::write(home.join(".local/bin/codepuppy"), "kept").unwrap();
+        let attempts = repository().join("codepuppy-desktop/tests/support/attempts.sh");
+        for (exists, profile) in [(false, before.clone()), (true, profile())] {
+            for closed in in_home.into_iter().chain(exists.then_some(".local/bin/codepuppy")) {
+                let file = home.join(closed);
+                if exists {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, "kept").unwrap();
+                }
+                let tried = run_in(&profile, &[&attempts, &file, &home].map(|path| path.to_str().unwrap()));
+                let said = String::from_utf8(tried.stdout).unwrap();
+                let held = if exists { "kept" } else { "" };
+                assert_eq!(said, format!("held: {held}\ntried=1.\n"), "{closed}");
+            }
+        }
+        assert!(writes(&home.join(".local/bin/other-too")), "the folder of the command is the user's");
         let layout = bench.layout();
         let below = |key| root.join(below(&layout, layout.path(key)));
         assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
@@ -2070,8 +2095,7 @@ mod launch_inputs {
             assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
             String::from_utf8(ran.stdout).unwrap().trim().to_owned()
         };
-        let named =
-            |directory: &CanonicalDirectory| project_of(directory, None).map(|project| project.as_str().to_owned());
+        let named = |directory: &CanonicalDirectory| project_of(directory).map(|project| project.as_str().to_owned());
 
         let plain = folder("plain");
         let sha1 = "console.log(crypto.createHash('sha1').update(process.argv[1]).digest('hex'))";
@@ -2107,7 +2131,7 @@ mod launch_inputs {
         let rule = CapabilityRule { selector, effect: RuleEffect::Allow, binding_evidence_digest: None };
         let approvals = ProjectDirectoryApprovals {
             local: LocalDirectoryApprovals { stores: &stores, account: Some(one.clone()) },
-            project: Some(repository.clone()),
+            engines: project_of(&repository),
             engine: None,
         };
         approvals.persist_folder_rule(&scope, &rule).unwrap();
@@ -2156,8 +2180,10 @@ mod launch_inputs {
         };
         #[cfg(target_os = "macos")]
         use {
-            codepuppy_contracts::entities::{ApprovalRequestId, CanonicalToolId, ToolOrigin, WindowId},
-            codepuppy_desktop::WindowShell,
+            codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
+            codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
+            codepuppy_contracts::runtime::RuntimeState,
+            codepuppy_desktop::{WindowShell, runtime::ResourceKind},
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
             codepuppy_session::timeline::ExecutionStatus,
             codepuppy_ui::host::Runtime,
@@ -2415,7 +2441,8 @@ mod launch_inputs {
             let engine = bench.run(host.account_snapshot().unwrap().epoch);
 
             // One table of both owners, in which the platform's credential stays the same throughout.
-            let started = values(&extension.heard("start")[0]["credentials"]);
+            let starts = extension.heard("start");
+            let started = values(&starts.last().unwrap()["credentials"]);
             let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
             let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
             assert!(started == with("one") && !platform.is_empty());
@@ -2449,7 +2476,7 @@ mod launch_inputs {
             extension.say(&json!({ "type": "credentials.unavailable", "id": 900 }));
             let next = reload["generation"].as_u64().unwrap() + 1;
             extension.hears("codepuppy.reload.request", |reload| reload["generation"] == next);
-            assert_eq!(extension.heard("start").len(), 1, "it was never started again");
+            assert_eq!(extension.heard("start").len(), starts.len(), "it was never started again");
             let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
             assert!(!["five", platform].iter().any(|secret| says(&output, secret)), "a credential in the log");
             bench.stop(&engine);
@@ -2640,7 +2667,7 @@ mod launch_inputs {
             let stores = bench.root.compose().policy;
             let approvals = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &stores, account: None },
-                project: None,
+                engines: None,
                 engine: Some(Arc::clone(&engine)),
             };
             let fence_of =
@@ -2708,7 +2735,7 @@ mod launch_inputs {
             let stores = bench.root.compose().policy;
             let approvals = ProjectDirectoryApprovals {
                 local: LocalDirectoryApprovals { stores: &stores, account: None },
-                project: None,
+                engines: None,
                 engine: Some(Arc::clone(&engine)),
             };
             let fence = EpochFence { account_epoch: EPOCH, engine_generation: gone, workspace_id: None };
@@ -2740,7 +2767,15 @@ mod launch_inputs {
                 poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
                 let ready = |host: &DesktopHost| host.schedule_l2_restore() && host.pending_background_jobs() == 0;
                 poll_until(&host, "the restore", ready);
-                Self { extension, host, window, rt }
+                let chat = Self { extension, host, window, rt };
+                poll_until(&chat.host, "the engine that is warmed up", |_| chat.attached() == 1);
+                chat
+            }
+
+            /// The engines that were started so far. The first is warmed up and has no key of the user yet, so
+            /// what is sent goes to a later one.
+            fn attached(&self) -> usize {
+                self.extension.heard("codepuppy.network.attached").len()
             }
 
             /// Sends a prompt in a new chat, to a model the user has a key of.
@@ -2757,12 +2792,13 @@ mod launch_inputs {
                 press_send(&self.host, self.window, "hello");
             }
 
-            /// Waits until the engine that is the `count`th one has the prompt that was sent last.
+            /// Waits until the engine that is the `count`th one after the one warmed up has the prompt that was
+            /// sent last.
             fn reaches_engine(&self, count: usize) {
                 let deadline = Instant::now() + SOON;
                 loop {
                     self.host.poll_background();
-                    let started = self.extension.heard("codepuppy.network.attached").len();
+                    let started = self.attached() - 1;
                     let (jobs, draft) = (self.host.pending_background_jobs(), self.host.draft(self.window));
                     if (started, jobs, draft.as_str()) == (count, 0, "") {
                         return assert_eq!(self.host.job_error(self.window), None);
@@ -2775,6 +2811,26 @@ mod launch_inputs {
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
+            }
+
+            /// Sends a prompt while a turn runs on the engine that is the `count`th one after the one warmed up,
+            /// and which is not to have it: it waits, and no engine starts for it.
+            fn sends_after_the_turn(&self, count: usize) {
+                let handed_over = || self.host.session_snapshot().submissions.len();
+                let before = handed_over();
+                self.sends();
+                // Nothing but the prompt is left to do, so what holds it up holds it up until the turn has ended.
+                let waits = |host: &DesktopHost| (host.pending_background_jobs(), handed_over()) == (1, before);
+                poll_until(&self.host, "the prompt that waits", waits);
+                self.host.poll_background();
+                assert!(waits(&self.host), "{:?}", self.host.job_error(self.window));
+                self.is_the_only_engine(count);
+            }
+
+            /// The `count`th engine after the one warmed up is the one that runs, and no other one is asked for.
+            fn is_the_only_engine(&self, count: usize) {
+                assert_eq!(self.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+                assert_eq!(self.extension.heard("start").len(), 1 + count);
             }
 
             fn sends_to_engine(&self, count: usize) {
@@ -2812,6 +2868,42 @@ mod launch_inputs {
                 self.host.flush_background();
             }
 
+            /// The engine says `event` of the turn of the chat.
+            fn says_of_the_turn(&self, event: &str) {
+                self.extension.request("POST", "/test/event", json!({ "type": event }));
+            }
+
+            fn turn_starts(&self) {
+                self.says_of_the_turn("session.execution.started");
+                let runs = |host: &DesktopHost| {
+                    let snapshot = host.session_snapshot();
+                    snapshot.timelines.values().any(|chat| matches!(chat.status(), ExecutionStatus::Running { .. }))
+                };
+                poll_until(&self.host, "the turn", runs);
+            }
+
+            /// The user takes the only folder that is open for good back on the page of the permissions.
+            fn takes_back(&self, bench: &Bench, folder: &CanonicalDirectory) {
+                let page = self.host.open_window(Surface::Settings).window();
+                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+                self.host.settings_action(page, permissions).unwrap();
+                self.host.flush_background();
+                assert_eq!(self.listed(page), [folder.as_str()]);
+                let taken_back = UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
+                self.host.settings_intent(page, taken_back).unwrap();
+                self.host.flush_background();
+                assert_eq!((self.listed(page), self.host.job_error(page)), (Vec::new(), None));
+                assert!(!on_disk(bench).contains(folder.as_str()), "{}", on_disk(bench));
+            }
+
+            /// What keeps the application going, while a little time passes.
+            fn goes_on(&self, outside: &Outside) {
+                outside.clock.advance_millis(100);
+                self.host.poll_automation_schedule();
+                self.host.poll_background();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
             /// Whether a command the engine starts now writes in `folder`, which it reaches by a variable: no
             /// policy that reads the command line can tell. The kernel decides under the fence the engine was
             /// told of last.
@@ -2836,6 +2928,23 @@ mod launch_inputs {
                     Some(Node::ActionList { entries, .. }) => entries.clone(),
                     _ => Vec::new(),
                 }
+            }
+        }
+
+        /// An automation that is due every hour from now on.
+        #[cfg(target_os = "macos")]
+        fn hourly_brief(outside: &Outside) -> AutomationTask {
+            AutomationTask {
+                id: AutomationId::new("brief").unwrap(),
+                name: String::from("brief"),
+                prompt: String::from("write the brief"),
+                enabled: true,
+                schedule: ScheduleSpec::Interval { every_minutes: 60 },
+                overlap: OverlapPolicy::Skip,
+                catch_up: CatchUpPolicy::SkipMissed,
+                anchor: outside.clock.now_utc(),
+                next_due: None,
+                queued: None,
             }
         }
 
@@ -2909,31 +3018,48 @@ mod launch_inputs {
             assert_eq!(saved.matches(opened.as_str()).count(), saved.matches(&rule).count(), "there is one record");
 
             // Taken back while a turn runs: that one goes on as it began.
-            let event = |of: &str| chat.extension.request("POST", "/test/event", json!({ "type": of }));
-            event("session.execution.started");
-            let runs = |host: &DesktopHost| {
-                let snapshot = host.session_snapshot();
-                snapshot.timelines.values().any(|chat| matches!(chat.status(), ExecutionStatus::Running { .. }))
-            };
-            poll_until(&chat.host, "the turn", runs);
-            let page = chat.host.open_window(Surface::Settings).window();
-            let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
-            chat.host.settings_action(page, permissions).unwrap();
-            chat.host.flush_background();
-            assert_eq!(chat.listed(page), [opened.as_str()]);
-            let taken_back = UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
-            chat.host.settings_intent(page, taken_back).unwrap();
-            chat.host.flush_background();
-            assert_eq!((chat.listed(page), chat.host.job_error(page)), (Vec::new(), None));
-            assert!(!on_disk(&bench).contains(opened.as_str()), "{}", on_disk(&bench));
+            chat.turn_starts();
+            chat.takes_back(&bench, &opened);
             // The next turn waits for the one that runs, and then gets an engine of its own.
-            chat.sends();
-            let waited = Instant::now();
-            poll_until(&chat.host, "some time", |_| waited.elapsed() > Duration::from_millis(300));
-            assert!(chat.writes_in(&opened) && chat.extension.heard("start").len() == 4);
-            event("session.execution.succeeded");
+            chat.sends_after_the_turn(4);
+            assert!(chat.writes_in(&opened), "the turn goes on");
+            chat.says_of_the_turn("session.execution.succeeded");
             chat.reaches_engine(5);
             assert!(!chat.writes_in(&opened), "the user is asked again");
+        }
+
+        /// Nobody is there to say no to what a run does, so one that comes due works in no folder the user
+        /// took back, also while the engine that still has it open is at work.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn an_automation_that_comes_due_does_not_work_in_a_folder_that_was_taken_back() {
+            if !has_sandboxes() {
+                return;
+            }
+            let (bench, outside) = (Bench::new("a6-automation"), Outside::new(CountingEngine::managed()));
+            let mut chat = Asking::new(&bench, &outside);
+            let folders = Folders::of("a6-automation");
+            let opened = folders.make("opened");
+            chat.sends_to_engine(1);
+            chat.answers(&opened, ApprovalAnswer::AllowAlways);
+            chat.host.upsert_automation(hourly_brief(&outside)).unwrap();
+            chat.turn_starts();
+            chat.takes_back(&bench, &opened);
+
+            let reaches = |is: fn(&RunPhase) -> bool| {
+                let deadline = Instant::now() + SOON;
+                while !chat.host.automation_snapshot().unwrap().runs.iter().any(|run| is(&run.phase)) {
+                    assert!(Instant::now() < deadline, "{:?}", chat.host.automation_snapshot());
+                    chat.goes_on(&outside);
+                }
+            };
+            outside.clock.advance_millis(3_600_000);
+            reaches(|phase| *phase == RunPhase::WaitsForEngine);
+            chat.is_the_only_engine(1);
+            assert!(chat.writes_in(&opened), "the turn goes on");
+            chat.says_of_the_turn("session.execution.succeeded");
+            reaches(|phase| matches!(phase, RunPhase::Running { .. } | RunPhase::Succeeded { .. }));
+            assert!(!chat.writes_in(&opened) && chat.extension.heard("start").len() == 1 + 2);
         }
     }
 }

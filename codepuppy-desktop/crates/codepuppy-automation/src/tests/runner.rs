@@ -720,7 +720,7 @@ fn a_run_waits_on_record_until_an_engine_without_what_was_taken_back_takes_it() 
     assert!(matches!(run.phase, RunPhase::Running { .. }) && run.waited_for_engine, "{run:?}");
     assert_eq!((run.slot, run.started_at), (due_at, harness.clock.now_utc()));
     assert_eq!((harness.engine.execution_count(), service.snapshot().runs.len()), (1, 1));
-    assert_eq!(harness.engine.unattended(), [run.staged.clone()]);
+    assert_eq!(harness.engine.unattended(), std::slice::from_ref(&run.staged));
 }
 
 #[test]

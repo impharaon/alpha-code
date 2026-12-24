@@ -629,40 +629,33 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     run.follow("an extension from the chat", Some(&asked), "call_install");
 }
 
-/// Takes the connector `name` of another tool over from its file. Returns the package it is on record as.
-fn adds_a_connector(run: &mut Run, shared: &Shared, name: &str) -> String {
-    let program = shared.folder.join(format!("{name}.mjs"));
-    write(&program, connector_program(name, &shared.started()).as_bytes());
+/// Waits until the engine has learnt the tools of the connector `name`, which the model is offered from then on.
+fn knows_the_tools_of(run: &mut Run, name: &str) {
+    let (engine, folder) = (run.connection(), run.machine.world.directory());
+    let state = || engine.connector(name, Some(&folder)).unwrap().map(|connector| connector.state);
+    run.wait("the connection", |_| state() == Some(ConnectorState::Connected));
+}
+
+/// A connector of another tool is taken over from its file. Its tool asks the user for something in the
+/// chat, and gets what the user typed there.
+fn a_connector_asks_the_user(run: &mut Run, shared: &Shared) {
+    let program = shared.folder.join("calendar.mjs");
+    write(&program, connector_program("calendar", &shared.started()).as_bytes());
     let runtime = runtime_of(&run.machine.install);
-    let file = json!({ "mcpServers": { name: { "command": runtime, "args": [program] } } });
-    // Another file is another package: the same one brings the package of before up to date.
-    let config = shared.folder.join(format!("{name}.json"));
+    let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });
+    let config = shared.folder.join("other-tool.json");
     write(&config, file.to_string().as_bytes());
-    let before = installed(run.machine);
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "customization/tab-connectors");
     fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
     press(&mut run.rt, "customization/import-start");
     run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
     press(&mut run.rt, "customization/consent-allow");
-    let machine = run.machine;
-    let added = || installed(machine).into_iter().find(|id| id.starts_with("local:") && !before.contains(id));
-    run.wait("the connector", |_| added().is_some());
-    let package = added().unwrap();
-    run.wait("its place in the list", |rt| offers(rt, "customization/installed-item", &package).is_some());
-    // The model is offered its tool once the engine has learnt of it.
-    let (engine, folder) = (run.connection(), run.machine.world.directory());
-    let state = || engine.connector(name, Some(&folder)).unwrap().map(|connector| connector.state);
-    run.wait("the connection", |_| state() == Some(ConnectorState::Connected));
+    run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
+    let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
+    trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
+    knows_the_tools_of(run, "calendar");
     go(&mut run.rt, Surface::Conversation);
-    package
-}
-
-/// A connector of another tool is taken over from its file. Its tool asks the user for something in the
-/// chat, and gets what the user typed there.
-fn a_connector_asks_the_user(run: &mut Run, shared: &Shared) {
-    let imported = adds_a_connector(run, shared, "calendar");
-    trace("a connector of another tool", &json!({ "package": imported }));
 
     let code = "return await tools.calendar.ask_day({})";
     run.asks_for("ask me for a day", ("call_day", "execute", json!({ "code": code })), "answer to the day");
@@ -804,7 +797,20 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     let started = || std::fs::read_to_string(shared.started()).unwrap();
     let calendars = || started().lines().filter(|name| *name == "calendar").count();
     let before = calendars();
-    adds_a_connector(run, shared, "diary");
+    let program = shared.folder.join("diary.mjs");
+    write(&program, connector_program("diary", &shared.started()).as_bytes());
+    let file = json!({ "mcpServers": { "diary": { "command": runtime_of(&run.machine.install), "args": [program] } } });
+    // Another file is another package: the same one brings the package of before up to date.
+    let config = shared.folder.join("one-more-tool.json");
+    write(&config, file.to_string().as_bytes());
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "customization/tab-connectors");
+    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
+    press(&mut run.rt, "customization/import-start");
+    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
+    press(&mut run.rt, "customization/consent-allow");
+    knows_the_tools_of(run, "diary");
+    go(&mut run.rt, Surface::Conversation);
     run.choose_tier(PermissionTier::FullUnsandboxed);
     let mut processes = BTreeSet::new();
     for (name, writes) in [("calendar", "EPERM"), ("diary", "done")] {

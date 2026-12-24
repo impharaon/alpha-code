@@ -100,14 +100,14 @@ UPSTREAM_PATHS="packages"
 
 # carve-out:Code Puppy 自有的 workspace 包 —— `origin/dev` 里**根本没有**这些路径
 # (ADR-004 后果②:新增 workspace 包必然改写根 bun.lock;ADR-016 前端接管;REQ-224 契约消费者;
-# `codepuppy-kernel` 插件包内核(ADR-052)。`#1668` 的五个冻结前端落点 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}`
+# `codepuppy-kernel` 插件包内核(ADR-052);`codepuppy-engine-native` 受管引擎的 Rust AI SDK 模块(ADR-061)。`#1668` 的五个冻结前端落点 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}`
 # 已随 ADR-056 删除(#1911,已落 origin/alpha),自 `#1912` 起从清单拿掉 —— 包都不在了,留着豁免只是空白支票)。
 # 为什么是整包豁免、而不是走 ADR-043 的逐文件谓词:那个谓词要求每个文件**自报家门**
 # (`codepuppy-*` 命名或写一行 marker),而这些包里成千上万个文件全归 Code Puppy 管 —— 逐文件登记
 # 只会把「改自己的代码」变成一道恒红门。
 # **这张清单由下面的运行期自检逐条对着上游镜像验一遍**:把一个真上游包写进来,是绕开整道门
 # 最便宜的一步(一行配置换一整个包的豁免),它不能只靠人看。
-CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-kernel"
+CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-kernel codepuppy-engine-native"
 
 # `#1668`:原来的 carve-out ②(ROUNDTRIP_PACKAGES="app ui")已撤。`packages/{app,ui}` 是上游 2.x 原样、
 # Code Puppy 不用(前端在 packages/ui-mac,ADR-056),是普通上游路径,本门照常判。

@@ -1,0 +1,41 @@
+# The official Rust AI SDK as a Node-API module of the managed engine (DESIGN-codepuppy-native-upgrade §4.4, §6.11).
+# A workspace of its own: the desktop never links it, and upstream's packages/ai-rs stays as it came.
+[package]
+name = "codepuppy-engine-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No default feature: none of them would bring the HTTP client, so this module has nothing to send a request with.
+opencode-ai = { path = "../ai-rs/crates/opencode-ai", default-features = false, features = ["anthropic", "minimax", "moonshot", "openai-compatible"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+# The numbers in the arguments of a tool are those the model wrote, to the last digit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -45,6 +45,7 @@ use codepuppy_engine::{
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::package_managers::Destination;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -183,6 +184,11 @@ pub trait EngineLivePort: Send + Sync {
     /// may not write in. Never on the UI thread.
     fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
         self.open_directory(project, limit);
+    }
+    /// Where what `asked` installs from the project `_cwd` goes, as the package manager says it, for the card that asks
+    /// the user. The approval opens that folder for this one command. Never on the UI thread.
+    fn destinations(&self, _asked: &EngineApproval, _cwd: &CanonicalDirectory) -> Vec<Destination> {
+        Vec::new()
     }
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
@@ -1700,6 +1706,12 @@ impl LazyEngine {
         limit: Duration,
     ) -> DirectoryOpened {
         self.open_directories(generation, std::slice::from_ref(directory), limit)
+    }
+
+    /// Where what `asked` installs goes. See [`EngineLivePort::destinations`].
+    pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
+        self.on_live_of(asked.fence.engine_generation, "permissions.install", |live| live.destinations(asked, cwd))
+            .unwrap_or_default()
     }
 
     /// Gives the running engine of `purpose` the credentials that count now. See

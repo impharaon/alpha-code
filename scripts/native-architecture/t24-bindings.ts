@@ -1603,7 +1603,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         'assert!(planted.starts_with("1 [") && planted.contains("allow"),',
         "let asked = run.card();",
-        'assert!(!marker.exists(), "it did not run");',
+        'assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");',
       ],
     },
     seen: ["fingerprint", "StaleFence"],
@@ -1639,7 +1639,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "what_is_planted_in_the_engine_allows_nothing",
       says: [
         '"insert into permission(id, project_id, action, resource, time_created, time_updated)',
-        'assert!(!marker.exists(), "it did not run");',
+        'assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");',
       ],
     },
     says: { closure: "引擎的库", gap: "库里的其他记录" },

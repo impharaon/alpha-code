@@ -694,8 +694,13 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
     let asked = run.card();
     assert_eq!((asked.action.as_str(), asked.resources.as_slice()), ("shell", [command].as_slice()));
     press(&mut run.rt, &card("deny"));
+    // A refusal ends the turn. The model hears of it with the next prompt.
+    run.wait("the refusal", |rt| element(rt, &card("deny")).is_none());
+    run.idle("the end of the turn");
+    assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");
+    run.send("go on without it");
     run.answered("answer to a refusal");
-    assert!(!marker.exists(), "it did not run");
+    assert!(run.told().contains("The user declined this tool call"));
     run.follow("planted approvals", Some(&asked), "call_planted");
 }
 

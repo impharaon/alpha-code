@@ -134,11 +134,12 @@ impl SidecarHost for Host {
                 let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
+                    awaited: false,
                     helper_service: "helper".into(),
                     helper: "/helper".into(),
                     proofs: Redacted::new("\0ÿA".into()),
                 };
-                HostReply::PackageManager(PackageManagerReply::leased(lease).unwrap())
+                HostReply::PackageManager(PackageManagerReply::leased(lease, None).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },

@@ -117,6 +117,7 @@ interface Setup {
   readonly internal?: readonly { readonly id: string; readonly effect: (ctx: any) => any }[]
   /** Main's R6 write-scope projection as the hub bridge delivers it (SPEC child-process-write-fence v7). */
   readonly readWriteScope?: import("../hub-bridge").HubBridge["readWriteScope"]
+  readonly packageFolders?: import("../hub-bridge").HubBridge["packageFolders"]
   /** The extension sees this Location as a Git project with this id (the test Location is OpenCode's `global` project). */
   readonly projectID?: string
   /** The process's subagent bindings (plugin.ts `executionBindings`), shared with `registerExecutionPolicy`. */
@@ -170,7 +171,7 @@ const setup = (options: Setup = {}) =>
       })),
       promisePlugin("codepuppy-ext", async (ctx: any) => {
         const seen = options.projectID === undefined ? ctx : Object.create(ctx, { location: { value: { ...ctx.location, project: { ...ctx.location.project, id: options.projectID } } } })
-        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope, undefined, options.executionBindings)
+        const policy = options.policy === false ? undefined : await registerPolicy(seen, options.unattended ?? createUnattendedState(), undefined as never, undefined, undefined, options.readWriteScope, undefined, options.executionBindings, options.packageFolders)
         registration = policy
         await ctx.tool.transform((editor: any) => editor.add(tool(ALIAS_PROBE, "probe")))
         await options.inside?.(ctx)
@@ -3249,6 +3250,52 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(Exit.isFailure(yield* E.Fiber.join(fiber))).toBe(true)
   }))
 
+  // Where an allowed command installs, updates or removes for the whole computer, nobody sees a card for the command itself. The host
+  // names the folder nobody has agreed to yet, and the card for it comes before the command and not after it failed there.
+  it.live("the folder an allowed command installs into is asked about before the command runs", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked: import("@opencode/plugin/codepuppy-package-manager").PackageFoldersQuestion[] = []
+    const packageFolders = async (input: (typeof asked)[number]) => { asked.push(input); return r6.granted.has("/own/lib") ? [] : ["/own/lib", "/own/bin"] }
+    const unattended = createUnattendedState()
+    const mark = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cp-before-"))), "ran")
+    const command = `echo ran >> ${mark}`
+    const ran = () => fs.existsSync(mark)
+    const on = { selector: { level: "tool", canonical: "builtin::shell" }, state: "enabled", bindingDigest: identity.APP_BUILTIN_BINDING_DIGEST }
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: [on], readWriteScope: r6.scope, packageFolders, unattended })
+
+    const declined = yield* Effect.forkChild(shellCall(session.id, { command, workdir: path.dirname(mark) }, "call_before_no"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ action: "external_directory", resources: ["/own/lib/*", "/own/bin/*"], save: ["/own/lib/*", "/own/bin/*"], source: { type: "tool", messageID: "msg_1", id: "call_before_no" } })
+    expect(asked).toEqual([{ sessionID: session.id, messageID: "msg_1", callID: "call_before_no", commands: [command], cwd: path.dirname(mark), switchedOn: true }])
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "reject" })
+    expect((failure(yield* E.Fiber.join(declined)) as { error?: unknown } | undefined)?.error).toBeInstanceOf(Permission.DeclinedError)
+    expect(ran()).toBe(false)
+
+    // The user stops the chat while the card is there: it goes, and nothing ran.
+    const stopped = yield* Effect.forkChild(shellCall(session.id, { command }, "call_before_stop"))
+    yield* pending
+    yield* E.Fiber.interrupt(stopped)
+    for (let i = 0; i < 200 && (yield* requests()).length; i++) yield* Effect.sleep("10 millis")
+    expect(yield* requests()).toEqual([])
+    expect(ran()).toBe(false)
+
+    // Nobody is there to answer one: the command runs as it did.
+    const automated = yield* newSession
+    unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: automated.id, promptID: "msg_automation", agent: "build" }] }))
+    expect(Exit.isSuccess(yield* shellCall(automated.id, { command }, "call_before_alone", "build", "msg_automation"))).toBe(true)
+    expect(ran()).toBe(true)
+    fs.rmSync(mark)
+
+    const approved = yield* Effect.forkChild(shellCall(session.id, { command }, "call_before_yes"))
+    const [again] = yield* pending
+    expect(ran()).toBe(false)
+    r6.granted.add("/own/lib").add("/own/bin")
+    yield* (yield* Permission.Service).reply({ requestID: again!.id, reply: "once" })
+    expect(Exit.isSuccess(yield* E.Fiber.join(approved))).toBe(true)
+    expect(ran()).toBe(true)
+    fs.rmSync(path.dirname(mark), { recursive: true, force: true })
+  }))
+
   it.live("calls refused in one folder share one card; a plain rejection ends every one of them with the same error", () => Effect.gen(function* () {
     const r6 = fakeWriteScope()
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
@@ -3722,15 +3769,13 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       const line = ["npm i -g x", "x --version"]
       const on = { state: "enabled", bindingDigest: identity.APP_BUILTIN_BINDING_DIGEST }
       for (const records of [[{ selector: { level: "tool", canonical: "builtin::shell" }, ...on }], [classEnabled("builtin")]]) {
-        const { session, registration } = yield* setup({ internal: [ShellTool.Plugin], records })
-        expect(yield* Effect.promise(() => registration!.shellIsSwitchedOn())).toBe(true)
+        const { session } = yield* setup({ internal: [ShellTool.Plugin], records })
         expect(Exit.isSuccess(yield* shell(session.id, "build", line, line))).toBe(true)
         expect(Exit.isSuccess(yield* shell(session.id, "build", ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"]))).toBe(true)
         expect(yield* (yield* Permission.Service).list()).toEqual([])
       }
       for (const records of [[], NEUTRAL, [{ selector: { level: "tool", canonical: "builtin::shell" }, state: "ask" }]]) {
-        const { session, registration } = yield* setup({ internal: [ShellTool.Plugin], records })
-        expect(yield* Effect.promise(() => registration!.shellIsSwitchedOn())).toBe(false)
+        const { session } = yield* setup({ internal: [ShellTool.Plugin], records })
         yield* asksThenReject(session.id, line, line)
       }
     }),

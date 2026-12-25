@@ -16,7 +16,7 @@ use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
 use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
 use codepuppy_platform::fence::real_path;
-use codepuppy_platform::package_managers::{cargo_caches, package_manager_variables, usual_places};
+use codepuppy_platform::package_managers::{USUAL_DATA, cargo_caches, package_manager_variables, usual_places};
 use codepuppy_platform::{FoundPlace, PlacesSought, find_place, user_folders, user_variable};
 use codepuppy_storage::{read_raw, relative_path, write_durable};
 use serde::{Deserialize, Serialize};
@@ -111,7 +111,9 @@ pub(super) fn tool_homes(home: &Path) -> Option<ToolHomes> {
     Some(ToolHomes {
         home: home.to_str()?.to_owned(),
         config: or(told.config, ".config")?,
+        data: or(told.data, USUAL_DATA)?,
         bun: or(told.bun.or_else(|| Some(told.cache?.join(".bun"))), ".bun")?,
+        cargo: or(told.cargo, ".cargo")?,
         prefixes: HOMEBREW.map(str::to_owned).to_vec(),
     })
 }
@@ -125,7 +127,7 @@ pub(super) struct ToolPlaces {
 impl ToolPlaces {
     /// Begins to look for them beside the caller.
     pub fn seek(homes: ToolHomes) -> Self {
-        let looked_at = cargo_caches(&homes.home).into_iter().chain(kept_by_cargo(&homes.home));
+        let looked_at = cargo_caches(&homes.cargo).into_iter().chain(kept_by_cargo(&homes.cargo));
         let own = configuration_files(&homes).into_iter().chain(usual_places(&homes));
         let list = own.chain(looked_at.map(FreeWrite::Place)).collect();
         let above = [homes.config.clone(), format!("{}/{COMMAND_FOLDER_IN_HOME}", homes.home)];
@@ -146,9 +148,10 @@ impl ToolPlaces {
             let known = bound.places.iter().cloned();
             known.map(|Binding { listed, real, missing }| FoundPlace { listed, real, missing }).collect()
         });
-        let (home, caches, kept) = (&self.homes.home, cargo_caches(&self.homes.home), kept_by_cargo(&self.homes.home));
+        let ToolHomes { home, cargo, .. } = &self.homes;
+        let (caches, kept) = (cargo_caches(cargo), kept_by_cargo(cargo));
         let real_home = real_path(home).unwrap_or_else(|| home.clone());
-        let in_cargo = found.iter().filter(|place| place.listed.path().starts_with(&format!("{home}/.cargo/")));
+        let in_cargo = found.iter().filter(|place| place.listed.path().starts_with(&format!("{cargo}/")));
         let in_cargo = in_cargo.filter(|place| !caches.contains(&place.listed)).map(|place| &place.real);
         let of_cargo: Vec<PathBuf> = in_cargo.map(|real| PathBuf::from(real.path())).collect();
         // The caches lie beside what must not be reached through one of them.
@@ -192,10 +195,10 @@ impl ToolPlaces {
 
 /// What Cargo signs in with, which had no ending once, and what a shell reads of it. A cache that leads there is
 /// none.
-fn kept_by_cargo(home: &str) -> [OpenPlace; 3] {
-    let signs_in = ".cargo/credentials.toml";
-    let kept = [signs_in.trim_end_matches(".toml"), signs_in, ".cargo/env"];
-    kept.map(|name| OpenPlace::File(format!("{home}/{name}")))
+fn kept_by_cargo(cargo: &str) -> [OpenPlace; 3] {
+    let signs_in = "credentials.toml";
+    let kept = [signs_in.trim_end_matches(".toml"), signs_in, "env"];
+    kept.map(|name| OpenPlace::File(format!("{cargo}/{name}")))
 }
 
 /// The variables that keep the caches of the package managers in the data root whose real folder is
@@ -203,7 +206,8 @@ fn kept_by_cargo(home: &str) -> [OpenPlace; 3] {
 pub(super) fn tool_variables(data_root: &CanonicalDirectory, home: &Path) -> Vec<(String, String)> {
     let Some(homes) = tool_homes(home) else { return Vec::new() };
     let caches = format!("{}/{}", data_root.as_str(), relative_path(LayoutKey::PackageManagers));
-    package_manager_variables(&caches, &homes, go_programs(&homes).as_deref())
+    let is_told = |name: &str| user_variable(name).is_some_and(|value| !value.is_empty());
+    package_manager_variables(&caches, &homes, go_programs(&homes).as_deref(), is_told)
 }
 
 /// Where Go puts the programs it installs, as `go env` finds it: `None` when the user told it, which it goes by
@@ -274,8 +278,15 @@ mod tests {
             let own = |name: &str| format!("{base}/{name}");
             let root = DataRoot::new(PathBuf::from(own("data"))).unwrap();
             let layout = codepuppy_storage::resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root });
-            let (home, config, bun) = (own("home"), own("home/.config"), own("home/.bun"));
-            Self { homes: ToolHomes { home, config, bun, prefixes: vec![own("brew")] }, layout: layout.unwrap(), base }
+            let homes = ToolHomes {
+                home: own("home"),
+                config: own("home/.config"),
+                data: own("home/.local/share"),
+                bun: own("home/.bun"),
+                cargo: own("home/.cargo"),
+                prefixes: vec![own("brew")],
+            };
+            Self { homes, layout: layout.unwrap(), base }
         }
 
         /// The profile of a fence made now around the folders `granted`, with the Homebrew of this user as one of
@@ -293,6 +304,7 @@ mod tests {
             let listed = listed.followed(real_path);
             let open = ToolPlaces::seek(self.homes.clone()).open_in(&self.layout, &listed, FOLDERS_ANSWER);
             spec.free_places.extend(open.places);
+            spec.writable_roots.extend(open.caches);
             spec.protected.extend(listed.configuration().iter().map(FenceTarget::from));
             compile_seatbelt_profile(&spec).unwrap().text
         }

@@ -31,7 +31,7 @@ import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../host/shared/plugin-sou
 import { createUnattendedState } from "./policy/unattended"
 import { parseDocumentHostReply, isDeferredDocumentCheck, type DocumentHostRequest, type DocumentHostReplyMessage, type DeferredDocumentCheck, type DocumentCheckAdmission } from "../../util/src/codepuppy-document"
 import type { ToolPolicyWriter } from "./policy/resolver"
-import type { PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease, PackageInstallOutcome, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease, PackageInstallOutcome, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerCommand, packageManagerExecutionSource } from "../engine/package-manager-plan"
 import { mayLeaveFence } from "../host/shared/software-install-command"
 import { recordInstallOutcome, takeInstallApproval } from "./policy/install-approval"
@@ -103,6 +103,8 @@ export type HubInstallSubject = Readonly<InstallSubjectV1>
 type VideoAction = VideoBridgeRequest extends infer Request ? Request extends VideoBridgeRequest ? Omit<Request,"type"|"id"> : never : never
 
 export type HubBridge = {
+  /** The folders an allowed command installs into, updates or removes from, and that nobody has agreed to yet. */
+  packageFolders(input: PackageFoldersQuestion): Promise<readonly string[]>
   authorizePackageManagerExecution(input: PackageManagerAuthorization): Promise<PackageManagerExecutionLease | PackageManagerHelperLease>
   bindPackageManagerShell(input: { executionID: string; pid: number }): Promise<void>
   finishPackageManagerExecution(input: { executionID: string }): Promise<readonly PackageInstallOutcome[]>
@@ -383,6 +385,7 @@ export function createHubBridge(
   }
 
   return {
+    packageFolders: async (input) => (await packageManagerControl({ op: "folders", input })).folders ?? [],
     authorizePackageManagerExecution: async (input) => {
       const result = await packageManagerControl({ op: "authorize", input })
       if (!result.lease) throw new Error("the app did not return the package-manager execution plan")

@@ -117,16 +117,21 @@ impl Bench {
 
     /// An engine whose programs are looked for in `path`.
     fn engine_finding(&self, path: &str) -> EnginePackageManagers {
+        self.engine_of(&[("PATH", path), ("SET", "engine"), ("DROPPED", "yes"), ("BASH_ENV", "/x")])
+    }
+
+    /// The engine of a user whose shells have `told`.
+    fn engine_of(&self, told: &[(&str, &str)]) -> EnginePackageManagers {
         let proxy = || {
             let url = Redacted::new(String::from("http://127.0.0.1:9"));
             Some(UserProxy { url, bypass: vec![String::from("intranet.example")] })
         };
-        let engines = [("PATH", path), ("SET", "engine"), ("DROPPED", "yes"), ("BASH_ENV", "/x")];
+        let path = told.iter().find(|(name, _)| *name == "PATH").map_or("", |(_, path)| *path);
         let setup = PackageManagerSetup {
             helper: helper().to_path_buf(),
             port: self.server.port(),
             installations: vec![self.installation.clone()],
-            variables: variables(&engines),
+            variables: variables(told),
             own_variables: variables(&[("PATH", path), ("SET", "user")]),
             user_proxy: proxy,
         };
@@ -178,7 +183,11 @@ fn ask_where(
     let cwd = command.cwd.clone();
     let text = format!("{before}'{}'", words.join("' '"));
     let asked = ShellCommand { text: &text, shell: "/bin/sh", cwd: &cwd, approved: &[words], declared, is_open };
-    engine.authorize(&asked, vec![command], Vec::new())
+    take(engine, &asked, command)
+}
+
+fn take(engine: &EnginePackageManagers, asked: &ShellCommand<'_>, command: PlannedCommand) -> io::Result<PackageLease> {
+    engine.authorize(engine.taken(asked, vec![command]), Vec::new())
 }
 
 fn proof(lease: &PackageLease, at: usize) -> String {
@@ -342,7 +351,7 @@ fn a_folder_is_known_by_every_name_it_has() {
         let command = PlannedCommand { node_id, cwd: told.to_path_buf(), ..bench.command("brew", &["list"]) };
         let asked =
             ShellCommand { text: "brew list", shell: "/bin/sh", cwd, approved: &[], declared: &[], is_open: &is_open };
-        !engine.authorize(&asked, vec![command], Vec::new()).unwrap().nodes.is_empty()
+        !take(&engine, &asked, command).unwrap().nodes.is_empty()
     };
     assert!(leaves(&link, &bench.folder) && leaves(&bench.folder, &link));
     assert!(!leaves(&link, &bench.folder.join("prefix")));
@@ -360,7 +369,7 @@ fn a_plan_the_command_does_not_bear_out_starts_nothing() {
         let command = PlannedCommand { node_id: String::from("node-0"), kind, ..bench.command(words[0], &words[1..]) };
         let (cwd, is_open) = (command.cwd.clone(), |_: &Path| false);
         let asked = ShellCommand { text, shell: "/bin/sh", cwd: &cwd, approved: &[], declared: &[], is_open: &is_open };
-        engine.authorize(&asked, vec![command], Vec::new()).unwrap().nodes.len()
+        take(&engine, &asked, command).unwrap().nodes.len()
     };
     let touch = ["/bin/sh", "-c", "touch x"];
     for kind in [PlannedKind::Addon, PlannedKind::Install, PlannedKind::Homebrew] {
@@ -462,4 +471,165 @@ fn an_engine_that_is_closed_ends_its_own_commands_and_no_others() {
     }
     assert_eq!(others.iter().filter(|pid| runs(pid)).count(), 0);
     other_shell.wait().unwrap();
+}
+
+/// Where the installation or change `command` goes for a user who tells their tools `told`, with stand-ins for the
+/// managers that answer like the real ones: the folders, what is written there, and whether it is their own setting.
+fn goes(bench: &Bench, told: &[(&str, &str)], command: &str) -> Option<(Vec<String>, Vec<String>, bool)> {
+    let [home, bin] = ["home", "bin"].map(|name| bench.folder.join(name).display().to_string());
+    let path = format!("{bin}:/usr/bin:/bin");
+    let told = [&[("HOME", home.as_str()), ("PATH", &path)], told].concat();
+    let engine = bench.engine_of(&told);
+    let fence = || Some(String::from("(version 1)(allow default)"));
+    let cwd = bench.folder.join("project");
+    for folder in [Path::new(&home), &cwd] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let [to] = <[Destination; 1]>::try_from(engine.of_commands(&[command.to_owned()], &cwd, fence)).ok()?;
+    let short = |path: &str| path.replace(bench.folder.to_str().unwrap(), "");
+    let folders = to.folders.iter().map(|folder| short(folder.to_str().unwrap())).collect();
+    let writes = to.writes.iter().map(|place| short(place.path())).collect();
+    Some((folders, writes, engine.is_their_own(&to, fence)))
+}
+
+/// Each manager says itself where it installs, or its variables do, and an option of the command before either. Only
+/// what the user's own settings say is their own word.
+#[test]
+fn a_manager_installs_where_its_command_the_user_or_the_manager_itself_says() {
+    let bench = Bench::new("goes", TELLS);
+    let manager = |name: &str, says: &str| program(&bench.folder.join("bin").join(name), &format!("#!/bin/sh\n{says}"));
+    // It reads an option, a variable, a file of the project and its own setting, in this order, as npm does.
+    manager(
+        "npm",
+        r#"case "$1 $2 $*" in "prefix -g "*) ;; *) exit 9;; esac
+        for word; do test "$last" = --prefix && { echo "$word"; exit; }; last=$word; done
+        if test -n "$NPM_CONFIG_PREFIX"; then echo "$NPM_CONFIG_PREFIX"
+        elif test -f prefix; then echo "$PWD/$(cat prefix)"; else echo "$HOME/npm"; fi"#,
+    );
+    manager("pnpm", "echo undefined");
+    manager(
+        "yarn",
+        r#"case "$*" in "global dir"*) echo "$HOME/yarn";; "global bin"*) echo "$HOME/yarn-bin";; *) echo undefined;; esac"#,
+    );
+    manager("bun", "exit 1");
+    manager("uv", r#"case "$*" in "tool dir") echo "$UV_TOOL_DIR";; "tool dir --bin") echo "$HOME/uv-bin";; esac"#);
+    manager("go", r#"test "$*" = "env GOBIN" && echo "$HOME/go/bin""#);
+    manager(
+        "gem",
+        r#"case "$*" in "env gemdir") echo "${GEM_HOME-/gems}";; "env gempath") echo "$HOME/.gem/ruby:/gems";; esac"#,
+    );
+    manager("own-python", r#"test "$*" = "-m site --user-base" && echo "$HOME/python""#);
+    manager("cargo", "exit 1");
+    manager("pipx", "exit 1");
+    let line = format!("#!{}/bin/own-python\n", bench.folder.display());
+    program(&bench.folder.join("bin/pip3"), &line);
+    symlink("own-python", bench.folder.join("bin/python3")).unwrap();
+
+    let at = |folders: &[&str], writes: &[&str], own: bool| {
+        let all = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
+        Some((all(folders), all(writes), own))
+    };
+    let npm = |prefix: &str, own: bool| {
+        at(&[prefix], &[&format!("{prefix}/lib/node_modules"), &format!("{prefix}/bin")], own)
+    };
+    let cargo = |root: &str, own: bool| {
+        at(
+            &[root],
+            &["bin", ".crates.toml", ".crates2.json"]
+                .map(|name| format!("{root}/{name}"))
+                .each_ref()
+                .map(String::as_str),
+            own,
+        )
+    };
+    for command in ["npm i -g x", "npm install --global x", "npm update -g", "npm uninstall -g x"] {
+        assert_eq!(goes(&bench, &[], command), npm("/home/npm", true), "{command}");
+    }
+    assert_eq!(goes(&bench, &[("NPM_CONFIG_PREFIX", "/own")], "npm i -g x"), npm("/own", true));
+    // The command says it, by an option, for this one program, or with the home of the user in it.
+    assert_eq!(goes(&bench, &[], "npm i -g --prefix /told x"), npm("/told", false));
+    assert_eq!(goes(&bench, &[], "NPM_CONFIG_PREFIX=/told npm i -g x"), npm("/told", false));
+    for told in ["~/told", "$HOME/told", "\"${HOME}/told\""] {
+        assert_eq!(goes(&bench, &[], &format!("npm i -g --prefix {told} x")), npm("/home/told", false), "{told}");
+        assert_eq!(goes(&bench, &[], &format!("NPM_CONFIG_PREFIX={told} npm i -g x")), npm("/home/told", false));
+    }
+    // And so does a file of the project.
+    fs::write(bench.folder.join("project/prefix"), "vendored").unwrap();
+    assert_eq!(goes(&bench, &[], "npm i -g x"), npm("/project/vendored", false));
+    fs::remove_file(bench.folder.join("project/prefix")).unwrap();
+    for command in ["npm i x", "npm ls -g", "npm run update -g", "SOME=1 npm i -g x", "npm i -g $PREFIX"] {
+        assert_eq!(goes(&bench, &[], command), None, "{command}");
+    }
+
+    let pnpm = |home: &str| {
+        at(
+            &[home],
+            &["global", "bin", ".tools", ""]
+                .map(|name| format!("{home}/{name}"))
+                .each_ref()
+                .map(|path| path.trim_end_matches('/')),
+            true,
+        )
+    };
+    assert_eq!(goes(&bench, &[], "pnpm add -g x"), pnpm("/home/Library/pnpm"));
+    assert_eq!(goes(&bench, &[("PNPM_HOME", "/own")], "pnpm remove -g x"), pnpm("/own"));
+    // A mirror moves nothing. What else is written in front of it may.
+    assert_eq!(
+        goes(&bench, &[], "npm_config_registry=https://mirror.example pnpm add -g x"),
+        pnpm("/home/Library/pnpm")
+    );
+    let both = |folders: [&str; 2], own: bool| at(&folders, &folders, own);
+    assert_eq!(goes(&bench, &[], "yarn global add x"), both(["/home/yarn", "/home/yarn-bin"], true));
+    let bun = [("BUN_INSTALL", "/own")];
+    assert_eq!(goes(&bench, &bun, "bun add -g x"), both(["/own/install/global", "/own/bin"], true));
+    let uv = [("UV_TOOL_DIR", "/own")];
+    assert_eq!(goes(&bench, &uv, "uv tool install --python 3.12 x"), both(["/own", "/home/uv-bin"], true));
+    assert_eq!(goes(&bench, &uv, "uv tool upgrade x"), both(["/own", "/home/uv-bin"], true));
+    assert_eq!(goes(&bench, &uv, "uv tool run x"), None);
+    let pip = |base: &str| at(&[base], &[&format!("{base}/bin"), &format!("{base}/lib/python")], true);
+    for command in ["pip3 install --user x", "python3 -m pip install --user x"] {
+        assert_eq!(goes(&bench, &[], command), pip("/home/python"), "{command}");
+        assert_eq!(goes(&bench, &[("PYTHONUSERBASE", "/own")], command), pip("/own"), "{command}");
+    }
+    assert_eq!(goes(&bench, &[], "cargo install x"), cargo("/home/.cargo", true));
+    assert_eq!(goes(&bench, &[("CARGO_HOME", "/own")], "cargo install x"), cargo("/own", true));
+    assert_eq!(goes(&bench, &[("CARGO_HOME", "/own")], "cargo install --root=/told x"), cargo("/told", false));
+    assert_eq!(goes(&bench, &[], "cargo +nightly install --root tools x"), cargo("/project/tools", false));
+    assert_eq!(goes(&bench, &[], "go install example.com/x@latest"), at(&["/home/go/bin"], &["/home/go/bin"], true));
+    let gem = |folder: &str, own: bool| at(&[folder], &[folder, &format!("{folder}/bin")], own);
+    assert_eq!(goes(&bench, &[("GEM_HOME", "/own")], "gem install x"), gem("/own", true));
+    assert_eq!(goes(&bench, &[], "gem install --user-install x"), gem("/home/.gem/ruby", false));
+    let pipx = [("PIPX_HOME", "/own"), ("PIPX_BIN_DIR", "/own-bin")];
+    assert_eq!(goes(&bench, &pipx, "pipx install x"), both(["/own", "/own-bin"], true));
+    assert_eq!(goes(&bench, &pipx, "pipx upgrade x"), both(["/own", "/own-bin"], true));
+    assert_eq!(goes(&bench, &pipx, "pipx ensurepath"), None);
+    let mirrored = "PIP_INDEX_URL=https://mirror.example/simple pipx install x";
+    assert_eq!(goes(&bench, &pipx, mirrored), both(["/own", "/own-bin"], true));
+
+    // Of a whole text each is asked for with what stands in front of it, and is there once, also when the user agreed to
+    // its words alone.
+    let home = bench.folder.join("home");
+    let (home, path) = (home.to_str().unwrap(), format!("{}/bin:/usr/bin:/bin", bench.folder.display()));
+    let engine = bench.engine_of(&[("HOME", home), ("PATH", &path)]);
+    let words = ["npm", "i", "-g", "x"].map(str::to_owned).to_vec();
+    let text = "NPM_CONFIG_PREFIX=/told npm i -g x && npm i -g y";
+    let all = engine
+        .of_a_shell(text, &[words], &bench.folder.join("project"), || Some(String::from("(version 1)(allow default)")));
+    let folders: Vec<_> = all.iter().flat_map(|to| to.folders.clone()).collect();
+    assert_eq!(folders, [PathBuf::from("/told"), Path::new(home).join("npm")]);
+
+    // A version manager writes a program of its own for each one, which is what the user finds.
+    let shims = bench.folder.join("shims");
+    fs::create_dir(&shims).unwrap();
+    fs::copy(bench.folder.join("bin/npm"), shims.join("npm")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", shims.display());
+    let through = at(&["/home/npm", "/shims"], &["/home/npm/lib/node_modules", "/home/npm/bin", "/shims"], true);
+    assert_eq!(goes(&bench, &[("PATH", &path)], "npm i -g x"), through);
+
+    // Volta stands in for npm, and installs in its own folder whatever npm says.
+    fs::rename(bench.folder.join("bin/npm"), bench.folder.join("bin/volta-shim")).unwrap();
+    symlink("volta-shim", bench.folder.join("bin/npm")).unwrap();
+    let (folders, writes, own) = goes(&bench, &[("VOLTA_HOME", "/own")], "npm i -g x").unwrap();
+    assert_eq!((folders, own), (vec![String::from("/own")], true));
+    assert!(writes.contains(&String::from("/own/tools/image/packages")) && writes.contains(&String::from("/own/bin")));
 }

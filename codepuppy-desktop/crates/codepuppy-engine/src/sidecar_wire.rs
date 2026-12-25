@@ -59,11 +59,11 @@ pub use launch::{
 };
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-    PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason, PackageManagerControl,
-    PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile, SkillFrontmatter,
-    SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest, VideoSensitivity,
-    VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
+    PackageFoldersQuestion, PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason,
+    PackageManagerControl, PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction,
+    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile,
+    SkillFrontmatter, SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest,
+    VideoSensitivity, VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
 };
 
 use execution::{

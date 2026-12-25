@@ -17,17 +17,18 @@ import type { PackageAuthorizationResultV1, DockerStateV1, SourceSearchResultV1,
 import { parseImageReference, validConnectorApp, validConnectorSetup } from "@codepuppy/kernel"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
-import type { PackageInstallOutcome, PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageFoldersQuestion, PackageInstallOutcome, PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease } from "@opencode/plugin/codepuppy-package-manager"
 
 export const PACKAGE_MANAGER_CANCEL_REASONS = ["cancelled", "timeout", "engine-disconnected", "app-quitting"] as const
 export type PackageManagerCancelReason = typeof PACKAGE_MANAGER_CANCEL_REASONS[number]
 export type PackageManagerControl =
+  | { op: "folders"; input: PackageFoldersQuestion }
   | { op: "authorize"; input: PackageManagerAuthorization }
   | { op: "bind"; executionID: string; pid: number }
   | { op: "finish"; executionID: string }
   | { op: "cancel"; executionID: string; reason: PackageManagerCancelReason }
 export type PackageManagerControlRequest = { type: "codepuppy.package-manager.request"; id: number; request: PackageManagerControl }
-export type PackageManagerControlReply = { type: "codepuppy.package-manager.reply"; id: number; result: { ok: true; lease?: PackageManagerExecutionLease | PackageManagerHelperLease; installs?: readonly PackageInstallOutcome[] } | { ok: false; error: "unavailable" } }
+export type PackageManagerControlReply = { type: "codepuppy.package-manager.reply"; id: number; result: { ok: true; lease?: PackageManagerExecutionLease | PackageManagerHelperLease; installs?: readonly PackageInstallOutcome[]; folders?: readonly string[] } | { ok: false; error: "unavailable" } }
 /** The Electron host, which plans the command and writes its source itself. */
 export type PackageManagerControlHandler = (request: PackageManagerControl) => Promise<{ ok: true; lease?: PackageManagerExecutionLease } | { ok: false; error: "unavailable" }>
 import { documentRecord, isDocumentRuntimeState, isDocumentRuntimeVerifyRef, isDocumentRuntimeVerifyTask, isDocumentRuntimeVerifyReceipt, type DocumentRuntimeState, type DocumentRuntimeVerifyRef, type DocumentRuntimeVerifyTask, type DocumentRuntimeVerifyReceipt } from "../../../util/src/codepuppy-document"
@@ -1165,6 +1166,13 @@ export function parsePackageManagerControlRequest(value: unknown): PackageManage
     if (input.plan !== undefined && !(Array.isArray(input.plan) && input.plan.every(isPlannedNode))) return
     return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PackageManagerAuthorization })
   }
+  if (request.op === "folders") {
+    const input = request.input
+    const keys = ["sessionID", "messageID", "callID", "cwd"] as const
+    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "commands", ...(input.switchedOn === true ? ["switchedOn"] : [])]) || !keys.every((key) => isText(input[key]))) return
+    if (!Array.isArray(input.commands) || !input.commands.every((command) => typeof command === "string")) return
+    return buildPackageManagerControlRequest(value.id, { op: "folders", input: input as PackageFoldersQuestion })
+  }
   if (!isText(request.executionID)) return
   if (request.op === "bind" && closedKeys(request, ["op", "executionID", "pid"]) && Number.isSafeInteger(request.pid) && typeof request.pid === "number" && request.pid > 0) return buildPackageManagerControlRequest(value.id, { op: "bind", executionID: request.executionID, pid: request.pid })
   if (request.op === "finish" && closedKeys(request, ["op", "executionID"])) return buildPackageManagerControlRequest(value.id, { op: "finish", executionID: request.executionID })
@@ -1177,6 +1185,10 @@ export function parsePackageManagerControlReply(value: unknown): PackageManagerC
   if (result.ok === true && result.installs !== undefined) {
     if (!closedKeys(result, ["ok", "installs"]) || !Array.isArray(result.installs) || !result.installs.every(isInstallOutcome)) return
     return buildPackageManagerControlReply(value.id, { ok: true, installs: result.installs as PackageInstallOutcome[] })
+  }
+  if (result.ok === true && result.folders !== undefined) {
+    if (!closedKeys(result, ["ok", "folders"]) || !Array.isArray(result.folders) || !result.folders.length || !result.folders.every((folder) => isText(folder) && folder.startsWith("/"))) return
+    return buildPackageManagerControlReply(value.id, { ok: true, folders: result.folders as string[] })
   }
   if (result.ok !== true || !closedKeys(result, result.lease === undefined ? ["ok"] : ["ok", "lease"])) return
   if (result.lease === undefined) return buildPackageManagerControlReply(value.id, { ok: true })

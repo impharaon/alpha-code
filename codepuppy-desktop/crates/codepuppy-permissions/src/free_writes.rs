@@ -74,8 +74,12 @@ pub struct ToolHomes {
     pub home: String,
     /// `$XDG_CONFIG_HOME`, or `~/.config`.
     pub config: String,
+    /// `$XDG_DATA_HOME`, or `~/.local/share`.
+    pub data: String,
     /// `$BUN_INSTALL`, or `~/.bun`.
     pub bun: String,
+    /// `$CARGO_HOME`, or `~/.cargo`.
+    pub cargo: String,
     /// The prefixes of Homebrew, below which the Node it installs puts global packages.
     pub prefixes: Vec<String>,
 }

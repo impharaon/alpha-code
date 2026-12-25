@@ -497,7 +497,7 @@ function resolvePackageManagerLocations(input: PackageManagerLocationInput): Pac
 | 管理器 / 官方布局 | 固定模板（POSIX；regex 展开后以 `^` 锚定，安装子树以 `(/.*)?$` 收尾） |
 | --- | --- |
 | nvm | `H/.nvm/versions/node/V/{lib/node_modules,bin}`；XDG 默认根 `<configHome>/nvm/versions/node/V` 同形；不放开 nvm 整根 |
-| fnm | `H/Library/Application Support/fnm`（macOS）、`H/.local/share/fnm`、`H/.fnm` 下的 `node-versions/V/installation/{lib/node_modules,bin}`；不把 multishell 软链当新 prefix 授权 |
+| fnm | `H/Library/Application Support/fnm`（macOS）、`H/.local/share/fnm`、`H/.fnm` 下的 `node-versions/V/installation/{lib/node_modules,bin}`；不把 multishell 软链当新 prefix 授权。原生端另放行 `H/.local/state/fnm_multishells`：每个 shell 启动时在那里建自己的链接，建不成就没有 `node` 和 `npm` |
 | volta | `H/.volta/tools/image/node/V/{lib/node_modules,bin}`；Volta 接管包安装还使用 `tools/image/packages`、`tools/user/packages`、`tools/user/bins`、`tools/shared`、`bin`、`tmp`、`log` 的安装树/元数据/暂存位置（均在 `H/.volta` 下，分别列规则，不开放整根与 cache） |
 | asdf | `H/.asdf/installs/nodejs/V/{lib/node_modules,bin}`；`H/.asdf/shims` 是全局可执行入口 |
 | mise | `H/.local/share/mise/installs/node/V/{lib/node_modules,bin}`、对应 `shims`；目录别名先通过 R7 绑定真实安装目标，不泛放 installs 根 |

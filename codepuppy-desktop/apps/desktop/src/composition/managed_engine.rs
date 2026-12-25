@@ -2037,8 +2037,9 @@ mod tests {
         }
 
         // One that may not be opened keeps the others closed, wherever it stands; nothing is sent.
-        let gone = CanonicalDirectory::new(format!("{}/gone", parent.as_str())).unwrap();
-        for wanted in [[&three, &fence.inputs.prepared.data_root], [&gone, &three]] {
+        std::fs::write(format!("{}/file", parent.as_str()), b"").unwrap();
+        let never = CanonicalDirectory::new(format!("{}/file/never", parent.as_str())).unwrap();
+        for wanted in [[&three, &fence.inputs.prepared.data_root], [&never, &three]] {
             assert_eq!(open(&wanted, RevisionDelivery::Applied), DirectoryOpened::Refused, "{wanted:?}");
         }
         assert!(!writes(&three));

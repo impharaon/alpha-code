@@ -1,6 +1,6 @@
 //! Installations, skills, package managers and videos, against the parsers of the sidecar.
 
-use codepuppy_platform::package_managers::{Called, Destination, Landed};
+use codepuppy_platform::package_managers::{Called, Destination, Landed, Work};
 use codepuppy_platform::{PackageLease, PlannedKind};
 
 use super::*;
@@ -121,6 +121,27 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     let [planned] = &asked.plan[..] else { panic!("{asked:?}") };
     assert_eq!((planned.program.as_str(), planned.kind, planned.unset.len()), ("brew", PlannedKind::Homebrew, 1));
     assert!(!format!("{asked:?}").contains("secret"));
+    // Where a command nobody sees a card for installs is asked before it runs.
+    let question = |more: Value| {
+        let mut input = json!({ "sessionID": "ses_1", "messageID": "msg_1", "callID": "c", "commands": ["npm i -g a"], "cwd": "/w" });
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        request(json!({ "op": "folders", "input": input }))
+    };
+    let switched_on = question(json!({ "switchedOn": true }));
+    let Ok(SidecarInbound::PackageManager(PackageManagerControl::Folders { input: asked })) =
+        taken(KIND, switched_on.clone())
+    else {
+        panic!()
+    };
+    assert_eq!((asked.commands.as_slice(), asked.switched_on), (&["npm i -g a".to_owned()][..], true));
+    assert!(taken(KIND, question(json!({}))).is_ok());
+    for more in [json!({ "callID": "" }), json!({ "cwd": "w" }), json!({ "why": "unknown" })] {
+        assert!(taken(KIND, question(more.clone())).is_err(), "{more}");
+    }
+    let need = PackageManagerReply::need(vec!["/own".into()]);
+    let need = answered(KIND, switched_on, &HostReply::PackageManager(need));
+    assert_eq!(need["result"], json!({ "ok": true, "folders": ["/own"] }));
+    assert_eq!(parsed_by(&[("parsePackageManagerControlReply", need.clone())]), [need]);
     let steps = [
         json!({ "op": "bind", "executionID": "e", "pid": 12 }),
         json!({ "op": "finish", "executionID": "e" }),
@@ -161,14 +182,18 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     assert!(!format!("{leased:?}").contains("736563726574"), "{leased:?}");
     let landed = |programs: Vec<(String, Called)>| Landed {
         destination: Destination {
+            work: Work::Installs,
             manager: "npm",
             words: Vec::new(),
             packages: vec!["a".into()],
-            folder: "/n".into(),
-            programs: "/n/bin".into(),
+            folders: vec!["/n".into()],
+            programs: vec!["/n/bin".into()],
             writes: Vec::new(),
+            also: Vec::new(),
             is_theirs: true,
+            leaves: false,
         },
+        folder: "/n/bin".into(),
         is_kept: programs.is_empty(),
         programs,
     };

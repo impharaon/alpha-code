@@ -2,15 +2,19 @@
 //! folder, that folder is opened for this one command, and there somebody looks afterwards whether a program came.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use codepuppy_permissions::free_writes::OpenPlace;
 
-use super::command::{singles, static_word};
+use super::command::{singles, word_at_home};
 use super::homebrew::{first_executable, installation_of};
-use super::installs::{assigned_name, global_install, last_part, parted, program_index, runs_as_written};
+use super::installer::interpreter_line;
+use super::installs::{
+    assigned_name, global_change, global_install, last_part, parted, program_index, runs_as_written,
+};
+use super::managers::{Held, Manager, PUTS_ON_THE_PATH, Told, VOLTA, is_understood};
 use super::{EnginePackageManagers, PlannedCommand, Variables};
 use crate::fence::SANDBOX_EXEC;
 use crate::fs_identity::{canonical_path, identity_of};
@@ -22,83 +26,136 @@ use crate::subprocess::{ToolRun, printed_by, run};
 const ANSWER: Duration = Duration::from_secs(20);
 const ANSWER_BYTES: usize = 16 * 1024;
 
-/// Where one installation of a command goes.
+/// Where one installation of a command goes, or a change of one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
+    pub work: Work,
     /// The name of the manager.
     pub manager: &'static str,
     /// The program and its arguments, as the user agreed to them.
     pub words: Vec<String>,
-    /// What it is asked to install, as the command names it.
+    /// What it is asked to install or to change, as the command names it.
     pub packages: Vec<String>,
-    /// The folder it says.
-    pub folder: PathBuf,
-    /// Where in it the programs are found.
-    pub programs: PathBuf,
-    /// What it writes there itself, in the fence. Nothing where this process runs the manager.
+    /// The folders it goes to, none of which lies in another.
+    pub folders: Vec<PathBuf>,
+    /// Where the programs are found.
+    pub programs: Vec<PathBuf>,
+    /// What a manager that runs in the fence writes there. Nothing for brew, which no shell runs itself.
     pub writes: Vec<OpenPlace>,
+    /// What only some packages bring there.
+    pub also: Vec<OpenPlace>,
     /// Whether the user may write there at all.
     pub is_theirs: bool,
+    /// Whether this process runs it, outside of the fence, unless something in its command keeps it in there.
+    pub leaves: bool,
 }
 
-/// The words of `command`, when it is a single one and they mean what they say.
-pub fn words_of(command: &str) -> Option<Vec<String>> {
+/// What a command does to the programs of the whole computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    Installs,
+    /// It updates or removes what is installed.
+    Changes,
+}
+
+/// The words of `command`, when it is a single one and they mean what they say to a shell of the user whose home is
+/// `home`.
+fn words_of(command: &str, home: &str) -> Option<Vec<String>> {
     let read = singles(command)?;
     let [single] = read.as_slice() else { return None };
-    single.words.iter().map(|word| static_word(word.raw)).collect()
+    single.words.iter().map(|word| word_at_home(word.raw, home)).collect()
 }
 
+/// What a manager was asked, where and with which variables, and the folder it said.
+type Said = Vec<((Vec<String>, PathBuf, Variables), Option<String>)>;
+
 impl EnginePackageManagers {
-    /// Where the installations among `commands` go, each the words of a single command of a shell that starts in `cwd`.
-    /// `fence` makes the profile a manager is asked in; without one it is not asked. An installation whose manager
-    /// does not say it is left out.
-    pub fn destinations(
+    /// Where the installations and changes among `commands` go, each a single command of a shell that starts in `cwd`.
+    /// `fence` makes the profile a manager is asked in; without one it is not asked. What nobody says it of is left
+    /// out.
+    pub fn of_commands(&self, commands: &[String], cwd: &Path, fence: impl Fn() -> Option<String>) -> Vec<Destination> {
+        let Some(home) = self.home() else { return Vec::new() };
+        let commands: Vec<_> = commands.iter().filter_map(|command| words_of(command, &home)).collect();
+        self.destinations(&commands, cwd, &fence)
+    }
+
+    /// The same for all of `text`, which a shell runs in `cwd`. `approved` are the words of the installations the user
+    /// agreed to, some of which may stand where this process does not read them.
+    pub fn of_a_shell(
         &self,
-        commands: &[Vec<String>],
+        text: &str,
+        approved: &[Vec<String>],
         cwd: &Path,
         fence: impl Fn() -> Option<String>,
     ) -> Vec<Destination> {
-        let mut known: Vec<(Vec<String>, Option<String>)> = Vec::new();
-        let found = commands.iter().filter_map(|words| {
-            let mut ask = |question: Vec<String>, variables: &Variables| {
-                if let Some((_, folder)) = known.iter().find(|(asked, _)| *asked == question) {
-                    return folder.clone();
-                }
-                let folder = fence().and_then(|fence| says(&question, cwd, variables, &fence));
-                known.push((question, folder.clone()));
-                folder
-            };
-            self.destination(words, cwd, &mut ask)
-        });
-        found.collect()
+        let Some(home) = self.home() else { return Vec::new() };
+        let read = singles(text).unwrap_or_default();
+        let words =
+            read.iter().filter_map(|single| single.words.iter().map(|word| word_at_home(word.raw, &home)).collect());
+        let mut commands: Vec<Vec<String>> = words.collect();
+        // What it is told in front of it is not among the words the user agreed to.
+        let is_read =
+            |words: &Vec<String>| commands.iter().any(|read| read[program_index(read)..] == *words || read == words);
+        let elsewhere: Vec<_> = approved.iter().filter(|words| !is_read(words)).cloned().collect();
+        commands.extend(elsewhere);
+        self.destinations(&commands, cwd, &fence)
     }
 
-    fn destination(
+    /// Whether `to` is where its manager installs when nothing but the user's own settings tells it, and neither the
+    /// command nor a file of the project it runs in.
+    pub fn is_their_own(&self, to: &Destination, fence: impl Fn() -> Option<String>) -> bool {
+        let words: Vec<&str> = to.words.iter().map(String::as_str).collect();
+        let (Some(home), Some((program, args))) = (self.home(), to.words.split_first()) else { return false };
+        let own: Vec<_> = [last_part(program)].into_iter().chain(words.iter().skip(1).copied()).collect();
+        let Some((manager, own)) = global_install(&own).or_else(|| global_change(&own)) else { return false };
+        // `python -m pip` says so again.
+        let module = args.len().saturating_sub(own.len());
+        let asker = Asker { manager, program, module: &words[1..=module], options: &[], cwd: Path::new(&home) };
+        let variables = &self.0.setup.variables;
+        asker.places(variables, &mut asked_once(&fence)).is_some_and(|places| places.folders == to.folders)
+    }
+
+    fn home(&self) -> Option<String> {
+        self.0.setup.variables.get(&OsString::from("HOME"))?.to_str().map(str::to_owned)
+    }
+
+    fn destinations(
         &self,
-        words: &[String],
+        commands: &[Vec<String>],
         cwd: &Path,
-        ask: &mut dyn FnMut(Vec<String>, &Variables) -> Option<String>,
-    ) -> Option<Destination> {
+        fence: &dyn Fn() -> Option<String>,
+    ) -> Vec<Destination> {
+        let mut ask = asked_once(fence);
+        commands.iter().filter_map(|words| self.destination(words, cwd, &mut ask)).collect()
+    }
+
+    fn destination(&self, words: &[String], cwd: &Path, ask: Ask<'_>) -> Option<Destination> {
         let (in_front, words) = words.split_at(program_index(words));
         let program = words.first()?;
         let name = last_part(program);
         let own: Vec<&str> = [name].into_iter().chain(words.iter().skip(1).map(String::as_str)).collect();
-        let (manager, args) = global_install(&own)?;
-        let mut variables = self.0.setup.variables.clone();
+        let (work, by, (manager, args)) = match global_install(&own) {
+            Some(found) => (Work::Installs, found.0.installs, found),
+            None => global_change(&own).and_then(|found| Some((Work::Changes, found.0.changes?, found)))?,
+        };
         let (options, named) = parted(manager, args);
-        let packages = named.iter().skip(manager.installs.verbs()).map(|name| (*name).to_owned()).collect();
-        let (folder, programs, writes) = if manager.name() == "brew" {
+        if named.first() == Some(&PUTS_ON_THE_PATH) {
+            return None;
+        }
+        let packages = named.iter().skip(by.verbs()).map(|name| (*name).to_owned()).collect();
+        let mut variables = self.0.setup.variables.clone();
+        let places = if manager.name() == "brew" {
             // Its folder is known. What stands in front of it says who runs it, not where it installs.
             let brew = installation_of(program, cwd, &variables, &self.0.setup.installations)?;
-            (brew.prefix().to_path_buf(), brew.programs(), Vec::new())
+            let (folders, programs) = (vec![brew.prefix().to_path_buf()], vec![brew.programs()]);
+            Places { folders, programs, ..Places::default() }
         } else {
-            let target = manager.target?;
             if !runs_as_written(in_front) {
                 return None;
             }
             for given in in_front.iter().filter(|word| assigned_name(word).is_some()) {
                 let (name, value) = given.split_once('=')?;
-                if !manager.told_by.contains(&name) {
+                if !is_understood(name) {
                     return None;
                 }
                 variables.insert(name.into(), value.into());
@@ -108,23 +165,168 @@ impl EnginePackageManagers {
             if program.contains('/') && !is_theirs() {
                 return None;
             }
-            let question = [program.as_str()].into_iter().chain(target.asked.iter().copied()).chain(options);
-            let folder = ask(question.map(str::to_owned).collect(), &variables)?;
-            let writes: Vec<_> = target.holds.iter().map(|held| held.of(&folder)).collect();
-            (PathBuf::from(&folder), Path::new(&folder).join(target.programs), writes)
+            let module = own.get(1..own.len() - args.len())?;
+            Asker { manager, program, module, options: &options, cwd }.places(&variables, ask)?
         };
-        let written = writes.iter().map(|place| Path::new(place.path()));
-        // Without the first of them it installs nothing, and the user finds it by the programs.
-        let is_theirs = written.take(1).chain([programs.as_path()]).all(may_write);
+        let Places { folders, programs, writes, also, first } = places;
+        // Without the first of what it writes in each it installs nothing, and the user finds it by the programs.
+        let is_theirs = first.iter().chain(&programs).all(|place| may_write(place));
+        let argv = words.get(1..)?;
+        let leaves = work == Work::Installs && self.0.runs(manager, program, argv, cwd);
         let (manager, words) = (manager.name(), words.to_vec());
-        Some(Destination { manager, words, packages, folder, programs, writes, is_theirs })
+        Some(Destination { work, manager, words, packages, folders, programs, writes, also, is_theirs, leaves })
     }
+}
+
+impl Destination {
+    /// Whether `command` is the one it is of.
+    pub fn is_of(&self, command: &PlannedCommand) -> bool {
+        [&command.program].into_iter().chain(&command.argv).eq(self.words.iter())
+    }
+}
+
+/// Says the folder a manager prints for a question it is asked with some variables in a folder.
+type Ask<'a> = &'a mut dyn FnMut(Vec<String>, &Path, &Variables) -> Option<String>;
+
+/// Asks in `fence`, and each question once.
+fn asked_once(fence: &dyn Fn() -> Option<String>) -> impl FnMut(Vec<String>, &Path, &Variables) -> Option<String> + '_ {
+    let mut known = Said::new();
+    move |question, cwd, variables| {
+        let asked = (question, cwd.to_path_buf(), variables.clone());
+        if let Some((_, folder)) = known.iter().find(|(before, _)| *before == asked) {
+            return folder.clone();
+        }
+        let folder = fence().and_then(|fence| says(&asked.0, cwd, variables, &fence));
+        known.push((asked, folder.clone()));
+        folder
+    }
+}
+
+/// The folders of one installation, and what of them it writes.
+#[derive(Default)]
+struct Places {
+    folders: Vec<PathBuf>,
+    programs: Vec<PathBuf>,
+    writes: Vec<OpenPlace>,
+    also: Vec<OpenPlace>,
+    /// The first of what it writes in each folder.
+    first: Vec<PathBuf>,
+}
+
+/// One manager as a command names it, which is asked where it installs.
+struct Asker<'a> {
+    manager: &'static Manager,
+    program: &'a str,
+    /// What stands between the program and what it is told: `-m pip` for Python.
+    module: &'a [&'a str],
+    options: &'a [&'a str],
+    cwd: &'a Path,
+}
+
+impl Asker<'_> {
+    /// `None` when nobody says one of its folders.
+    fn places(&self, variables: &Variables, ask: Ask<'_>) -> Option<Places> {
+        let program = first_executable(self.program, self.cwd, variables)?;
+        let leads_to = canonical_path(&program).ok()?;
+        let targets = match leads_to.file_name() {
+            Some(name) if name == "volta-shim" => &VOLTA[..],
+            _ => self.manager.targets,
+        };
+        let mut places = Places::default();
+        for target in targets {
+            let folder = target.told.iter().find_map(|told| self.told(*told, &program, variables, ask))?;
+            let holds: Vec<_> = target.holds.iter().map(|held| held.of(&folder)).collect();
+            places.first.extend(holds.first().map(|place| PathBuf::from(place.path())));
+            places.writes.extend(holds);
+            places.also.extend(target.also.iter().map(|held| held.of(&folder)));
+            places
+                .programs
+                .extend(target.programs.iter().map(|name| PathBuf::from(Held::Folder(name).of(&folder).path())));
+            places.folders.push(PathBuf::from(folder));
+        }
+        // A version manager writes programs of its own for what was installed, and only those are found.
+        if let Some(shims) = shims_of(&program, &leads_to) {
+            places.writes.push(OpenPlace::Folder(shims.to_str()?.to_owned()));
+            places.folders.push(shims.to_path_buf());
+        }
+        let all = places.folders.clone();
+        let mut at = 0;
+        places.folders.retain(|folder| {
+            at += 1;
+            let is_first = !all.iter().take(at - 1).any(|earlier| earlier == folder);
+            is_first && !all.iter().any(|other| other != folder && folder.starts_with(other))
+        });
+        (!places.folders.is_empty()).then_some(places)
+    }
+
+    /// The folder `told` tells, an absolute one.
+    fn told(&self, told: Told, program: &Path, variables: &Variables, ask: Ask<'_>) -> Option<String> {
+        let home = variables.get(&OsString::from("HOME"))?.to_str()?;
+        let below = |folder: &str, name: &'static str| Held::Folder(name).of(folder).path().to_owned();
+        let absolute = |folder: &String| Path::new(folder).is_absolute();
+        let mut itself = |question: &[&str], within: &'static str| {
+            let options = if self.manager.hears_options { self.options } else { &[] };
+            let asked = [self.program].into_iter().chain(self.module.iter().copied());
+            let asked = asked.chain(question.iter().copied()).chain(options.iter().copied());
+            let said = ask(asked.map(str::to_owned).collect(), self.cwd, variables)?;
+            // One names all of its folders, the one it installs into first.
+            Some(below(said.split(':').next()?, within))
+        };
+        let folder = match told {
+            Told::Option(name, within) => {
+                let joined = |option: &&str| option.strip_prefix(name)?.strip_prefix('=').map(str::to_owned);
+                let apart = || {
+                    let at = self.options.iter().position(|option| *option == name)?;
+                    self.options.get(at + 1).map(|value| (*value).to_owned())
+                };
+                let value = self.options.iter().find_map(joined).or_else(apart)?;
+                below(self.cwd.join(value).to_str()?, within)
+            }
+            Told::Variable(name, within) => below(variables.get(&OsString::from(name))?.to_str()?, within),
+            Told::Itself(question, within) => itself(question, within)?,
+            Told::With(option, question, within) => {
+                self.options.contains(&option).then(|| itself(question, within)).flatten()?
+            }
+            Told::ItsPython(question) => {
+                let python = python_of(program)?;
+                let asked = [python.to_str()?].into_iter().chain(question.iter().copied());
+                ask(asked.map(str::to_owned).collect(), self.cwd, variables)?
+            }
+            Told::Usual(name) if name.starts_with('/') => name.to_owned(),
+            Told::Usual(name) => below(home, name),
+        };
+        Some(folder).filter(absolute)
+    }
+}
+
+/// The folder in which a version manager keeps scripts by the names of the programs it installed, when `program`, which
+/// leads to `leads_to`, is one of them. One that keeps links to itself there writes none after an installation.
+fn shims_of<'a>(program: &'a Path, leads_to: &Path) -> Option<&'a Path> {
+    let folder = program.parent().filter(|folder| folder.file_name().is_some_and(|name| name == SHIMS))?;
+    (leads_to.file_name() == program.file_name()).then_some(folder)
+}
+
+/// What version managers call the folder of the programs they write.
+const SHIMS: &str = "shims";
+
+/// The Python `program` runs with: itself, what its first line names, or what lies beside it.
+fn python_of(program: &Path) -> Option<PathBuf> {
+    if program.file_name()?.to_str()?.starts_with("python") {
+        return Some(program.to_path_buf());
+    }
+    let named = interpreter_line(&canonical_path(program).ok()?)?;
+    let named = named.and_then(|line| line.into_iter().next()).map(PathBuf::from);
+    let beside = || program.with_file_name("python3");
+    Some(named.filter(|path| path.is_absolute() && !path.ends_with("env")).unwrap_or_else(beside))
 }
 
 /// The folder a manager says when it is asked with `question` in `cwd` and in `fence`: what it prints last.
 fn says(question: &[String], cwd: &Path, variables: &Variables, fence: &str) -> Option<String> {
     let (program, args) = question.split_first()?;
     let program = first_executable(program, cwd, variables)?;
+    if opens_a_dialog(&program) {
+        return None;
+    }
     let spec = ProcessSpec::new(SANDBOX_EXEC, cwd).arg("-p").arg(fence).arg(program);
     let spec = args.iter().fold(spec, |spec, arg| spec.arg(arg));
     let spec = variables.iter().fold(spec, |spec, (name, value)| spec.env(name, value));
@@ -132,6 +334,28 @@ fn says(question: &[String], cwd: &Path, variables: &Variables, fence: &str) -> 
     let printed = String::from_utf8(printed).ok()?;
     let folder = printed.trim_end().lines().next_back()?.trim_end();
     Path::new(folder).is_absolute().then(|| folder.to_owned())
+}
+
+/// Whether all `program` does is to offer the user Apple's developer tools: without them the Python of the system is a
+/// program that opens a dialog, and nobody asked for one yet.
+fn opens_a_dialog(program: &Path) -> bool {
+    let is_python =
+        |name: &OsStr| name.to_str().is_some_and(|name| name.starts_with("python") || name.starts_with("pip"));
+    let is_of_the_system =
+        program.parent() == Some(Path::new("/usr/bin")) && program.file_name().is_some_and(is_python);
+    is_of_the_system && !has_developer_tools()
+}
+
+/// Whether Apple's developer tools are on this computer, which nobody is asked for by looking.
+fn has_developer_tools() -> bool {
+    let tool = ToolRun {
+        program: Path::new("/usr/bin/xcode-select"),
+        args: vec!["-p".into()],
+        stdin: Vec::new(),
+        timeout: Duration::from_secs(1),
+        stdout_cap: 1024,
+    };
+    run(tool).is_ok_and(|asked| asked.status.success())
 }
 
 /// Whether the user of this computer may write `path`, or make it where it is not there: what the system says, which
@@ -163,40 +387,56 @@ fn programs_in(folder: &Path) -> Programs {
 /// An installation that runs, and what lay where it goes.
 pub(super) struct Awaited {
     destination: Destination,
-    before: Programs,
+    /// By its folders of programs.
+    before: Vec<Programs>,
     is_kept: bool,
 }
 
 impl Awaited {
     /// `taken` are the commands this process runs for the same shell.
     pub fn begin<'a>(destination: Destination, mut taken: impl Iterator<Item = &'a PlannedCommand>) -> Self {
-        let is_it =
-            |command: &PlannedCommand| [&command.program].into_iter().chain(&command.argv).eq(destination.words.iter());
         // One that opens no folder needs this process to run it.
-        let is_kept = destination.writes.is_empty() && !taken.any(is_it);
-        Self { before: programs_in(&destination.programs), destination, is_kept }
+        let is_kept = destination.writes.is_empty() && !taken.any(|command| destination.is_of(command));
+        let before = destination.programs.iter().map(|folder| programs_in(folder)).collect();
+        Self { before, destination, is_kept }
     }
 
-    /// What came of it, now that its command has ended. `variables` are those the shells have.
-    pub fn landed(self, variables: &Variables) -> Landed {
+    /// What came of it, now that its command has ended. `variables` are those the shells have. `None` for one that
+    /// brings no programs.
+    pub fn landed(self, variables: &Variables) -> Option<Landed> {
         let Self { destination, before, is_kept } = self;
-        let folder = &destination.programs;
+        if destination.work == Work::Changes {
+            return None;
+        }
         // One that was there already is no news, but the answer all the same.
         let is_asked = |name: &OsString| destination.packages.iter().any(|package| program_of(package) == *name);
-        let there = programs_in(folder).into_iter();
-        let now = there.filter(|(name, file)| before.get(name) != Some(file) || is_asked(name));
-        let names = now.filter_map(|(name, _)| name.into_string().ok()).filter(|name| !name.starts_with('.'));
+        let new_in = |(folder, before): (&PathBuf, &Programs)| {
+            let there = programs_in(folder).into_iter();
+            let now = there.filter(|(name, file)| before.get(name) != Some(file) || is_asked(name));
+            let names = now.filter_map(|(name, _)| name.into_string().ok()).filter(|name| !name.starts_with('.'));
+            // An installation that failed may leave a link behind that leads nowhere.
+            names.filter(|name| first_executable(&format!("./{name}"), folder, variables).is_some()).collect::<Vec<_>>()
+        };
+        let mut looked = destination.programs.iter().zip(&before).map(|of| (of.0, new_in(of)));
+        let first = looked.next()?;
+        let (folder, names) =
+            if first.1.is_empty() { looked.find(|(_, names)| !names.is_empty()) } else { None }.unwrap_or(first);
         let own = canonical_path(folder).ok();
-        let programs = names.map(|name| {
+        // A version manager calls it for the shell by a program of its own, which has the same name.
+        let is_a_shim = |at: &Path| at.file_name().is_some_and(|name| name == SHIMS);
+        let programs = names.into_iter().map(|name| {
             let called = match first_executable(&name, folder, variables) {
-                Some(found) if found.parent().and_then(|at| canonical_path(at).ok()) == own => Called::ByItsName,
+                Some(found) if found.parent().is_some_and(|at| is_a_shim(at) || canonical_path(at).ok() == own) => {
+                    Called::ByItsName
+                }
                 Some(other) => Called::AnotherOne(other),
                 None => Called::ByItsPath,
             };
             (name, called)
         });
         let programs: Vec<_> = programs.collect();
-        Landed { is_kept: is_kept && programs.is_empty(), programs, destination }
+        let folder = folder.clone();
+        Some(Landed { is_kept: is_kept && programs.is_empty(), folder, programs, destination })
     }
 }
 
@@ -210,6 +450,8 @@ fn program_of(package: &str) -> &str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Landed {
     pub destination: Destination,
+    /// Where its programs are.
+    pub folder: PathBuf,
     /// The programs that were put there, and how a shell calls each.
     pub programs: Vec<(String, Called)>,
     /// Nothing came of it because it stayed in the fence: only this process could have run it, and the command does

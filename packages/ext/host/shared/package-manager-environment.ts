@@ -1,4 +1,4 @@
-import { isAbsolute } from "node:path"
+import { delimiter, isAbsolute, join } from "node:path"
 
 export type PackageManagerEnvironment = Readonly<Record<string, string>>
 
@@ -27,8 +27,13 @@ export function packageManagerEnvironment(): PackageManagerEnvironment {
   return environment
 }
 
-export function projectPackageManagerEnvironment<T>(source: Readonly<Record<string, T>> | undefined) {
-  return { ...source, ...environment }
+export function projectPackageManagerEnvironment<T>(source: Readonly<Record<string, T>> | undefined): Record<string, T | string> {
+  const all: Record<string, T | string> = { ...source, ...environment }
+  const { PATH: path, PNPM_HOME: pnpm } = all
+  if (typeof path !== "string" || typeof pnpm !== "string") return all
+  // pnpm installs nothing for the whole computer unless the folder of its programs is on the PATH: by its version one of these two.
+  const folders = path.split(delimiter)
+  return { ...all, PATH: [...folders, ...[pnpm, join(pnpm, "bin")].filter((folder) => !folders.includes(folder))].join(delimiter) }
 }
 
 

@@ -99,19 +99,24 @@ pub fn prepare_channel_root(layout: &DataRootLayout) -> Result<(), RootPreparati
     }
 }
 
-/// Where the user told their tools to keep what is theirs; each `None` is the usual place in the home.
+/// Where the user told their tools to keep what is theirs; each `None` is the usual place in the home. Only what this
+/// process was started with counts: a fence leaves these places open, and also the files the shells of the user read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserFolders {
     pub config: Option<PathBuf>,
     pub cache: Option<PathBuf>,
+    pub data: Option<PathBuf>,
     pub bun: Option<PathBuf>,
+    pub cargo: Option<PathBuf>,
 }
 
 pub fn user_folders() -> UserFolders {
     UserFolders {
         config: absolute_var("XDG_CONFIG_HOME"),
         cache: absolute_var("XDG_CACHE_HOME"),
+        data: absolute_var("XDG_DATA_HOME"),
         bun: absolute_var("BUN_INSTALL"),
+        cargo: absolute_var("CARGO_HOME"),
     }
 }
 

@@ -58,13 +58,12 @@ pub fn user_variable(name: &str) -> Option<OsString> {
 /// Whether the files of a shell have no say about `name`: where this application and the engine keep what is
 /// theirs was settled before they were read, and so was what this application does.
 fn is_settled(name: &str) -> bool {
-    const SETTLED: [&str; 9] = [
+    const SETTLED: [&str; 8] = [
         "HOME",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
         "XDG_STATE_HOME",
-        "BUN_INSTALL",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_DB",
@@ -276,10 +275,12 @@ mod tests {
             let path = told(&exports, "PATH").unwrap();
             let first = format!("{}/brew/bin:", home.0.display());
             assert!(path.starts_with(&first) && path.contains("/usr/bin"), "{program}: {path}");
-            for (name, value) in [("GOPATH", "/go"), ("LANG", "de_DE.UTF-8"), ("LINES_OF", "one\ntwo=2")] {
+            for (name, value) in
+                [("GOPATH", "/go"), ("BUN_INSTALL", "/bun"), ("LANG", "de_DE.UTF-8"), ("LINES_OF", "one\ntwo=2")]
+            {
                 assert_eq!(told(&exports, name).as_deref(), Some(value), "{program}: {name}");
             }
-            for name in ["HOME", "BUN_INSTALL", "XDG_DATA_HOME", "CODEPUPPY_CDP", "TERM", "HTTPS_PROXY", "SHELL"] {
+            for name in ["HOME", "XDG_DATA_HOME", "CODEPUPPY_CDP", "TERM", "HTTPS_PROXY", "SHELL"] {
                 assert_eq!(told(&exports, name), None, "{program}: {name}");
             }
             assert!(!format!("{exports:?} {shell:?}").contains("de_DE"));

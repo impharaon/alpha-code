@@ -3,17 +3,19 @@
 //! (`declaredAddonCommands`) and where the fence leaves programs open to change; and which one runs in the fence with
 //! the folder open that the card named.
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::EngineApproval;
-use codepuppy_engine::sidecar_wire::{PackageManagerAuthorization, PackageManagerControl, PackageManagerReply};
+use codepuppy_engine::sidecar_wire::{
+    PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerControl, PackageManagerReply,
+};
 use codepuppy_permissions::free_writes::OpenPlace;
-use codepuppy_platform::package_managers::{Destination, EnginePackageManagers, PackageStop, ShellCommand, words_of};
+use codepuppy_platform::package_managers::{Destination, EnginePackageManagers, PackageStop, ShellCommand};
 use codepuppy_storage::ExtensionRuntimeSnapshotStore;
 use serde_json::Value;
 
@@ -41,27 +43,37 @@ impl PackageCommands {
         Self { managers, extensions, fence, named: Mutex::default() }
     }
 
-    /// Where the installations `asked` is about go when a shell runs them in `cwd`, for its card. The manager is asked,
-    /// so it takes a while.
+    /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
+    /// is asked, so it takes a while.
     pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
+        let Some(source) = asked.source.as_ref().filter(|_| asked.is_of_a_shell()) else { return Vec::new() };
+        let found = self.managers.of_commands(&asked.resources, Path::new(cwd.as_str()), || self.fence.profile());
+        let places = found.iter().filter_map(|to| self.places_of(to)).flat_map(|(needs, also)| [needs, also].concat());
+        let call = [asked.session.as_str(), source.message.as_str(), source.call.as_str()].map(str::to_owned);
+        self.name(call, places.collect());
+        found
+    }
+
+    /// The places `to` needs, and those only some packages do, `None` when one that is needed never opens.
+    fn places_of(&self, to: &Destination) -> Option<(Vec<OpenPlace>, Vec<OpenPlace>)> {
+        Some((self.fence.places_for(&to.writes)?, self.fence.places_for(&to.also).unwrap_or_default()))
+    }
+
+    /// Notes that the user agrees to `places` when `call` runs.
+    fn name(&self, call: Call, places: Vec<OpenPlace>) {
         /// Nobody waits for more answers than that.
         const CALLS: usize = 64;
-        let Some(source) = asked.source.as_ref().filter(|_| asked.is_of_a_shell()) else { return Vec::new() };
-        let commands: Vec<_> = asked.resources.iter().filter_map(|command| words_of(command)).collect();
-        let found = self.managers.destinations(&commands, Path::new(cwd.as_str()), || self.fence.profile());
-        let places = found.iter().filter_map(|to| self.fence.places_for(&to.writes)).flatten().collect();
-        let call = [asked.session.as_str(), source.message.as_str(), source.call.as_str()].map(str::to_owned);
         let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         named.push_back((call, places));
         while named.len() > CALLS {
             named.pop_front();
         }
-        found
     }
 
     /// Answers what the engine asks of a command of a shell, which has `writes` to write under.
     pub fn answer(&self, request: &PackageManagerControl, writes: Option<&WriteFence>) -> PackageManagerReply {
         match request {
+            PackageManagerControl::Folders { input } => PackageManagerReply::need(self.folders(input, writes)),
             PackageManagerControl::Authorize { input } => {
                 self.authorize(input, writes).unwrap_or(PackageManagerReply::UNAVAILABLE)
             }
@@ -79,8 +91,45 @@ impl PackageCommands {
         }
     }
 
-    /// Takes on what of `asked` may run outside the fence, and opens for the rest the folders its card named. `None`
-    /// when nobody can.
+    /// The folders the commands of `asked`, which nobody sees a card for, write in and nobody agreed to yet. Where the
+    /// user switched the running of commands on, that is their word for what their own settings say.
+    fn folders(&self, asked: &PackageFoldersQuestion, writes: Option<&WriteFence>) -> Vec<String> {
+        let profile = || self.fence.profile();
+        let (mut agreed, mut folders) = (Vec::new(), BTreeSet::new());
+        for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
+            let Some((needs, also)) = self.places_of(&to) else { continue };
+            let is_closed = |place: &OpenPlace| !writes.is_some_and(|fence| fence.opens(place));
+            if !needs.iter().any(is_closed) || self.leaves(&to, writes) {
+                continue;
+            }
+            let places = [needs, also].concat();
+            if asked.switched_on && self.managers.is_their_own(&to, profile) {
+                agreed.extend(places);
+            } else if !self.fence.is_agreed(&places, &[]) {
+                // Where each really is, without what has to be made on the way there.
+                let all = to.writes.iter().chain(&to.also);
+                let real = all.filter_map(|place| self.fence.places_for(std::slice::from_ref(place))?.pop());
+                folders.extend(real.filter(is_closed).filter_map(|place| folder_of(&place)));
+            }
+        }
+        if !agreed.is_empty() {
+            self.name([&asked.session_id, &asked.message_id, &asked.call_id].map(Clone::clone), agreed);
+        }
+        outermost(&folders)
+    }
+
+    /// Whether `to` runs outside of the fence. An installer runs what lies where it installs: where anything in the
+    /// fence may write that, it stays in there.
+    fn leaves(&self, to: &Destination, writes: Option<&WriteFence>) -> bool {
+        let is_open = |place: &OpenPlace| {
+            self.fence.agreed().contains(place) || writes.is_none_or(|fence| may_write(fence, Path::new(place.path())))
+        };
+        let first = to.writes.get(..1).and_then(|first| self.fence.places_for(first)?.pop());
+        to.leaves && !first.is_some_and(|first| is_open(&first))
+    }
+
+    /// Takes on what of `asked` may run outside the fence, and opens for the rest the folders the user agreed to for
+    /// this call. `None` when nobody can.
     fn authorize(
         &self,
         asked: &PackageManagerAuthorization,
@@ -102,19 +151,22 @@ impl PackageCommands {
             declared: &declared,
             is_open: &|real| was_open(real) || writes.is_none_or(|fence| may_write(fence, real)),
         };
+        let mut taken = self.managers.taken(&command, asked.plan.clone());
         // What the manager says now counts: it may have been told something else since the card was drawn.
-        let installs = self.managers.destinations(&asked.approved_commands, cwd, || self.fence.profile());
+        let goes = self.managers.of_a_shell(&asked.command, &asked.approved_commands, cwd, || self.fence.profile());
+        taken.retain(|command| goes.iter().find(|to| to.is_of(command)).is_none_or(|to| self.leaves(to, writes)));
         let named = self.named_for(asked);
         let is_closed = |place: &OpenPlace| !writes.is_some_and(|fence| fence.opens(place));
         let mut open = Vec::new();
-        for places in installs.iter().filter_map(|to| self.fence.places_for(&to.writes)) {
+        for to in goes.iter().filter(|to| !taken.iter().any(|command| to.is_of(command))) {
+            let Some((needs, also)) = self.places_of(to) else { continue };
+            let places = [needs, also].concat();
             if places.iter().any(is_closed) && self.fence.is_agreed(&places, &named) {
                 open.extend(places);
             }
         }
         let fence = (!open.is_empty()).then(|| self.fence.profile_with(&open)).flatten();
-        let lease = self.managers.authorize(&command, asked.plan.clone(), installs).ok()?;
-        PackageManagerReply::leased(lease, fence).ok()
+        PackageManagerReply::leased(self.managers.authorize(taken, goes).ok()?, fence).ok()
     }
 
     /// The places the card of `asked` named.
@@ -133,6 +185,20 @@ impl PackageCommands {
     pub fn have_ended(&self, within: Duration) -> bool {
         self.managers.has_ended(within)
     }
+}
+
+/// The folder in which `place` is written.
+fn folder_of(place: &OpenPlace) -> Option<PathBuf> {
+    match place {
+        OpenPlace::Folder(path) | OpenPlace::Entries(path) => Some(PathBuf::from(path)),
+        OpenPlace::File(path) | OpenPlace::NamePrefix(path) => Path::new(path).parent().map(Path::to_path_buf),
+    }
+}
+
+/// Those of `folders` that lie in no other of them.
+fn outermost(folders: &BTreeSet<PathBuf>) -> Vec<String> {
+    let is_within = |folder: &PathBuf| folders.iter().any(|other| other != folder && folder.starts_with(other));
+    folders.iter().filter(|folder| !is_within(folder)).filter_map(|folder| folder.to_str().map(str::to_owned)).collect()
 }
 
 /// Whether a program in `fence` may write `real`.

@@ -7,6 +7,18 @@ use super::managers::{Installs, Manager, told_to_brew};
 /// The manager `words` install a program with for the whole computer, and what they say to it beside its name: `pip`
 /// also for `python -m pip`. `None` when they do something else (`globalInstallManager`).
 pub(super) fn global_install<'a, 'w>(words: &'a [&'w str]) -> Option<(&'static Manager, &'a [&'w str])> {
+    works_globally(words, |manager| Some(manager.installs))
+}
+
+/// The same for what they change or remove of what the manager installed so.
+pub(super) fn global_change<'a, 'w>(words: &'a [&'w str]) -> Option<(&'static Manager, &'a [&'w str])> {
+    works_globally(words, |manager| manager.changes)
+}
+
+fn works_globally<'a, 'w>(
+    words: &'a [&'w str],
+    by: impl Fn(&Manager) -> Option<Installs>,
+) -> Option<(&'static Manager, &'a [&'w str])> {
     let (manager, args) = match words {
         ["python" | "python3", "-m", module, args @ ..] if *module == "pip" => (Manager::called(module)?, args),
         [name, args @ ..] => (Manager::called(name)?, args),
@@ -14,13 +26,13 @@ pub(super) fn global_install<'a, 'w>(words: &'a [&'w str]) -> Option<(&'static M
     };
     let (_, own) = parted(manager, args);
     let verb = own.first().copied().unwrap_or_default();
-    let installs = match manager.installs {
+    let works = match by(manager)? {
         Installs::By(verbs) => verbs.contains(&verb),
         Installs::Globally(verbs) => verbs.contains(&verb) && is_global(manager, args),
-        Installs::Within(group, command) => own.starts_with(&[group, command]),
+        Installs::Within(group, commands) => verb == group && own.get(1).is_some_and(|own| commands.contains(own)),
         Installs::With(command, option) => verb == command && args.contains(&option),
     };
-    installs.then_some((manager, args))
+    works.then_some((manager, args))
 }
 
 /// The options among `args`, with the values of those that have one, and the words that are neither.

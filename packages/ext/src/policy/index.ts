@@ -88,13 +88,6 @@ export interface PolicyRegistration {
    * engine raised it. A call the gate did not prepare is refused (fail-closed).
    */
   readonly askInstall: (call: InstallCall) => Promise<HubInstallApproval | void>
-  /** U-56: whether the user themselves set 运行命令 to 启用, alone or with its class. Being on by default is no such word. */
-  readonly shellIsSwitchedOn: () => Promise<boolean>
-  /**
-   * Asks for the folders a command is about to write, before it runs, on the card of a folder (BR-08). A decline is rethrown as the
-   * engine raised it and ends the turn; "not-offered" when no card can open them or nobody is there to answer one.
-   */
-  readonly approveFolders: (call: { sessionID: string; messageID: string; callID: string }, folders: readonly string[]) => Promise<"approved" | "not-offered">
 }
 
 /** One tool call: provider call IDs repeat across sessions and messages, so all three identify it. */
@@ -126,7 +119,7 @@ export function policyWorkspace(location: Plugin.Context["location"]): string {
  * `toolPolicy`: who writes the tool policy document (SPEC-engine-config-fence BR-03, DESIGN §4.5). The extension passes the hub bridge's
  * writer — main, over the parent port — whenever the process has one; absent (CLI, test hosts) the store writes directly.
  */
-export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined, executionBindings?: ReadonlyMap<string, ExecutionBinding>): Promise<PolicyRegistration> {
+export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, resolveInstallSubject: HubBridge["resolveInstallSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined, executionBindings?: ReadonlyMap<string, ExecutionBinding>, packageFolders?: HubBridge["packageFolders"]): Promise<PolicyRegistration> {
   const env = process.env
   const externalRead = createExternalDirectoryRead()
   const home = os.homedir()
@@ -272,6 +265,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     return [...rules, ...(facts ? invocationRules(sessionID, facts, call?.input) : []), ...(hook && facts ? packageHookRules(hook, facts) : [])]
   }
 
+  /** U-56: whether the user themselves set 运行命令 to 启用, alone or with its class. Being on by default is no such word. */
   const shellIsSwitchedOn = async () => {
     const facts = (await allFacts()).find((item) => item.permission === "shell")
     if (!facts) return false
@@ -517,7 +511,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // Risk facts on every approval request (#1285): Code Puppy's classification overrides what a tool reports.
   // Code Puppy's own gate requests already carry theirs (`confirm`); their ask is held so no later evaluate hook can
   // turn it into allow (`holdAsk`).
-  await context.permission.hook("evaluate", async (event) => {
+  await context.permission.hook("evaluate", async (event, { signal }) => {
     const selected = await profile(event.sessionID, event.agent)
     externalRead.evaluate(event)
     // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
@@ -586,6 +580,15 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
     if (event.action === "shell" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT)
       recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [], event.resources, event.resources.filter((resource) => installsHere(resource, addons)))
+    // Nobody sees a card for this command, so where it installs into, updates or removes from a folder nobody agreed to yet, that folder
+    // is asked about now and not after the command failed on it (BR-08, BR-09). A decline ends the turn like that of any other card.
+    if (packageFolders && event.action === "shell" && event.effect === "allow" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT) {
+      const call = { sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id, ...(event.agent ? { agent: event.agent } : {}) }
+      const input = calls.get(toolCallKey(call))?.input as { workdir?: unknown } | undefined
+      const cwd = path.resolve(context.location.directory, typeof input?.workdir === "string" ? input.workdir : "")
+      const folders = await packageFolders({ sessionID: call.sessionID, messageID: call.messageID, callID: call.id, commands: [...event.resources], cwd, ...(switchedOn ? { switchedOn } : {}) }).catch(() => [])
+      await approveWrites(call, folders.map((folder) => ({ absolute: folder, directory: folder })), signal)
+    }
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (selected !== undefined)
@@ -623,9 +626,6 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   })().catch(() => { /* Location disposal aborts the cleanup subscription. */ })
 
   return {
-    shellIsSwitchedOn,
-    approveFolders: ({ sessionID, messageID, callID }, folders) =>
-      approveWrites({ sessionID, messageID, id: callID }, folders.map((folder) => ({ absolute: folder, directory: folder }))),
     onPackagePermissionRequest: handler => {
       packagePermissionRequest = handler
       return () => { if (packagePermissionRequest === handler) packagePermissionRequest = undefined }

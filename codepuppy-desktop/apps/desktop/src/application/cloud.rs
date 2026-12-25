@@ -6,6 +6,8 @@
 //! account it was taken under: work that starts after the account changed sends nothing, and an
 //! answer that arrives after it is the ledger's to freeze, never the new account's to see.
 
+use std::time::Duration;
+
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
@@ -300,8 +302,45 @@ impl AccountLine {
     }
 }
 
+/// How often a task is sent where the cloud can only be asked about it that way, as the released client does it
+/// (`main-cloud-http-client.ts`), and the pause before the second time; the one before the third is twice that.
+const TASK_ATTEMPTS: u32 = 3;
+const TASK_PAUSE: Duration = Duration::from_millis(250);
+
 impl CloudTransportPort for AccountLine {
+    /// A task whose answer was lost is sent again as it was: the cloud knows it by its key and starts it once.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        let is_known_by_key = request.route() == CloudRoute::JobDispatch && !self.transport.looks_up_requests();
+        let mut answer = self.send_once(request);
+        for attempt in 1..TASK_ATTEMPTS {
+            if !is_known_by_key || !matches!(answer, Err(MutationFailure::Ambiguous { .. })) {
+                break;
+            }
+            std::thread::sleep(TASK_PAUSE * attempt);
+            match self.send_once(request) {
+                // Nobody looked whether it had arrived before.
+                Err(MutationFailure::Definite { error }) if error.leaves_open() => break,
+                next => answer = next,
+            }
+        }
+        answer
+    }
+
+    fn looks_up_requests(&self) -> bool {
+        self.transport.looks_up_requests()
+    }
+
+    fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
+        if epoch != self.epoch {
+            // This account knows nothing about it, which would read as if it never arrived.
+            return ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
+        }
+        self.transport.reconcile_by_request_id(epoch, request)
+    }
+}
+
+impl AccountLine {
+    fn send_once(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
         let refused = MutationFailure::definite(CloudFailure::Unauthorized);
         if request.epoch() != self.epoch {
             return Err(refused);
@@ -324,18 +363,6 @@ impl CloudTransportPort for AccountLine {
         } else {
             answer
         }
-    }
-
-    fn looks_up_requests(&self) -> bool {
-        self.transport.looks_up_requests()
-    }
-
-    fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
-        if epoch != self.epoch {
-            // This account knows nothing about it, which would read as if it never arrived.
-            return ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
-        }
-        self.transport.reconcile_by_request_id(epoch, request)
     }
 }
 
@@ -1783,6 +1810,9 @@ fn sidecar_reply(
             "outcome-unknown",
             if looked_up {
                 "the cloud did not answer and may have run this call; it is looked up, so do not send it again"
+            } else if tool == FirstPartyCloudTool::Dispatch {
+                "the cloud did not answer and may have started this task. Its outcome cannot be looked up; asking for \
+                 exactly the same task again returns the one that is there and never starts a second one"
             } else {
                 "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up \
                  and it is not sent again; ask the user to check the account's usage before asking for it anew"
@@ -1837,7 +1867,7 @@ impl CloudScope {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use codepuppy_account::{
         AccessToken, AccountIdentity, CredentialRecord, CredentialSlot, DiscoveredEndpoints, EndpointSet, EndpointUrl,
@@ -2380,7 +2410,7 @@ mod tests {
     const DISPATCH: &str = "POST /v1/cloud/jobs";
 
     #[test]
-    fn a_charged_call_without_an_answer_is_left_to_the_user_and_is_neither_sent_nor_looked_up_again() {
+    fn a_task_without_an_answer_is_asked_for_under_its_key_and_then_left_to_the_user() {
         let cloud = Cloud::start(|_| (500, Vec::new()));
         let (host, project) = (connected(&cloud), Folder::new("unknown"));
         let input = r#"{"kind":"code-review"}"#;
@@ -2397,7 +2427,47 @@ mod tests {
         let (followed, heard) = host.0.desk(host.1).unwrap().follow_runs();
         assert_eq!((followed, heard, runs()[0].state.clone()), (Ok(()), Vec::new(), state));
         let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
-        assert_eq!(asked, [DISPATCH], "one charge, and nothing claims to follow it");
+        assert_eq!(asked, [DISPATCH; 3], "nothing claims to follow it");
+
+        // Whoever wants the same afterwards asks for the task that may be there.
+        called(&host, &project.0, CloudCallTool::CloudDispatch, input);
+        let keys: BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+        assert_eq!((cloud.bodies(DISPATCH).len(), keys.len(), runs().len()), (6, 1, 1), "one charge");
+        called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"doc-gen"}"#);
+        assert_eq!(runs().len(), 2, "another task is another one");
+    }
+
+    /// The key the cloud knows the task `body` by.
+    fn key_of(body: &str) -> String {
+        let task: serde_json::Value = serde_json::from_str(body).unwrap();
+        task["idempotency_key"].as_str().unwrap().to_owned()
+    }
+
+    /// A task that came to the cloud although its answer was lost is there, and the second time says so. One that
+    /// the cloud then refuses to talk about may be there as well.
+    #[test]
+    fn a_lost_answer_is_asked_for_and_a_refusal_after_it_settles_nothing() {
+        let accepted = br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#;
+        for (at, (second, is_there)) in
+            [((202, accepted.to_vec()), true), ((403, Vec::new()), false)].into_iter().enumerate()
+        {
+            let count = AtomicUsize::new(0);
+            let cloud = Cloud::start(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+                0 => (503, Vec::new()),
+                1 => second.clone(),
+                _ => (202, accepted.to_vec()),
+            });
+            let (host, project) = (connected(&cloud), Folder::new(&format!("asked-again-{at}")));
+            let ask = || called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#);
+            let first = ask();
+            assert_eq!(matches!(first, CloudCallReply::Succeeded { .. }), is_there, "{first:?}");
+            if !is_there {
+                assert_eq!(failure(first).code, "outcome-unknown");
+                assert!(matches!(ask(), CloudCallReply::Succeeded { .. }));
+            }
+            let keys: BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+            assert_eq!((keys.len(), host.0.read().unwrap().runs().len()), (1, 1));
+        }
     }
 
     #[test]

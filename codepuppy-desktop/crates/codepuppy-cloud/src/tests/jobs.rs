@@ -1,6 +1,7 @@
 //! AC-13: a billable cloud call is ledgered before it is sent, an ambiguous answer is resolved
 //! read-only by request id with zero duplicate sends, and a run never crosses an account change.
 
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
@@ -8,6 +9,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use super::{Harness, epoch, job};
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, PendingState, ReconcileFinding};
 use crate::limits::CheckedLimits;
+use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, UploadConsentLedger};
 use crate::{Command, DomainError};
 
@@ -124,22 +126,73 @@ fn a_request_the_cloud_never_received_is_resent_only_on_request_with_the_same_ke
     let mut edited = call.clone();
     edited.body = br#"{"kind":"something-else"}"#.to_vec();
     assert_eq!(
-        service.resend_not_received(first.request_id(), &edited, &fixture.planner(), &h.ctx()),
+        service.send_again(first.request_id(), &edited, &fixture.planner(), &h.ctx()),
         Err(DomainError::InvalidCall),
         "a resend must be the same intent"
     );
 
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_3") }));
-    let resent = service.resend_not_received(first.request_id(), &call, &fixture.planner(), &h.ctx()).unwrap();
+    let resent = service.send_again(first.request_id(), &call, &fixture.planner(), &h.ctx()).unwrap();
     let second = h.transport.sent(1);
     assert_eq!(second.request_id(), first.request_id());
     assert_eq!(second.idempotency_key(), first.idempotency_key());
     assert_eq!(second.idempotency_key(), Some(&IdempotencyKey::for_request(first.request_id())));
     assert_eq!(resent, DispatchOutcome::Accepted { request_id: first.request_id().clone(), job: job("job_3") });
     assert_eq!(
-        service.resend_not_received(first.request_id(), &call, &fixture.planner(), &h.ctx()),
+        service.send_again(first.request_id(), &call, &fixture.planner(), &h.ctx()),
         Err(DomainError::InvalidState)
     );
+}
+
+/// Nobody can say whether the task is there, and whoever wants it presses again: the same task keeps its key
+/// until the cloud has answered for it, so that it is started once.
+#[test]
+fn a_task_nobody_knows_about_is_asked_for_under_its_key_until_the_cloud_answers_for_it() {
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let ask = |service: &CloudJobService, call: &CloudToolCall| service.dispatch(call, &fixture.planner(), &h.ctx());
+    let lost = || {
+        h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+        h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    };
+    lost();
+    ask(&service, &dispatch_call()).unwrap();
+    let first = h.transport.sent(0);
+
+    // Also after a restart, and a refusal to talk says nothing about the task that may be there.
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    for failure in [CloudFailure::Unauthorized, CloudFailure::Forbidden, CloudFailure::RateLimited] {
+        h.transport.answer(Err(MutationFailure::definite(failure.clone())));
+        let request_id = first.request_id().clone();
+        assert_eq!(ask(&service, &dispatch_call()), Ok(DispatchOutcome::Refused { request_id, failure }));
+        assert!(matches!(service.runs()[0].state, PendingState::Unconfirmed { .. }), "{:?}", service.runs());
+    }
+
+    // Another task is another one, and so is the same one for another chat.
+    let mut other = dispatch_call();
+    other.body = br#"{"kind":"doc-gen"}"#.to_vec();
+    let mut chat = dispatch_call();
+    let folder = CanonicalDirectory::new("/work/notes").unwrap();
+    chat.order = Some(TaskOrder { kind: None, folder, session: Some(SessionId::new("ses_1").unwrap()) });
+    for call in [&other, &chat] {
+        lost();
+        ask(&service, call).unwrap();
+    }
+    assert_eq!(service.runs().len(), 3);
+
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_7") }));
+    let request_id = first.request_id().clone();
+    assert_eq!(ask(&service, &dispatch_call()), Ok(DispatchOutcome::Accepted { request_id, job: job("job_7") }));
+    let keys: Vec<_> =
+        (0..h.transport.send_count()).map(|at| h.transport.sent(at).idempotency_key().cloned()).collect();
+    let is_first = |key: &&Option<IdempotencyKey>| **key == first.idempotency_key().cloned();
+    assert_eq!((keys.len(), keys.iter().filter(is_first).count()), (7, 5));
+
+    // It is known now. Whoever asks for it once more wants another one.
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_8") }));
+    ask(&service, &dispatch_call()).unwrap();
+    assert_eq!(service.runs().len(), 4);
 }
 
 #[test]
@@ -161,7 +214,7 @@ fn an_account_change_in_flight_never_attaches_the_old_job_to_the_new_account() {
     assert_eq!(service.settle_job(&job("job_old"), &h.ctx()), Err(DomainError::StaleEpoch));
     assert_eq!(service.reconcile(&request_id, &h.ctx()), Err(DomainError::StaleEpoch));
     assert_eq!(
-        service.resend_not_received(&request_id, &dispatch_call(), &fixture.planner(), &h.ctx()),
+        service.send_again(&request_id, &dispatch_call(), &fixture.planner(), &h.ctx()),
         Err(DomainError::StaleEpoch)
     );
     assert_eq!(h.transport.send_count(), 1);

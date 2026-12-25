@@ -367,7 +367,7 @@ impl CloudJobService {
             VideoPlan::ReconcileByRequestId { request_id, .. } => self.reconcile(&request_id, ctx)?,
             VideoPlan::ResendNotReceived { request_id, .. } => {
                 verified()?;
-                self.resend_not_received(&request_id, call, planner, ctx)?
+                self.send_again(&request_id, call, planner, ctx)?
             }
             VideoPlan::Dispatch => {
                 verified()?;

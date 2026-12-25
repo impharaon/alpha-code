@@ -4,7 +4,9 @@
 //! A billable call is written to the ledger before it is sent. When its answer is lost the
 //! domain asks the cloud, read-only, what it recorded for the request id; it never sends the
 //! request again on its own, and never under a new id. A request the cloud provably never
-//! received may be resent by the user with the same id and idempotency key. A new call never
+//! received may be resent by the user with the same id and idempotency key. So may a task of which
+//! nobody knows whether it arrived: the cloud knows it by that key and starts it once, so whoever
+//! asks for the same task again gets the one there is. A new call never
 //! takes a request id a ledgered run holds, and an answer never rebinds a run to another job.
 //! When the account changes, runs of the earlier epoch are frozen: they are never polled,
 //! resent or allowed to attach artifacts under the new account.
@@ -67,6 +69,13 @@ pub enum CloudFailure {
     ContractIncompatible,
 }
 
+impl CloudFailure {
+    /// Whether the cloud refused before it looked whether it has the task already.
+    pub const fn leaves_open(&self) -> bool {
+        matches!(self, Self::Unauthorized | Self::Forbidden | Self::RateLimited)
+    }
+}
+
 /// A successful answer.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CloudAnswer {
@@ -127,6 +136,11 @@ impl PendingState {
             Self::Frozen { job } => job.as_ref(),
             _ => None,
         }
+    }
+
+    /// Whether nobody knows what became of the request, or it never arrived.
+    const fn is_unheard(&self) -> bool {
+        matches!(self, Self::PreCommitted | Self::Unconfirmed { .. } | Self::NotReceived)
     }
 }
 
@@ -277,6 +291,20 @@ impl Ledger {
 
     fn position(&self, request_id: &RequestId) -> Option<usize> {
         self.document.runs.iter().position(|run| &run.request_id == request_id)
+    }
+
+    /// The run of the task `call` asks for, when the same chat or form asked for it before and nobody knows
+    /// whether that arrived.
+    fn unheard(&self, epoch: AccountEpoch, call: &CloudToolCall) -> Option<usize> {
+        let (is_task, body) = (call.tool == FirstPartyCloudTool::Dispatch, Sha256Digest::hash_bytes(&call.body));
+        let session = |order: &Option<TaskOrder>| order.as_ref().and_then(|order| order.session.clone());
+        self.document.runs.iter().position(|run| {
+            is_task
+                && (run.tool, run.epoch, run.body_digest) == (call.tool, epoch, body)
+                && run.state.is_unheard()
+                && session(&run.order) == session(&call.order)
+                && !self.busy.contains(&run.request_id)
+        })
     }
 
     /// Freezes every run of an epoch other than `current` and drops what ended under one.
@@ -505,7 +533,8 @@ impl CloudJobService {
 
     /// Sends one tool call. Billable calls are ledgered first; if the ledger cannot be
     /// written the call is not sent. A video question that is on record already, on its way or
-    /// answered, is refused.
+    /// answered, is refused. A task that was asked for before, and nobody knows whether that arrived, is
+    /// asked for under the key it had.
     pub fn dispatch(
         &self,
         call: &CloudToolCall,
@@ -533,6 +562,13 @@ impl CloudJobService {
             let mut ledger = self.ledger();
             if question.is_some_and(|question| question.is_on_record(&ledger.document)) {
                 return Err(DomainError::InvalidState);
+            }
+            if let Some(index) = ledger.unheard(epoch, call) {
+                let run = &mut ledger.document.runs[index];
+                run.order.clone_from(&call.order);
+                let request_id = run.request_id.clone();
+                drop(ledger);
+                return self.send_again(&request_id, call, planner, ctx);
             }
             let request_id = ledger.mint_free_request_id(ctx.ids)?;
             let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
@@ -573,10 +609,7 @@ impl CloudJobService {
     pub fn reconcile(&self, request_id: &RequestId, ctx: &CloudContext<'_>) -> Result<DispatchOutcome, DomainError> {
         let _claim = self.claim(request_id)?;
         let (epoch, run) = self.current_run(request_id, ctx)?;
-        if !matches!(
-            run.state,
-            PendingState::PreCommitted | PendingState::Unconfirmed { .. } | PendingState::NotReceived
-        ) {
+        if !run.state.is_unheard() {
             return Err(DomainError::InvalidState);
         }
         if !ctx.transport.looks_up_requests() {
@@ -592,9 +625,9 @@ impl CloudJobService {
         self.apply_finding(request_id, epoch, finding, ctx)
     }
 
-    /// Resends, on the user's request, a call the cloud confirmed it never received. The call
-    /// keeps its request id and idempotency key; its body must be the one first sent.
-    pub fn resend_not_received(
+    /// Resends, on the user's request, a call the cloud confirmed it never received, or a task it said nothing
+    /// about. The call keeps its request id and idempotency key; its body must be the one first sent.
+    pub fn send_again(
         &self,
         request_id: &RequestId,
         call: &CloudToolCall,
@@ -603,7 +636,8 @@ impl CloudJobService {
     ) -> Result<DispatchOutcome, DomainError> {
         let _claim = self.claim(request_id)?;
         let (epoch, run) = self.current_run(request_id, ctx)?;
-        if run.state != PendingState::NotReceived {
+        let is_unknown = run.state != PendingState::NotReceived;
+        if !run.state.is_unheard() || (is_unknown && run.tool != FirstPartyCloudTool::Dispatch) {
             return Err(DomainError::InvalidState);
         }
         if run.tool != call.tool || run.body_digest != Sha256Digest::hash_bytes(&call.body) {
@@ -612,10 +646,18 @@ impl CloudJobService {
         let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
         self.replace_state(request_id, PendingState::PreCommitted);
         if let Err(error) = self.persist(ctx.storage) {
-            self.replace_state(request_id, PendingState::NotReceived);
+            self.replace_state(request_id, run.state);
             return Err(error);
         }
         let answer = ctx.transport.send(&request);
+        if let Err(MutationFailure::Definite { error }) = &answer
+            && is_unknown
+            && error.leaves_open()
+            && ctx.account.current_epoch() == epoch
+        {
+            self.set_state(request_id, run.state, ctx.storage)?;
+            return Ok(DispatchOutcome::Refused { request_id: request_id.clone(), failure: error.clone() });
+        }
         self.settle_answer(&request, answer, ctx)
     }
 

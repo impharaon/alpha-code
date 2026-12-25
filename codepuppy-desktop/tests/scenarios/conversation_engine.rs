@@ -1290,6 +1290,35 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     run.quits();
 }
 
+/// `engineRestart`: the user was still asked about a command as its engine ended, so it never ran. The card goes at once,
+/// the step says so, and it still does when the next engine, which only knows that the call had begun, gives it up.
+#[test]
+fn a_command_nobody_allowed_before_its_engine_was_gone_did_not_run() {
+    let machine = machine("chat-unanswered");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    machine.gateway.calls_next("call_asked", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+    run.wait("the card", asks);
+    run.kills_its_engine();
+    run.wait("the end of the card", |rt| !asks(rt));
+    unfold_steps(&mut run.rt);
+    let status = |run: &Run| label_of(&run.rt, "conversation/item-tool:call_asked");
+    let not_run = Some(String::from("Run of the test Not run"));
+    assert_eq!(status(&run), not_run, "no other engine had to say so: {:?}", drawn(&run.rt));
+    let clock = Arc::clone(&machine.world.clock);
+    run.wait("what became of the turn", |rt| {
+        clock.advance_millis(10);
+        node(rt, CUT_OFF).is_some()
+    });
+    assert_eq!(status(&run), not_run, "{:?}", drawn(&run.rt));
+    run.asks("go on", "it is built");
+    assert_eq!((status(&run), ran(&machine)), (not_run, String::new()), "{:?}", drawn(&run.rt));
+    run.quits();
+}
+
 /// A subagent works on while its chat is idle, and the model is told to wait for it. Once it went with its engine the
 /// chat says so, and the model hears it with the next message, once.
 #[test]

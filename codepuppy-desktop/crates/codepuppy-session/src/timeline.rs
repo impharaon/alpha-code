@@ -18,7 +18,7 @@
 mod facts;
 mod rows;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
@@ -558,6 +558,23 @@ impl SessionTimeline {
         self.awaiting_snapshot = true;
         self.buffer.clear();
         self.buffer_overflowed = false;
+    }
+
+    /// The engine ended while the user was still asked about `calls`. The history the next one tells does not say so.
+    pub(crate) fn end_unanswered(&mut self, calls: &BTreeSet<PartId>) {
+        let is_one = |part: &TimelinePart| calls.contains(&part.id);
+        let messages = self.messages.all().iter().enumerate();
+        let places: Vec<usize> =
+            messages.filter(|(_, message)| message.parts.iter().any(is_one)).map(|(place, _)| place).collect();
+        for place in places {
+            self.messages.edit(place, |message| {
+                for part in message.parts.iter_mut().filter(|part| is_one(part)) {
+                    if let PartContent::ToolCall(call) = &mut part.content {
+                        call.display.ends_unanswered();
+                    }
+                }
+            });
+        }
     }
 
     /// The stream is back under `generation`. Events of older generations are dropped; the rest

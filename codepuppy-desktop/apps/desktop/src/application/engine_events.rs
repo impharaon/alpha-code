@@ -430,6 +430,7 @@ impl HostCore {
             return;
         }
         self.kernel.redraw();
+        self.end_unanswered();
         self.server.news.engine_replaced();
         self.advance_engine_generation(generation);
         self.server.registrations += 1;
@@ -455,6 +456,7 @@ impl HostCore {
             let news = &mut self.server.news;
             news.left_open.extend(news.histories.forget_all());
             news.left_open.extend(news.opened.keys().cloned());
+            self.end_unanswered();
             for request in self.approvals.view().asked_by_engine(None) {
                 self.approval_over(request);
             }
@@ -466,6 +468,14 @@ impl HostCore {
         let stays_down = engine.stays_down();
         if std::mem::replace(&mut self.server.news.stays_down, stays_down) != stays_down {
             self.kernel.redraw();
+        }
+    }
+
+    /// The engine that asked is gone. What the user was still asked about there never ran, which no engine can tell
+    /// later: only the desk knows.
+    fn end_unanswered(&mut self) {
+        for (session, calls) in self.approvals.view().unanswered() {
+            self.stream_moved(codepuppy_session::Command::EndUnanswered { session, calls });
         }
     }
 

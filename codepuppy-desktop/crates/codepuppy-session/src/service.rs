@@ -371,6 +371,11 @@ impl SessionService {
             }
             Command::SetTrustedToolBindings { bindings } => self.trusted = bindings,
             Command::StreamDisconnected => self.snapshot.timelines.values_mut().for_each(SessionTimeline::disconnect),
+            Command::EndUnanswered { session, calls } => {
+                if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
+                    timeline.end_unanswered(&calls);
+                }
+            }
             Command::StreamReconnected { generation } => {
                 self.snapshot.timelines.values_mut().for_each(|timeline| timeline.reconnect(generation));
                 self.snapshot.elicitations_of(generation);

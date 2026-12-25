@@ -561,18 +561,19 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
     assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
 }
 
-/// A turn whose engine ended while three calls ran, after one that was done.
+/// A turn whose engine ended while three calls ran and one waited for the user, after one that was done.
 fn cut_off() -> ViewProps {
-    let call = |part: &str, name: &str, about: &str| {
-        let gone = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Unknown);
-        row(part, TimelineItemView::ToolCard(gone))
+    let gone = |part: &str, name: &str, about: &str, status| {
+        row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), status)))
     };
+    let call = |part: &str, name: &str, about: &str| gone(part, name, about, ToolStatusView::Unknown);
     let rows = vec![
         asked("msg_1", "构建一下"),
         used("read_1", "read", "/work/a.md"),
         call("read_2", "read", "/work/b.md"),
         call("read_3", "read", "/work/c.md"),
         call("make", "bash", "make"),
+        gone("deploy", "bash", "make deploy", ToolStatusView::NotRun),
     ];
     ViewProps { execution: ExecutionView::CutOff, ..chat(rows) }
 }
@@ -582,11 +583,12 @@ fn cut_off() -> ViewProps {
 fn a_call_nobody_knows_the_end_of_says_so() {
     let mut rt = runtime(&cut_off());
     let steps = "conversation/turn-msg_1:steps";
-    assert_eq!(label(&rt, steps), "已处理 4 步", "none of them failed for all that is known");
+    assert_eq!(label(&rt, steps), "已处理 5 步", "none of them failed for all that is known");
     press(&mut rt, steps);
     let line = |rt: &Runtime<Window>, line: &str| label(rt, &format!("conversation/item-{line}"));
-    let lines = ["read_1", "read_2:group", "make"].map(|part| line(&rt, part));
-    assert_eq!(lines, ["读取 a.md", "读取 2 个文件 结果未知", "运行 make 结果未知"].map(text));
+    let lines = ["read_1", "read_2:group", "make", "deploy"].map(|part| line(&rt, part));
+    let expected = ["读取 a.md", "读取 2 个文件 结果未知", "运行 make 结果未知", "运行 make deploy 未执行"];
+    assert_eq!(lines, expected.map(text));
     press(&mut rt, "conversation/item-read_2:group");
     assert_eq!(line(&rt, "read_3"), "读取 c.md 结果未知");
 }

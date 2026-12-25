@@ -148,9 +148,8 @@ fn object(card: &ToolCardView) -> (&str, bool) {
 
 /// Whether both are told in the same words.
 fn is_alike(one: &ToolCardView, other: &ToolCardView) -> bool {
-    let is_unknown = |card: &ToolCardView| card.status == ToolStatusView::Unknown;
     one.source == other.source
-        && is_unknown(one) == is_unknown(other)
+        && one.status.left_behind() == other.status.left_behind()
         && match (known(one), known(other)) {
             (Some(one), Some(other)) => one == other,
             (None, None) => one.name == other.name,
@@ -264,8 +263,7 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
             (TurnStepState::Failed, Some(Message::StepNotOpened))
         }
         ToolStatusView::Error => (TurnStepState::Failed, Some(Message::StepFailed)),
-        // It is marked like one that failed, and is counted as none.
-        ToolStatusView::Unknown => (TurnStepState::Failed, Some(Message::ConversationToolUnknown)),
+        left @ (ToolStatusView::Unknown | ToolStatusView::NotRun) => (TurnStepState::Failed, left.left_behind()),
     };
     let place = card.is_remote.then_some(Message::StepRanInCloud);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
@@ -295,10 +293,10 @@ fn calls(calls: &[Call<'_>], first: Call<'_>, catalog: &I18nCatalog) -> TurnStep
     let failed = calls.iter().filter(|(_, card)| card.status == ToolStatusView::Error).count();
     let (state, end) = match failed {
         // They stand together only when that is so of all of them.
-        0 if card.status == ToolStatusView::Unknown => {
-            (TurnStepState::Failed, Some(Message::ConversationToolUnknown.into()))
-        }
-        0 => (TurnStepState::Done, None),
+        0 => match card.status.left_behind() {
+            Some(left) => (TurnStepState::Failed, Some(left.into())),
+            None => (TurnStepState::Done, None),
+        },
         all if all == calls.len() => (TurnStepState::Failed, Some(ChoiceLabel::from(Message::StepAllFailed))),
         some => (TurnStepState::Failed, Some(catalog.filled(Message::StepSomeFailed, &some.to_string()).into())),
     };

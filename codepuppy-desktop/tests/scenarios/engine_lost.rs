@@ -21,6 +21,7 @@ mod told;
 mod wave2;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
@@ -32,7 +33,7 @@ use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP, elicitation_page};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 use told::Told;
 
@@ -68,6 +69,45 @@ impl Talk {
         until(&mut rt, "the begin of the answer", |rt| shows(rt, BEGUN));
         assert_eq!(brought_back(&host), 0);
         Self { world, host, rt, session }
+    }
+
+    /// The model has two commands run, `call_asked` and `call_runs`, and the user is asked about the first.
+    fn runs_two_commands(&mut self) {
+        let session = &self.session;
+        let display = json!({ "codepuppyDisplay": {
+            "identity": { "source": "builtin", "origin": "opencode", "name": "shell" },
+            "technicalId": "shell", "authority": { "kind": "not-asserted" }, "location": { "kind": "local" },
+        } });
+        let calls = [("call_asked", "the deploy"), ("call_runs", "the build")];
+        let input = |what: &str| json!({ "command": "make", "description": what });
+        {
+            let mut state = self.world.engine.state();
+            let mut tells = |kind: &str, mut data: Value| {
+                data["sessionID"] = json!(session);
+                data["assistantMessageID"] = json!("msg_calls");
+                state.publish(&format!("session.{kind}"), &data, session);
+            };
+            tells("step.started", json!({}));
+            for (id, what) in calls {
+                tells("tool.input.started", json!({ "id": id, "name": "shell" }));
+                tells("tool.called", json!({ "id": id, "input": input(what), "executed": false }));
+                tells("tool.progress", json!({ "id": id, "metadata": display }));
+            }
+            // As the engine keeps them until they have an end.
+            let kept = calls.map(|(id, what)| {
+                let time = json!({ "created": NOW, "ran": NOW });
+                let at_work = json!({ "status": "running", "input": input(what), "metadata": display });
+                json!({ "type": "tool", "id": id, "name": "shell", "time": time, "state": at_work })
+            });
+            let answer = json!({ "id": "msg_calls", "type": "assistant", "time": { "created": NOW }, "content": kept });
+            state.chats.get_mut(session).unwrap().messages.push(answer);
+            let source = json!({ "type": "tool", "messageID": "msg_calls", "id": "call_asked" });
+            let asked = json!({ "id": "per_1", "sessionID": session, "action": "shell", "resources": ["make"],
+                "source": source });
+            state.asking.push(asked.clone());
+            state.publish("permission.asked", &asked, session);
+        }
+        until(&mut self.rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
     }
 
     /// Lets `millis` pass, and what is due by then begin.
@@ -236,6 +276,53 @@ fn a_card_and_a_question_go_with_the_engine_that_asked() {
     talk.is_named();
     assert_eq!(talk.world.engine.answers_to("req_1"), []);
     talk.quits();
+}
+
+/// Two commands had begun as their engine `ends`, and the user was still asked about one of them. That one never ran,
+/// which its step says at once, and still does when the next engine only knows that both had begun. What became of the
+/// other nobody knows.
+fn says_which_command_did_not_run(name: &str, ends: impl FnOnce(&Talk)) {
+    let mut talk = Talk::begun(name);
+    talk.runs_two_commands();
+    ends(&talk);
+    until(&mut talk.rt, "the end of the card", |rt| element(rt, &card("allow-once")).is_none());
+    let says = |talk: &mut Talk, id: &str| {
+        let key = format!("conversation/item-tool:{id}");
+        // They are folded once the turn is over.
+        if element(&talk.rt, &key).is_none() {
+            unfold_steps(&mut talk.rt);
+        }
+        label_of(&talk.rt, &key)
+    };
+    let not_run = Some(String::from("Run the deploy Not run"));
+    assert_eq!(says(&mut talk, "call_asked"), not_run, "{:?}", drawn(&talk.rt));
+    talk.passes(1_000);
+    talk.is_named();
+    let unknown = Some(String::from("Run the build Outcome unknown"));
+    let both = ["call_asked", "call_runs"].map(|id| says(&mut talk, id));
+    assert_eq!(both, [not_run, unknown], "{:?}", drawn(&talk.rt));
+    assert_eq!(talk.world.engine.answers_to("per_1"), []);
+    talk.quits();
+}
+
+/// `engineRestart`: no other engine has to say so.
+#[test]
+fn a_command_the_user_was_still_asked_about_did_not_run() {
+    says_which_command_did_not_run("lost-unanswered", |talk| talk.world.engine.crash());
+}
+
+/// `engineRestart`: the user has the engine started anew, and the next one is there before anybody looked.
+#[test]
+fn a_command_the_user_was_still_asked_about_did_not_run_whoever_comes_next() {
+    says_which_command_did_not_run("anew-unanswered", |talk| {
+        let starts = talk.world.engine.start_count();
+        talk.host.restart_engine(id_of(&talk.rt));
+        let given_up = Instant::now() + PATIENCE;
+        while talk.world.engine.start_count() == starts {
+            assert!(Instant::now() < given_up, "the next engine did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
 }
 
 /// `engineRestart` (AC-11 of the four tiers): two windows draw the card of a request as its engine ends, and each is

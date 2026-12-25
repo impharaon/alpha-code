@@ -11,31 +11,36 @@
 //! still resolve to the authorised path below it, and the file opened must be the one resolved. A
 //! symlink or rename swapped in at any point after authorisation reads nothing.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::ffi::OsStr;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStdout, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::primitives::RevisionToken;
+use codepuppy_contracts::primitives::{RevisionToken, Sha256Hasher};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
 use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
 use codepuppy_workspace::{
-    FOLDER_ENTRIES, FileFailure, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind, WorkspaceFsPorts,
+    COMMIT_ASIDE_PREFIX, COMMIT_INTENT_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_WINBAK_PREFIX, CommitAction, CommitIntent,
+    CommitMachine, CommitOutcome, CommitSlot, CommitStepResult, ExchangeResult, ExpectedTarget, FOLDER_ENTRIES,
+    FileFailure, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk, GitLineKind,
+    MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind, PlaceFreeResult, RecoveryAction, RecoveryMachine,
+    TREE_ROWS, TargetState, TreeLimits, TreeRow, TreeRowKind, WorkspaceFsPorts,
 };
 
 use crate::fs_identity::{
     ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
     resolve_contained_file,
 };
-use crate::hardening::{exchange, is_executable, make_executable};
+use crate::hardening::{exchange, is_executable, is_process_alive, make_executable, sync_directory};
 use crate::process::{ManagedChild, ProcessSpec};
-use crate::system::new_file::with_own_name;
+use crate::system::new_file::place_where_free;
 use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
@@ -88,6 +93,26 @@ const fn file_failure(refusal: ContainmentError) -> FileFailure {
     }
 }
 
+/// Object identity suitable for file commits: `(dev, ino)` on Unix (moves with the object across swap),
+/// `(0, creation_time)` on Windows (invariant across `ReplaceFileW` moving a file to backup in the same folder).
+fn commit_identity_of(metadata: &std::fs::Metadata) -> Option<ObjectIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(ObjectIdentity { volume: metadata.dev(), object: metadata.ino() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(ObjectIdentity { volume: 0, object: metadata.creation_time() })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 impl FolderFilesPort for PlatformWorkspaceFs {
     fn list(
         &self,
@@ -107,34 +132,132 @@ impl FolderFilesPort for PlatformWorkspaceFs {
     }
 
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
-        let (mut file, _) =
+        self.read_observed(root, path).map(|(bytes, _)| bytes)
+    }
+
+    fn read_observed(
+        &self,
+        root: &CanonicalDirectory,
+        path: &str,
+    ) -> Result<(Vec<u8>, Option<ObjectIdentity>), FileFailure> {
+        let (mut file, meta) =
             open_contained_file(&pinned_file(root, path).map_err(file_failure)?).map_err(file_failure)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|error| failure_of(error.kind()))?;
-        Ok(bytes)
+        Ok((bytes, commit_identity_of(&meta)))
+    }
+
+    fn object_facts(&self, path: &Path) -> Option<ObjectFacts> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let kind = if meta.file_type().is_symlink() {
+            ObjectKind::Symlink
+        } else if meta.is_dir() {
+            ObjectKind::Directory
+        } else if meta.is_file() {
+            ObjectKind::RegularFile
+        } else {
+            ObjectKind::Other
+        };
+        Some(ObjectFacts { kind, identity: commit_identity_of(&meta), bytes: meta.len() })
+    }
+
+    fn identity_moves_with_object(&self) -> bool {
+        cfg!(unix)
+    }
+
+    fn process_alive(&self, pid: u32) -> Option<bool> {
+        Some(is_process_alive(pid))
+    }
+
+    fn place_where_free(&self, from: &Path, to: &Path) -> Option<PlaceFreeResult> {
+        Some(run_git_place_free(from, to))
     }
 }
 
-/// Where `relative` really lies below the workspace `root`. What is not there yet, or not any more, lies
-/// below the nearest folder that is.
+/// Maximum symlink hops followed while resolving a workspace target inside its root.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Normalizes `.` and `..` lexically, then canonicalizes the deepest existing prefix so comparisons
+/// against `root` are consistent across platform symlinks (such as `/var` -> `/private/var`).
+fn normalize_prefix(path: &Path) -> Result<PathBuf, ContainmentError> {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => return Err(ContainmentError::Outside),
+            },
+            other => stack.push(other),
+        }
+    }
+    let normalized: PathBuf = stack.iter().collect();
+    for ancestor in normalized.ancestors() {
+        match canonical_path(ancestor) {
+            Ok(real) => {
+                let tail = normalized.strip_prefix(ancestor).map_err(|_| ContainmentError::Outside)?;
+                return Ok(if tail.as_os_str().is_empty() { real } else { real.join(tail) });
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(normalized)
+}
+
+/// Where `relative` really lies below the workspace `root`. Follows symlinks (including dangling
+/// symlinks) inside `root` so a link stays a link and its target gets the write, while any link
+/// escaping `root` is refused.
 fn place_below(root: &CanonicalDirectory, relative: &str) -> Result<PathBuf, ContainmentError> {
     let names = contained_names(relative).filter(|names| names.file_name().is_some());
     let names = names.ok_or(ContainmentError::Outside)?;
     let root = contained_folder(root, "")?;
-    let mut there = names.as_path();
-    loop {
-        match canonical_path(&root.join(there)) {
-            Ok(real) => {
-                let below = real.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?;
-                let missing = names.strip_prefix(there).map_err(|_| ContainmentError::Outside)?;
-                // Joining nothing would end the path with a separator.
-                return Ok(if missing.as_os_str().is_empty() { below.to_path_buf() } else { below.join(missing) });
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                there = there.parent().ok_or(ContainmentError::Missing)?;
-            }
-            Err(error) => return Err(error.into()),
+    let mut current = root.join(names);
+    let mut hops = 0usize;
+    'resolve: loop {
+        let suffix = current.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?.to_path_buf();
+        if suffix.as_os_str().is_empty() {
+            return Err(ContainmentError::Outside);
         }
+        let parts: Vec<std::ffi::OsString> = suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let mut cursor = root.clone();
+        for (idx, part) in parts.iter().enumerate() {
+            cursor.push(part);
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(ContainmentError::Outside);
+                    }
+                    let target = std::fs::read_link(&cursor)?;
+                    let base = cursor.parent().unwrap_or(&root);
+                    let mut next = if target.is_absolute() { target } else { base.join(target) };
+                    for tail in &parts[idx + 1..] {
+                        next.push(tail);
+                    }
+                    let normalized = normalize_prefix(&next)?;
+                    if !normalized.starts_with(&root) || normalized == root {
+                        return Err(ContainmentError::Outside);
+                    }
+                    current = normalized;
+                    continue 'resolve;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let below = current.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?;
+        return if below.as_os_str().is_empty() { Err(ContainmentError::Outside) } else { Ok(below.to_path_buf()) };
     }
 }
 
@@ -521,6 +644,7 @@ impl WorkspaceGit {
     /// Every changed file of the workspace, by path.
     pub fn changes(&self) -> Result<Vec<GitChange>, GitError> {
         self.inside_a_repository()?;
+        self.recover_git_dir(Path::new(self.root.as_str()), &exchange);
         let compared = |shown| self.read(&["diff", shown, "-z", "--no-renames", "--relative", "--no-ext-diff"]);
         let mut found = tracked_changes(&compared("--raw")?);
         // Before the lines are counted: what is written meanwhile is then another file than the one that is
@@ -600,9 +724,20 @@ impl WorkspaceGit {
         }
     }
 
-    /// Writes what is staged at `path` beside the file that was `seen` there and gives it its place. What another
-    /// program saves meanwhile, however long the filters of the repository take, goes back to that place.
+    /// Writes what is staged at `path` beside the file that was `seen` there and commits it through the
+    /// single domain [`CommitMachine`] rule (no duplicated swap/rollback/fallback logic, never falls back
+    /// to `git checkout`).
     fn put_back(&self, path: &str, seen: Option<&RevisionToken>, runs: bool) -> Result<(), GitError> {
+        self.put_back_with(path, seen, runs, exchange)
+    }
+
+    fn put_back_with(
+        &self,
+        path: &str,
+        seen: Option<&RevisionToken>,
+        runs: bool,
+        do_exchange: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<(), GitError> {
         if !self.is_as_seen(path, seen) {
             return Err(GitError::Changed);
         }
@@ -612,37 +747,243 @@ impl WorkspaceGit {
         };
         let place = self.place(path);
         let folder = place.parent().ok_or(GitError::Outside)?;
-        std::fs::create_dir_all(folder).map_err(failed)?;
-        let create = |beside: &Path| std::fs::File::options().write(true).create_new(true).open(beside);
-        let (beside, file) = with_own_name(folder, create).map_err(failed)?;
-        let staged = format!(":./{path}");
-        let done = self.write_out(&["cat-file", "--filters", &staged], file).and_then(|()| {
-            if runs {
-                make_executable(&beside).map_err(failed)?;
-            }
-            // Unlike a rename, neither of these ends a file nobody has looked at.
-            let placed = if seen.is_some() {
-                exchange(&beside, &place)
-            } else {
-                if place.is_dir() {
-                    // Git keeps no folders: an empty one in the place of the file is nothing.
+        let target_name = place.file_name().and_then(OsStr::to_str).ok_or(GitError::Outside)?.to_owned();
+        if folder.exists() {
+            self.recover_git_dir(folder, &do_exchange);
+        } else {
+            std::fs::create_dir_all(folder).map_err(failed)?;
+        }
+
+        let expected = match seen {
+            None => {
+                if place.symlink_metadata().is_ok_and(|stat| stat.is_dir()) {
+                    // Git keeps no folders: an empty one in the place of a deleted file is removed before creating.
                     std::fs::remove_dir(&place).map_err(failed)?;
                 }
-                std::fs::hard_link(&beside, &place)
-            };
-            let was = Path::new(path).with_file_name(beside.file_name().unwrap_or_default());
-            match placed {
-                Ok(()) if seen.is_none() || self.is_as_seen(&was.to_string_lossy(), seen) => Ok(()),
-                Ok(()) => std::fs::rename(&beside, &place).map_err(failed).and(Err(GitError::Changed)),
-                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
-                    Err(GitError::Changed)
-                }
-                // Not every file system can: here git does it, right after another look.
-                Err(_) => self.change(path, seen, "checkout"),
+                ExpectedTarget::Absent
             }
-        });
-        std::fs::remove_file(&beside).ok();
-        done
+            Some(token) => match self.inspect_git_slot(&place, &place) {
+                Ok(TargetState::OtherObject { kind, version: Some(observed) }) if observed == *token => {
+                    ExpectedTarget::SeenObject { kind, version: token.clone() }
+                }
+                _ => ExpectedTarget::Present { version: token.clone(), identity: None },
+            },
+        };
+
+        let pid = std::process::id();
+        let (seq, staged_path, file, _guard) = create_git_stage(folder, pid).map_err(failed)?;
+        let staged_name = format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}");
+        let aside_name = format!("{COMMIT_ASIDE_PREFIX}{pid}-{seq}");
+        let intent_name = format!("{COMMIT_INTENT_PREFIX}{pid}-{seq}");
+        let aside_path = folder.join(&aside_name);
+        let intent_path = folder.join(&intent_name);
+
+        let staged_ref = format!(":./{path}");
+        if let Err(err) = self.write_out(&["cat-file", "--filters", &staged_ref], file) {
+            std::fs::remove_file(&staged_path).ok();
+            return Err(err);
+        }
+        if runs && let Err(err) = make_executable(&staged_path) {
+            std::fs::remove_file(&staged_path).ok();
+            return Err(failed(err));
+        }
+        if let Err(err) = std::fs::File::open(&staged_path).and_then(|f| f.sync_all()) {
+            std::fs::remove_file(&staged_path).ok();
+            return Err(failed(err));
+        }
+
+        let desired_version = match hash_slot_streaming(&staged_path) {
+            Ok(version) => version,
+            Err(err) => {
+                std::fs::remove_file(&staged_path).ok();
+                return Err(GitError::NotRun(err));
+            }
+        };
+        let staged_identity = cfg!(unix)
+            .then(|| std::fs::symlink_metadata(&staged_path).ok().and_then(|meta| commit_identity_of(&meta)))
+            .flatten();
+        let intent = CommitIntent::new(
+            pid,
+            seq,
+            target_name,
+            staged_name,
+            aside_name,
+            &expected,
+            &desired_version,
+            staged_identity,
+        );
+
+        let slot_path = |slot: CommitSlot| -> &Path {
+            match slot {
+                CommitSlot::Target => &place,
+                CommitSlot::Staged => &staged_path,
+                CommitSlot::Aside => &aside_path,
+            }
+        };
+        let (mut machine, mut action) = CommitMachine::start(expected, desired_version, staged_identity);
+        loop {
+            let step = match action {
+                CommitAction::Inspect(slot) => {
+                    CommitStepResult::Inspected(self.inspect_git_slot(slot_path(slot), &place))
+                }
+                CommitAction::WriteIntent => CommitStepResult::IntentWritten(write_git_intent(&intent_path, &intent)),
+                CommitAction::Exchange => {
+                    CommitStepResult::Exchanged(run_git_exchange(&staged_path, &place, &do_exchange))
+                }
+                CommitAction::MoveTargetToAside => {
+                    CommitStepResult::MovedToAside(move_git_to_aside(&place, &aside_path))
+                }
+                CommitAction::PlaceWhereFree { from } => {
+                    CommitStepResult::PlacedWhereFree(run_git_place_free(slot_path(from), &place))
+                }
+                CommitAction::Remove(slot) => {
+                    std::fs::remove_file(slot_path(slot)).ok();
+                    CommitStepResult::Removed
+                }
+                CommitAction::RemoveIntent => {
+                    std::fs::remove_file(&intent_path).ok();
+                    CommitStepResult::Removed
+                }
+                CommitAction::SyncDirectory => {
+                    CommitStepResult::Synced(sync_directory(folder).map_err(|err| failure_of(err.kind())))
+                }
+                CommitAction::Finish(outcome) => {
+                    return match outcome {
+                        CommitOutcome::Saved { .. } => Ok(()),
+                        CommitOutcome::Changed { .. } => Err(GitError::Changed),
+                        CommitOutcome::Failed(err) => Err(GitError::NotRun(err)),
+                        CommitOutcome::Unknown(_) => Err(GitError::NotRun(FileFailure::Device)),
+                    };
+                }
+            };
+            action = machine.step(step);
+        }
+    }
+
+    fn recover_git_dir(&self, folder: &Path, do_exchange: &impl Fn(&Path, &Path) -> std::io::Result<()>) {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return;
+        };
+        let mut intents = Vec::new();
+        let mut orphan_temps = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with(COMMIT_INTENT_PREFIX) {
+                intents.push((name, entry.path()));
+            } else if name.starts_with(COMMIT_STAGE_PREFIX)
+                || name.starts_with(COMMIT_ASIDE_PREFIX)
+                || name.starts_with(COMMIT_WINBAK_PREFIX)
+            {
+                orphan_temps.push((name, entry.path()));
+            }
+        }
+        intents.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut handled_temps = HashSet::new();
+        for (_, intent_path) in intents {
+            let Ok(bytes) = std::fs::read(&intent_path) else {
+                continue;
+            };
+            let Some(intent) = CommitIntent::decode(&bytes) else {
+                std::fs::remove_file(&intent_path).ok();
+                continue;
+            };
+            let winbak_name = format!("{COMMIT_WINBAK_PREFIX}{}", intent.staged_name);
+            if is_git_commit_live(intent.pid, intent.seq) {
+                handled_temps.insert(intent.staged_name);
+                handled_temps.insert(intent.aside_name);
+                handled_temps.insert(winbak_name);
+                continue;
+            }
+            handled_temps.insert(intent.staged_name.clone());
+            handled_temps.insert(intent.aside_name.clone());
+            handled_temps.insert(winbak_name.clone());
+            let target = folder.join(&intent.target_name);
+            let staged = folder.join(&intent.staged_name);
+            let aside = folder.join(&intent.aside_name);
+            let winbak = folder.join(&winbak_name);
+            if staged.symlink_metadata().is_err() && winbak.symlink_metadata().is_ok() {
+                std::fs::rename(&winbak, &staged).ok();
+            }
+            let slot_path = |slot: CommitSlot| -> &Path {
+                match slot {
+                    CommitSlot::Target => &target,
+                    CommitSlot::Staged => &staged,
+                    CommitSlot::Aside => &aside,
+                }
+            };
+            let Some((mut machine, mut action)) = RecoveryMachine::start(&intent) else {
+                continue;
+            };
+            loop {
+                let step = match action {
+                    RecoveryAction::Inspect(slot) => {
+                        CommitStepResult::Inspected(self.inspect_git_slot(slot_path(slot), &target))
+                    }
+                    RecoveryAction::Exchange => {
+                        CommitStepResult::Exchanged(run_git_exchange(&staged, &target, do_exchange))
+                    }
+                    RecoveryAction::PlaceWhereFree { from } => {
+                        CommitStepResult::PlacedWhereFree(run_git_place_free(slot_path(from), &target))
+                    }
+                    RecoveryAction::Remove(slot) => {
+                        std::fs::remove_file(slot_path(slot)).ok();
+                        CommitStepResult::Removed
+                    }
+                    RecoveryAction::RemoveIntent => {
+                        std::fs::remove_file(&intent_path).ok();
+                        CommitStepResult::Removed
+                    }
+                    RecoveryAction::Finish(_) => break,
+                };
+                action = machine.step(step);
+            }
+            std::fs::remove_file(&winbak).ok();
+        }
+        for (name, path) in orphan_temps {
+            if handled_temps.contains(&name) {
+                continue;
+            }
+            if let Some((pid, seq)) = parse_git_temp_owner(&name)
+                && !is_git_commit_live(pid, seq)
+            {
+                std::fs::remove_file(path).ok();
+            }
+        }
+    }
+
+    fn inspect_git_slot(&self, slot: &Path, target_place: &Path) -> Result<TargetState, FileFailure> {
+        let stat = match std::fs::symlink_metadata(slot) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(TargetState::Absent),
+            Err(error) => return Err(failure_of(error.kind())),
+        };
+        if stat.is_dir() {
+            return Ok(TargetState::OtherObject {
+                kind: ObjectKind::Directory,
+                version: Some(RevisionToken::of_bytes(b"a folder")),
+            });
+        }
+        if stat.file_type().is_symlink() {
+            let target = slot.read_link().map_err(|error| failure_of(error.kind()))?;
+            let says = target.into_os_string().into_encoded_bytes();
+            let version = RevisionToken::of_bytes(&[b"a link to ", &*says].concat());
+            return Ok(TargetState::OtherObject { kind: ObjectKind::Symlink, version: Some(version) });
+        }
+        if !stat.is_file() {
+            return Ok(TargetState::OtherObject { kind: ObjectKind::Other, version: None });
+        }
+        let stamp =
+            format!("a file {:?} {} {:?}", identity_of(target_place, &stat).ok(), stat.len(), stat.modified().ok());
+        let stamp_token = RevisionToken::of_bytes(stamp.as_bytes());
+        let identity = commit_identity_of(&stat);
+        if stat.len() > SEEN_BYTES {
+            return Ok(TargetState::RegularFile { identity, version: stamp_token, fallback_version: None });
+        }
+        let version = hash_slot_streaming(slot)?;
+        Ok(TargetState::RegularFile { identity, version, fallback_version: Some(stamp_token) })
     }
 
     /// Has git do `command` to the file that was `seen` at `path`.
@@ -808,6 +1149,115 @@ impl WorkspaceGit {
 /// The git the user installed, run in the folder it is asked about.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlatformFolderGit;
+
+static NEXT_GIT_COMMIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn active_git_commits() -> &'static Mutex<HashSet<u64>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct ActiveGitCommitGuard(u64);
+
+impl ActiveGitCommitGuard {
+    fn acquire(seq: u64) -> Self {
+        active_git_commits().lock().unwrap_or_else(PoisonError::into_inner).insert(seq);
+        Self(seq)
+    }
+}
+
+impl Drop for ActiveGitCommitGuard {
+    fn drop(&mut self) {
+        active_git_commits().lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+    }
+}
+
+fn is_git_commit_live(pid: u32, seq: u64) -> bool {
+    if pid == std::process::id() {
+        return active_git_commits().lock().unwrap_or_else(PoisonError::into_inner).contains(&seq);
+    }
+    is_process_alive(pid)
+}
+
+fn parse_git_temp_owner(name: &str) -> Option<(u32, u64)> {
+    let trimmed = name.strip_prefix(COMMIT_WINBAK_PREFIX).unwrap_or(name);
+    let rest = trimmed.strip_prefix(COMMIT_STAGE_PREFIX).or_else(|| trimmed.strip_prefix(COMMIT_ASIDE_PREFIX))?;
+    let (pid, seq) = rest.split_once('-')?;
+    Some((pid.parse().ok()?, seq.parse().ok()?))
+}
+
+fn create_git_stage(folder: &Path, pid: u32) -> std::io::Result<(u64, PathBuf, std::fs::File, ActiveGitCommitGuard)> {
+    for _ in 0..64 {
+        let seq = NEXT_GIT_COMMIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveGitCommitGuard::acquire(seq);
+        let path = folder.join(format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((seq, path, file, guard)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("could not allocate temporary git commit file"))
+}
+
+fn hash_slot_streaming(path: &Path) -> Result<RevisionToken, FileFailure> {
+    let mut file = std::fs::File::open(path).map_err(|err| failure_of(err.kind()))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(RevisionToken::from_digest(hasher.finalize())),
+            Ok(read) => hasher.update(&chunk[..read]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(failure_of(err.kind())),
+        }
+    }
+}
+
+fn write_git_intent(path: &Path, intent: &CommitIntent) -> Result<(), FileFailure> {
+    let mut file =
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|err| failure_of(err.kind()))?;
+    let res = file.write_all(&intent.encode()).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = res {
+        std::fs::remove_file(path).ok();
+        return Err(failure_of(err.kind()));
+    }
+    Ok(())
+}
+
+fn run_git_exchange(
+    staged: &Path,
+    target: &Path,
+    do_exchange: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> ExchangeResult {
+    match do_exchange(staged, target) {
+        Ok(()) => ExchangeResult::Swapped,
+        Err(err) if err.kind() == ErrorKind::NotFound => ExchangeResult::TargetMissing,
+        Err(err) if err.kind() == ErrorKind::Unsupported => ExchangeResult::Unsupported,
+        Err(err) if err.to_string().contains("file-commit-uncertain") => ExchangeResult::Unknown,
+        Err(err) => ExchangeResult::Failed(failure_of(err.kind())),
+    }
+}
+
+fn move_git_to_aside(target: &Path, aside: &Path) -> MoveAsideResult {
+    if aside.symlink_metadata().is_ok() {
+        return MoveAsideResult::Failed(FileFailure::Device);
+    }
+    match std::fs::rename(target, aside) {
+        Ok(()) => MoveAsideResult::Moved,
+        Err(err) if err.kind() == ErrorKind::NotFound => MoveAsideResult::TargetMissing,
+        Err(err) => MoveAsideResult::Failed(failure_of(err.kind())),
+    }
+}
+
+fn run_git_place_free(from: &Path, to: &Path) -> PlaceFreeResult {
+    match place_where_free(from, to) {
+        Ok(kind) => PlaceFreeResult::Placed(kind),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => PlaceFreeResult::AlreadyExists,
+        Err(err) => PlaceFreeResult::Failed(failure_of(err.kind())),
+    }
+}
 
 impl FolderGitPort for PlatformFolderGit {
     fn changes(&self, root: &CanonicalDirectory) -> Result<Vec<GitChange>, GitError> {

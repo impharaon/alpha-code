@@ -21,6 +21,11 @@ pub trait WriteHardening: Send + Sync {
     fn exchange(&self, _one: &Path, _other: &Path) -> io::Result<()> {
         Err(io::Error::from(ErrorKind::Unsupported))
     }
+    /// Atomically moves `from` to `to` only when nothing exists at `to`. Not every system and file system provides
+    /// this separately from `hard_link`.
+    fn rename_exclusive(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::Error::from(ErrorKind::Unsupported))
+    }
 }
 
 /// Maximum number of exclusive temporary names tried before giving up.

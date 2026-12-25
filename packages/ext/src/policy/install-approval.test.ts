@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 import { approvedBefore as tries, type CommandEnd, recordInstallApproval, recordInstallOutcome, settleInstall, takeInstallApproval, installedProgramFolders } from "./install-approval"
+import { sameInstall } from "./software-install"
+import { capabilityRulesAllow } from "./store"
 
 const install = "npm i -g x"
 const call = (sessionID: string, callID: string) => ({ sessionID, messageID: "msg_1", callID })
@@ -66,4 +68,31 @@ test("the folder of a program that answers to no name is looked in by the comman
   expect(installedProgramFolders()).toEqual(["/hidden/bin"])
   expect(settleInstall(at, "worked").map((install) => install.folder)).toEqual(["/found/bin", "/hidden/bin"])
   expect(settleInstall(at, "worked")).toEqual([])
+})
+
+test("a compound install saved per command is recognized as saved so revoking after failure asks again", () => {
+  const line = ["npm i -g cp-third", "cp-third"]
+  let saved = [
+    { action: "shell", resource: "npm i -g cp-third", effect: "allow" as const, match: "exact" as const },
+    { action: "shell", resource: "cp-third", effect: "allow" as const, match: "exact" as const },
+  ]
+  const isSaved = (resources: readonly string[]) =>
+    resources.every((resource) =>
+      capabilityRulesAllow(saved, "shell", [resource])
+      || saved.some((rule) => rule.action === "shell" && sameInstall(rule.resource, resource)),
+    )
+
+  expect(isSaved(line)).toBe(true)
+  expect(isSaved(["npm install --global cp-third"])).toBe(true)
+
+  const at = call("ses_compound", "call_1")
+  recordInstallApproval(at, [["npm", "i", "-g", "cp-third"]], { cwd: "/p", line, installs: [line[0]!], isSaved: () => isSaved([line[0]!]) })
+  takeInstallApproval(at)
+  settleInstall(at, "failed")
+
+  // Revoking the saved install rule must not leave a hidden failed-retry bypass.
+  saved = saved.filter((rule) => rule.resource !== "npm i -g cp-third")
+  expect(isSaved(line)).toBe(false)
+  expect(approvedBefore("ses_compound", line)).toBe(false)
+  expect(approvedBefore("ses_compound", [line[0]!])).toBe(false)
 })

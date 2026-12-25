@@ -655,7 +655,8 @@ fn allowing_a_command_always_allows_that_command_and_nothing_else() {
 }
 
 /// The first two are what `ShellParse.scan` of the pinned engine makes of `echo hello pwd` and of
-/// `echo hello && pwd`. Joined with a space they are the same text.
+/// `echo hello && pwd`. Joined with a space they are the same text. Saving per command keeps each
+/// command boundary distinct while matching `ext`'s per-resource `capabilityRulesAllow`.
 #[test]
 fn a_call_allowed_for_good_allows_no_other_split_or_order_of_the_same_words() {
     let calls: [&[&str]; 9] = [
@@ -680,12 +681,52 @@ fn a_call_allowed_for_good_allows_no_other_split_or_order_of_the_same_words() {
         let rules = document.rules_for(&mine);
         let case = Case { project: LayerView::Rules(&rules), ..Case::new(TierMode::RequestApproval) };
         for asked in calls {
-            let same = saved_call == asked;
-            assert_eq!(document.remembers(&mine, &shell(asked)), same, "saved {saved_call:?}, asked {asked:?}");
+            let covered = asked.iter().all(|command| saved_call.contains(command));
+            assert_eq!(document.remembers(&mine, &shell(asked)), covered, "saved {saved_call:?}, asked {asked:?}");
             let allowed = matches!(case.verdict(&shell(asked)), PolicyVerdict::Allow(AllowBasis::Rule { .. }));
-            assert_eq!(allowed, same, "the evaluator: saved {saved_call:?}, asked {asked:?}");
+            assert_eq!(allowed, covered, "the evaluator: saved {saved_call:?}, asked {asked:?}");
         }
     }
+}
+
+#[test]
+fn compound_shell_command_saves_one_exact_rule_per_command_matching_ext_store() {
+    let compound = shell(&["npm i -g cp-third", "cp-third"]);
+    let rules = persistable_rules_for_call(&compound, saved()).unwrap();
+    assert_eq!(
+        rules,
+        [grant("shell", "npm i -g cp-third", true), grant("shell", "cp-third", true)],
+        "compound shell commands must save one exact rule per command, never a JSON array string"
+    );
+
+    let mine = partition("acct:abc", Some("prj_1"));
+    let mut document = CapabilityRulesDocument::default();
+    for rule in &rules {
+        document.upsert(&mine, rule.clone()).unwrap();
+    }
+    let decoded = CapabilityRulesDocument::decode(&document.encode().unwrap()).unwrap();
+    assert!(decoded.remembers(&mine, &compound));
+    let saved_rules = decoded.rules_for(&mine);
+    let case = Case { project: LayerView::Rules(&saved_rules), ..Case::new(TierMode::RequestApproval) };
+    assert!(matches!(case.verdict(&compound), PolicyVerdict::Allow(AllowBasis::Rule { .. })));
+
+    // Different split or extra unapproved command must still ask.
+    for other in [
+        shell(&["npm i -g cp-third cp-third"]),
+        shell(&["npm i -g cp-third", "rm -rf /"]),
+        shell(&["cp-third", "rm -rf /"]),
+    ] {
+        assert!(!decoded.remembers(&mine, &other), "must not remember {other:?}");
+        assert_eq!(case.verdict(&other), PolicyVerdict::Ask(AskBasis::TierDefault), "{other:?}");
+    }
+
+    // Revoking the install rule stops covering the compound call immediately.
+    let mut revoked = decoded;
+    assert!(revoked.take_back(&[mine.clone()], "shell", "npm i -g cp-third"));
+    assert!(!revoked.remembers(&mine, &compound));
+    let left_rules = revoked.rules_for(&mine);
+    let case = Case { project: LayerView::Rules(&left_rules), ..Case::new(TierMode::RequestApproval) };
+    assert_eq!(case.verdict(&compound), PolicyVerdict::Ask(AskBasis::TierDefault));
 }
 
 /// A line may reach the policy whole, or with a redirection in one of its commands. The `*` of a
@@ -761,7 +802,10 @@ fn a_pattern_allows_one_command_and_no_line_of_several() {
             let deny = CapabilityRule { effect: RuleEffect::Deny, ..grant("shell", refused, false) };
             assert!(matches!(decide(deny, &commands), PolicyVerdict::Deny(_)), "{refused} in {line}");
         }
-        let whole = grant("shell", r#"["cargo test","cargo fmt"]"#, true);
-        assert!(matches!(decide(whole, &commands), PolicyVerdict::Allow(_)), "{line}");
+        let legacy_json = grant("shell", r#"["cargo test","cargo fmt"]"#, true);
+        assert_eq!(decide(legacy_json, &commands), asked, "legacy JSON array must not match {line}");
+        let exact_pair = [grant("shell", "cargo test", true), grant("shell", "cargo fmt", true)];
+        let pair_case = Case { project: LayerView::Rules(&exact_pair), ..Case::new(TierMode::RequestApproval) };
+        assert!(matches!(pair_case.verdict(&shell(&commands)), PolicyVerdict::Allow(_)), "{line}");
     }
 }

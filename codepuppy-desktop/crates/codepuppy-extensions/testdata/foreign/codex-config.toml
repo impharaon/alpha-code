@@ -1,0 +1,62 @@
+# Synthetic Codex CLI configuration fixture checked against
+# https://developers.openai.com/codex/config-reference (2026-12-25)
+model = "gpt-5.4"
+created_at = 2026-12-25T04:00:00Z
+
+[projects."/work/sample-app"]
+trust_level = "trusted"
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@example/github-mcp@1.2.0"]
+env_vars = ["HOME_GH_HOST", "NODE_EXTRA_CA_CERTS"]
+startup_timeout_sec = 20
+tool_timeout_sec = 45
+required = false
+enabled_tools = ["search_code", "get_issue"]
+custom_codex_flag = "kept-as-notice"
+
+[mcp_servers.github.env]
+GH_PAT = "CANARY_CODEX_ENV_PAT_008"
+GH_API_URL = "${GH_API_URL}"
+
+[mcp_servers.openai_docs]
+url = "https://developers.openai.com/mcp"
+bearer_token_env_var = "CODEX_DOCS_BEARER_VAR"
+oauth_resource = "https://developers.openai.com/mcp"
+scopes = ["docs:read"]
+
+[mcp_servers.openai_docs.http_headers]
+X-Static-Secret = "CANARY_CODEX_HEADER_SECRET_009"
+
+[mcp_servers.openai_docs.env_http_headers]
+X-Org-Token = "CODEX_ORG_HEADER_VAR"
+
+[mcp_servers.disabled_local]
+command = "node"
+args = ["disabled.js"]
+enabled = false
+
+[mcp_servers.bad_transport]
+transport = "grpc"
+url = "grpc://rpc.example.invalid:9000"
+
+[agents]
+max_concurrent_threads_per_session = 4
+
+[agents.security_auditor]
+description = "Fallback description from config.toml."
+config_file = "agents/security_auditor.toml"
+
+[agents.inline_triage]
+description = "Quickly classify incoming bug reports."
+model = "gpt-5.4"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Classify each report by severity and affected subsystem.
+Keep the summary concise and evidence-backed.
+"""
+
+[agents.missing_role]
+description = "Points to a missing config file."
+config_file = "agents/does_not_exist.toml"

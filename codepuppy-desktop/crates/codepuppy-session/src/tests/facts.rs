@@ -1,0 +1,283 @@
+//! What the engine says of messages, calls and turns besides their words: when they were, by whom, with how
+//! much, and what a turn that runs is at.
+
+use codepuppy_contracts::entities::{
+    CanonicalToolId, InboxItemId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
+};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::PromptDelivery;
+
+use super::session;
+use super::timeline::{generation, live, mid, pid};
+use crate::dock::{InboxEvent, QueuedPrompt};
+use crate::timeline::{
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
+    PartContent, PartPayload, ReasoningPart, SessionTimeline, Span, TimelineEvent, TokenCount, TurnFacts, TurnPhase,
+};
+use crate::tool_display::{CallFacts, REDACTED, ReportedToolCall, ToolCallStatus, TrustedBindingSet};
+
+const fn at(millis: i64) -> UtcTimestamp {
+    UtcTimestamp::from_epoch_millis(millis)
+}
+
+const fn span(began: i64, ended: i64) -> Span {
+    Span { began: Some(at(began)), ended: Some(at(ended)) }
+}
+
+fn flash() -> EngineModelRef {
+    EngineModelRef { provider_id: ProviderId::new("deepseek").unwrap(), model_id: ModelId::new("flash").unwrap() }
+}
+
+fn begun() -> MessageFacts {
+    let agent = Some(String::from("build"));
+    MessageFacts { time: Span::begun(at(1_000)), agent, model: Some(flash()), tokens: None }
+}
+
+fn over(ended: i64) -> MessageFacts {
+    let tokens = Some(TokenCount { input: 7, ..TokenCount::default() });
+    MessageFacts { time: Span::over(at(ended)), tokens, ..MessageFacts::default() }
+}
+
+fn timeline() -> SessionTimeline {
+    SessionTimeline::new(session("ses_1"))
+}
+
+fn hear(timeline: &mut SessionTimeline, seq: u64, event: TimelineEvent) -> LiveOutcome {
+    timeline.apply_live(live(1, seq, event), &TrustedBindingSet::default())
+}
+
+fn read(timeline: &mut SessionTimeline, seq: u64, messages: Vec<HistoryMessage>, execution: HistoryExecution) {
+    let snapshot = HistorySnapshot {
+        generation: generation(1),
+        seq: EventSeq::new(seq),
+        messages,
+        execution,
+        inbox: timeline.dock().queue().to_vec(),
+        checkpoint: None,
+        last_agent: None,
+        last_model: None,
+    };
+    timeline.apply_history(snapshot, &TrustedBindingSet::default()).unwrap();
+}
+
+fn stored(facts: MessageFacts, parts: Vec<HistoryPart>) -> HistoryMessage {
+    HistoryMessage { id: mid("msg_a"), role: MessageRole::Assistant, turn_id: None, facts, parts }
+}
+
+fn facts(timeline: &SessionTimeline) -> MessageFacts {
+    timeline.message(&mid("msg_a")).unwrap().facts.clone()
+}
+
+#[test]
+fn a_span_ends_after_it_began_and_begins_again_from_nothing() {
+    let begun = Span::begun(at(1_000));
+    assert_eq!((begun.millis(), Span::over(at(1)).millis(), Span::default().millis()), (None, None, None));
+    let over = begun.then(Span::over(at(6_500)));
+    assert_eq!((over, over.millis()), (span(1_000, 6_500), Some(5_500)));
+    assert_eq!(over.then(Span::default()), over, "a report without times takes none away");
+    assert_eq!(over.then(Span::begun(at(9_000))), Span::begun(at(9_000)));
+    assert_eq!((span(9, 1).millis(), span(i64::MIN, i64::MAX).millis()), (None, None));
+}
+
+#[test]
+fn what_the_provider_had_kept_counts_against_all_that_was_sent() {
+    let took = TokenCount { input: 500, output: 40, reasoning: 2, cache_read: 200, cache_write: 300 };
+    assert_eq!((took.total(), took.kept()), (542, Some(20)));
+    assert_eq!(TokenCount { cache_read: 0, ..took }.kept(), None);
+    assert_eq!(TokenCount { cache_read: 2, input: 1, ..TokenCount::default() }.kept(), Some(67));
+}
+
+#[test]
+fn what_is_known_of_a_message_grows_and_an_older_history_takes_none_of_it_back() {
+    let mut chat = timeline();
+    let started =
+        TimelineEvent::MessageStarted { message_id: mid("msg_a"), role: MessageRole::Assistant, turn_id: None };
+    let known = |facts| TimelineEvent::MessageFacts { message_id: mid("msg_a"), facts };
+    hear(&mut chat, 5, started);
+    hear(&mut chat, 6, known(begun()));
+    hear(&mut chat, 9, known(over(6_500)));
+    let whole = MessageFacts { time: span(1_000, 6_500), ..over(0) };
+    let whole = MessageFacts { agent: begun().agent, model: begun().model, ..whole };
+    assert_eq!(facts(&chat), whole);
+
+    // A history read while the answer was still written.
+    read(&mut chat, 7, vec![stored(begun(), Vec::new())], HistoryExecution::Idle);
+    assert_eq!(facts(&chat), whole);
+    // One that was read later knows it better.
+    let later = MessageFacts { time: span(1_000, 7_000), ..whole.clone() };
+    read(&mut chat, 12, vec![stored(later.clone(), Vec::new())], HistoryExecution::Idle);
+    assert_eq!(facts(&chat), later);
+    // The step is tried again: it ended nowhere, and took nothing yet.
+    hear(&mut chat, 13, known(MessageFacts { time: Span::begun(at(8_000)), ..begun() }));
+    assert_eq!(facts(&chat), MessageFacts { time: Span::begun(at(8_000)), ..begun() });
+
+    let gone = TimelineEvent::MessageFacts { message_id: mid("msg_x"), facts: begun() };
+    assert_eq!(hear(&mut chat, 14, gone), LiveOutcome::DroppedOutOfOrder);
+    assert_eq!(chat.messages().len(), 1);
+}
+
+/// Every step of a turn asks the model again. The released client told of a turn only what its last step took,
+/// while the figures of the whole chat had all of them.
+#[test]
+fn a_turn_took_what_all_its_answers_took_and_is_told_by_the_last_of_them() {
+    let wrote = |time, agent: Option<&str>, tokens: Option<TokenCount>| MessageFacts {
+        time,
+        agent: agent.map(str::to_owned),
+        model: agent.map(|_| flash()),
+        tokens,
+    };
+    let took = |input, cache_read| Some(TokenCount { input, output: 10, cache_read, ..TokenCount::default() });
+    let asked = |at| MessageFacts { time: Span::begun(at), ..MessageFacts::default() };
+    let messages = [
+        (MessageRole::User, asked(at(1_000))),
+        (MessageRole::Assistant, wrote(span(1_100, 4_000), Some("plan"), took(900, 0))),
+        (MessageRole::Assistant, wrote(span(4_100, 9_000), Some("build"), took(100, 1_000))),
+        // It broke off: what says so was written by nobody.
+        (MessageRole::Assistant, wrote(span(9_500, 9_500), None, None)),
+        (MessageRole::User, asked(at(20_000))),
+        (MessageRole::Assistant, wrote(Span::begun(at(20_100)), Some("build"), None)),
+        (MessageRole::User, MessageFacts::default()),
+    ];
+    let id = |number: usize| mid(&format!("msg_{number}"));
+    let messages = messages.into_iter().enumerate();
+    let messages =
+        messages.map(|(number, (role, facts))| HistoryMessage { id: id(number), role, ..stored(facts, Vec::new()) });
+    let mut chat = timeline();
+    read(&mut chat, 1, messages.collect(), HistoryExecution::Idle);
+
+    let first = chat.turn_facts(&id(0));
+    assert_eq!((first.time, first.time.millis()), (span(1_000, 9_500), Some(8_500)));
+    assert_eq!((first.agent.as_deref(), first.model), (Some("build"), Some(flash())));
+    let all = TokenCount { input: 1_000, output: 20, cache_read: 1_000, ..TokenCount::default() };
+    assert_eq!((first.tokens, all.kept()), (Some(all), Some(50)));
+    let second =
+        TurnFacts { time: Span::begun(at(20_000)), agent: Some(text("build")), model: Some(flash()), tokens: None };
+    assert_eq!(chat.turn_facts(&id(4)), second, "it goes on");
+    assert_eq!(chat.turn_facts(&id(6)), TurnFacts::default());
+    // From within a turn nobody knows when it was asked.
+    let rest = chat.turn_facts(&id(2));
+    assert_eq!((rest.time.began, rest.tokens), (None, took(100, 1_000)));
+}
+
+fn text(text: &str) -> String {
+    text.to_owned()
+}
+
+#[test]
+fn a_thought_keeps_when_it_began() {
+    let mut chat = timeline();
+    let thought = |summary: &str, time| TimelineEvent::PartUpserted {
+        message_id: mid("msg_a"),
+        part_id: pid("prt_0"),
+        part: PartPayload::Reasoning(ReasoningPart { summary: summary.to_owned(), time }),
+    };
+    hear(&mut chat, 1, thought("", Span::begun(at(2_000))));
+    let delta = String::from("想");
+    hear(&mut chat, 2, TimelineEvent::TextDelta { message_id: mid("msg_a"), part_id: pid("prt_0"), delta });
+    hear(&mut chat, 3, thought("想好了", Span::over(at(5_000))));
+    let PartContent::Reasoning(shown) = &chat.message(&mid("msg_a")).unwrap().parts[0].content else { panic!() };
+    assert_eq!((shown.summary.as_str(), shown.time), ("想好了", span(2_000, 5_000)));
+}
+
+/// A call of `origin` that says what it is for and why it failed.
+fn call(origin: ToolOrigin, status: ToolCallStatus, facts: CallFacts) -> PartPayload {
+    PartPayload::ToolCall(ReportedToolCall {
+        canonical_id: CanonicalToolId::new("builtin::shell").unwrap(),
+        origin,
+        claimed_authority: ToolAuthority::NotAsserted,
+        location: ToolLocation::Local,
+        risk: RiskClassification::Mid,
+        status,
+        title: String::from("shell"),
+        summary: String::from("ls"),
+        facts,
+    })
+}
+
+#[test]
+fn a_call_says_when_it_was_what_for_and_why_it_failed_and_a_strangers_only_when() {
+    let said = CallFacts {
+        time: span(1_000, 13_000),
+        purpose: Some(String::from("列出文件 token=abc123")),
+        error: Some(String::from("no such file\nsk-0123456789")),
+    };
+    let shown = |origin| {
+        let mut chat = timeline();
+        let events = [
+            (ToolCallStatus::Running, CallFacts { time: Span::begun(at(1_000)), ..CallFacts::default() }),
+            (ToolCallStatus::Error, said.clone()),
+            // What arrives late says nothing of a call that is over.
+            (ToolCallStatus::Running, CallFacts::default()),
+        ];
+        for (seq, (status, facts)) in (1..).zip(events) {
+            let part = call(origin, status, facts);
+            hear(
+                &mut chat,
+                seq,
+                TimelineEvent::PartUpserted { message_id: mid("msg_a"), part_id: pid("tool:1"), part },
+            );
+        }
+        let PartContent::ToolCall(call) = &chat.message(&mid("msg_a")).unwrap().parts[0].content else { panic!() };
+        (call.display.summary.clone(), call.display.facts.clone())
+    };
+    let (about, facts) = shown(ToolOrigin::Builtin);
+    assert_eq!(
+        (about.as_str(), facts.time),
+        ("ls", span(1_000, 13_000)),
+        "a call that failed is still about something"
+    );
+    assert_eq!(facts.purpose, Some(format!("列出文件 token={REDACTED}")));
+    assert_eq!(facts.error, Some(format!("no such file sk-{REDACTED}")));
+    let (about, facts) = shown(ToolOrigin::Mcp);
+    assert_eq!((about.as_str(), facts), ("", CallFacts { time: span(1_000, 13_000), ..CallFacts::default() }));
+}
+
+#[test]
+fn a_turn_says_what_it_is_at_until_it_is_over() {
+    let phase = |phase, since| TimelineEvent::PhaseChanged { phase, since: at(since) };
+    let now = |chat: &SessionTimeline| chat.phase().map(|(phase, since)| (phase.clone(), since.epoch_millis()));
+    let inbox = TimelineEvent::Inbox;
+    let item = |id: &str| InboxItemId::new(id).unwrap();
+    let waiting = |id: &str| QueuedPrompt { id: item(id), text: String::from("?"), delivery: PromptDelivery::Queue };
+    // Its turn began before anybody listened: the history says that it runs.
+    let mut chat = timeline();
+    hear(&mut chat, 1, phase(TurnPhase::Writes, 1));
+    assert_eq!(now(&chat), None, "nothing runs, for all that is known");
+    read(&mut chat, 2, Vec::new(), HistoryExecution::Running { turn_id: None });
+    assert_eq!(now(&chat), Some((TurnPhase::Writes, 1)));
+
+    // A message that is taken back before anything was done for it leaves nothing behind.
+    let mut chat = timeline();
+    hear(&mut chat, 2, inbox(InboxEvent::Enqueued { item: waiting("in_1") }));
+    hear(&mut chat, 3, phase(TurnPhase::Admitted, 10));
+    assert_eq!(now(&chat), Some((TurnPhase::Admitted, 10)));
+    hear(&mut chat, 4, inbox(InboxEvent::Cancelled { id: item("in_1") }));
+    assert_eq!(now(&chat), None);
+
+    hear(&mut chat, 5, inbox(InboxEvent::Enqueued { item: waiting("in_2") }));
+    hear(&mut chat, 6, phase(TurnPhase::Admitted, 20));
+    hear(&mut chat, 7, TimelineEvent::ExecutionStarted { turn_id: None });
+    hear(&mut chat, 8, inbox(InboxEvent::Delivered { id: item("in_2") }));
+    assert_eq!(now(&chat), Some((TurnPhase::Admitted, 20)), "until the engine says what it does");
+    hear(&mut chat, 9, phase(TurnPhase::UsesTool, 30));
+    assert_eq!(hear(&mut chat, 10, phase(TurnPhase::Admitted, 31)), LiveOutcome::DroppedOutOfOrder, "it waits behind");
+    assert_eq!(now(&chat), Some((TurnPhase::UsesTool, 30)));
+
+    // The history is read again while it goes on, and then the stream is lost for a while.
+    read(&mut chat, 11, Vec::new(), HistoryExecution::Running { turn_id: None });
+    assert_eq!(now(&chat), Some((TurnPhase::UsesTool, 30)));
+    chat.disconnect();
+    assert_eq!(now(&chat), None, "nobody knows");
+    read(&mut chat, 12, Vec::new(), HistoryExecution::Running { turn_id: None });
+    assert_eq!(now(&chat), None);
+    let retries = TurnPhase::Retries { attempt: 2, message: Some(String::from("overloaded")) };
+    hear(&mut chat, 13, phase(retries.clone(), 40));
+    assert_eq!(now(&chat), Some((retries, 40)));
+
+    hear(&mut chat, 16, TimelineEvent::ExecutionInterrupted);
+    assert_eq!(now(&chat), None);
+    assert_eq!(hear(&mut chat, 15, phase(TurnPhase::Writes, 50)), LiveOutcome::DroppedOutOfOrder);
+    hear(&mut chat, 17, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(now(&chat), None, "nothing of the turn before holds for this one");
+}

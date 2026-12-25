@@ -42,11 +42,11 @@ use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{
-    EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
-    PartPayload, TextPart, TimelineEvent,
+    EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageFacts,
+    MessageRole, PartPayload, TextPart, TimelineEvent,
 };
 use codepuppy_session::tool_display::{
-    ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding, TrustedBindingSet,
+    CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding, TrustedBindingSet,
 };
 use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetchState};
 use codepuppy_storage::PolicyDocument;
@@ -110,6 +110,7 @@ fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary:
         status: ToolCallStatus::Running,
         title: title.to_owned(),
         summary: summary.to_owned(),
+        facts: CallFacts::default(),
     }
 }
 
@@ -502,6 +503,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
                 id: user_message.clone(),
                 role: MessageRole::User,
                 turn_id: Some(turn.clone()),
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart {
                     id: id(PartId::new("prt_user")),
                     payload: PartPayload::Text(TextPart { text: PROMPT.to_owned() }),
@@ -511,6 +513,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
                 id: answer.clone(),
                 role: MessageRole::Assistant,
                 turn_id: Some(turn.clone()),
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart {
                     id: text_part.clone(),
                     payload: PartPayload::Text(TextPart { text: String::from("需求一：导出报表") }),

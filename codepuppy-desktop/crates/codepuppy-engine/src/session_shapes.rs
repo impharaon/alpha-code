@@ -13,13 +13,15 @@ use codepuppy_contracts::entities::{
     CanonicalToolId, InboxItemId, MessageId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
     TurnId,
 };
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::QueuedPrompt;
 use codepuppy_session::timeline::{
-    AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart,
-    TextPart, TurnErrorPart,
+    AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
+    ReasoningPart, Span, TextPart, TokenCount, TurnErrorPart,
 };
-use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -35,6 +37,38 @@ const MAX_REMEMBERED_TOOLS: usize = 4096;
 
 pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
+}
+
+/// A moment as the engine writes it, in milliseconds.
+pub(crate) fn moment(value: &Value, key: &str) -> Option<UtcTimestamp> {
+    value.get(key).and_then(Value::as_i64).map(UtcTimestamp::from_epoch_millis)
+}
+
+/// When a stored message or a part of it was.
+fn span(stored: &Value) -> Span {
+    let time = stored.get("time").unwrap_or(&Value::Null);
+    Span { began: moment(time, "created"), ended: moment(time, "completed") }
+}
+
+fn token_count(tokens: &Value) -> TokenCount {
+    let count = |at: &str| tokens.pointer(at).and_then(Value::as_u64).unwrap_or_default();
+    TokenCount {
+        input: count("/input"),
+        output: count("/output"),
+        reasoning: count("/reasoning"),
+        cache_read: count("/cache/read"),
+        cache_write: count("/cache/write"),
+    }
+}
+
+/// What `value`, a stored answer or an event of one, says of who wrote it with how much.
+pub(crate) fn answer_facts(value: &Value, time: Span) -> MessageFacts {
+    let model = value.get("model").and_then(|model| {
+        let provider_id = ProviderId::new(text(model, "providerID")?).ok()?;
+        Some(EngineModelRef { provider_id, model_id: ModelId::new(text(model, "id")?).ok()? })
+    });
+    let agent = text(value, "agent").map(str::to_owned);
+    MessageFacts { time, agent, model, tokens: value.get("tokens").map(token_count) }
 }
 
 /// The message a session was taken back to, as `value` names it: what the engine says of a session, or that it
@@ -93,8 +127,8 @@ pub(crate) fn text_payload(text: &str) -> PartPayload {
     PartPayload::Text(TextPart { text: text.to_owned() })
 }
 
-pub(crate) fn reasoning_payload(text: &str) -> PartPayload {
-    PartPayload::Reasoning(ReasoningPart { summary: text.to_owned() })
+pub(crate) fn reasoning_payload(text: &str, time: Span) -> PartPayload {
+    PartPayload::Reasoning(ReasoningPart { summary: text.to_owned(), time })
 }
 
 /// The error of a turn or step, unless it only says that the user stopped it.
@@ -213,19 +247,28 @@ fn input_summary(input: Option<&Value>) -> String {
     SUBJECTS.iter().find_map(|subject| text(input, subject)).unwrap_or_default().to_owned()
 }
 
+/// What the model says a command is for.
+fn purpose(input: Option<&Value>) -> Option<String> {
+    let input = input?;
+    text(input, "command")?;
+    text(input, "description").map(str::to_owned)
+}
+
+/// One tool call, as an event or the history has it.
+pub(crate) struct ToolReport<'a> {
+    pub name: &'a str,
+    pub display: Option<&'a ToolDisplay>,
+    pub input: Option<&'a Value>,
+    pub status: ToolCallStatus,
+    pub time: Span,
+    pub error: Option<&'a Value>,
+}
+
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
-pub(crate) fn tool_payload(
-    name: &str,
-    display: Option<&ToolDisplay>,
-    input: Option<&Value>,
-    status: ToolCallStatus,
-    error: Option<&Value>,
-) -> Option<PartPayload> {
-    let summary = match error.and_then(|error| text(error, "message")) {
-        Some(message) => message.to_owned(),
-        None => input_summary(input),
-    };
+pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
+    let ToolReport { name, display, input, status, time, error } = report;
+    let error = error.and_then(|error| text(error, "message")).map(str::to_owned);
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
     });
@@ -238,7 +281,8 @@ pub(crate) fn tool_payload(
         risk: RiskClassification::Mid,
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
-        summary,
+        summary: input_summary(input),
+        facts: CallFacts { time, purpose: purpose(input), error },
     }))
 }
 
@@ -252,6 +296,8 @@ struct StoredTool {
     id: String,
     name: String,
     state: StoredToolState,
+    #[serde(default)]
+    time: Value,
 }
 
 #[derive(Deserialize)]
@@ -280,7 +326,7 @@ enum StoredToolStatus {
 /// A stored tool call. One that still runs and whose provenance is not known yet is left out: the
 /// live stream adds it once it is.
 fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
-    let StoredTool { id, name, state } = StoredTool::deserialize(tool).ok()?;
+    let StoredTool { id, name, state, time } = StoredTool::deserialize(tool).ok()?;
     let status = match state.status {
         StoredToolStatus::Streaming => ToolCallStatus::Pending,
         StoredToolStatus::Running => ToolCallStatus::Running,
@@ -292,8 +338,11 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     if display.is_none() && !status.is_terminal() {
         return None;
     }
-    let payload = tool_payload(&name, display, Some(&state.input), status, state.error.as_ref())?;
-    part(tool_part_id(&id), payload)
+    // A call waits before it runs: for its input, and for the user.
+    let began = moment(&time, "ran").or_else(|| moment(&time, "created"));
+    let time = Span { began, ended: moment(&time, "completed") };
+    let (input, error) = (Some(&state.input), state.error.as_ref());
+    part(tool_part_id(&id), tool_payload(ToolReport { name: &name, display, input, status, time, error })?)
 }
 
 fn assistant_parts(id: &str, message: &Value, displays: &ToolDisplays) -> Vec<HistoryPart> {
@@ -314,7 +363,7 @@ fn assistant_parts(id: &str, message: &Value, displays: &ToolDisplays) -> Vec<Hi
                 let ordinal = reasonings;
                 reasonings += 1;
                 let body = text(item, "text").filter(|body| open || !body.trim().is_empty())?;
-                part(format!("{id}:reasoning:{ordinal}"), reasoning_payload(body))
+                part(format!("{id}:reasoning:{ordinal}"), reasoning_payload(body, span(item)))
             }
             "tool" => tool_part(item, displays),
             _ => None,
@@ -327,36 +376,40 @@ fn assistant_parts(id: &str, message: &Value, displays: &ToolDisplays) -> Vec<Hi
 /// The timeline messages one stored message becomes, in order.
 pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: &ToolDisplays) -> Vec<HistoryMessage> {
     let (Some(id), Some(kind)) = (text(message, "id"), text(message, "type")) else { return Vec::new() };
-    let entry = |id: String, role: MessageRole, parts: Vec<HistoryPart>| {
-        Some(HistoryMessage { id: MessageId::new(id).ok()?, role, turn_id: turn.cloned(), parts })
+    let entry = |id: String, role: MessageRole, facts: MessageFacts, parts: Vec<HistoryPart>| {
+        Some(HistoryMessage { id: MessageId::new(id).ok()?, role, turn_id: turn.cloned(), facts, parts })
     };
+    let time = span(message);
+    let sent = MessageFacts { time: Span { ended: None, ..time }, ..MessageFacts::default() };
     let first_text = |body: &str| part(format!("{id}:text:0"), text_payload(body));
     let projected = match kind {
         "user" => {
             let mut parts: Vec<_> =
                 text(message, "text").filter(|body| !body.is_empty()).and_then(first_text).into_iter().collect();
             parts.extend(file_parts(id, message));
-            vec![entry(id.to_owned(), MessageRole::User, parts)]
+            vec![entry(id.to_owned(), MessageRole::User, sent, parts)]
         }
         // Shown only when the engine gave it a description; the rest is context for the model.
         "synthetic" => {
             let Some(description) = text(message, "description").filter(|body| !body.trim().is_empty()) else {
                 return Vec::new();
             };
-            vec![entry(id.to_owned(), MessageRole::User, first_text(description).into_iter().collect())]
+            vec![entry(id.to_owned(), MessageRole::User, sent, first_text(description).into_iter().collect())]
         }
         "shell" => {
             let command = first_text(text(message, "command").unwrap_or_default());
-            let mut entries = vec![entry(id.to_owned(), MessageRole::User, command.into_iter().collect())];
+            let mut entries = vec![entry(id.to_owned(), MessageRole::User, sent, command.into_iter().collect())];
             if let Some(output) = message.get("output").and_then(|output| text(output, "output")) {
                 let reply = format!("{id}:assistant");
                 let output = part(format!("{reply}:text:0"), text_payload(output));
-                entries.push(entry(reply, MessageRole::Assistant, output.into_iter().collect()));
+                let facts = MessageFacts { time, ..MessageFacts::default() };
+                entries.push(entry(reply, MessageRole::Assistant, facts, output.into_iter().collect()));
             }
             entries
         }
         "assistant" => {
-            vec![entry(id.to_owned(), MessageRole::Assistant, assistant_parts(id, message, displays))]
+            let parts = assistant_parts(id, message, displays);
+            vec![entry(id.to_owned(), MessageRole::Assistant, answer_facts(message, time), parts)]
         }
         "compaction" => {
             let payload = match text(message, "status") {
@@ -369,12 +422,14 @@ pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: 
             };
             let Some(payload) = payload else { return Vec::new() };
             let parts = part(format!("{id}:compaction"), payload).into_iter().collect();
-            vec![entry(id.to_owned(), MessageRole::Assistant, parts)]
+            vec![entry(id.to_owned(), MessageRole::Assistant, MessageFacts::default(), parts)]
         }
         "idle" => {
             let Some(error) = error_payload(message.get("error")) else { return Vec::new() };
             let parts = part(error_part_id(id), error).into_iter().collect();
-            vec![entry(id.to_owned(), MessageRole::Assistant, parts)]
+            // The turn was over when this was written.
+            let facts = MessageFacts { time: Span { ended: time.began, ..time }, ..MessageFacts::default() };
+            vec![entry(id.to_owned(), MessageRole::Assistant, facts, parts)]
         }
         _ => Vec::new(),
     };

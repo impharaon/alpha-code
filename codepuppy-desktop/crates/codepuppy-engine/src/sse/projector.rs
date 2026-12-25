@@ -7,23 +7,25 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, CanonicalDirectory, ElicitationRequestId, EngineGeneration, InboxItemId,
     MessageId, PartId, SessionId,
 };
-use codepuppy_contracts::primitives::EpochFence;
+use codepuppy_contracts::primitives::{EpochFence, UtcTimestamp};
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
 use codepuppy_session::InboxEvent;
 use codepuppy_session::timeline::{
-    CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageRole, PartPayload, TimelineEvent,
+    CompactionSummaryPart, EventSeq, HistoryMessage, LiveEvent, MessageFacts, MessageRole, PartPayload, Span,
+    TimelineEvent,
 };
 use codepuppy_session::tool_display::ToolCallStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::phase::Phases;
 use super::{ApprovalSource, EngineApproval, EngineElicitation, EngineLiveNotification};
 use crate::connection::history::is_of_a_run;
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
-    ToolDisplay, ToolDisplays, TurnTracker, checkpoint, delivered_message, delivery_of, error_part_id, error_payload,
-    message_id_of_event, project_message, queued_prompt, reasoning_payload, text, text_payload, tool_part_id,
-    tool_payload,
+    ToolDisplay, ToolDisplays, ToolReport, TurnTracker, answer_facts, checkpoint, delivered_message, delivery_of,
+    error_part_id, error_payload, message_id_of_event, moment, project_message, queued_prompt, reasoning_payload, text,
+    text_payload, tool_part_id, tool_payload,
 };
 
 /// Most approvals whose session is remembered while they wait, and as many questions with their folder.
@@ -34,6 +36,7 @@ const MAX_OPEN_REQUESTS: usize = 4096;
 struct OpenTool {
     name: String,
     input: Value,
+    began: Option<UtcTimestamp>,
 }
 
 #[derive(Debug, Default)]
@@ -44,10 +47,13 @@ struct SessionState {
     tools: BTreeMap<String, OpenTool>,
     /// The running compaction's message.
     compaction: Option<String>,
-    /// Running shell commands: the message each one is shown as.
-    shells: BTreeMap<String, String>,
+    /// Running shell commands: the message each one is shown as, and when it began.
+    shells: BTreeMap<String, (String, Value)>,
     /// Assistant messages showing an error, which a retried step takes back.
     failed: BTreeSet<String>,
+    /// The assistant message that is written.
+    written: Option<MessageId>,
+    phases: Phases,
 }
 
 /// The one projection of a connection's events.
@@ -70,14 +76,16 @@ pub(crate) struct EventProjector {
 
 fn message_events(messages: Vec<HistoryMessage>) -> impl Iterator<Item = TimelineEvent> {
     messages.into_iter().flat_map(|message| {
-        let HistoryMessage { id, role, turn_id, parts } = message;
+        let HistoryMessage { id, role, turn_id, facts, parts } = message;
         let started = TimelineEvent::MessageStarted { message_id: id.clone(), role, turn_id };
+        let known =
+            (facts != MessageFacts::default()).then(|| TimelineEvent::MessageFacts { message_id: id.clone(), facts });
         let parts = parts.into_iter().map(move |part| TimelineEvent::PartUpserted {
             message_id: id.clone(),
             part_id: part.id,
             part: part.payload,
         });
-        std::iter::once(started).chain(parts)
+        [started].into_iter().chain(known).chain(parts)
     })
 }
 
@@ -260,7 +268,7 @@ impl EventProjector {
             "inbox.delivered" => {
                 let Some(id) = text(data, "inboxID") else { return Vec::new() };
                 if let Some(item) = state.inbox.remove(id) {
-                    state.deliver(id, &item, &self.displays)
+                    state.deliver(id, &item, event, &self.displays)
                 } else {
                     // Queued before this connection saw it: only the history has its content.
                     notifications.push(history_required());
@@ -319,9 +327,10 @@ fn inbox_event(id: &str, event: impl FnOnce(InboxItemId) -> InboxEvent) -> Optio
 
 impl SessionState {
     /// A queued item became a message, or did its work without one.
-    fn deliver(&mut self, id: &str, item: &Value, displays: &ToolDisplays) -> Vec<TimelineEvent> {
+    fn deliver(&mut self, id: &str, item: &Value, event: &Value, displays: &ToolDisplays) -> Vec<TimelineEvent> {
         let mut events = Vec::new();
-        if let Some(message) = delivered_message(id, item) {
+        if let Some(mut message) = delivered_message(id, item) {
+            message["time"] = json!({ "created": event.get("created") });
             events.extend(self.prompt_message(id, &message, displays));
         }
         events.extend(inbox_event(id, |id| InboxEvent::Delivered { id }));
@@ -345,14 +354,37 @@ impl SessionState {
     }
 
     /// The card of a call once its provenance is known; the first one shown is final.
-    fn tool(&self, data: &Value, call: &str, status: ToolCallStatus, displays: &ToolDisplays) -> Option<TimelineEvent> {
-        let tool = self.tools.get(call)?;
-        let payload = tool_payload(&tool.name, displays.get(call), Some(&tool.input), status, data.get("error"))?;
-        upsert(text(data, "assistantMessageID")?, tool_part_id(call), payload)
+    fn tool(
+        &self,
+        data: &Value,
+        call: &str,
+        (status, ended): (ToolCallStatus, Option<UtcTimestamp>),
+        displays: &ToolDisplays,
+    ) -> Option<TimelineEvent> {
+        let OpenTool { name, input, began } = self.tools.get(call)?;
+        let (display, time) = (displays.get(call), Span { began: *began, ended });
+        let report = ToolReport { name, display, input: Some(input), status, time, error: data.get("error") };
+        upsert(text(data, "assistantMessageID")?, tool_part_id(call), tool_payload(report)?)
+    }
+
+    /// The end of an assistant message, and what it took.
+    fn ended(&mut self, message_id: MessageId, at: Option<UtcTimestamp>, data: &Value) -> TimelineEvent {
+        self.written.take_if(|written| *written == message_id);
+        let time = Span { began: None, ended: at };
+        let facts = MessageFacts { tokens: answer_facts(data, time).tokens, time, ..MessageFacts::default() };
+        TimelineEvent::MessageFacts { message_id, facts }
+    }
+
+    /// The end of the message that is written, when nothing more is said of it.
+    fn settled(&mut self, at: Option<UtcTimestamp>) -> Option<TimelineEvent> {
+        let message_id = self.written.clone()?;
+        Some(self.ended(message_id, at, &Value::Null))
     }
 
     fn apply(&mut self, kind: &str, event: &Value, data: &Value, displays: &mut ToolDisplays) -> Vec<TimelineEvent> {
-        self.apply_one(kind, event, data, displays).unwrap_or_default()
+        let mut events = self.apply_one(kind, event, data, displays).unwrap_or_default();
+        events.extend(moment(event, "created").and_then(|since| self.phases.after(kind, data, since)));
+        events
     }
 
     /// `None` for an event that lacks what it needs.
@@ -364,6 +396,7 @@ impl SessionState {
         displays: &mut ToolDisplays,
     ) -> Option<Vec<TimelineEvent>> {
         let own_message = || text(event, "id").and_then(message_id_of_event);
+        let at = moment(event, "created");
         let assistant = text(data, "assistantMessageID");
         let ordinal = || data.get("ordinal").and_then(Value::as_u64);
         let one = |event: Option<TimelineEvent>| Some(event.into_iter().collect::<Vec<_>>());
@@ -382,6 +415,9 @@ impl SessionState {
             "inbox.cancelled" => {
                 let id = text(data, "inboxID")?;
                 self.inbox.remove(id);
+                if !self.inbox.values().any(|item| text(item, "type") == Some("user")) {
+                    self.phases.rests();
+                }
                 one(inbox_event(id, |id| InboxEvent::Cancelled { id }))
             }
 
@@ -391,15 +427,16 @@ impl SessionState {
             }
             "execution.succeeded" => {
                 self.turns.idle();
-                Some(vec![TimelineEvent::ExecutionIdle])
+                Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionIdle]).collect())
             }
             "execution.failed" => {
                 let turn = self.turns.current().cloned();
-                let mut events = Vec::new();
+                let mut events: Vec<_> = self.settled(at).into_iter().collect();
                 if !self.turns.idle()
                     && let Some(id) = own_message()
                 {
-                    let marker = json!({ "id": id, "type": "idle", "error": data.get("error") });
+                    let time = json!({ "created": event.get("created") });
+                    let marker = json!({ "id": id, "type": "idle", "error": data.get("error"), "time": time });
                     events.extend(message_events(project_message(&marker, turn.as_ref(), displays)));
                 }
                 events.push(TimelineEvent::ExecutionIdle);
@@ -407,10 +444,13 @@ impl SessionState {
             }
             "execution.interrupted" => {
                 // After a shutdown the engine resumes the same turn.
+                let mut events = Vec::new();
                 if text(data, "reason") != Some("shutdown") {
                     self.turns.idle();
+                    events.extend(self.settled(at));
                 }
-                Some(vec![TimelineEvent::ExecutionInterrupted])
+                events.push(TimelineEvent::ExecutionInterrupted);
+                Some(events)
             }
 
             "revert.staged" => {
@@ -424,20 +464,35 @@ impl SessionState {
                 let id = assistant?;
                 let message_id = MessageId::new(id).ok()?;
                 let turn_id = self.turns.current().cloned();
-                let mut events =
-                    vec![TimelineEvent::MessageStarted { message_id, role: MessageRole::Assistant, turn_id }];
+                let mut events = Vec::new();
+                if self.written.as_ref().is_some_and(|written| *written != message_id) {
+                    events.extend(self.settled(at));
+                }
+                self.written = Some(message_id.clone());
+                let time = Span { began: moment(data, "started").or(at), ended: None };
+                let known =
+                    TimelineEvent::MessageFacts { message_id: message_id.clone(), facts: answer_facts(data, time) };
+                events.push(TimelineEvent::MessageStarted { message_id, role: MessageRole::Assistant, turn_id });
+                events.push(known);
                 if self.failed.remove(id) {
                     let (message_id, part_id) = (MessageId::new(id).ok()?, PartId::new(error_part_id(id)).ok()?);
                     events.push(TimelineEvent::PartRemoved { message_id, part_id });
                 }
                 Some(events)
             }
+            "step.ended" => {
+                let message_id = MessageId::new(assistant?).ok()?;
+                Some(vec![self.ended(message_id, at, data)])
+            }
             "step.failed" => {
-                let error = error_payload(data.get("error"))?;
                 let id = assistant?;
-                self.turns.error_reported();
-                self.failed.insert(id.to_owned());
-                one(upsert(id, error_part_id(id), error))
+                let mut events = vec![self.ended(MessageId::new(id).ok()?, at, data)];
+                if let Some(error) = error_payload(data.get("error")) {
+                    self.turns.error_reported();
+                    self.failed.insert(id.to_owned());
+                    events.extend(upsert(id, error_part_id(id), error));
+                }
+                Some(events)
             }
             "text.delta" | "reasoning.delta" => {
                 let channel = kind.split('.').next()?;
@@ -454,25 +509,28 @@ impl SessionState {
             )),
             // A delta alone would open a text part.
             "reasoning.started" => {
-                one(upsert(assistant?, format!("{}:reasoning:{}", assistant?, ordinal()?), reasoning_payload("")))
+                let payload = reasoning_payload("", Span { began: at, ended: None });
+                one(upsert(assistant?, format!("{}:reasoning:{}", assistant?, ordinal()?), payload))
             }
             "reasoning.ended" => {
-                let payload = reasoning_payload(text(data, "text")?);
+                let payload = reasoning_payload(text(data, "text")?, Span { began: None, ended: at });
                 one(upsert(assistant?, format!("{}:reasoning:{}", assistant?, ordinal()?), payload))
             }
 
             // ── tool calls ──
             "tool.input.started" => {
                 let name = text(data, "name")?.to_owned();
-                self.tools.insert(text(data, "id")?.to_owned(), OpenTool { name, input: Value::Null });
+                self.tools.insert(text(data, "id")?.to_owned(), OpenTool { name, input: Value::Null, began: at });
                 None
             }
             "tool.called" => {
                 let call = text(data, "id")?;
-                self.tools.get_mut(call)?.input = data.get("input").cloned().unwrap_or_default();
+                let tool = self.tools.get_mut(call)?;
+                tool.input = data.get("input").cloned().unwrap_or_default();
+                tool.began = at.or(tool.began);
                 // Shown now only if its provenance is known already; the extension states it next.
                 displays.get(call)?;
-                one(self.tool(data, call, ToolCallStatus::Running, displays))
+                one(self.tool(data, call, (ToolCallStatus::Running, None), displays))
             }
             "tool.progress" => {
                 let call = text(data, "id")?;
@@ -480,7 +538,7 @@ impl SessionState {
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {
                     displays.remember(call, display);
-                    return one(self.tool(data, call, ToolCallStatus::Running, displays));
+                    return one(self.tool(data, call, (ToolCallStatus::Running, None), displays));
                 }
                 None
             }
@@ -492,7 +550,7 @@ impl SessionState {
                     displays.remember(call, display);
                 }
                 let status = if kind == "tool.success" { ToolCallStatus::Completed } else { ToolCallStatus::Error };
-                let card = self.tool(data, call, status, displays);
+                let card = self.tool(data, call, (status, at), displays);
                 self.tools.remove(call);
                 displays.forget(call);
                 one(card)
@@ -504,20 +562,24 @@ impl SessionState {
                 let mut message = data.as_object()?.clone();
                 message.insert(String::from("id"), Value::from(id.as_str()));
                 message.insert(String::from("type"), Value::from("synthetic"));
+                message.insert(String::from("time"), json!({ "created": event.get("created") }));
                 Some(self.prompt_message(&id, &Value::Object(message), displays))
             }
             "shell.started" | "shell.ended" => {
                 let shell = data.get("shell")?;
                 let run = text(shell, "id")?.to_owned();
-                let id = if kind == "shell.started" {
+                let now = event.get("created").cloned().unwrap_or_default();
+                let (id, time) = if kind == "shell.started" {
                     let id = own_message()?;
-                    self.shells.insert(run, id.clone());
-                    id
+                    self.shells.insert(run, (id.clone(), now.clone()));
+                    (id, json!({ "created": now }))
                 } else {
-                    self.shells.remove(&run)?
+                    let (id, began) = self.shells.remove(&run)?;
+                    (id, json!({ "created": began, "completed": now }))
                 };
                 let message = json!({
                     "id": id, "type": "shell", "command": shell.get("command"), "output": data.get("output"),
+                    "time": time,
                 });
                 Some(message_events(project_message(&message, self.turns.current(), displays)).collect())
             }

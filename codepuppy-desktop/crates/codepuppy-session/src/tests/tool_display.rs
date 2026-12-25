@@ -9,9 +9,9 @@ use crate::Command;
 use crate::service::SessionService;
 use crate::timeline::{PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
-    MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, REDACTED, RedactionReason, ReportedToolCall, ToolCallStatus,
-    ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings, sanitize,
-    scrub_secrets, verify_authority,
+    CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, REDACTED, RedactionReason, ReportedToolCall,
+    ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings,
+    sanitize, scrub_secrets, verify_authority,
 };
 
 const CLOUD_BINDING: &str = "native:codepuppy-cloud";
@@ -78,6 +78,7 @@ fn report_of(id: &str, origin: ToolOrigin, claimed_authority: ToolAuthority) -> 
         status: ToolCallStatus::Running,
         title: String::from("云端搜索"),
         summary: String::from("query: 季度营收 password=hunter2"),
+        facts: CallFacts::default(),
     }
 }
 

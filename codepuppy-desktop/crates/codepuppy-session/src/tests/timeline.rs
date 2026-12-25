@@ -12,8 +12,8 @@ use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome};
 use crate::timeline::{
     AttachmentPart, EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot,
-    LiveEvent, LiveOutcome, MessageRole, PartContent, PartPayload, ResolvedAnchor, ScrollAnchor, TextPart,
-    TimelineEvent, ViewportKey,
+    LiveEvent, LiveOutcome, MessageFacts, MessageRole, PartContent, PartPayload, ResolvedAnchor, ScrollAnchor,
+    TextPart, TimelineEvent, ViewportKey,
 };
 use crate::{AttachmentRef, Command, DomainError, ReconcileOutcome};
 
@@ -40,7 +40,7 @@ fn text(id: &str, value: &str) -> HistoryPart {
 }
 
 fn message(id: &str, role: MessageRole, parts: Vec<HistoryPart>) -> HistoryMessage {
-    HistoryMessage { id: mid(id), role, turn_id: None, parts }
+    HistoryMessage { id: mid(id), role, turn_id: None, facts: MessageFacts::default(), parts }
 }
 
 fn history(
@@ -112,6 +112,7 @@ fn engine_echo(message_id: &MessageId) -> HistoryMessage {
         id: message_id.clone(),
         role: MessageRole::User,
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![
             text("prt_m_text", TEXT),
             HistoryPart {

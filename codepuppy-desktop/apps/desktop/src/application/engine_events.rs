@@ -985,9 +985,12 @@ mod tests {
     use codepuppy_permissions::rules::AccountPartition;
     use codepuppy_session::ListedChat;
     use codepuppy_session::timeline::{
-        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent,
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, TextPart,
+        TimelineEvent,
     };
-    use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding};
+    use codepuppy_session::tool_display::{
+        CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding,
+    };
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, Component, ComposerPanel,
@@ -1261,6 +1264,7 @@ mod tests {
                 id: MessageId::new("msg_1").unwrap(),
                 role: MessageRole::User,
                 turn_id: None,
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart { id: PartId::new("prt_1").unwrap(), payload: text }],
             }],
             execution: HistoryExecution::Idle,
@@ -1532,6 +1536,7 @@ mod tests {
             id: MessageId::new(format!("msg_{number:03}")).unwrap(),
             role: if number.is_multiple_of(2) { MessageRole::User } else { MessageRole::Assistant },
             turn_id: None,
+            facts: MessageFacts::default(),
             parts: vec![HistoryPart {
                 id: PartId::new(format!("prt_{number}")).unwrap(),
                 payload: PartPayload::Text(TextPart {
@@ -2129,6 +2134,7 @@ mod tests {
             status: ToolCallStatus::Running,
             title: String::from("tool"),
             summary: String::new(),
+            facts: CallFacts::default(),
         }
     }
 

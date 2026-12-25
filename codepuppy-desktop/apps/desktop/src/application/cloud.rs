@@ -1807,8 +1807,8 @@ mod tests {
         PlatformCloudTransport, TransportFailure,
     };
     use codepuppy_session::timeline::{
-        AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart,
-        TimelineEvent,
+        AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole,
+        PartPayload, TextPart, TimelineEvent,
     };
     use codepuppy_ui::Message;
     use codepuppy_workspace::{ClearLevel, ClearSubsystem, DataClearCoordinator};
@@ -3223,6 +3223,7 @@ mod tests {
             id: MessageId::new(id).unwrap(),
             role,
             turn_id: None,
+            facts: MessageFacts::default(),
             parts: vec![HistoryPart {
                 id: PartId::new(format!("{id}:0")).unwrap(),
                 payload: PartPayload::Text(TextPart { text: String::from("old") }),

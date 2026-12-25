@@ -22,6 +22,7 @@ use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
 use crate::connection::DirectoryRefusal;
 
+mod phase;
 pub(crate) mod projector;
 
 use self::projector::EventProjector;

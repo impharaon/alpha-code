@@ -22,8 +22,8 @@ use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentSta
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_session::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, ReasoningPart,
-    TextPart,
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts, MessageRole, PartPayload,
+    ReasoningPart, TextPart,
 };
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
 use codepuppy_ui::host::{Env, Runtime};
@@ -270,8 +270,12 @@ fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_convers
             id: MessageId::new("msg_answer").unwrap(),
             role: MessageRole::Assistant,
             turn_id: None,
+            facts: MessageFacts::default(),
             parts: vec![
-                part("prt_reasoning", PartPayload::Reasoning(ReasoningPart { summary: SUMMARY.to_owned() })),
+                part(
+                    "prt_reasoning",
+                    PartPayload::Reasoning(ReasoningPart { summary: SUMMARY.to_owned(), ..ReasoningPart::default() }),
+                ),
                 part("prt_text", PartPayload::Text(TextPart { text: ANSWER.to_owned() })),
             ],
         }],

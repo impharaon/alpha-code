@@ -6,8 +6,8 @@ use super::timeline::{generation, live, mid, pid};
 use super::{key, session};
 use crate::service::SessionService;
 use crate::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole, PartPayload,
-    TextPart, TimelineEvent,
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageFacts, MessageRole,
+    PartPayload, TextPart, TimelineEvent,
 };
 use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, SessionTimeline};
 
@@ -17,6 +17,7 @@ fn history(checkpoint: Option<&str>) -> HistorySnapshot {
         id: mid(id),
         role,
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![HistoryPart {
             id: pid(&format!("{id}:text")),
             payload: PartPayload::Text(TextPart { text: text.to_owned() }),

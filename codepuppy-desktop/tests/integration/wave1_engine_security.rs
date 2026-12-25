@@ -502,7 +502,8 @@ mod conversation {
     use codepuppy_contracts::session::PromptPartSnapshotV1;
     use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
     use codepuppy_session::timeline::{
-        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, TextPart,
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts, MessageRole,
+        PartPayload, TextPart,
     };
     use codepuppy_session::{ControlFailure, EngineControl, MediaKind, PrefetchKey, TranscriptPrefetchState};
     use codepuppy_ui::components::AttachmentChip;
@@ -655,6 +656,7 @@ mod conversation {
                 id: MessageId::new("msg_1").unwrap(),
                 role: MessageRole::User,
                 turn_id: None,
+                facts: MessageFacts::default(),
                 parts: vec![part],
             }],
             execution: HistoryExecution::Idle,

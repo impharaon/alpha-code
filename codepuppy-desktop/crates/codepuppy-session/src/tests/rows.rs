@@ -6,8 +6,9 @@ use codepuppy_contracts::entities::SessionId;
 use super::session;
 use super::timeline::{generation, live, mid, pid};
 use crate::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole, PartContent,
-    PartPayload, ReasoningPart, ScrollAnchor, SessionTimeline, TextPart, TimelineEvent,
+    CompactionSummaryPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome,
+    MessageFacts, MessageRole, PartContent, PartPayload, ReasoningPart, ScrollAnchor, SessionTimeline, TextPart,
+    TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
 
@@ -17,7 +18,7 @@ fn id() -> SessionId {
 
 fn payload(is_reasoning: bool, text: &str) -> PartPayload {
     if is_reasoning {
-        PartPayload::Reasoning(ReasoningPart { summary: text.to_owned() })
+        PartPayload::Reasoning(ReasoningPart { summary: text.to_owned(), ..ReasoningPart::default() })
     } else {
         PartPayload::Text(TextPart { text: text.to_owned() })
     }
@@ -70,9 +71,14 @@ fn check(timeline: &SessionTimeline, after: &str) {
         assert_eq!(timeline.anchor_at(rows.len(), reasoning), ScrollAnchor::FollowTail);
         assert_eq!(timeline.first_row(&ScrollAnchor::FollowTail, reasoning), None);
     }
-    for message in timeline.messages() {
+    let messages = timeline.messages();
+    for (place, message) in messages.iter().enumerate() {
         assert_eq!(timeline.message(&message.id), Some(message), "{after}");
+        let begins = messages[place + 1..].iter().position(|next| next.role == MessageRole::User);
+        let end = begins.map_or(messages.len(), |begins| place + 1 + begins);
+        assert!(timeline.turn_from(&message.id).eq(&messages[place..end]), "{after}: the turn of {}", message.id);
     }
+    assert_eq!(timeline.turn_from(&mid("msg_none")).next(), None);
 }
 
 /// Events and histories in any order: messages come, go on, lose parts, turn into reasoning and leave, and a
@@ -100,6 +106,7 @@ fn the_index_says_what_a_walk_through_the_history_says_whatever_happened_to_it()
                 id: mid(&format!("msg_{number:02}")),
                 role: MessageRole::Assistant,
                 turn_id: None,
+                facts: MessageFacts::default(),
                 parts: (0..pick(4))
                     .map(|part| HistoryPart { id: pid(&format!("prt_{part}")), payload: payload(part == 1, "read") })
                     .collect(),
@@ -123,6 +130,36 @@ fn the_index_says_what_a_walk_through_the_history_says_whatever_happened_to_it()
     assert!(timeline.messages().len() > 12, "there was something to look for");
 }
 
+/// A shortened history is a turn of its own, and no more of a chat is looked at than the turn is long.
+#[test]
+fn a_turn_ends_where_the_next_one_begins() {
+    let trusted = TrustedBindingSet::default();
+    let said = |number: usize| {
+        let (role, part) = match number % 50 {
+            0 => (MessageRole::User, payload(false, "asked")),
+            40 => {
+                let summary = CompactionSummaryPart { summary: String::from("kept") };
+                (MessageRole::Assistant, PartPayload::CompactionSummary(summary))
+            }
+            _ => (MessageRole::Assistant, payload(false, "said")),
+        };
+        HistoryMessage {
+            id: mid(&format!("msg_{number:06}")),
+            role,
+            turn_id: None,
+            facts: MessageFacts::default(),
+            parts: vec![HistoryPart { id: pid("prt_0"), payload: part }],
+        }
+    };
+    let mut timeline = SessionTimeline::new(id());
+    timeline.apply_history(history(1, (0..1_000).map(said).collect()), &trusted).unwrap();
+    for (first, count) in [(0, 40), (40, 10), (950, 40), (990, 10), (7, 33)] {
+        let before = timeline.visits();
+        assert_eq!(timeline.turn_from(&mid(&format!("msg_{first:06}"))).count(), count);
+        assert!(timeline.visits() - before <= count as u64 + 2);
+    }
+}
+
 /// How many parts, messages and sums are looked at does not grow with the history, wherever the row is; a
 /// message that gets one more row moves all the rows after it without a look at them.
 #[test]
@@ -134,6 +171,7 @@ fn a_row_is_read_and_changed_without_a_walk_through_the_history() {
             id: mid(&format!("msg_{number:06}")),
             role: MessageRole::Assistant,
             turn_id: None,
+            facts: MessageFacts::default(),
             parts: vec![HistoryPart { id: pid("prt_0"), payload: payload(false, "text") }],
         });
         timeline.apply_history(history(1, messages.collect()), &trusted).unwrap();

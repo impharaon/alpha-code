@@ -8,10 +8,10 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::ports::ManualClock;
 use codepuppy_session::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart, TextPart,
-    TimelineEvent,
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, ReasoningPart,
+    TextPart, TimelineEvent,
 };
-use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
 use codepuppy_ui::components::{ComposerSurface, Markdown, QuestionBubble, StepDetail, TurnStep};
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
 use feature_settings::{FontSlot, GeneralToggle};
@@ -78,6 +78,7 @@ fn message(number: usize) -> HistoryMessage {
         id: MessageId::new(format!("msg_{number:06}")).unwrap(),
         role: if number.is_multiple_of(2) { MessageRole::User } else { MessageRole::Assistant },
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![text(&format!("prt_{number:06}"), &format!("{number:0128}"))],
     }
 }
@@ -122,6 +123,7 @@ fn shell_call(message: usize, call: &str) -> TimelineEvent {
             status: ToolCallStatus::Completed,
             title: String::from("运行命令"),
             summary: String::from("bun test"),
+            facts: CallFacts::default(),
         }),
     }
 }
@@ -375,7 +377,7 @@ fn the_rows_in_view_stay_while_the_chat_goes_on_around_them() {
 fn thinking(messages: std::ops::Range<usize>) -> Vec<HistoryMessage> {
     let think = |number| HistoryPart {
         id: PartId::new(format!("thk_{number:06}")).unwrap(),
-        payload: PartPayload::Reasoning(ReasoningPart { summary: format!("想 {number}") }),
+        payload: PartPayload::Reasoning(ReasoningPart { summary: format!("想 {number}"), ..ReasoningPart::default() }),
     };
     let with_thoughts = |number| {
         let said = message(number);

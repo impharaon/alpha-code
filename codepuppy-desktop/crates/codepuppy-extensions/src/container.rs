@@ -22,7 +22,8 @@ pub const DOCKER_APP: &str = "com.docker.docker";
 /// What it is called where it is installed.
 pub const DOCKER_NAME: &str = "Docker";
 /// Hands on to the proxy.
-const RELAY: &str = "docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2";
+const RELAY: &str =
+    "docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2";
 /// Where it is reached on the network of the connector.
 pub const RELAY_HOST: &str = "codepuppy-relay";
 pub const RELAY_PORT: u16 = 3128;
@@ -243,9 +244,9 @@ impl ContainerRun {
     ) -> DockerCall {
         let own = words.environment.iter().filter(|(name, _)| !PROXY_VARIABLES.contains(&name.as_str()));
         let own = own.map(|(name, value)| format!("{name}={value}"));
-        let proxied = leaves_by.into_iter().flat_map(|relay| {
-            PROXY_VARIABLES.iter().map(move |name| format!("{name}={}", relay.expose_secret()))
-        });
+        let proxied = leaves_by
+            .into_iter()
+            .flat_map(|relay| PROXY_VARIABLES.iter().map(move |name| format!("{name}={}", relay.expose_secret())));
         let variables: Vec<_> = own.chain(proxied).collect();
         let mut connector = json!({
             "Image": image.name(), "Env": variables, "Labels": self.labels(IS_CONNECTOR),
@@ -390,7 +391,8 @@ mod tests {
         let notes = image("someone/notes");
         let going = b"{\"status\":\"Pulling\"}\n{\"status\":\"Download complete\"}\n";
         assert_eq!(notes.why_not_fetched(200, going), None);
-        let broke = b"{\"status\":\"Pulling\"}\n{\"errorDetail\":{\"message\":\"no route to host\"},\"error\":\"no\"}\n";
+        let broke =
+            b"{\"status\":\"Pulling\"}\n{\"errorDetail\":{\"message\":\"no route to host\"},\"error\":\"no\"}\n";
         assert_eq!(notes.why_not_fetched(200, broke), Some("docker.io/someone/notes: no route to host".to_owned()));
         let refused = notes.why_not_fetched(404, b"{\"message\":\"pull access denied\"}");
         assert_eq!(refused, Some("docker.io/someone/notes: 404 pull access denied".to_owned()));

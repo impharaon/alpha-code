@@ -199,11 +199,7 @@ mod unix {
     #[derive(Debug)]
     pub struct ContainerInput(UnixStream);
 
-    pub(super) fn attach(
-        socket: &Path,
-        container: &str,
-        goes_on: &dyn Fn() -> bool,
-    ) -> io::Result<AttachedContainer> {
+    pub(super) fn attach(socket: &Path, container: &str, goes_on: &dyn Fn() -> bool) -> io::Result<AttachedContainer> {
         let mut stream = connect(socket)?;
         send(&mut stream, &DockerCall::attach(container), "Connection: Upgrade\r\nUpgrade: tcp\r\n")?;
         let mut received = Vec::new();
@@ -218,8 +214,9 @@ mod unix {
         if !matches!(head.status, 101 | 200) {
             return Err(io::Error::other(format!("attach: {}", head.status)));
         }
-        // It says nothing for as long as it has nothing to say.
+        // It says nothing for as long as it has nothing to say, and takes in what it is sent when it gets to it.
         stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         let early = io::Cursor::new(received.split_off(head.body_start));
         let output = BufReader::new(early.chain(stream.try_clone()?));
         Ok(AttachedContainer { stream, output })

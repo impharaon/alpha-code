@@ -7,6 +7,31 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::Value;
+
+/// The application a connector works in, as its package names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeededApp<'a> {
+    pub identifier: &'a str,
+    /// What the user knows it by.
+    pub name: &'a str,
+    /// The ports the connector always goes to.
+    pub ports: Vec<u16>,
+}
+
+impl<'a> NeededApp<'a> {
+    /// The one the connector `entry` of a package needs, if it needs one.
+    pub fn of(entry: &'a Value) -> Option<Self> {
+        let text = |pointer| entry.pointer(pointer).and_then(Value::as_str);
+        let ports = entry.get("loopbackPorts").and_then(Value::as_array).into_iter().flatten();
+        Some(Self {
+            identifier: text("/appEndpoints/bundleId").or_else(|| text("/localApp/bundleId"))?,
+            name: text("/localApp/name").or_else(|| text("/sourceName")).unwrap_or_default(),
+            ports: ports.filter_map(|port| u16::try_from(port.as_u64()?).ok()).collect(),
+        })
+    }
+}
+
 /// One program that runs for this user, and where it listens on this computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunningProgram {
@@ -29,12 +54,27 @@ pub struct AppPlacesNow {
 pub enum AppState {
     Missing,
     Closed,
-    /// It is open and listens nowhere: what the connector needs is switched off in it.
+    /// It is open and does not listen: what the connector needs is switched off in it.
     Silent,
-    /// It is open and listens nowhere, and another program does where the connector expects it.
-    Displaced { port: u16 },
+    /// It is open and does not listen, and another program does where the connector expects it.
+    Displaced {
+        port: u16,
+    },
     /// Where it does. One that found its port taken may have gone to the next, which the connector then hears of.
     Listens(AppPlacesNow),
+}
+
+impl AppState {
+    /// What a connector that needs the application fails at, by the name it goes by where only a label may stand.
+    pub const fn fault(&self) -> Option<&'static str> {
+        match self {
+            Self::Missing => Some("app_missing"),
+            Self::Closed => Some("app_closed"),
+            Self::Silent => Some("app_silent"),
+            Self::Displaced { .. } => Some("app_displaced"),
+            Self::Listens(_) => None,
+        }
+    }
 }
 
 /// The folder of the application `executable` is a part of: the outermost bundle, which holds its helpers too.
@@ -43,7 +83,8 @@ pub fn bundle_of(executable: &str) -> Option<&str> {
     for part in executable.split('/') {
         let start = end;
         end += part.len();
-        let is_bundle = part.len() > 4 && part.get(part.len() - 4..).is_some_and(|end| end.eq_ignore_ascii_case(".app"));
+        let is_bundle =
+            part.len() > 4 && part.get(part.len() - 4..).is_some_and(|end| end.eq_ignore_ascii_case(".app"));
         if start > 0 && is_bundle {
             return executable.get(..end);
         }
@@ -53,7 +94,8 @@ pub fn bundle_of(executable: &str) -> Option<&str> {
 }
 
 /// How it is with one application while `running` runs. `is_it` tells whether a bundle is the application, and
-/// `is_installed` whether it is anywhere on this computer. `expected` are the ports the connector always goes to.
+/// `is_installed` whether it is anywhere on this computer. `expected` are the ports the connector always goes to;
+/// it is not helped then by a socket the application has for itself.
 pub fn state_of(
     running: &[RunningProgram],
     expected: &[u16],
@@ -70,7 +112,7 @@ pub fn state_of(
         now.ports.extend(program.ports.iter().filter(|port| **port != 0));
         now.sockets.extend(program.sockets.iter().cloned());
     }
-    if now != AppPlacesNow::default() {
+    if !now.ports.is_empty() || (expected.is_empty() && !now.sockets.is_empty()) {
         return AppState::Listens(now);
     }
     let is_taken = |port: &&u16| running.iter().any(|program| program.ports.contains(port));
@@ -80,6 +122,8 @@ pub fn state_of(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const APP: &str = "/Applications/Drawing.app";
@@ -89,10 +133,27 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_names_the_application_it_works_in() {
+        let entry =
+            json!({ "sourceName": "blender", "appEndpoints": { "bundleId": "org.blender" }, "loopbackPorts": [9876] });
+        let app = NeededApp { identifier: "org.blender", name: "blender", ports: vec![9876] };
+        assert_eq!(NeededApp::of(&entry), Some(app));
+        let entry = json!({ "sourceName": "draws", "localApp": { "name": "Drawing", "bundleId": "org.drawing" } });
+        assert_eq!(
+            NeededApp::of(&entry),
+            Some(NeededApp { identifier: "org.drawing", name: "Drawing", ports: vec![] })
+        );
+        assert_eq!(NeededApp::of(&json!({ "sourceName": "draws", "localApp": { "name": "Drawing" } })), None);
+    }
+
+    #[test]
     fn a_helper_belongs_to_the_application_it_lies_in() {
         for (executable, bundle) in [
             ("/Applications/Docker.app/Contents/MacOS/com.docker.backend", Some("/Applications/Docker.app")),
-            ("/Applications/Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/inner", Some("/Applications/Outer.app")),
+            (
+                "/Applications/Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/inner",
+                Some("/Applications/Outer.app"),
+            ),
             ("/Users/me/Drawing.APP/Contents/MacOS/drawing", Some("/Users/me/Drawing.APP")),
             ("/usr/local/bin/node", None),
             ("/opt/.app/bin/node", None),
@@ -126,6 +187,7 @@ mod tests {
         assert_eq!(state(&[ours], &[], true), AppState::Closed);
         let at_a_socket = RunningProgram { sockets: vec!["/tmp/drawing.sock".to_owned()], ..own(&[]) };
         let sockets = BTreeSet::from(["/tmp/drawing.sock".to_owned()]);
+        assert_eq!(state(&[at_a_socket.clone()], &[9876], true), AppState::Silent);
         assert_eq!(
             state(&[at_a_socket], &[], true),
             AppState::Listens(AppPlacesNow { ports: BTreeSet::new(), sockets })

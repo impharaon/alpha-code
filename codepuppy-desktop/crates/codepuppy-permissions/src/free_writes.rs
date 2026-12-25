@@ -5,6 +5,8 @@
 //! `packages/ext/host/main/process-fence-profile.ts`) and is that of macOS, the only system with a fence.
 //! What is protected stays closed in all of it.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::path_within;
@@ -44,6 +46,13 @@ impl OpenPlace {
                 path.strip_prefix(own.as_str()).is_some_and(|more| !more.is_empty() && !more.starts_with('/'))
             }
         }
+    }
+
+    /// Whether whoever writes here has a part in what is at `path`: it lies here, or something here lies in it, or a
+    /// folder above it does and can be exchanged for another.
+    pub fn reaches(&self, path: &str) -> bool {
+        let mut above = Path::new(path).ancestors().filter_map(Path::to_str);
+        path_within(self.path(), path) || above.any(|place| self.holds(place))
     }
 
     /// The same kind of place at `path`.
@@ -247,6 +256,23 @@ mod tests {
     fn listed(entries: &Value, path: &str) -> BTreeSet<(String, String)> {
         let text = |value: &Value| value.as_str().unwrap().to_owned();
         entries.as_array().unwrap().iter().map(|entry| (text(&entry["kind"]), text(&entry[path]))).collect()
+    }
+
+    /// Whoever may exchange a folder may exchange everything in it.
+    #[test]
+    fn a_place_reaches_what_lies_in_it_and_what_it_lies_in() {
+        let own = |path: &str| path.to_owned();
+        for (place, reached, other) in [
+            (OpenPlace::Folder(own("/u/work")), ["/u/work", "/u/work/A.app", "/u"], "/u/works/A.app"),
+            (OpenPlace::File(own("/u/A.app/x")), ["/u/A.app/x", "/u/A.app", "/u"], "/u/A.app/y"),
+            (OpenPlace::Entries(own("/u/bin")), ["/u/bin/a", "/u/bin/A.app/deep", "/u/bin"], "/u/other"),
+            (OpenPlace::NamePrefix(own("/u/py")), ["/u/py3", "/u/py3/A.app/deep", "/u"], "/u/other/py3"),
+        ] {
+            for path in reached {
+                assert!(place.reaches(path), "{place:?}: {path}");
+            }
+            assert!(!place.reaches(other), "{place:?}: {other}");
+        }
     }
 
     #[test]

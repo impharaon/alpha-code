@@ -24,7 +24,8 @@ const PRINTED_CAP: usize = 256 * 1024;
 
 /// Reads bundles, and remembers each until its description changes.
 pub struct Applications {
-    home: PathBuf,
+    /// Where applications are put.
+    folders: Vec<PathBuf>,
     /// Whether the index of the system is asked, which knows of every folder of this computer.
     is_indexed: bool,
     known: Mutex<HashMap<PathBuf, (SystemTime, Option<String>)>>,
@@ -32,14 +33,14 @@ pub struct Applications {
 
 impl Applications {
     /// For the user whose home is `home`.
-    pub fn new(home: PathBuf) -> Self {
-        Self { home, is_indexed: true, known: Mutex::default() }
+    pub fn new(home: &Path) -> Self {
+        let folders = vec![PathBuf::from("/Applications"), home.join("Applications")];
+        Self { folders, is_indexed: true, known: Mutex::default() }
     }
 
-    /// The same, which finds an application in the folders for applications only.
-    #[must_use]
-    pub fn without_index(self) -> Self {
-        Self { is_indexed: false, ..self }
+    /// Those in `folder`, and no others.
+    pub fn only_in(folder: PathBuf) -> Self {
+        Self { folders: vec![folder], is_indexed: false, known: Mutex::default() }
     }
 
     /// The identifier `bundle` has. `None` for what is no application.
@@ -64,7 +65,7 @@ impl Applications {
         }
         let mut places = if self.is_indexed { indexed(identifier) } else { Vec::new() };
         let file = format!("{name}.app");
-        places.extend([Path::new("/Applications").join(&file), self.home.join("Applications").join(&file)]);
+        places.extend(self.folders.iter().map(|folder| folder.join(&file)));
         let mut found: Vec<PathBuf> = Vec::new();
         for place in places {
             if !found.contains(&place) && self.identifier(&place).as_deref() == Some(identifier) {
@@ -85,7 +86,8 @@ fn description(bundle: &Path) -> PathBuf {
 }
 
 fn value(bundle: &Path, key: &str) -> Option<String> {
-    let printed = ran(PROPERTY_LISTS, &["-extract", key, "raw", "-o", "-", description(bundle).to_str()?], TOLD_WITHIN)?;
+    let printed =
+        ran(PROPERTY_LISTS, &["-extract", key, "raw", "-o", "-", description(bundle).to_str()?], TOLD_WITHIN)?;
     Some(printed.trim().to_owned()).filter(|value| !value.is_empty())
 }
 
@@ -98,7 +100,8 @@ fn indexed(identifier: &str) -> Vec<PathBuf> {
 /// What `program` prints, when it did what it was asked.
 fn ran(program: &str, args: &[&str], within: Duration) -> Option<String> {
     let args = args.iter().map(OsString::from).collect();
-    let tool = ToolRun { program: Path::new(program), args, stdin: Vec::new(), timeout: within, stdout_cap: PRINTED_CAP };
+    let tool =
+        ToolRun { program: Path::new(program), args, stdin: Vec::new(), timeout: within, stdout_cap: PRINTED_CAP };
     let ended = run(tool).ok().filter(|ended| ended.status.success())?;
     String::from_utf8(ended.stdout).ok()
 }

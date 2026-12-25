@@ -850,7 +850,9 @@ fn container_entry<'a>(entry: &'a Object, container: &'a Value, command: &[Value
     if !keys(container, &["image"])? {
         return Ok(false);
     }
-    let Some(image) = string(container.get("image")).filter(|image| pinned_image(image).is_some()) else { return Ok(false) };
+    let Some(image) = string(container.get("image")).filter(|image| pinned_image(image).is_some()) else {
+        return Ok(false);
+    };
     let host_only =
         ["loopbackPorts", "appEndpoints", "setup", "cwd", "floatingVersion", "forwardEnvironment", "officialRecipe"];
     Ok(is_literal(command.first(), "docker")
@@ -885,8 +887,7 @@ pub(crate) fn pinned_image(reference: &str) -> Option<(&str, &str, &str)> {
     };
     let registry = name.split_once('/').filter(|(first, _)| first.contains(['.', ':']) || *first == "localhost");
     let (registry, path) = registry.map_or(("docker.io", name), |(registry, path)| (registry, path));
-    let is_one =
-        registry.len() + path.len() <= 255 && path.split('/').all(image_component) && image_registry(registry);
+    let is_one = registry.len() + path.len() <= 255 && path.split('/').all(image_component) && image_registry(registry);
     is_one.then_some((registry, path, pinned))
 }
 

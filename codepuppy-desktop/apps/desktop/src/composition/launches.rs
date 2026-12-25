@@ -1,22 +1,27 @@
 //! The host's part in the start of a connector (family 3 of the sidecar pipe): the launchers of the
 //! installation, the programs of the user a package says it needs, a way out of the fence whose connections are
-//! told apart from every other's, and the pinned files. The engine does the rest itself, inside its fence.
+//! told apart from every other's, the pinned files, where the application of the user listens that a connector
+//! works in, and the container another one runs in. The engine does the rest itself, inside its fence.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_engine::sidecar_wire::{
-    ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWayOut, EgressEvidence, LaunchHolding, LaunchIdentity,
-    LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest, PinnedFileSource,
-    PreparationPhase, RuntimeDependencies,
+    AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWayOut, EgressEvidence, LaunchHolding,
+    LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest,
+    PinnedFileSource, PreparationPhase, RuntimeDependencies,
 };
+use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_platform::programs::locate_program;
 use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
 
 use super::computer::ComputerDriver;
+use super::containers::{ContainerSurroundings, LinePipe};
+use super::local_reach::LocalReach;
 use super::pinned_files::{NotThere, PinnedFiles};
 use super::services::{Declared, Services};
 
@@ -40,6 +45,25 @@ pub(super) struct Proxied {
     pub fence: ProxyFence,
 }
 
+/// What an answer needs of the engine that asks.
+pub(super) struct AskingLaunch<'a> {
+    /// What its package says of a connector.
+    pub programs: &'a dyn Fn(&LaunchIdentity) -> Option<ConnectorPrograms>,
+    /// Hears what became of each connection of a start.
+    pub report: Arc<dyn Fn(EgressEvidence) + Send + Sync>,
+    /// Whether what runs in its fence may put something at a place.
+    pub may_write: &'a dyn Fn(&Path) -> bool,
+    /// Opens a stream to it.
+    pub opens: &'a dyn Fn() -> Option<Arc<dyn LinePipe>>,
+}
+
+/// The way out of one start.
+struct Leaving {
+    credential: Redacted<String>,
+    /// Its connections are reported while it stands.
+    is_reported: Arc<AtomicBool>,
+}
+
 /// The starts of the connectors of one engine, from before the engine runs until it is gone.
 pub(super) struct Launches {
     files: Arc<PinnedFiles>,
@@ -51,10 +75,13 @@ pub(super) struct Launches {
     computer: Arc<ComputerDriver>,
     /// The starts that may call the computer driver.
     drives: Mutex<HashSet<LaunchIdentity>>,
+    reach: Arc<LocalReach>,
+    /// The starts in a container.
+    contained: Mutex<HashSet<LaunchIdentity>>,
     /// Where the last start of each connector stands, by its folder and its name.
     rows: Mutex<BTreeMap<(String, String), LaunchSnapshot>>,
-    /// The starts whose connections are reported, each until its flag falls.
-    reported: Mutex<HashMap<LaunchIdentity, Arc<AtomicBool>>>,
+    /// The starts whose connections are reported.
+    leaving: Mutex<HashMap<LaunchIdentity, Leaving>>,
     /// The requests for files that are not answered, each while its flag stands.
     wanted: Mutex<HashMap<u64, Arc<AtomicBool>>>,
 }
@@ -70,6 +97,7 @@ impl Launches {
         home: PathBuf,
         proxied: Option<Proxied>,
         computer: Arc<ComputerDriver>,
+        reach: Arc<LocalReach>,
     ) -> Self {
         Self {
             files,
@@ -78,8 +106,10 @@ impl Launches {
             proxied,
             computer,
             drives: Mutex::default(),
+            reach,
+            contained: Mutex::default(),
             rows: Mutex::default(),
-            reported: Mutex::default(),
+            leaving: Mutex::default(),
             wanted: Mutex::default(),
         }
     }
@@ -117,8 +147,8 @@ impl Launches {
     pub fn ended(&self, holding: LaunchHolding, identity: &LaunchIdentity) {
         match holding {
             LaunchHolding::Egress => {
-                if let Some(reported) = lock(&self.reported).remove(identity) {
-                    reported.store(false, Ordering::SeqCst);
+                if let Some(leaving) = lock(&self.leaving).remove(identity) {
+                    leaving.is_reported.store(false, Ordering::SeqCst);
                 }
             }
             LaunchHolding::ComputerHost => {
@@ -126,8 +156,32 @@ impl Launches {
                     self.computer.take_back([identity]).aside();
                 }
             }
-            LaunchHolding::Container => {}
+            LaunchHolding::Container => {
+                if lock(&self.contained).contains(identity) {
+                    self.reach.containers.give_back(|of| of == identity);
+                }
+            }
         }
+    }
+
+    /// The engine waits for the container of `identity` from here on, and may give it back.
+    pub fn awaits_container(&self, identity: &LaunchIdentity) {
+        let mut contained = lock(&self.contained);
+        contained.retain(|known| self.reach.containers.holds(|of| of == known));
+        contained.insert(identity.clone());
+        self.reach.containers.awaits(identity);
+    }
+
+    /// Whether a container is made or runs for the connector `name` in `folder`.
+    pub fn contains(&self, folder: &str, name: &str) -> bool {
+        let contained = lock(&self.contained);
+        let is_it = |of: &LaunchIdentity| of.directory == folder && of.server == name && contained.contains(of);
+        self.reach.containers.holds(is_it)
+    }
+
+    /// How it is with the application a connector works in.
+    pub fn app_state(&self, app: &NeededApp<'_>, may_write: &dyn Fn(&Path) -> bool) -> Option<AppState> {
+        self.reach.app_state(app, may_write)
     }
 
     /// The engine waits for the answer to its `request` for a file from here on.
@@ -147,35 +201,53 @@ impl Launches {
         for flag in lock(&self.wanted).drain().map(|(_, flag)| flag) {
             flag.store(false, Ordering::SeqCst);
         }
-        for flag in lock(&self.reported).drain().map(|(_, flag)| flag) {
-            flag.store(false, Ordering::SeqCst);
+        for leaving in lock(&self.leaving).drain().map(|(_, leaving)| leaving) {
+            leaving.is_reported.store(false, Ordering::SeqCst);
         }
+        // Also those that were given back and are not gone yet.
+        let contained = std::mem::take(&mut *lock(&self.contained));
+        self.reach.containers.give_back(|of| contained.contains(of));
         let drives = std::mem::take(&mut *lock(&self.drives));
         self.computer.take_back(&drives).wait();
+        self.reach.containers.wait_gone(|of| contained.contains(of));
     }
 
-    /// Answers what the start of a connector asks. `programs` tells what its package says of it; `report` is told
-    /// what became of each of its connections.
-    pub fn answer(
-        &self,
-        asked: &ConnectorLaunchRequest,
-        programs: impl FnOnce(&LaunchIdentity) -> Option<ConnectorPrograms>,
-        report: impl Fn(EgressEvidence) + Send + Sync + 'static,
-    ) -> ConnectorLaunchReply {
-        let unavailable = |what: &str| ConnectorLaunchReply::Failed(format!("{what} unavailable"));
+    /// Answers what the start of a connector asks.
+    pub fn answer(&self, asked: &ConnectorLaunchRequest, by: &AskingLaunch<'_>) -> ConnectorLaunchReply {
         match asked {
             ConnectorLaunchRequest::ResolveAssets => match self.services.as_ref().and_then(Services::checked) {
                 Some(launchers) => ConnectorLaunchReply::Assets(Box::new(launchers.clone())),
                 None => ConnectorLaunchReply::Failed(String::from("the bundled launchers are not what was packed")),
             },
-            ConnectorLaunchRequest::RuntimeDependencies { identity } => {
-                ConnectorLaunchReply::Dependencies(programs(identity).map_or_else(RuntimeDependencies::default, |of| {
+            ConnectorLaunchRequest::RuntimeDependencies { identity } => ConnectorLaunchReply::Dependencies(
+                (by.programs)(identity).map_or_else(RuntimeDependencies::default, |of| {
                     dependencies(&of, |program| locate_program(program, &self.home))
-                }))
+                }),
+            ),
+            ConnectorLaunchRequest::BeginEgress { identity } => self.begin_egress(identity, Arc::clone(&by.report)),
+            ConnectorLaunchRequest::AppEndpoints { app, .. } => {
+                match self.reach.listens(&app.bundle_id, by.may_write) {
+                    // One that listens nowhere is let to nothing, and the connector says so itself.
+                    Some(state) => {
+                        let AppPlacesNow { ports, sockets } =
+                            if let AppState::Listens(places) = state { places } else { AppPlacesNow::default() };
+                        ConnectorLaunchReply::AppEndpoints(AppEndpoints {
+                            loopback_ports: ports.into_iter().collect(),
+                            unix_sockets: sockets.into_iter().collect(),
+                        })
+                    }
+                    None => ConnectorLaunchReply::Failed(String::from("this system does not say what runs")),
+                }
             }
-            ConnectorLaunchRequest::BeginEgress { identity } => self.begin_egress(identity, report),
-            ConnectorLaunchRequest::AppEndpoints { .. } => unavailable("app endpoints are"),
-            ConnectorLaunchRequest::ContainerStart { .. } => unavailable("containers are"),
+            ConnectorLaunchRequest::ContainerStart { identity, start } => {
+                let leaving = lock(&self.leaving).get(identity).map(|leaving| leaving.credential.clone());
+                let leaves_by = self.proxied.as_ref().map(|proxied| proxied.port).zip(leaving);
+                let around = ContainerSurroundings { may_write: by.may_write, leaves_by, opens: by.opens };
+                match self.reach.containers.start(identity, start, &around) {
+                    Ok((started, channel_id)) => ConnectorLaunchReply::Container { started, channel_id },
+                    Err(why) => ConnectorLaunchReply::Failed(serde_json::to_string(&why).unwrap_or_default()),
+                }
+            }
             ConnectorLaunchRequest::CuaHostGrant { identity } => match self.computer.grant(identity) {
                 Ok(grant) => {
                     lock(&self.drives).insert(identity.clone());
@@ -189,7 +261,7 @@ impl Launches {
     fn begin_egress(
         &self,
         identity: &LaunchIdentity,
-        report: impl Fn(EgressEvidence) + Send + Sync + 'static,
+        report: Arc<dyn Fn(EgressEvidence) + Send + Sync>,
     ) -> ConnectorLaunchReply {
         let Some(Proxied { proxy, port, fence }) = &self.proxied else {
             return ConnectorLaunchReply::WayOut(ConnectorWayOut::default());
@@ -212,8 +284,9 @@ impl Launches {
         );
         match minted {
             Ok(minted) => {
-                lock(&self.reported).insert(identity.clone(), is_reported);
-                ConnectorLaunchReply::WayOut(ConnectorWayOut::through(*port, &minted.token))
+                let way_out = ConnectorWayOut::through(*port, &minted.token);
+                lock(&self.leaving).insert(identity.clone(), Leaving { credential: minted.token, is_reported });
+                ConnectorLaunchReply::WayOut(way_out)
             }
             Err(error) => ConnectorLaunchReply::Failed(error.to_string()),
         }

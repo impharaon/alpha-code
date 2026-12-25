@@ -161,8 +161,11 @@ fn serve(mut stream: UnixStream, shared: &(Mutex<State>, Condvar), program: &Pro
     let (method, target) = (words.next().unwrap(), words.next().unwrap());
     let target = target.strip_prefix("/v1.44").expect("the version this is written for");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let query: BTreeMap<_, _> =
-        query.split('&').filter_map(|pair| pair.split_once('=')).map(|(name, value)| (name, unescaped(value))).collect();
+    let query: BTreeMap<_, _> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name, unescaped(value)))
+        .collect();
     let parts: Vec<_> = path.split('/').skip(1).map(unescaped).collect();
     let parts: Vec<_> = parts.iter().map(String::as_str).collect();
 
@@ -189,7 +192,11 @@ fn serve(mut stream: UnixStream, shared: &(Mutex<State>, Condvar), program: &Pro
         ("GET", ["_ping"]) if state.is_starting => (500, json!({ "message": "starting" }).to_string()),
         ("GET", ["_ping"]) => (200, "OK".to_owned()),
         ("GET", ["images", name, "json"]) => {
-            if state.images.contains(*name) { (200, "{}".to_owned()) } else { (404, "{\"message\":\"none\"}".to_owned()) }
+            if state.images.contains(*name) {
+                (200, "{}".to_owned())
+            } else {
+                (404, "{\"message\":\"none\"}".to_owned())
+            }
         }
         ("POST", ["images", "create"]) => {
             let going = json!({ "status": "Pulling fs layer" }).to_string();

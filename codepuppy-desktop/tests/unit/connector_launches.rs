@@ -21,6 +21,7 @@ use codepuppy_storage::resolve_data_layout;
 use serde_json::{Value, json};
 
 use super::super::computer::{ComputerDriver, DriverPlan};
+use super::super::containers::DockerPlan;
 use super::super::egress::EgressListener;
 use super::super::services::Installed;
 use super::*;
@@ -156,7 +157,8 @@ impl Bench {
         let services = Services::of(installed, &files, &data_root, Path::new("/home/user"), tools).unwrap();
         let plan = DriverPlan::of(engine, self.folder.join("driver"), None);
         let computer = ComputerDriver::new(plan, || true, None);
-        Launches::new(files, Some(services), PathBuf::from("/home/user"), proxied, computer)
+        let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), self.folder.clone()));
+        Launches::new(files, Some(services), PathBuf::from("/home/user"), proxied, computer, reach)
     }
 
     fn runtime(&self) -> PathBuf {
@@ -173,6 +175,16 @@ impl Bench {
         *lock(&self.sources.held) = Some(held);
         goes_on
     }
+}
+
+/// Answers `asked` for an engine that says nothing of its packages; `report` hears of the connections.
+fn answered(
+    launches: &Launches,
+    asked: &ConnectorLaunchRequest,
+    report: impl Fn(EgressEvidence) + Send + Sync + 'static,
+) -> ConnectorLaunchReply {
+    let by = AskingLaunch { programs: &|_| None, report: Arc::new(report), may_write: &|_| false, opens: &|| None };
+    launches.answer(asked, &by)
 }
 
 fn key(id: &str) -> PinnedFileKey {
@@ -337,7 +349,7 @@ fn the_engine_hears_where_the_launchers_are_and_none_that_was_changed_runs() {
     assert_eq!(launches.app_places("another").cache_root, None);
 
     let resolve = |launches: &Launches| {
-        launches.answer(&ConnectorLaunchRequest::ResolveAssets, |_| panic!("about no connector"), |_| {})
+        answered(launches, &ConnectorLaunchRequest::ResolveAssets, |_| panic!("about no connector"))
     };
     let assets = ConnectorLaunchReply::Assets(Box::new(launches.launchers().unwrap().clone()));
     assert_eq!(resolve(&launches), assets);
@@ -452,7 +464,7 @@ fn a_package_hears_what_it_misses_except_for_what_its_launcher_brings() {
 fn a_start_hears_of_its_own_connections_until_it_gives_its_way_out_back() {
     let bench = Bench::new("egress", |_| Err(FileFetchFailure::Unreachable));
     let begin = ConnectorLaunchRequest::BeginEgress { identity: identity("one") };
-    let free = bench.launches(None).answer(&begin, |_| None, |_| {});
+    let free = answered(&bench.launches(None), &begin, |_| {});
     assert_eq!(free, ConnectorLaunchReply::WayOut(ConnectorWayOut::default()), "as the user set up");
 
     let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
@@ -464,7 +476,7 @@ fn a_start_hears_of_its_own_connections_until_it_gives_its_way_out_back() {
     let port = desk.listen(&proxy, fence).unwrap();
     let launches = bench.launches(Some(Proxied { proxy: Arc::clone(&proxy), port, fence }));
     let (heard, hears) = mpsc::channel();
-    let reply = launches.answer(&begin, |_| None, move |evidence| drop(heard.send(evidence)));
+    let reply = answered(&launches, &begin, move |evidence| drop(heard.send(evidence)));
     let ConnectorLaunchReply::WayOut(way_out) = reply else { panic!("{reply:?}") };
     let address = serde_json::to_value(way_out).unwrap();
     let address = address["proxyEnvironment"]["HTTPS_PROXY"].as_str().unwrap().to_owned();
@@ -496,7 +508,7 @@ fn a_start_may_call_the_computer_driver_until_it_ends_or_its_engine_does() {
     let launches = bench.launches(None);
     let granted = |attempt: &str| {
         let asked = ConnectorLaunchRequest::CuaHostGrant { identity: identity(attempt) };
-        let ConnectorLaunchReply::ComputerHost(grant) = launches.answer(&asked, |_| None, |_| {}) else { panic!() };
+        let ConnectorLaunchReply::ComputerHost(grant) = answered(&launches, &asked, |_| {}) else { panic!() };
         let grant = serde_json::to_value(grant).unwrap();
         PathBuf::from(grant["unixSockets"][0].as_str().unwrap())
     };

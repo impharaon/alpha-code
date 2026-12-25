@@ -3298,7 +3298,7 @@
             "blender-mcp==1.2.0"
           ]
         ],
-        "localApp": {
+        "appEndpoints": {
           "bundleId": "org.blenderfoundation.blender"
         }
       },

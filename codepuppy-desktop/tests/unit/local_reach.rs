@@ -1,0 +1,503 @@
+//! The connectors that reach something on this computer, asked for as the engine asks: a played Docker on a socket
+//! of the test, and a small application in a folder of the test, which macOS starts as it does any other.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+use codepuppy_engine::sidecar_wire::{ConnectorLaunchReply, ConnectorLaunchRequest, LaunchHolding, LaunchIdentity};
+use codepuppy_platform::OsSecretSource;
+use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
+use codepuppy_storage::resolve_data_layout;
+use serde_json::{Value, json};
+
+use super::super::computer::{ComputerDriver, DriverPlan};
+use super::super::containers::LinePipe;
+use super::super::launches::{AskingLaunch, Launches, Proxied};
+use super::super::pinned_files::PinnedFiles;
+use super::*;
+
+#[path = "../support/docker.rs"]
+mod docker;
+#[path = "../support/local_app.rs"]
+mod local_app;
+
+use docker::{Container, Does, PlayedDocker, State, calendar};
+use local_app::LocalApps;
+
+const IMAGE: &str = "someone/calendar@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HERE: &str = "docker.io/someone/calendar@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A stream to an engine that is played by the test.
+struct Pipe {
+    told: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    asks: Mutex<mpsc::Receiver<Vec<u8>>>,
+    asked: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+}
+
+impl LinePipe for Pipe {
+    fn channel(&self) -> u32 {
+        5
+    }
+
+    fn send(&self, bytes: &[u8]) -> bool {
+        lock(&self.told).as_ref().is_some_and(|told| told.send(bytes.to_vec()).is_ok())
+    }
+
+    fn receive(&self) -> Option<Vec<u8>> {
+        lock(&self.asks).recv().ok()
+    }
+
+    fn close(&self) {
+        *lock(&self.told) = None;
+        *lock(&self.asked) = None;
+    }
+}
+
+/// The engine's end of it.
+struct Engine {
+    pipe: Arc<Pipe>,
+    hears: mpsc::Receiver<Vec<u8>>,
+}
+
+impl Engine {
+    fn new() -> Self {
+        let ((told, hears), (asked, asks)) = (mpsc::channel(), mpsc::channel());
+        let pipe = Pipe { told: Mutex::new(Some(told)), asks: Mutex::new(asks), asked: Mutex::new(Some(asked)) };
+        Self { pipe: Arc::new(pipe), hears }
+    }
+
+    fn says(&self, line: &str) {
+        lock(&self.pipe.asked).as_ref().unwrap().send(format!("{line}\n").into_bytes()).unwrap();
+    }
+
+    /// The next line, whatever parts it comes in.
+    fn hears(&self) -> String {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            line.extend(self.hears.recv_timeout(Duration::from_secs(20)).expect("a line"));
+        }
+        String::from_utf8(line).unwrap().trim_end().to_owned()
+    }
+
+    /// Everything until the stream ends.
+    fn hears_out(&self) -> String {
+        String::from_utf8(self.hears.iter().flatten().collect()).unwrap()
+    }
+}
+
+/// A folder of the test, with the launches of an engine in front of a Docker that listens in it.
+struct Bench {
+    folder: PathBuf,
+    opened: Arc<AtomicUsize>,
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("cp-reach-{name}-{}", std::process::id()));
+        fs::remove_dir_all(&folder).ok();
+        fs::create_dir_all(folder.join("data")).unwrap();
+        Self { folder: fs::canonicalize(folder).unwrap(), opened: Arc::default() }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.folder.join("docker.sock")
+    }
+
+    /// Docker counts as opened by `opens`, and as installed when it lies among the applications of the folder.
+    fn reach(&self, opens: impl Fn() -> bool + Send + Sync + 'static) -> Arc<LocalReach> {
+        let count = Arc::clone(&self.opened);
+        let opens = move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            opens()
+        };
+        LocalReach::new(DockerPlan::at(vec![self.socket()], Box::new(opens), self.folder.join("Applications")))
+    }
+
+    fn launches(&self, reach: Arc<LocalReach>) -> Launches {
+        self.launches_through(None, reach)
+    }
+
+    fn launches_through(&self, proxied: Option<Proxied>, reach: Arc<LocalReach>) -> Launches {
+        let layout =
+            DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(self.folder.join("data")).unwrap() };
+        let files = PinnedFiles::new(PathBuf::new(), &resolve_data_layout(&layout).unwrap(), None);
+        let computer = ComputerDriver::new(DriverPlan::of(PathBuf::new(), PathBuf::new(), None), || false, None);
+        Launches::new(Arc::new(files), None, PathBuf::new(), proxied, computer, reach)
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.folder).ok();
+    }
+}
+
+fn identity(attempt: &str) -> LaunchIdentity {
+    LaunchIdentity { directory: "/work".into(), server: "calendar".into(), attempt: attempt.into() }
+}
+
+/// Asks for the container of `attempt`, whose lines go to `engine`.
+fn contain(launches: &Launches, attempt: &str, engine: &Engine) -> ConnectorLaunchReply {
+    contain_beside(launches, attempt, engine, &|_| false)
+}
+
+fn contain_beside(
+    launches: &Launches,
+    attempt: &str,
+    engine: &Engine,
+    may_write: &dyn Fn(&Path) -> bool,
+) -> ConnectorLaunchReply {
+    let start = json!({ "image": IMAGE, "args": ["--stdio"], "environment": { "KEY": "FAKE-key" } });
+    let asked = ConnectorLaunchRequest::ContainerStart {
+        identity: identity(attempt),
+        start: serde_json::from_value(start).unwrap(),
+    };
+    let opens = || Some(Arc::clone(&engine.pipe) as Arc<dyn LinePipe>);
+    launches.awaits_container(&identity(attempt));
+    launches.answer(&asked, &AskingLaunch { programs: &|_| None, report: Arc::new(|_| {}), may_write, opens: &opens })
+}
+
+fn is_started(reply: &ConnectorLaunchReply) -> bool {
+    matches!(reply, ConnectorLaunchReply::Container { channel_id: 5, .. })
+}
+
+/// What the engine is told of a start that did not come to be.
+fn why(reply: ConnectorLaunchReply) -> Value {
+    let ConnectorLaunchReply::Failed(why) = reply else { panic!("{reply:?}") };
+    serde_json::from_str(&why).unwrap()
+}
+
+fn has_image(state: &mut State) {
+    state.images.insert(HERE.to_owned());
+}
+
+fn asked(method: &str, id: u32) -> String {
+    let params = json!({ "protocolVersion": "2025-06-18", "name": "ask_day" });
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
+}
+
+#[test]
+fn a_connector_in_a_container_is_fetched_started_used_and_leaves_nothing_behind() {
+    let bench = Bench::new("used");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let launches = bench.launches(bench.reach(|| false));
+    let engine = Engine::new();
+    assert!(is_started(&contain(&launches, "one", &engine)));
+    {
+        let state = docker.state();
+        assert!(state.images.contains(HERE));
+        let [container] = &*state.containers.values().collect::<Vec<_>>() else { panic!("{:?}", state.containers) };
+        let made = &container.body;
+        assert_eq!(
+            (&made["Image"], &made["Cmd"], &made["Env"]),
+            (&json!(HERE), &json!(["--stdio"]), &json!(["KEY=FAKE-key"]))
+        );
+        let [network] = &*state.networks.values().collect::<Vec<_>>() else { panic!("{:?}", state.networks) };
+        assert_eq!((&network["Internal"], &network["Name"]), (&json!(true), &made["HostConfig"]["NetworkMode"]));
+    }
+    engine.says(&asked("tools/list", 1));
+    let listed: Value = serde_json::from_str(&engine.hears()).unwrap();
+    assert_eq!(listed["result"]["tools"][0]["name"], "ask_day");
+    engine.says(&asked("tools/call", 2));
+    assert!(engine.hears().contains("Thursday"));
+
+    launches.ended(LaunchHolding::Container, &identity("one"));
+    // Nobody hears how one ended that was given back.
+    assert_eq!(engine.hears_out(), "");
+    docker.until("nothing is left", |state| state.containers.is_empty() && state.networks.is_empty());
+
+    // The image is here now. An engine that ends takes its containers with it before it counts as gone.
+    let engine = Engine::new();
+    assert!(is_started(&contain(&launches, "two", &engine)));
+    launches.close();
+    assert!(docker.is_empty());
+    let fetched = docker.state().log.iter().filter(|asked| asked.contains("/images/create")).count();
+    assert_eq!((fetched, bench.opened.load(Ordering::SeqCst)), (1, 0));
+}
+
+/// The network of a connector leads nowhere but to the proxy, under the credential of its own start.
+#[test]
+fn a_connector_in_a_container_leaves_as_every_other_does() {
+    let bench = Bench::new("leaves");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+    let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+    let launches = bench.launches_through(Some(Proxied { proxy, port: 4711, fence }), bench.reach(|| false));
+    let begin = ConnectorLaunchRequest::BeginEgress { identity: identity("one") };
+    let by = AskingLaunch { programs: &|_| None, report: Arc::new(|_| {}), may_write: &|_| false, opens: &|| None };
+    let ConnectorLaunchReply::WayOut(way_out) = launches.answer(&begin, &by) else { panic!() };
+    let way_out = serde_json::to_value(way_out).unwrap();
+    let own =
+        way_out["proxyEnvironment"]["HTTPS_PROXY"].as_str().unwrap().replace("127.0.0.1:4711", "codepuppy-relay:3128");
+    assert!(own.starts_with("http://cp:"));
+
+    assert!(is_started(&contain(&launches, "one", &Engine::new())));
+    {
+        let state = docker.state();
+        assert_eq!(state.images.len(), 2, "the relay is an image, too");
+        let of = |role: &str| {
+            let mut found = state.containers.iter();
+            found.find(|(_, container)| container.body["Labels"]["codepuppy.connector.role"] == role).unwrap()
+        };
+        let (relay_id, relay) = of("relay");
+        assert_eq!(
+            relay.body["Cmd"].as_array().unwrap()[5..],
+            [json!("nc"), json!("host.docker.internal"), json!("4711")]
+        );
+        assert!(relay.is_running);
+        let [network] = &*state.networks.values().collect::<Vec<_>>() else { panic!("{:?}", state.networks) };
+        assert_eq!((&network["Joined"]["Container"], &network["Internal"]), (&json!(relay_id), &json!(true)));
+        let variables = of("connector").1.body["Env"].as_array().unwrap().clone();
+        assert!(variables.contains(&json!(format!("HTTPS_PROXY={own}"))), "the credential of this start");
+        assert_eq!(variables.len(), 5);
+    }
+    launches.close();
+    assert!(docker.is_empty());
+    let gone: Vec<_> = docker.state().log.iter().filter(|asked| asked.starts_with("DELETE")).cloned().collect();
+    let [connector, relay, network] = &*gone else { panic!("{gone:?}") };
+    assert!(connector.contains("container") && relay.contains("container") && network.contains("networks"));
+}
+
+#[test]
+fn a_container_that_ends_says_how_and_what_it_complained_of() {
+    let bench = Bench::new("ends");
+    let docker = PlayedDocker::at(&bench.socket(), |_, line| match line {
+        "" => vec![Does::Writes("no message \0 of its own".into()), Does::Complains(format!("{}é", "x".repeat(1200)))],
+        _ => vec![Does::Complains("the key is wrong".into()), Does::Ends(3)],
+    });
+    docker.change(has_image);
+    let launches = bench.launches(bench.reach(|| false));
+    let engine = Engine::new();
+    assert!(is_started(&contain(&launches, "one", &engine)));
+    assert_eq!(engine.hears(), "no message  of its own");
+    engine.says("anything");
+    let last = engine.hears_out();
+    let ended: Value = serde_json::from_str(last.strip_prefix('\0').unwrap()).unwrap();
+    assert_eq!(ended["exitCode"], 3);
+    let complained = ended["stderrTail"].as_str().unwrap();
+    assert_eq!(complained.chars().count(), 1000);
+    assert!(complained.ends_with("xé\nthe key is wrong\n"), "{complained}");
+    docker.until("nothing is left", |state| state.containers.is_empty() && state.networks.is_empty());
+}
+
+#[test]
+fn docker_is_missed_opened_once_for_all_and_found_without_a_new_start_of_this_app() {
+    let bench = Bench::new("opens");
+    let (socket, playing) = (bench.socket(), Arc::new(Mutex::new(None)));
+    let (can_open, played) = (Arc::new(AtomicUsize::new(0)), Arc::clone(&playing));
+    let may_open = Arc::clone(&can_open);
+    let launches = bench.launches(bench.reach(move || {
+        if may_open.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        let docker = PlayedDocker::at(&socket, calendar);
+        docker.change(|state| state.is_starting = true);
+        *lock(&played) = Some(docker);
+        true
+    }));
+    assert_eq!(why(contain(&launches, "one", &Engine::new())), json!({ "kind": "docker", "state": "not-installed" }));
+    assert_eq!(bench.opened.load(Ordering::SeqCst), 0);
+
+    // The user installs it, and it cannot be opened: that is said at once.
+    let docker = bench.folder.join("Applications/Docker.app/Contents");
+    fs::create_dir_all(&docker).unwrap();
+    let entry = "<key>CFBundleIdentifier</key><string>com.docker.docker</string>";
+    let plist = format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{entry}</dict></plist>");
+    fs::write(docker.join("Info.plist"), plist).unwrap();
+    let begun = Instant::now();
+    assert_eq!(why(contain(&launches, "two", &Engine::new())), json!({ "kind": "docker", "state": "not-running" }));
+    assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
+
+    can_open.store(1, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let waiting = ["three", "four"].map(|attempt| scope.spawn(|| contain(&launches, attempt, &Engine::new())));
+        while lock(&playing).is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // One of them is not waited for any more: it ends, and nothing is made for it.
+        launches.ended(LaunchHolding::Container, &identity("four"));
+        let [three, four] = waiting;
+        assert_eq!(why(four.join().unwrap())["kind"], "unknown");
+        lock(&playing).as_ref().unwrap().change(|state| state.is_starting = false);
+        assert!(is_started(&three.join().unwrap()));
+    });
+    assert_eq!(bench.opened.load(Ordering::SeqCst), 2, "once in vain, and once for both");
+    launches.close();
+    let state = lock(&playing);
+    assert!(state.as_ref().unwrap().is_empty());
+}
+
+/// A start may be given back at any moment, and an image may take minutes.
+#[test]
+fn a_start_nobody_wants_any_more_ends_and_what_docker_made_meanwhile_goes_too() {
+    for (holds, made) in [("images/create", false), ("containers/create", true), ("attach", true)] {
+        let bench = Bench::new("given-back");
+        let docker = PlayedDocker::at(&bench.socket(), calendar);
+        docker.change(|state| {
+            state.holds = Some(holds);
+            if made {
+                has_image(state);
+            }
+        });
+        let launches = bench.launches(bench.reach(|| false));
+        thread::scope(|scope| {
+            let starting = scope.spawn(|| contain(&launches, "one", &Engine::new()));
+            docker.until(holds, |state| state.log.iter().any(|asked| asked.contains(holds)));
+            launches.ended(LaunchHolding::Container, &identity("one"));
+            if holds == "containers/create" {
+                thread::sleep(Duration::from_millis(300));
+                assert!(!starting.is_finished(), "nobody knows yet whether there is one");
+                docker.change(|state| state.holds = None);
+            }
+            assert_eq!(why(starting.join().unwrap())["kind"], "unknown", "{holds}");
+        });
+        docker.change(|state| state.holds = None);
+        assert!(docker.is_empty(), "{holds}: {:?}", docker.state().log);
+        // Asked for again, it is there.
+        assert!(is_started(&contain(&launches, "two", &Engine::new())), "{holds}");
+        launches.close();
+    }
+}
+
+/// A server that knows no newer protocol ends when it is asked for one, and the engine starts it once more under the
+/// same name: the one before it may not be gone yet then.
+#[test]
+fn a_start_is_asked_for_again_once_its_container_was_given_back() {
+    let bench = Bench::new("again");
+    let docker = PlayedDocker::at(&bench.socket(), |_, line| match line {
+        "" => Vec::new(),
+        _ => vec![Does::Ends(1)],
+    });
+    docker.change(has_image);
+    let launches = bench.launches(bench.reach(|| false));
+    let first = Engine::new();
+    assert!(is_started(&contain(&launches, "one", &first)));
+    first.says("server/discover");
+    assert!(first.hears_out().contains("\"exitCode\":1"));
+    launches.ended(LaunchHolding::Container, &identity("one"));
+    let second = Engine::new();
+    assert!(is_started(&contain(&launches, "one", &second)));
+    docker.until("only the second is left", |state| state.containers.len() == 1);
+    assert!(launches.contains("/work", "calendar") && !launches.contains("/work", "other"));
+    // Taking the first one away left the second one its place: it is given back by the same name.
+    launches.close();
+    assert_eq!(second.hears_out(), "");
+    assert!(docker.is_empty());
+    assert!(!launches.contains("/work", "calendar"));
+}
+
+#[test]
+fn an_image_that_does_not_come_and_a_docker_anybody_could_play_are_named() {
+    let bench = Bench::new("refused");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(|state| state.fetch_fails = Some("no route to host".to_owned()));
+    let launches = bench.launches(bench.reach(|| false));
+    let failed = why(contain(&launches, "one", &Engine::new()));
+    assert_eq!(failed, json!({ "kind": "download", "detail": "docker.io/someone/calendar: no route to host" }));
+    docker.change(|state| state.fetch_fails = None);
+    let before = docker.state().log.len();
+    let refused = why(contain_beside(&launches, "two", &Engine::new(), &|place| place.starts_with(&bench.folder)));
+    assert!(refused["detail"].as_str().unwrap().contains("may write"), "{refused}");
+    assert_eq!((docker.state().log.len(), bench.opened.load(Ordering::SeqCst)), (before, 0));
+    assert!(is_started(&contain(&launches, "three", &Engine::new())));
+    launches.close();
+}
+
+#[test]
+fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
+    let bench = Bench::new("sweep");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let own = std::process::id();
+    let born = codepuppy_platform::running_programs::born_at(own).unwrap();
+    let labelled = |owner: Option<String>| {
+        let mut labels = json!({ "codepuppy.connector.role": "connector" });
+        if let Some(owner) = owner {
+            labels["codepuppy.connector.owner"] = json!(owner);
+        }
+        json!({ "Labels": labels })
+    };
+    docker.change(|state| {
+        has_image(state);
+        for (id, owner) in [
+            ("of-a-process-that-runs", Some(format!("{own}.{born}"))),
+            ("of-an-earlier-one-of-its-number", Some(format!("{own}.{}", born - 1))),
+            ("of-one-that-is-gone", Some("999999.5".to_owned())),
+            ("of-nobody-we-know", Some("somebody".to_owned())),
+            ("of-the-user", None),
+        ] {
+            let body = labelled(owner);
+            state.networks.insert(format!("{id}-network"), body.clone());
+            state.containers.insert(id.to_owned(), Container { body, is_running: true, code: None });
+        }
+    });
+    let launches = bench.launches(bench.reach(|| false));
+    assert!(is_started(&contain(&launches, "one", &Engine::new())));
+    docker.until("swept", |state| !state.networks.contains_key("of-nobody-we-know-network"));
+    launches.close();
+    let state = docker.state();
+    let left: Vec<_> = state.containers.keys().map(String::as_str).collect();
+    assert_eq!(left, ["of-a-process-that-runs", "of-the-user"]);
+    assert_eq!(state.networks.len(), 2);
+}
+
+#[test]
+fn a_connector_reaches_the_application_as_it_is_now() {
+    let apps = LocalApps::new("reach");
+    let bench = Bench::new("app");
+    let identifier = LocalApps::identifier("reach");
+    let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), apps.folder.join("Applications")));
+    let launches = bench.launches(Arc::clone(&reach));
+    let asked = ConnectorLaunchRequest::AppEndpoints {
+        identity: identity("one"),
+        app: serde_json::from_value(json!({ "bundleId": identifier })).unwrap(),
+    };
+    let is_written = Mutex::new(None::<PathBuf>);
+    let may_write = |place: &Path| lock(&is_written).as_ref().is_some_and(|folder| place.starts_with(folder));
+    let places = || {
+        let by = AskingLaunch { programs: &|_| None, report: Arc::new(|_| {}), may_write: &may_write, opens: &|| None };
+        let ConnectorLaunchReply::AppEndpoints(places) = launches.answer(&asked, &by) else { panic!() };
+        (places.loopback_ports, places.unix_sockets)
+    };
+    let none = || (Vec::new(), Vec::new());
+    let state = |expected: &[u16]| {
+        let app = NeededApp { identifier: &identifier, name: "Played", ports: expected.to_vec() };
+        reach.app_state(&app, &may_write).unwrap()
+    };
+
+    assert_eq!((places(), state(&[])), (none(), AppState::Missing));
+    let bundle = apps.bundle("Applications", "Played", &identifier);
+    assert_eq!((places(), state(&[])), (none(), AppState::Closed));
+    // What the connector needs is not switched on in it.
+    let silent = apps.open(&bundle, "silent", "off");
+    assert_eq!((places(), state(&[])), (none(), AppState::Silent));
+    apps.quit(silent);
+
+    let opened = apps.open(&bundle, "opened", "0");
+    let socket = apps.socket("opened").to_str().unwrap().to_owned();
+    assert_eq!(places(), (vec![opened.port], vec![socket.clone()]));
+    let AppState::Listens(now) = state(&[opened.port]) else { panic!() };
+    assert_eq!((now.ports, now.sockets), ([opened.port].into(), [socket].into()));
+    // Commands of the assistant could have put it there.
+    *lock(&is_written) = Some(bundle.clone());
+    assert_eq!((places(), state(&[])), (none(), AppState::Closed));
+    *lock(&is_written) = None;
+    apps.quit(opened);
+    assert_eq!((places(), state(&[])), (none(), AppState::Closed));
+
+    // Another program took the port the connector goes to.
+    let other = apps.bundle("others", "Other", &LocalApps::identifier("other"));
+    let port = apps.open(&other, "other", "0").port;
+    let silent = apps.open(&bundle, "silent-again", "off");
+    assert_eq!(state(&[port]), AppState::Displaced { port });
+    apps.quit(silent);
+}

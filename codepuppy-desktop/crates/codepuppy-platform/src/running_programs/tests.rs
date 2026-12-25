@@ -25,7 +25,7 @@ fn an_application_of_the_user_is_found_where_it_listens_and_what_a_command_start
         };
         (state_of(&running, &[], mine, || true), running)
     };
-    let known = Applications::new(apps.folder.clone()).without_index();
+    let known = Applications::only_in(apps.folder.join("Applications"));
     // Only the assistant ran its program so far.
     let (closed, running) = state(&known);
     let of_the_command = running.iter().find(|program| program.ports.contains(&by_command.port)).unwrap();
@@ -66,7 +66,7 @@ fn a_process_is_told_from_a_later_one_of_its_number() {
 fn an_installed_application_is_the_one_its_own_description_names() {
     let apps = LocalApps::new("find");
     let identifier = LocalApps::identifier("find");
-    let known = Applications::new(apps.folder.clone()).without_index();
+    let known = Applications::only_in(apps.folder.join("Applications"));
     assert_eq!(known.installed(&identifier, "Played"), Vec::<std::path::PathBuf>::new());
     let bundle = apps.bundle("Applications", "Played", &identifier);
     assert_eq!(known.installed(&identifier, "Played"), [bundle.clone()]);

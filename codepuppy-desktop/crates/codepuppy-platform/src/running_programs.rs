@@ -37,12 +37,15 @@ mod libproc;
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::io;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::os::unix::fs::FileTypeExt;
+    use std::path::Path;
+    use std::{fs, io};
 
     use codepuppy_extensions::local_app::RunningProgram;
 
     use super::libproc::{self, Record};
+    use crate::fence::unsafe_character;
 
     /// More than any chain of parents is long. One read while it changes might lead back to itself.
     const LONGEST_CHAIN: usize = 256;
@@ -150,7 +153,8 @@ mod macos {
                 continue;
             };
             program.ports.extend(port_of(&socket).filter(|port| !program.ports.contains(port)));
-            program.sockets.extend(path_of(&socket).filter(|path| !program.sockets.contains(path)));
+            let place = path_of(&socket).and_then(|path| real_socket(Path::new(&path)));
+            program.sockets.extend(place.filter(|path| !program.sockets.contains(path)));
         }
     }
 
@@ -172,6 +176,15 @@ mod macos {
         // In the order of the network, in the first half of a whole number.
         let port = u16::from_be(u16_at(socket, LOCAL_PORT)?);
         (listens && is_here && port != 0).then_some(port)
+    }
+
+    /// Where the socket that was made at `path` really lies. `None` when something else is there by now, and for a
+    /// place the fence of a connector cannot name.
+    fn real_socket(path: &Path) -> Option<String> {
+        let is_there = fs::symlink_metadata(path).ok()?.file_type().is_socket();
+        let real =
+            fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?).into_os_string().into_string().ok()?;
+        (is_there && !real.contains(unsafe_character)).then_some(real)
     }
 
     /// The path of `socket`, when it is one of this computer that takes connections.

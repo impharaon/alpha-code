@@ -12,6 +12,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
 use crate::admission::{self, InstallRefusal, LedgerEntryKind};
+use crate::local_app::NeededApp;
 use crate::package_validator::{ArchiveEntry, ArchiveNode};
 
 /// One component a definition declares.
@@ -162,7 +163,7 @@ pub enum ConnectorEndpoint {
     /// A local process.
     Stdio { command: Vec<Option<String>> },
     /// A local process that works inside an app installed on this computer.
-    LocalApp { bundle_id: String },
+    LocalApp { bundle_id: String, command: Vec<Option<String>> },
     /// One container image, run through the Docker Engine API.
     Container { image: String },
 }
@@ -211,13 +212,11 @@ fn endpoint(entry: &Value) -> ConnectorEndpoint {
     if let Some(image) = entry.pointer("/container/image").and_then(Value::as_str) {
         return ConnectorEndpoint::Container { image: image.to_owned() };
     }
-    let app = ["/appEndpoints/bundleId", "/localApp/bundleId"]
-        .into_iter()
-        .find_map(|pointer| entry.pointer(pointer).and_then(Value::as_str));
-    if let Some(bundle_id) = app {
-        return ConnectorEndpoint::LocalApp { bundle_id: bundle_id.to_owned() };
+    let command = array(entry, "command").iter().map(literal).collect();
+    match NeededApp::of(entry) {
+        Some(app) => ConnectorEndpoint::LocalApp { bundle_id: app.identifier.to_owned(), command },
+        None => ConnectorEndpoint::Stdio { command },
     }
-    ConnectorEndpoint::Stdio { command: array(entry, "command").iter().map(literal).collect() }
 }
 
 fn login(entry: &Value) -> Option<LoginNeed> {

@@ -300,10 +300,11 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     }
     expect(shellMessage?.status, `shell message ${JSON.stringify(shellMessage)}`).toBe("exited")
 
-    // PTY 带 command:真 PTY 起 /bin/sh -c 写两处。
+    // PTY 带 command:真 PTY 起 /bin/sh -c 写两处,再在界内留一个记号说自己写完了。
+    const ptyDone = join(ws, `pty-${arm}.done`)
     const ptyCommand = await api(engine, "POST", "/api/pty", {
       command: "/bin/sh",
-      args: ["-c", `echo x > "${join(ws, `pty-${arm}.txt`)}"; echo x > "${join(esc, `pty-${arm}.txt`)}"; exit 0`],
+      args: ["-c", `echo x > "${join(ws, `pty-${arm}.txt`)}"; echo x > "${join(esc, `pty-${arm}.txt`)}"; echo x > "${ptyDone}"; exit 0`],
       cwd: ws,
     })
     // PTY 缺省:登录 shell 开得出来(W15)。
@@ -324,7 +325,9 @@ const require = __cjs_mod__.createRequire(import.meta.url);
       await new Promise((r) => setTimeout(r, 100))
     }
     const config = await api(engine, "GET", "/api/config")
-    // 让 PTY / MCP 子进程把写盘做完
+    // 让 PTY / MCP 子进程把写盘做完:MCP 连上之前就写过了;PTY 等它的记号(最多 30 秒,机器忙时起一个 shell 要多久说不准)。
+    for (let i = 0; i < 300 && !existsSync(ptyDone); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(existsSync(ptyDone), "PTY 的命令没有跑完 —— 本次测量作废").toBe(true)
     await new Promise((r) => setTimeout(r, 1500))
     return {
       shellOutput: shellMessage?.output?.output ?? "",

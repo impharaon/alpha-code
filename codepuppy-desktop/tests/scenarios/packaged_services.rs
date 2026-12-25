@@ -16,6 +16,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -422,7 +424,6 @@ def main():
         let argv: Vec<_> = argv.into_iter().map(str::to_owned).collect();
         // No registry is asked: the packages lie on this computer, and so does the Python uv fetches.
         let variables = [
-            ("HOME", place.join("home")),
             ("PATH", "/usr/bin:/bin".into()),
             ("npm_config_cache", place.join("npm-cache")),
             ("npm_config_offline", "true".into()),
@@ -432,7 +433,9 @@ def main():
         ];
         let variables = variables.map(|(name, value)| (name.into(), value.into_os_string())).into();
         let AddonLaunch { executable, args, variables } = runners.launch(program, &argv, variables).unwrap();
-        done(Command::new(executable).args(args).env_clear().envs(variables).current_dir(&place));
+        let mut installer = Command::new(executable);
+        installer.args(args).env_clear().envs(variables).current_dir(&place);
+        done(home::live_in(&mut installer, &place.join("home")));
         let told = std::fs::read_to_string(&said).unwrap();
         let (word, runs_on) = told.split_once('\n').unwrap();
         assert_eq!(word, "install");

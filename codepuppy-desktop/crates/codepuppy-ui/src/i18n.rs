@@ -1533,6 +1533,10 @@ messages! {
         zh: "导出没有完成，可以再试一次",
         en: "The export didn't finish. You can try again"
     }
+    LogsIncomplete = "logs.incomplete" {
+        zh: "日志已导出，但有一部分没能放进去，压缩包里的 manifest.json 列出了是哪些",
+        en: "The logs were exported, but some couldn't be included. manifest.json in the archive lists them"
+    }
     UpdateInstalling = "update.installing" { zh: "正在安装更新 {}…", en: "Installing update {}…" }
     UpdateFailed = "update.failed" { zh: "更新没成功", en: "The update didn't go through" }
     UpdateUnsupported = "update.unsupported" {

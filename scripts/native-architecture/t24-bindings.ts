@@ -742,7 +742,7 @@ export const IPC: Record<string, Binding> = {
     unserved: 1,
     proof: {
       says: [
-        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
         "unpacked(&place, &opened);",
         "listening, apiKey=[REDACTED], for [REDACTED]",
       ],
@@ -936,7 +936,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       says: [
         "asks_for_a_place(&host, window, &mut rt);",
-        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
         "apiKey=[REDACTED], for [REDACTED]",
       ],
     },

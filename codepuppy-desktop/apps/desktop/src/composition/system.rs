@@ -16,6 +16,7 @@ use codepuppy_platform::system::app_update::{
     AppUpdatePort, AppUpdates, FailedInstallation, OfferedRelease, ReleaseSource, UpdateFailure,
 };
 use codepuppy_platform::system::command_line::{CommandLinePort, CommandLineTool};
+use codepuppy_platform::system::files::CopyPlace;
 use codepuppy_platform::system::log_files::{LogFiles, LogPort};
 use codepuppy_platform::system::login_shell::search_path;
 use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
@@ -150,7 +151,7 @@ impl LogArchivePort for Watched<dyn LogArchivePort> {
         &self,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure> {
         self.diagnostics.frame().note_blocking();
         self.seam.export(folders, about, to)

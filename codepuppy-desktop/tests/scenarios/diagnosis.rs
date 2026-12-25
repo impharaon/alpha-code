@@ -14,7 +14,9 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Program;
 use std::sync::{Arc, Mutex};
@@ -28,10 +30,10 @@ use codepuppy_desktop::runtime::resource_registry::ResourceKind;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::log_files::LogFiles;
-use codepuppy_platform::system::logs::SystemLogArchive;
+use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{FileDialogKind, Runtime};
-use codepuppy_ui::{Command, Locale, Message};
+use codepuppy_ui::{Command, I18nCatalog, Locale, Message};
 use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
 use production::{CountingEngine, Outside, after_the_warm_up, open_drawn, poll_until, press_send, sign_in};
 use support::{TempRoot, press_only};
@@ -57,6 +59,29 @@ impl SystemFilesPort for Folders {
 
     fn save_copy(&self, _: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
         panic!("nothing copies a file here")
+    }
+}
+
+/// Where another program writes before the next archive is put in its place.
+#[derive(Default)]
+struct Meanwhile(Mutex<Option<PathBuf>>);
+
+struct Faster {
+    archive: Arc<dyn LogArchivePort>,
+    meanwhile: Arc<Meanwhile>,
+}
+
+impl LogArchivePort for Faster {
+    fn export(
+        &self,
+        folders: &[(&str, &Path)],
+        about: &BTreeMap<&str, String>,
+        to: &CopyPlace,
+    ) -> Result<ExportedLogs, SystemFailure> {
+        if let Some(place) = self.meanwhile.0.lock().unwrap().take() {
+            fs::write(place, "theirs").unwrap();
+        }
+        self.archive.export(folders, about, to)
     }
 }
 
@@ -146,7 +171,7 @@ fn the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it() {
     rt.resolve_file_dialog(Some(place.clone())).unwrap();
     redraw(&mut rt);
     poll_until(&host, "the export", |host| host.logs_export() != LogsExport::Exporting);
-    assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });
+    assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });
     assert_eq!(*desktop.folders.0.lock().unwrap(), std::slice::from_ref(&place), "it is shown in its folder");
 
     let opened = desktop.outside.folder.path.join("opened");
@@ -188,7 +213,8 @@ fn an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_aske
         poll_until(&host, "the export", |host| host.pending_background_jobs() == 0);
     };
     fails(Surface::Settings);
-    assert_eq!((host.logs_export(), host.job_error(window)), (LogsExport::Failed, None), "the page says it");
+    let why = Message::LogsNotExported;
+    assert_eq!((host.logs_export(), host.job_error(window)), (LogsExport::Failed { why }, None), "the page says it");
     fails(Surface::Conversation);
     let said = Some(HostError::OperationRefused(Message::LogsNotExported));
     assert_eq!(host.job_error(window), said, "there is no page that would");
@@ -199,6 +225,43 @@ fn an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_aske
     rt.resolve_file_dialog(Some(desktop.outside.folder.path.join("logs.zip"))).unwrap();
     redraw(&mut rt);
     poll_until(&host, "the export", |host| matches!(host.logs_export(), LogsExport::Done { .. }));
+}
+
+/// What was exported may be the very part nobody needs: the user hears that some is missing, on the page by its name
+/// and elsewhere that the archive names it. A file another program put there since they chose the place stays.
+#[test]
+fn an_export_says_which_logs_are_missing_and_replaces_nothing_the_user_was_not_asked_about() {
+    let mut desktop = Desktop::new("logs-missing");
+    let closed = desktop.root.path.join("closed");
+    fs::create_dir_all(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let meanwhile = Arc::<Meanwhile>::default();
+    let logs = desktop.outside.system.logs.as_mut().unwrap();
+    logs.folders.push(("closed", closed.clone()));
+    logs.archive = Arc::new(Faster { archive: logs.archive.clone(), meanwhile: meanwhile.clone() });
+    let (host, window, mut rt) = desktop.open(Surface::Settings);
+    let place = desktop.outside.folder.path.join("logs.zip");
+    let mut exports = |surface: Surface| {
+        host.set_surface(window, surface);
+        asks_for_a_place(&host, window, &mut rt);
+        rt.resolve_file_dialog(Some(place.clone())).unwrap();
+        redraw(&mut rt);
+        poll_until(&host, "the export", |host| host.pending_background_jobs() == 0);
+        redraw(&mut rt);
+        let says = |text: &str| rt.elements().iter().any(|element| element.text.as_deref() == Some(text));
+        (host.logs_export(), host.job_error(window), says(I18nCatalog::new(Locale::ZhCn).text(Message::LogsIncomplete)))
+    };
+
+    *meanwhile.0.lock().unwrap() = Some(place.clone());
+    let why = Message::WorkspaceFileCopyTaken;
+    assert_eq!(exports(Surface::Settings), (LogsExport::Failed { why }, None, false));
+    assert_eq!(fs::read_to_string(&place).unwrap(), "theirs");
+
+    // The dialog has asked about it now.
+    let done = LogsExport::Done { place: place.clone(), left_out: vec![String::from("closed")] };
+    assert_eq!(exports(Surface::Settings), (done, None, false), "the page has it to say");
+    assert_eq!(exports(Surface::Conversation), (LogsExport::Idle, None, true));
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 /// It is a new process also when the one before still works, and the chat it worked for says that it stopped.

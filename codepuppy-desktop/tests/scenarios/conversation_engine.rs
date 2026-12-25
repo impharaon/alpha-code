@@ -1370,3 +1370,155 @@ fn a_run_that_waited_for_a_command_ends_with_its_engine() {
     });
     run.quits();
 }
+
+/// I-41 (U-39, design 4.12): when the real engine admits a prompt but its answer is lost, changing only the
+/// permission tier to `Ask` and sending again keeps the same message id and carries the new tier's execution
+/// agent. Whether the read-only probe finds the message or a second HTTP post reaches the real engine, the
+/// engine keeps ONE message with that id and the chat shows it once.
+#[test]
+fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use codepuppy_contracts::entities::MessageId;
+    use codepuppy_contracts::permissions::ASK_AGENT;
+    use codepuppy_contracts::ports::TimestampedIdMint;
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
+    use codepuppy_engine::EngineConnectionHandle;
+    use codepuppy_session::{
+        Command as SessionCommand, PromptOrigin, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+        SessionService, SubmitOutcome,
+    };
+
+    /// Wraps the real engine's `Ports` implementation so a test can drop the answer after the real engine
+    /// actually admitted the prompt (the real engine process has no response-drop switch of its own).
+    struct LoseFirstAnswer {
+        conn: EngineConnectionHandle,
+        lose_next_answer: AtomicBool,
+        probe_unknown: AtomicBool,
+        sent: Mutex<Vec<PromptSubmissionSnapshot>>,
+        probed: Mutex<Vec<MessageId>>,
+    }
+
+    impl PromptTransportPort for LoseFirstAnswer {
+        fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+            self.sent.lock().unwrap().push(submission.clone());
+            let real = self.conn.submit(submission);
+            assert_eq!(real, PromptAdmission::Admitted, "the real engine must admit the prompt first");
+            if self.lose_next_answer.swap(false, Ordering::SeqCst) {
+                return PromptAdmission::Rejected {
+                    failure: SendFailure::Ambiguous {
+                        correlation_id: submission.message_id.as_str().to_owned(),
+                        cause: AmbiguousCause::Timeout,
+                    },
+                };
+            }
+            real
+        }
+    }
+
+    impl PromptReconcilePort for LoseFirstAnswer {
+        fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+            self.probed.lock().unwrap().push(message.clone());
+            if self.probe_unknown.load(Ordering::SeqCst) {
+                ReconcileOutcome::StillUnknown
+            } else {
+                self.conn.probe_admitted(session, message)
+            }
+        }
+    }
+
+    let machine = machine("chat-tier-retry");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("ready", "ready too");
+
+    let session = run.session();
+    let directory = machine.world.directory();
+    let chat_key = run.host.draft_key(id_of(&run.rt)).unwrap();
+    let bound = run.host.session_snapshot().bound_model(&chat_key).map(|(m, v)| (m.clone(), v.cloned()));
+    let (model, variant) = bound.map_or((None, None), |(m, v)| (Some(m), v));
+    let ids = TimestampedIdMint::new(NOW + 10_000, 99);
+
+    {
+        let conn = run.engine.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let port = LoseFirstAnswer {
+            conn: conn.clone(),
+            lose_next_answer: AtomicBool::new(true),
+            probe_unknown: AtomicBool::new(true),
+            sent: Mutex::new(Vec::new()),
+            probed: Mutex::new(Vec::new()),
+        };
+        let mut sessions = SessionService::new();
+        let prepare_draft = |sessions: &mut SessionService, text: &str| {
+            sessions.apply(SessionCommand::EditDraft { key: chat_key.clone(), text: text.to_owned() }).unwrap();
+            sessions
+                .apply(SessionCommand::SetDraftModel {
+                    key: chat_key.clone(),
+                    model: model.clone(),
+                    variant: variant.clone(),
+                })
+                .unwrap();
+        };
+
+        // 1) Admitted by the real engine, answer lost; user changes tier to Ask and retries while probe works:
+        // read-only probe confirms the old id without sending a second prompt.
+        machine.gateway.says_next("answered first");
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Auto }).unwrap();
+        prepare_draft(&mut sessions, "check the notes");
+        let first = sessions.submit_prompt(&chat_key, directory.clone(), PromptOrigin::Composer, &port, &ids).unwrap();
+        let SubmitOutcome::Unconfirmed { message_id: first_id, .. } = first else {
+            panic!("expected unconfirmed first attempt: {first:?}");
+        };
+        port.probe_unknown.store(false, Ordering::SeqCst);
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Ask }).unwrap();
+        let retried =
+            sessions.submit_prompt(&chat_key, directory.clone(), PromptOrigin::Composer, &port, &ids).unwrap();
+        assert_eq!(
+            retried,
+            SubmitOutcome::Admitted { session_id: Some(session.clone()), message_id: first_id.clone() }
+        );
+        assert!(port.probed.lock().unwrap().contains(&first_id), "must probe the old id read-only first");
+        assert_eq!(port.sent.lock().unwrap().len(), 1, "probing found it; nothing was sent a second time");
+        run.ends_with("answered first");
+        let history = conn.fetch_history_snapshot(&session).unwrap();
+        assert_eq!(history.messages.iter().filter(|m| m.id == first_id).count(), 1);
+        assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check the notes").count(), 1);
+
+        // 2) Admitted by the real engine, answer lost and probe still unknown; user changes tier to Ask and
+        // retries: the second HTTP post carries the SAME message id and Ask's execution agent, and the real
+        // engine deduplicates it to ONE message.
+        machine.gateway.says_next("answered second");
+        port.lose_next_answer.store(true, Ordering::SeqCst);
+        port.probe_unknown.store(true, Ordering::SeqCst);
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Auto }).unwrap();
+        prepare_draft(&mut sessions, "check again");
+        let second = sessions.submit_prompt(&chat_key, directory.clone(), PromptOrigin::Composer, &port, &ids).unwrap();
+        let SubmitOutcome::Unconfirmed { message_id: second_id, .. } = second else {
+            panic!("expected unconfirmed second attempt: {second:?}");
+        };
+        sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Ask }).unwrap();
+        let retried_http = sessions.submit_prompt(&chat_key, directory, PromptOrigin::Composer, &port, &ids).unwrap();
+        assert_eq!(
+            retried_http,
+            SubmitOutcome::Admitted { session_id: Some(session.clone()), message_id: second_id.clone() }
+        );
+        {
+            let sent = port.sent.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[1].message_id, second_id);
+            assert_eq!(sent[2].message_id, second_id, "tier change keeps the same message id");
+            assert_eq!(sent[2].agent.as_deref(), Some(ASK_AGENT), "retry carries Ask execution agent");
+            assert_eq!(sent[2].tier, Some(PermissionTier::Ask));
+        }
+        run.ends_with("answered second");
+        let history = conn.fetch_history_snapshot(&session).unwrap();
+        assert_eq!(history.messages.iter().filter(|m| m.id == second_id).count(), 1);
+        assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check again").count(), 1);
+        assert_eq!(told(&machine).len(), 3, "each user message ran once");
+    }
+
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}

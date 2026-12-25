@@ -2,6 +2,7 @@
 //! fence to come, and an engine that runs has it open before it works there. Which folder is one is said by
 //! [`OpenedProjects`] and [`ProtectedRoots`].
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
@@ -25,11 +26,14 @@ struct Inner {
 
 #[derive(Default)]
 struct Run {
-    /// Those that were opened in this run. They stay open until it ends, whatever becomes of the record: an
-    /// engine that runs keeps what it has.
+    /// Those that were opened in this run and not closed since. They stay open until it ends, whatever becomes of
+    /// the record.
     opened: OpenedProjects,
     /// What is not on record yet, in its order.
     unstored: Vec<ProjectChange>,
+    /// How often a project was taken off the record, and which time that was of each that was not opened again.
+    closings: u64,
+    closed: BTreeMap<CanonicalDirectory, u64>,
 }
 
 impl std::fmt::Debug for UserProjects {
@@ -56,14 +60,28 @@ impl UserProjects {
         });
         if is_project {
             let (mut run, change) = (self.run(), ProjectChange::Opened(folder.clone()));
+            run.closed.remove(folder);
             run.opened.apply(&change);
             run.unstored.push(change);
         }
     }
 
-    /// The user closed `folder` everywhere: no engine starts with it any more.
+    /// The user closed `folder` everywhere: no engine starts with it any more. One that runs keeps it and goes on
+    /// until it did its work ([`Self::closed_since`]).
     pub fn close(&self, folder: CanonicalDirectory) {
-        self.run().unstored.push(ProjectChange::Closed(folder));
+        let (mut run, change) = (self.run(), ProjectChange::Closed(folder));
+        run.opened.apply(&change);
+        run.unstored.push(change);
+    }
+
+    /// How often a project was closed so far, for [`Self::closed_since`].
+    pub(super) fn closings(&self) -> u64 {
+        self.run().closings
+    }
+
+    /// Whether what started as that was `closings` may have a project open that is closed now.
+    pub(super) fn closed_since(&self, closings: u64) -> bool {
+        self.run().closed.values().any(|closing| *closing > closings)
     }
 
     /// What is to be put on record, for whoever does that.
@@ -79,6 +97,16 @@ impl UserProjects {
     /// Puts `changes` on record. Without one the next run asks about a folder. Never from a frame.
     pub fn store(&self, changes: &[ProjectChange]) {
         self.0.record.store(changes).ok();
+        // Not before: what starts until then reads there that it is open.
+        for change in changes {
+            let ProjectChange::Closed(folder) = change else { continue };
+            let mut run = self.run();
+            if !run.opened.folders().contains(folder) {
+                run.closings += 1;
+                let closing = run.closings;
+                run.closed.insert(folder.clone(), closing);
+            }
+        }
     }
 
     /// Whether `folder` is a project or lies in one. Looks at the disk, so never from a frame.

@@ -561,6 +561,8 @@ struct Generations {
     instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
     /// Says what the engine of a start registers its models for, for a host that keeps them.
     registers_for: OnceLock<RegistersFor>,
+    /// The projects of the user ([`EngineOnDemand::open_projects`]).
+    projects: OnceLock<UserProjects>,
 }
 
 struct Instance {
@@ -575,6 +577,8 @@ struct Instance {
     live: Option<Arc<dyn EngineLivePort>>,
     /// What it registers its models for, as that was just before it was started.
     registers_for: Option<RegisteredFor>,
+    /// How often the user had closed a project just before it was started.
+    closings: u64,
 }
 
 impl Generations {
@@ -593,8 +597,17 @@ impl Generations {
     fn starting(&self, generation: EngineGeneration, context: &StartContext) {
         let (key, lease) = (context.key.clone(), context.generation);
         let registers_for = self.registers_for.get().map(|now| now());
-        let instance = Instance { key, generation: lease, engine: None, lost: false, live: None, registers_for };
+        let closings = self.projects.get().map_or(0, UserProjects::closings);
+        let instance =
+            Instance { key, generation: lease, engine: None, lost: false, live: None, registers_for, closings };
         self.instances().insert(generation, instance);
+    }
+
+    /// Whether the engine of the start `lease` may have a project open the user closed since.
+    fn has_a_closed_project(&self, lease: LeaseGeneration) -> bool {
+        let instances = self.instances();
+        let closings = instances.values().find(|instance| instance.generation == lease).map(|it| it.closings);
+        closings.zip(self.projects.get()).is_some_and(|(closings, projects)| projects.closed_since(closings))
     }
 
     fn started(&self, ports: &EngineRuntimePorts) {
@@ -769,8 +782,6 @@ pub struct LazyEngine {
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
     /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
     folders: OnceLock<Box<PrepareFolder>>,
-    /// The projects of the user ([`Self::open_projects`]).
-    projects: OnceLock<UserProjects>,
 }
 
 type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
@@ -869,6 +880,7 @@ impl LazyEngine {
             registered: Mutex::new(None),
             instances: Mutex::new(BTreeMap::new()),
             registers_for: OnceLock::new(),
+            projects: OnceLock::new(),
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
@@ -894,7 +906,6 @@ impl LazyEngine {
             taken_back: Mutex::new(BTreeSet::new()),
             at_rest: None,
             folders: OnceLock::new(),
-            projects: OnceLock::new(),
         }
     }
 
@@ -933,7 +944,7 @@ impl LazyEngine {
     /// Whoever works in one of `projects` writes there: every engine has it open before a turn begins in it.
     pub(crate) fn open_projects(&self, projects: UserProjects) {
         // The composition hands them over once.
-        self.projects.set(projects).ok();
+        self.generations.projects.set(projects).ok();
     }
 
     /// A window went to `folder`: the engine that runs has it open from now on, if it is a project of the user.
@@ -945,7 +956,7 @@ impl LazyEngine {
     }
 
     fn open_project(&self, live: &dyn EngineLivePort, folder: &CanonicalDirectory) {
-        if self.projects.get().is_some_and(|projects| projects.holds(folder)) {
+        if self.generations.projects.get().is_some_and(|projects| projects.holds(folder)) {
             live.open_project(folder, FENCE_REVISION);
         }
     }
@@ -1161,13 +1172,14 @@ impl LazyEngine {
     /// Stops the engine of `key` if it would call models the way the account did before, write where the user no
     /// longer lets it or run earlier code of a package, so that the request at hand gets one that does not, and
     /// before a turn begins also if it works by an earlier configuration of the user. An engine that still has work
-    /// keeps running, whoever asks: `true` then. For its code or its configuration alone it takes the request all
-    /// the same, as the released client has it.
+    /// keeps running, whoever asks: `true` then. For its code, its configuration or a project that was closed it
+    /// takes the request all the same, as the released client has it.
     fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
         let is_up_to_date = self.activator.refresh_models(instance);
         let has_earlier_files = || {
             self.activator.has_earlier_code(instance)
+                || self.generations.has_a_closed_project(generation)
                 || demand.begins_a_turn() && self.activator.has_earlier_configuration(instance)
         };
         if is_up_to_date && !has_earlier_files() {

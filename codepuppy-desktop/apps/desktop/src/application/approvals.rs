@@ -4,7 +4,7 @@
 //! folders, and the folders of an answered card are looked at before the desk decides it, so no decision
 //! waits for a disk that does not answer.
 
-use codepuppy_contracts::entities::ApprovalScope;
+use codepuppy_contracts::entities::{ApprovalScope, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{
@@ -17,6 +17,7 @@ use codepuppy_permissions::rules::{
 };
 use codepuppy_platform::restat_directory;
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
+use feature_conversation::WaitsFor;
 use feature_settings::SavedRuleView;
 
 use super::approval_desk::{ApprovalAsker, CLOUD_DISPATCH, ComputerUse, EgressDesk};
@@ -41,6 +42,20 @@ impl ApprovalsView {
     pub(super) fn asked_by_engine(&self, session: &SessionId) -> Vec<ApprovalRequestId> {
         let asked = |card: &&PendingApproval| &card.session == session && card.asker == ApprovalAsker::Engine;
         self.pending.iter().filter(asked).map(|card| card.request.clone()).collect()
+    }
+
+    /// What `session` waits for the user for, whether or not a window shows the card. `chats` know what is asked
+    /// in it.
+    pub(super) fn waits_for(&self, session: &SessionId, chats: &codepuppy_session::Snapshot) -> Option<WaitsFor> {
+        if self.pending.iter().any(|card| &card.session == session) {
+            return Some(WaitsFor::Decision);
+        }
+        chats.elicitation_in(Some(session)).filter(|asked| asked.is_open()).map(|_| WaitsFor::Answer)
+    }
+
+    /// The calls of `session` that wait for the user, whether or not a window shows their cards.
+    pub(super) fn calls_in(&self, session: &SessionId) -> BTreeSet<&PartId> {
+        self.pending.iter().filter(|card| &card.session == session).filter_map(|card| card.call.as_ref()).collect()
     }
 
     /// The card a window shows: the oldest request of its chat that it has not collapsed.

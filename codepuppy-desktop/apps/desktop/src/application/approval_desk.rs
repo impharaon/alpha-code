@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, CanonicalToolId, DecisionId,
-    IdError, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
+    IdError, PartId, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
@@ -102,6 +102,8 @@ pub struct PendingApproval {
     pub fence: EpochFence,
     /// The workspace the request came from; `None` when nothing names a single one.
     pub origin: Option<ApprovalOrigin>,
+    /// The call that waits for the answer, by its part of the chat; `None` when nothing names one.
+    pub call: Option<PartId>,
     /// Where what it installs goes. Allowing it opens these folders for this one command.
     pub installs: Vec<Destination>,
     pub asker: ApprovalAsker,
@@ -373,6 +375,7 @@ impl ApprovalDesk {
             fingerprint,
             fence,
             origin: None,
+            call: None,
             installs: Vec::new(),
             asker: ApprovalAsker::Engine,
             remembered: false,
@@ -424,6 +427,7 @@ impl ApprovalDesk {
                     fingerprint,
                     fence: fence.clone(),
                     origin: None,
+                    call: None,
                     installs: Vec::new(),
                     asker: ApprovalAsker::Egress,
                     remembered: false,
@@ -457,6 +461,13 @@ impl ApprovalDesk {
     pub fn bind_origin(&mut self, request: &ApprovalRequestId, origin: Option<ApprovalOrigin>) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             pending.origin = origin;
+        }
+    }
+
+    /// Records which call waits for the pending `request`.
+    pub fn bind_call(&mut self, request: &ApprovalRequestId, call: Option<PartId>) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.call = call;
         }
     }
 

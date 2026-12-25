@@ -6,27 +6,21 @@ use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnSte
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::turns::{item_key, mark, written};
-use crate::{STEPS, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView};
+use crate::{
+    STEPS, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, WaitsFor,
+};
 
 /// How many calls stand behind one line at most.
 const MOST_TOGETHER: usize = 24;
 /// A call that took more milliseconds says how long it took.
 const LONG: i64 = 10_000;
 
-/// What a turn that runs is at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Going {
-    On,
-    /// The user has to allow something or not.
-    WaitsForDecision,
-    WaitsForAnswer,
-}
-
 /// The turn the steps belong to.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Course {
-    /// `None` for one that is over.
-    pub(crate) going: Option<Going>,
+    pub(crate) goes_on: bool,
+    /// What it waits for the user for while it does.
+    pub(crate) waits_for: Option<WaitsFor>,
     /// Whether its answer has begun.
     pub(crate) is_answering: bool,
     /// Whether it broke off, which its notice says.
@@ -56,7 +50,7 @@ impl Step<'_> {
 }
 
 const fn is_over(card: &ToolCardView) -> bool {
-    !matches!(card.status, ToolStatusView::Running)
+    !matches!(card.status, ToolStatusView::Running | ToolStatusView::Waiting)
 }
 
 /// Whether `card` has a line of its own. The list of what is to do and a question that waits stand over the
@@ -254,12 +248,12 @@ fn length(calls: &[Call<'_>], catalog: &I18nCatalog) -> Option<ChoiceLabel> {
     longest.filter(|took| *took > LONG).map(|took| catalog.duration(took).into())
 }
 
-/// The line of one call. `waits` for one the user is asked about.
-fn call((row, card): Call<'_>, waits: bool, catalog: &I18nCatalog) -> TurnStep {
+/// The line of one call.
+fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
     let (icon, words) = lead(card);
     let (about, is_code) = object(card);
     let (state, end) = match card.status {
-        ToolStatusView::Running if waits => (TurnStepState::Waiting, Some(Message::StepWaits)),
+        ToolStatusView::Waiting => (TurnStepState::Waiting, Some(Message::StepWaits)),
         ToolStatusView::Running => (TurnStepState::Running, Some(Message::StepRunning)),
         ToolStatusView::Done => (TurnStepState::Done, None),
         ToolStatusView::Error if known(card).is_some_and(|(_, does)| does == Message::StepPage) => {
@@ -305,7 +299,7 @@ fn calls(calls: &[Call<'_>], first: Call<'_>, catalog: &I18nCatalog) -> TurnStep
         .object(about.unwrap_or_default())
         .state(state)
         .end(place.into_iter().chain(end).chain(length(calls, catalog)).collect())
-        .steps(calls.iter().map(|one| call(*one, false, catalog).into()).collect())
+        .steps(calls.iter().map(|one| call(*one, catalog).into()).collect())
 }
 
 fn said(words: &ChoiceLabel, catalog: &I18nCatalog) -> String {
@@ -367,9 +361,9 @@ fn uses(card: &ToolCardView, count: usize, catalog: &I18nCatalog) -> ChoiceLabel
 /// The line over the steps `rows` with the steps behind it, keyed `key`; `None` when a turn that is over took
 /// none.
 pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catalog: &I18nCatalog) -> Option<Node> {
-    let Course { going, is_answering, has_failed, time } = course;
+    let Course { goes_on, waits_for, is_answering, has_failed, time } = course;
     let steps = together(rows);
-    if steps.is_empty() && going.is_none() {
+    if steps.is_empty() && !goes_on {
         return None;
     }
     let cards = rows.iter().filter_map(|row| match &row.item {
@@ -377,19 +371,16 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
         _ => None,
     });
     let used = cards.clone().count();
-    let failed = cards.clone().filter(|card| card.status == ToolStatusView::Error).count();
-    let mut unfinished = cards.filter(|card| !is_over(card));
-    // Which call the user is asked about is not said. With one that runs there is no doubt.
-    let asks = going == Some(Going::WaitsForDecision) && unfinished.next().is_some() && unfinished.next().is_none();
-    let words = match (used, going) {
-        (0, Some(_)) if steps.is_empty() => Message::ConversationTurnRunning.into(),
+    let failed = cards.filter(|card| card.status == ToolStatusView::Error).count();
+    let words = match (used, goes_on) {
+        (0, true) if steps.is_empty() => Message::ConversationTurnRunning.into(),
         (0, _) => ChoiceLabel::from(Message::ConversationSteps),
         (used, _) => catalog.filled(Message::ConversationStepsDone, &used.to_string()).into(),
     };
     let missed =
         (failed > 0 && !has_failed).then(|| catalog.filled(Message::ConversationStepsFailed, &failed.to_string()));
     // Nothing of a turn that is over still runs, though its call may never have said so.
-    let since = |time: &TimeView| going.and_then(|_| time.since());
+    let since = |time: &TimeView| time.since().filter(|_| goes_on);
     let lines = steps.iter().map(|step| -> Node {
         match step {
             Step::Thought { first, texts, time, is_over } => {
@@ -407,7 +398,7 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
                 line.object(about.unwrap_or_default()).detail(detail).into()
             }
             Step::Calls(all) => match all.as_slice() {
-                [one] => call(*one, asks && !is_over(one.1), catalog).since(since(&one.1.time)).into(),
+                [one] => call(*one, catalog).since(since(&one.1.time)).into(),
                 several => calls(several, several[0], catalog).into(),
             },
             Step::Said(row, text) => aside(row, text).into(),
@@ -415,13 +406,13 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     });
     let line = TurnSteps::new(key, words).failed(missed).answering(is_answering).steps(lines.collect());
     let line = line.since(since(&time));
-    let line = match going {
-        None => line.took(time.took.map(|took| catalog.duration(took))),
-        Some(Going::On) => line.running(doing(&steps, catalog), Message::ConversationTurnRunning),
-        Some(Going::WaitsForDecision) => {
+    let line = match waits_for {
+        _ if !goes_on => line.took(time.took.map(|took| catalog.duration(took))),
+        None => line.running(doing(&steps, catalog), Message::ConversationTurnRunning),
+        Some(WaitsFor::Decision) => {
             waiting(line, Message::ConversationWaitsDecision, Message::ConversationWaitsDecisionHint, catalog)
         }
-        Some(Going::WaitsForAnswer) => {
+        Some(WaitsFor::Answer) => {
             waiting(line, Message::ConversationWaitsAnswer, Message::ConversationWaitsAnswerHint, catalog)
         }
     };

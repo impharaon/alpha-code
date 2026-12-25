@@ -1,0 +1,127 @@
+//! Scenario (§4.11, §6.10): what the steps of a turn say of what the model had done, in a real window over the
+//! engine of this repository. What the engine reports decides: nothing in the host is replaced for it.
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/candidate.rs"]
+mod candidate;
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use candidate::*;
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_ui::components::{TurnStep, TurnStepState};
+use codepuppy_ui::frame::TITLE_STATUS_KEY;
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message};
+use entrypoints::*;
+use feature_conversation::SEND;
+use serde_json::json;
+use support::*;
+
+/// The application on a machine, with a window on a chat that is about its folder.
+struct Chat {
+    host: DesktopHost,
+    rt: Runtime<WindowShell>,
+}
+
+impl Chat {
+    fn begin(machine: &Machine, tier: PermissionTier) -> Self {
+        let (host, _) = machine.start();
+        let mut rt = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
+        ready_to_chat(&machine.world, &mut rt, "acct_a");
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
+        press(&mut rt, "workspace/open-folder");
+        until(&mut rt, "the folder", |rt| element(rt, "workspace/files").is_some());
+        go(&mut rt, Surface::Conversation);
+        choose_tier(&mut rt, tier);
+        Self { host, rt }
+    }
+
+    fn wait(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+        until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
+    }
+
+    fn sends(&mut self, text: &str) {
+        fill(&mut self.rt, feature_conversation::COMPOSER, text);
+        press(&mut self.rt, SEND);
+    }
+
+    /// Waits for the end of the turn that says `reply` last.
+    fn ends_with(&mut self, reply: &str) {
+        self.wait(reply, |rt| {
+            let (host, snapshot) = (host_of(rt), host_of(rt).session_snapshot());
+            let session = host.chat(id_of(rt)).and_then(|chat| chat.session);
+            let status = session.and_then(|session| Some(snapshot.timeline(&session)?.status().clone()));
+            rows(rt).last().is_some_and(|last| last == reply) && status == Some(ExecutionStatus::Idle)
+        });
+    }
+
+    /// The step of the call `id`, whether or not it is folded away.
+    fn step(rt: &Runtime<WindowShell>, id: &str) -> Option<TurnStep> {
+        let page = host_of(rt).page(id_of(rt)).unwrap();
+        page.component::<TurnStep>(&format!("conversation/item-tool:{id}")).cloned()
+    }
+
+    fn quits(self) {
+        let report = self.host.shutdown(PATIENCE);
+        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+    }
+}
+
+/// The model has two commands run at once, and the user is asked about each. The steps the user is asked about say
+/// so, and no other: the one that was allowed goes on. A card that is put aside changes nothing of what waits.
+#[test]
+fn the_step_that_waits_for_the_user_is_the_one_that_is_asked_about() {
+    let machine = Machine::new("steps-ask");
+    let mut chat = Chat::begin(&machine, PermissionTier::Ask);
+    let runs = |line: &str| json!({ "command": line });
+    let long = "while [ ! -e go ]; do sleep 0.1; done; echo first";
+    machine.gateway.calls_next_together(&[("call_1", "shell", runs(long)), ("call_2", "shell", runs("echo second"))]);
+    machine.gateway.says_next("both ran");
+    chat.sends("run both");
+    let states = |rt: &Runtime<WindowShell>| ["call_1", "call_2"].map(|id| Chat::step(rt, id).map(|step| step.state));
+    let waits = [Some(TurnStepState::Waiting); 2];
+    chat.wait("that both wait", |rt| states(rt) == waits);
+    let catalog = I18nCatalog::new(Locale::EnUs);
+    let title = |rt: &Runtime<WindowShell>| label_of(rt, TITLE_STATUS_KEY);
+    let asks = catalog.text(Message::ConversationWaitsApproval);
+    assert_eq!(title(&chat.rt).as_deref(), Some(asks));
+
+    // The first card is about the first call: that one goes on, and the other still waits.
+    press(&mut chat.rt, &card("allow-once"));
+    let goes_on = [Some(TurnStepState::Running), Some(TurnStepState::Waiting)];
+    chat.wait("that the first goes on", |rt| states(rt) == goes_on);
+    assert_eq!(title(&chat.rt).as_deref(), Some(asks));
+    // Escape goes to the composer first, and from there it puts the card aside.
+    for _ in 0..2 {
+        key(&mut chat.rt, Key::Escape, Mods::NONE);
+    }
+    chat.wait("that the card is put aside", |rt| element(rt, &card("allow-once")).is_none());
+    assert_eq!((states(&chat.rt), title(&chat.rt).as_deref()), (goes_on, Some(asks)));
+
+    write(&std::path::Path::new(machine.world.directory().as_str()).join("go"), b"");
+    let first = [Some(TurnStepState::Done), Some(TurnStepState::Waiting)];
+    chat.wait("the end of the first", |rt| states(rt) == first);
+    // Whoever comes back to the chat finds the card again.
+    go(&mut chat.rt, Surface::Settings);
+    go(&mut chat.rt, Surface::Conversation);
+    chat.wait("the card again", |rt| element(rt, &card("allow-once")).is_some());
+    press(&mut chat.rt, &card("allow-once"));
+    chat.ends_with("both ran");
+    assert_eq!(states(&chat.rt), [Some(TurnStepState::Done); 2]);
+    chat.quits();
+}

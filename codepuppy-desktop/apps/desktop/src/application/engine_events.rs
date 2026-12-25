@@ -8,7 +8,9 @@
 
 use codepuppy_contracts::entities::{CanonicalToolId, ElicitationRequestId, EnginePurpose, ToolOrigin};
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationResolution};
-use codepuppy_engine::{AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError};
+use codepuppy_engine::{
+    ApprovalSource, AskedBy, EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError,
+};
 use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
@@ -894,9 +896,11 @@ impl HostCore {
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let account = self.account.signed_in();
         let policy = self.approvals.policy().clone();
+        let call = asked.source.as_ref().and_then(ApprovalSource::part);
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
+            desk.bind_call(&request, call);
             desk.bind_installs(&request, installs);
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
@@ -924,8 +928,8 @@ impl HostCore {
 fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<(ApprovalFacts, String)> {
     let card = asked.source.as_ref().and_then(|source| {
         let message = session.timeline(&asked.session)?.message(&source.message)?;
-        let part = format!("tool:{}", source.call);
-        message.parts.iter().find(|known| known.id.as_str() == part).and_then(|part| match &part.content {
+        let part = source.part()?;
+        message.parts.iter().find(|known| known.id == part).and_then(|part| match &part.content {
             PartContent::ToolCall(call) => Some(&call.display),
             _ => None,
         })
@@ -1121,7 +1125,7 @@ mod tests {
     use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_engine::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
-    use codepuppy_engine::{ApprovalSource, EngineConnectionHandle, EngineReadError, ExchangeFailure};
+    use codepuppy_engine::{EngineConnectionHandle, EngineReadError, ExchangeFailure};
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
     use codepuppy_permissions::DomainError as Refusal;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
@@ -1136,8 +1140,8 @@ mod tests {
     };
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, Component, ComposerPanel,
-        SendState, Text, TierLook,
+        ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatStatus, Component,
+        ComposerPanel, SendState, StepsNow, Text, TierLook, TurnStep, TurnStepState, TurnSteps,
     };
     use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
 
@@ -2514,6 +2518,55 @@ mod tests {
         assert_eq!(asked("per_4", 5, cloud(dispatch)), uses("cloud_dispatch", Message::StepFromCloud.into()));
         let other = cloud("plugin:codepuppy-cloud:cloud_tidy");
         assert_eq!(asked("per_5", 6, other), uses("cloud_tidy", theirs()));
+    }
+
+    /// Commands that run side by side, and the engine asks about the second. Its step waits for the user and the
+    /// first one goes on, also while the card is put aside in this window. What the turn is at is said alike over
+    /// the steps and in the title.
+    #[test]
+    fn the_steps_that_wait_are_those_the_engine_asks_about() {
+        let (host, engine, window) = chat("asked-steps");
+        let answer = MessageId::new("msg_2").unwrap();
+        let tool = |call: &str| TimelineEvent::PartUpserted {
+            message_id: answer.clone(),
+            part_id: PartId::new(format!("tool:{call}")).unwrap(),
+            part: PartPayload::ToolCall(reported(("builtin::shell", ToolOrigin::Builtin))),
+        };
+        let role = MessageRole::Assistant;
+        let events = [
+            TimelineEvent::ExecutionStarted { turn_id: None },
+            TimelineEvent::MessageStarted { message_id: answer.clone(), role, turn_id: None },
+            tool("call_1"),
+            tool("call_2"),
+        ];
+        let generation = host.core.borrow().server.generation();
+        for (seq, event) in (2..).zip(events) {
+            host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(seq), event });
+        }
+        let says = || {
+            let page = host.page(window).unwrap();
+            let step =
+                |call: &str| page.component::<TurnStep>(&format!("conversation/item-tool:{call}")).unwrap().state;
+            let turn = page.component::<TurnSteps>("conversation/turn-msg_1:steps").unwrap();
+            let title = host.core.borrow().chat_title(window, host.core.borrow().windows.get(&window).unwrap());
+            let title = title.and_then(|title| title.status);
+            let title = title.as_ref().and_then(|status| <&ChatStatus>::try_from(status).ok()).unwrap();
+            let is_waiting = matches!(turn.now, Some(StepsNow::Waiting { .. }));
+            assert_eq!(is_waiting, title.is_waiting, "over the steps and in the title");
+            ([step("call_1"), step("call_2")], is_waiting)
+        };
+        use TurnStepState::{Running, Waiting};
+        assert_eq!(says(), ([Running, Running], false));
+        ask_with(&host, &engine, "per_1", ("shell", &["npm install"], serde_json::Value::Null), Some("call_2"));
+        assert_eq!(says(), ([Running, Waiting], true));
+        host.run_command(window, Command::ApprovalDismiss).unwrap();
+        assert!(host.page(window).unwrap().find(feature_conversation::APPROVAL).is_none(), "it is put aside");
+        assert_eq!(says(), ([Running, Waiting], true));
+        ask_with(&host, &engine, "per_2", ("shell", &["sleep 9"], serde_json::Value::Null), Some("call_1"));
+        assert_eq!(says(), ([Waiting, Waiting], true));
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        assert_eq!(says(), ([Running, Waiting], true), "the one that was allowed goes on");
     }
 
     #[test]

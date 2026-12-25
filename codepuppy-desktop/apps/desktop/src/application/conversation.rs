@@ -1031,7 +1031,9 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            conversation_binding::show_rows(&mut props, snapshot, &viewport, &part.opened_cards);
+            let asked = &self.approvals.view().calls_in(session);
+            let calls = conversation_binding::Calls { opened: &part.opened_cards, asked };
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
         props
     }

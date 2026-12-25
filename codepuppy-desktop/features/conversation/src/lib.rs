@@ -197,11 +197,21 @@ pub enum ToolSourceView {
     Unknown,
 }
 
+/// What a chat waits for the user for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// Something is to be allowed or not.
+    Decision,
+    Answer,
+}
+
 /// Where a tool call stands, as the session projection reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatusView {
     /// Not finished yet (waiting to start or running).
     Running,
+    /// The user is asked whether it may run.
+    Waiting,
     Done,
     Error,
 }
@@ -550,6 +560,8 @@ pub struct ViewProps {
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     pub execution: ExecutionView,
+    /// What the chat waits for the user for, whether or not the page shows the card of it.
+    pub waits_for: Option<WaitsFor>,
     pub sending: Option<SendingView>,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
@@ -614,6 +626,7 @@ impl ViewProps {
             turns: BTreeMap::new(),
             newest: None,
             execution: ExecutionView::Idle,
+            waits_for: None,
             sending: None,
             queued: Vec::new(),
             checkpoint: None,

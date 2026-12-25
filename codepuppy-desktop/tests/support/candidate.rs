@@ -404,6 +404,17 @@ impl Gateway {
         self.reach.ask("answer", json!({ "events": events }));
     }
 
+    /// The model asks for all of `calls` in one message: the call id, the tool and what goes in.
+    pub fn calls_next_together(&self, calls: &[(&str, &str, Value)]) {
+        let calls = calls.iter().enumerate().map(|(index, (id, tool, input))| {
+            let function = json!({ "name": tool, "arguments": input.to_string() });
+            json!({ "index": index, "id": id, "type": "function", "function": function })
+        });
+        let calls = json!({ "tool_calls": calls.collect::<Vec<_>>() });
+        let events: Vec<_> = [chunk(&calls, &Value::Null)].into_iter().chain(ends("tool_calls")).collect();
+        self.reach.ask("answer", json!({ "events": events }));
+    }
+
     pub fn holds_next(&self) -> HeldAnswer {
         let id = usize::try_from(self.reach.ask("hold", Value::Null).as_u64().unwrap()).unwrap();
         HeldAnswer { reach: self.reach.clone(), id }

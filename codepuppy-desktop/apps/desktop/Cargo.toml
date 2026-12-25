@@ -302,5 +302,17 @@ name = "candidate_runtime_benchmarks"
 path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"
 
 [[test]]
+name = "packaged_permissions"
+path = "../../tests/scenarios/packaged_permissions.rs"
+
+[[test]]
+name = "packaged_connections"
+path = "../../tests/scenarios/packaged_connections.rs"
+
+[[test]]
+name = "packaged_recovery"
+path = "../../tests/scenarios/packaged_recovery.rs"
+
+[[test]]
 name = "packaged_services"
 path = "../../tests/scenarios/packaged_services.rs"

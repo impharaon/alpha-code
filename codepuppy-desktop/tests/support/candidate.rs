@@ -43,6 +43,27 @@ pub const ENGINE_PATIENCE: Duration = Duration::from_secs(60);
 
 // ── the model ───────────────────────────────────────────────────────────────────────────────
 
+/// Before the steps a prompt has the model take.
+const DOES: &str = "do these calls: ";
+
+/// A prompt that has the model use tools: in each of `steps` it asks for those calls at once, and says "done" at the
+/// end. So no answer has to be prepared for a chat, whatever other chats and subagents ask in the meantime.
+pub fn tools_of(steps: &[&[(&str, Value)]]) -> String {
+    let call = |(tool, input): &(&str, Value)| json!({ "tool": tool, "input": input });
+    let steps: Vec<Vec<Value>> = steps.iter().map(|step| step.iter().map(call).collect()).collect();
+    format!("{DOES}{}", json!(steps))
+}
+
+/// The events of an answer that asks for `calls`, each under an id of its own that begins with `ids`.
+fn asks_for(ids: &str, calls: &[Value]) -> Vec<String> {
+    let numbered = calls.iter().enumerate().map(|(at, call)| {
+        let function = json!({ "name": call["tool"], "arguments": call["input"].to_string() });
+        json!({ "index": at, "id": format!("{ids}_{at}"), "type": "function", "function": function })
+    });
+    let asked = json!({ "tool_calls": numbered.collect::<Vec<_>>() });
+    [chunk(&asked, &Value::Null)].into_iter().chain(ends("tool_calls")).collect()
+}
+
 /// One request a model received.
 #[derive(Clone, Debug)]
 pub struct ModelCall {
@@ -64,6 +85,23 @@ impl ModelCall {
             parts => parts.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect(),
         };
         messages.iter().filter(|message| message["role"] == role).map(text).collect()
+    }
+
+    /// What a prompt tells the model to do (`tools_of`), step by step: the calls of the step that is due now, by its
+    /// place, and nothing once all of them are done. No prompt that says so is no such request.
+    fn is_told_to_do(&self) -> Option<(usize, Vec<Value>)> {
+        let messages = self.body["messages"].as_array()?;
+        let asked = messages.iter().rposition(|message| message["role"] == "user")?;
+        let mut said = self.texts("user");
+        let Some((_, steps)) =
+            said.pop()?.split_once(DOES).map(|(before, steps)| (before.to_owned(), steps.to_owned()))
+        else {
+            // The engine tells a chat by a message of its own what became of a subagent.
+            return said.iter().any(|text| text.contains(DOES)).then(|| (0, Vec::new()));
+        };
+        let steps = serde_json::Deserializer::from_str(&steps).into_iter::<Vec<Vec<Value>>>().next()?.ok()?;
+        let done = messages[asked..].iter().filter(|message| message["role"] == "assistant").count();
+        Some((done, steps.into_iter().nth(done).unwrap_or_default()))
     }
 
     /// The engine names a new session with a request of its own beside the first turn
@@ -124,6 +162,15 @@ impl HeldAnswer {
 
     fn end_with(self, events: impl IntoIterator<Item = String>) {
         for event in events {
+            assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": event })), json!(true));
+        }
+        self.reach.ask("end", json!({ "held": self.id }));
+    }
+
+    /// Has the model ask for `calls` now, and end its step with that.
+    pub fn calls(self, calls: &[(&str, Value)]) {
+        let calls: Vec<Value> = calls.iter().map(|(tool, input)| json!({ "tool": tool, "input": input })).collect();
+        for event in asks_for(&format!("held_{}", self.id), &calls) {
             assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": event })), json!(true));
         }
         self.reach.ask("end", json!({ "held": self.id }));
@@ -253,6 +300,8 @@ impl Serving {
         let title = call.names_the_session();
         let has_ended =
             call.bearer.as_ref().is_some_and(|bearer| self.platform.lock().unwrap().expired.contains(bearer));
+        let told = call.is_told_to_do();
+        let number = self.requests.load(Ordering::SeqCst);
         self.calls.lock().unwrap().push(call);
         if has_ended {
             // As alpha-platform `packages/gateway/src/lib/api-error.ts` has it.
@@ -262,7 +311,16 @@ impl Serving {
             let title = says(&self.title.lock().unwrap());
             Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
         } else {
-            self.answers.lock().unwrap().pop_front()
+            let prepared = self.answers.lock().unwrap().pop_front();
+            prepared.or_else(|| {
+                let (at, calls) = told?;
+                let said = [says("done")].into_iter().chain(ends("stop")).collect();
+                Some(Answer::Events(if calls.is_empty() {
+                    said
+                } else {
+                    asks_for(&format!("told_{number}_{at}"), &calls)
+                }))
+            })
         };
         match answer {
             // One turn too many cannot pass unseen.

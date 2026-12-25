@@ -204,7 +204,7 @@ fn a_project_says_and_does_what_every_place_has_chosen_until_it_has_a_rule_of_it
 fn no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so() {
     let machine = machine("tool-rules-two");
     let mut run = Run::start(&machine);
-    let mut other = tools_of(&run.host);
+    let mut other = asking::tools_of(&run.host);
     // Neither window has heard of the other one's change when it sends its own.
     let at = |rt: &Runtime<WindowShell>, rule: &str| control(rt, rule).0;
     let (first, second) = (at(&run.tools, SHELL), at(&other, READ));

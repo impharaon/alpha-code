@@ -92,6 +92,15 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 | C-14 | 缺 | 子任务、待办列表、本轮改动、「正在重试」、「已停止」 | 没有：这些事实没有传到这一页 |
 | C-15 | 文 | 审批卡片写出自己的工具是「Code Puppy 云」还是「Code Puppy 内置」 | 步骤已经写对。卡片第一次问某个工具时还写「第三方」：引擎先问、后报这次调用，卡片只认之前报过的调用 |
 
+C-12 到 C-14 要的事实，正式版取自这里：
+
+- **点开的步骤（C-12）**：命令还在跑时的输出按 `metadata.shellID` 逐页读（[`engine-events.ts`](../../../packages/ui-mac/src/renderer/services/engine-events.ts) 的 `streamShell`）；每种工具画什么、各处最多多长在 [`tool-card-model.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/tool-card-model.ts)，「开发者详情」在同一目录的 `tool-cards.tsx`。
+- **失败的原因（C-13）**：出错文字开头的 `[codepuppy:<原因>|<主机>]`（主机可以没有）由 [`codepuppy-net-failure.ts`](../../../packages/schema/src/codepuppy-net-failure.ts) 写和读，九层各一句，在 [`net-failure-copy.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/net-failure-copy.ts)。原生端还没有读它的地方。
+- **待办和子任务（C-14）**：待办取最后一次 `todowrite`，只在这一轮还在跑、又有没做完的一条时停在输入框上方（[`session-dock-core.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-dock-core.ts) 的 `todoDockVisible`）；子任务的进度在 [`session-dock.tsx`](../../../packages/ui-mac/src/renderer/features/session-dock/session-dock.tsx)。
+- **本轮改动（C-14）**：最多 24 个文件，写名字、大小或增减行数（`tool-cards.tsx`）。原生端右栏已经在读同一份事实：`EngineConnectionHandle::turn_changes`。
+- **「正在重试」（C-14）**：原生端已有 `TurnPhase::Retries { attempt, message }`，页面只写了「正在重试」，没写第几次、为什么。
+- **「已停止」（C-14）**：是不是用户停的，正式版记在 [`user-stopped-turns.ts`](../../../packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/user-stopped-turns.ts)；「继续生成」发的是一条带 `codepuppyContinue` 标记的「继续」。一个字都没回的一轮写「模型没有返回内容」，原生端的词 `ConversationTurnEmpty` 已有，没有人用。
+
 ### 输入框（I）
 
 | 号 | 类 | 正式版 | 原生端 |

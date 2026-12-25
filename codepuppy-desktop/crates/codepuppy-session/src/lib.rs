@@ -37,7 +37,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use comments::ReviewComment;
+pub use comments::{ReviewComment, said};
 pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};

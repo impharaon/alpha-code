@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_ui::components::{AnswerFoot, menu_item_key, overlay_layer, popup_key, queued_menu_key};
+use codepuppy_ui::components::{
+    AnswerFoot, CommentCard, QuestionBubble, menu_item_key, overlay_layer, popup_key, queued_menu_key,
+};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
     DesktopTheme, NativeSlots, RenderContext, ThemeChoice, WindowParts, approval_part_key, render_node_in,
@@ -592,6 +594,48 @@ fn the_whole_answer_of_a_turn_is_copied() {
     let done = vec![asked("msg_1", "建个文件夹"), used("made", "bash", "mkdir a")];
     assert_eq!(copied(done).as_deref(), Some(""));
     assert_eq!(copied(vec![asked("msg_1", "建个文件夹")]), None, "nothing was made");
+}
+
+/// The comments that went with a message stand in it, each with its place, its line and all of what was written. A
+/// message that is nothing but comments is one like any other.
+#[test]
+fn the_comments_that_went_with_a_message_stand_in_it() {
+    let comment = |path: &str, line, note: &str| SentComment {
+        path: text(path),
+        line,
+        text: text("let timeout = 3;"),
+        note: text(note),
+        is_outdated: line == 9,
+    };
+    let commented = |id: &str, words: &str, comments: &[SentComment]| {
+        let item = TimelineItemView::Commented { text: text(words), comments: comments.to_vec() };
+        TimelineRowView { item, ..asked(id, "") }
+    };
+    let both = [comment("src/net/a.rs", 42, "太短了\n从配置里读"), comment("b.rs", 9, "为什么？")];
+    let alone = [comment("b.rs", 3, "改名")];
+    let props = chat(vec![
+        commented("msg_1", "看一下", &both),
+        with_file("msg_1", "日志.txt", ChipStatus::Plain),
+        said("answer", "好"),
+        commented("msg_2", "", &alone),
+    ]);
+    let page = view(&props);
+    page.validate().unwrap();
+    for (id, words, comments, label) in
+        [("msg_1", "看一下", &both[..], "2 条审查评论"), ("msg_2", "", &alone[..], "1 条审查评论")]
+    {
+        let key = item_key(&PartId::new(format!("{id}:text:0")).unwrap());
+        let question = page.component::<QuestionBubble>(&key).unwrap();
+        assert_eq!((&*question.text, question.comments.clone()), (words, Some(text(label).into())));
+        for (at, comment) in comments.iter().enumerate() {
+            let card = page.component::<CommentCard>(&format!("{key}:comment-{at}")).unwrap();
+            assert_eq!(&card.comment, comment);
+        }
+        let (_, _, edit) = question.edit.as_ref().unwrap();
+        assert_eq!(intent_action(&props, *edit), Some(FeatureAction::EditMessage(message(id))));
+    }
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/item-msg_1:file-0").contains("日志.txt"), "the files are there as before");
 }
 
 #[test]

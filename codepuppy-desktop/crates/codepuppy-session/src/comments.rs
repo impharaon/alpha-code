@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::session::{
-    ChangeSide, CommentId, CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    ChangeSide, CommentId, CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot, SentComment,
 };
 
 use crate::{DraftKey, SessionService, Snapshot, slash_call};
@@ -82,6 +82,46 @@ fn told(ReviewComment { line, note, .. }: &ReviewComment, is_outdated: bool) -> 
     told.push(format!("  note: {}", lines.next().unwrap_or_default()));
     told.extend(lines.map(|line| format!("    {line}")));
     told.join("\n")
+}
+
+/// The comments [`told`] wrote as `block`. `None` for anything else.
+fn read(block: &str) -> Option<Vec<SentComment>> {
+    let mut lines = block.split('\n').peekable();
+    let mut comments = Vec::new();
+    while let Some(place) = lines.next() {
+        let (place, kind) = place.strip_prefix("- ")?.strip_suffix(')')?.rsplit_once(" (")?;
+        let (path, number) = place.rsplit_once(':')?;
+        let text = lines.next()?.strip_prefix("  > ")?;
+        let mut said = lines.next()?;
+        if said == "  hunk:" {
+            let fence = lines.next()?.strip_suffix("diff")?;
+            lines.by_ref().find(|line| *line == fence)?;
+            said = lines.next()?;
+        }
+        let mut note = said.strip_prefix("  note: ")?.to_owned();
+        while let Some(more) = lines.next_if(|line| line.starts_with("    ")) {
+            note.extend(["\n", &more[4..]]);
+        }
+        let (path, text) = (path.to_owned(), text.to_owned());
+        let is_outdated = kind.ends_with(", outdated");
+        comments.push(SentComment { path, line: number.parse().ok()?, text, note, is_outdated });
+    }
+    Some(comments)
+}
+
+/// What the user wrote in the message `text`, and the comments that went behind it. What only looks like those is
+/// something the user wrote.
+pub fn said(text: &str) -> (&str, Vec<SentComment>) {
+    let comments = || {
+        let block = text.strip_suffix(CLOSES)?.strip_suffix('\n')?;
+        // No line of a comment begins like the block does: the last one that does begins it.
+        let (before, block) = match block.rsplit_once(&format!("\n{OPENS}\n")) {
+            Some(parted) => parted,
+            None => ("", block.strip_prefix(OPENS)?.strip_prefix('\n')?),
+        };
+        Some((before, read(block)?))
+    };
+    comments().unwrap_or_else(|| (text, Vec::new()))
 }
 
 /// `submission` as it goes to what it calls: without the comments.

@@ -9,6 +9,7 @@ use codepuppy_ui::components::{
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
+use crate::comments::cards;
 use crate::composer::{look, name};
 use crate::steps::{self, Course};
 use crate::{
@@ -154,25 +155,32 @@ fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCa
 /// What the user said, with what went along.
 fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog: &I18nCatalog) -> Option<Node> {
     let (sent, dot) = sent(turn, catalog);
-    let texts: Vec<(&TimelineRowView, &str)> = rows
-        .iter()
-        .filter_map(|row| match &row.item {
-            TimelineItemView::UserText { text } if !text.is_empty() => Some((*row, text.as_str())),
-            _ => None,
-        })
-        .collect();
-    let files = rows.iter().filter_map(|row| match &row.item {
-        TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
-        _ => None,
-    });
-    let files: Vec<Node> = files.collect();
-    let Some((first, _)) = texts.first() else {
+    let (mut first, mut texts, mut comments, mut files) = (None, Vec::new(), Vec::new(), Vec::new());
+    for row in rows {
+        match &row.item {
+            TimelineItemView::UserText { text } if !text.is_empty() => {
+                first.get_or_insert(*row);
+                texts.push(text.as_str());
+            }
+            TimelineItemView::Commented { text, comments: sent } => {
+                first.get_or_insert(*row);
+                texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
+                comments.extend(sent);
+            }
+            TimelineItemView::Attachment(file) => files.push(chip(item_key(&row.part), file).sent().into()),
+            _ => {}
+        }
+    }
+    let Some(first) = first else {
         let key = format!("{}:files", item_key(&rows.first()?.part));
         return (!files.is_empty()).then(|| QuestionBubble::new(key, "").files(files).meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let text = texts.iter().map(|(_, text)| *text).collect::<Vec<_>>().join("\n");
-    let question = QuestionBubble::new(key.clone(), text).files(files).meta(sent).dot(dot);
+    let mut question = QuestionBubble::new(key.clone(), texts.join("\n")).files(files).meta(sent).dot(dot);
+    if !comments.is_empty() {
+        let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
+        question = question.comments(label, cards(&key, comments.into_iter()));
+    }
     if is_moving {
         return Some(question.into());
     }

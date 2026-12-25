@@ -23,7 +23,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, PromptDelivery};
+use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -289,6 +289,11 @@ pub struct TimelineRowView {
 pub enum TimelineItemView {
     UserText {
         text: String,
+    },
+    /// What the user wrote, which may be nothing, and the comments on lines of the changes that went along.
+    Commented {
+        text: String,
+        comments: Vec<SentComment>,
     },
     AssistantText {
         text: String,
@@ -1020,9 +1025,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
         }
         UiIntent::Choose { listbox: EDIT, index } => match props.pressed(index)? {
-            (TimelineRowView { message, item: TimelineItemView::UserText { .. }, .. }, _) if !props.moving => {
-                Some(FeatureAction::EditMessage(message.clone()))
-            }
+            (
+                TimelineRowView {
+                    message,
+                    item: TimelineItemView::UserText { .. } | TimelineItemView::Commented { .. },
+                    ..
+                },
+                _,
+            ) if !props.moving => Some(FeatureAction::EditMessage(message.clone())),
             _ => None,
         },
         UiIntent::Choose { listbox: STEPS, index } => match props.pressed(index)? {

@@ -78,23 +78,23 @@ impl Change {
         }
     }
 
-    /// Adds it to `edit`. Where the automation runs is not of the task.
-    pub(super) fn add_to(&self, edit: &mut TaskEdit) {
-        match self.clone() {
-            Self::When(plan) => edit.schedule = plan.schedule(),
-            Self::InCloud(_) => {}
-            Self::Project(project) => edit.project = Some(project),
-            Self::Notify(notify) => edit.notify = Some(notify),
-            Self::Limit(minutes) => edit.max_minutes = Some(minutes),
-            Self::Name(name) => edit.name = Some(name),
-            Self::Prompt(prompt) => edit.prompt = Some(prompt),
-        }
+    /// Whether the cloud hears of it when it keeps the automation.
+    const fn is_told_to_the_cloud(&self) -> bool {
+        matches!(self, Self::When(_) | Self::InCloud(_) | Self::Name(_) | Self::Prompt(_))
     }
 
-    pub(super) fn edit(&self) -> TaskEdit {
-        let mut edit = TaskEdit::default();
-        self.add_to(&mut edit);
-        edit
+    /// What it changes of the task. Where that runs is not of it.
+    fn edit(&self) -> TaskEdit {
+        let edit = TaskEdit::default();
+        match self.clone() {
+            Self::When(plan) => TaskEdit { schedule: plan.schedule(), ..edit },
+            Self::InCloud(_) => edit,
+            Self::Project(project) => TaskEdit { project: Some(project), ..edit },
+            Self::Notify(notify) => TaskEdit { notify: Some(notify), ..edit },
+            Self::Limit(minutes) => TaskEdit { max_minutes: Some(minutes), ..edit },
+            Self::Name(name) => TaskEdit { name: Some(name), ..edit },
+            Self::Prompt(prompt) => TaskEdit { prompt: Some(prompt), ..edit },
+        }
     }
 }
 
@@ -144,11 +144,6 @@ impl TaskPage {
     /// What is on its way or could not be saved of `row`: it shows that and not what the ledger has.
     pub(crate) fn chosen(&self, row: Row, now: MonotonicInstant) -> Option<&Change> {
         self.rows.get(&row).filter(|edit| !edit.is_over(now)).map(|edit| &edit.change)
-    }
-
-    /// The changes that are on their way.
-    pub(super) fn under_way(&self) -> impl Iterator<Item = &Change> {
-        self.rows.values().filter(|edit| edit.saving == Saving::UnderWay).map(|edit| &edit.change)
     }
 
     fn typed(&mut self, row: Row) -> &mut Option<String> {
@@ -388,7 +383,10 @@ pub(super) fn words(error: &HostError) -> ChoiceLabel {
 impl Own<'_, AutomationScope> {
     /// `press` of `window` came to its end, however it ended.
     pub(super) fn end_press(&mut self, window: Option<WindowId>, press: Option<&Press>) {
-        if let (Some(part), Some(press)) = (window.and_then(|window| self.window(window)), press) {
+        let (Some(window), Some(press)) = (window, press) else { return };
+        // The window may be gone, and what it asked for has ended all the same.
+        self.changes.ended(window, press);
+        if let Some(part) = self.window(window) {
             part.end(press);
         }
     }
@@ -591,7 +589,7 @@ impl HostCore {
         begun: Result<(), HostError>,
     ) -> Result<(), HostError> {
         if begun.is_err() {
-            self.on_automation_page(window, |part| part.end(press));
+            self.own::<AutomationScope>().end_press(Some(window), Some(press));
         }
         begun
     }
@@ -634,19 +632,21 @@ impl HostCore {
         if !self.begins(window, &Press::Make)? {
             return Ok(());
         }
-        let begun = if new.in_cloud {
-            self.make_in_cloud(window, task, project, options)
-        } else {
-            self.automation_job(AutomationJob {
-                window: Some(window),
-                press: Some(Press::Make),
-                change: Box::new(move |host, ids, clock| host.create(task, project, options, ids, clock)),
-                settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
+        self.in_turn(window, Press::Make, Some(id.clone()), move |core| {
+            let begun = if new.in_cloud {
+                core.make_in_cloud(window, task, project, options)
+            } else {
+                core.automation_job(AutomationJob {
+                    window: Some(window),
+                    press: Some(Press::Make),
+                    change: Box::new(move |host, ids, clock| host.create(task, project, options, ids, clock)),
+                    settled: Box::new(move |own, _, result| own.made(window, id, result.map_err(HostError::from))),
+                })
+            };
+            core.has_begun(window, &Press::Make, begun).or_else(|error| {
+                core.on_automation_page(window, |part| part.new_task().failure = Some(words(&error)));
+                Ok(())
             })
-        };
-        self.has_begun(window, &Press::Make, begun).or_else(|error| {
-            self.on_automation_page(window, |part| part.new_task().failure = Some(words(&error)));
-            Ok(())
         })
     }
 
@@ -742,13 +742,22 @@ impl HostCore {
     /// Saves `change` of the automation `id`. Its row says how that goes, and why it did not.
     fn save_automation(&mut self, window: WindowId, id: AutomationId, change: Change) -> Result<(), HostError> {
         self.automations().readable()?;
-        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
         let mut own = self.own::<AutomationScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         let ticket = part.save(&id, change.clone(), Saving::UnderWay);
+        // Every change has a ticket of its own, so the control that made one never waits.
+        part.begin(Press::Save(ticket));
+        if change.is_told_to_the_cloud() {
+            let of = Some(id.clone());
+            return self.in_turn(window, Press::Save(ticket), of, move |core| core.save(window, id, change, ticket));
+        }
+        self.save(window, id, change, ticket)
+    }
+
+    /// Saves the change `ticket` where the automation is kept now.
+    fn save(&mut self, window: WindowId, id: AutomationId, change: Change, ticket: u64) -> Result<(), HostError> {
         let press = Press::Save(ticket);
-        // Every change has a ticket of its own, so none waits for another.
-        part.begin(press.clone());
+        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
         let begun = match (&change, place) {
             (Change::InCloud(true), None) => self.move_to_cloud(window, id, ticket),
             (Change::InCloud(false), Some(place)) => self.move_home(window, id, place, ticket),

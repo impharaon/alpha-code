@@ -20,6 +20,7 @@ use feature_automation::{Row, RunRef, SideView, TaskFilter};
 
 use self::automation_host::ScheduleNeed;
 use self::automation_wakes::ScheduledWakes;
+use self::changes::Changes;
 use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
@@ -28,6 +29,7 @@ use super::use_cases::HostEffect;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 
+mod changes;
 mod in_cloud;
 mod login;
 mod model;
@@ -177,6 +179,8 @@ pub(super) struct AutomationScope {
     login: Option<LoginSwitch>,
     /// Questions to a model that are being ended.
     ending: Vec<StagedPromptRef>,
+    /// What the user changes of them, one at a time for each.
+    changes: Changes,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -246,6 +250,7 @@ impl AutomationScope {
             notices: None,
             login: None,
             ending: Vec::new(),
+            changes: Changes::default(),
             ids,
             clock,
         }

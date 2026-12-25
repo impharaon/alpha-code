@@ -244,6 +244,8 @@ pub struct PlatformState {
     pub jobs: BTreeMap<String, Value>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
+    /// What becomes of the next requests with a line; the ones after them are answered.
+    pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
@@ -275,6 +277,8 @@ pub struct Schedules {
     pub kept: Vec<Value>,
     /// What becomes of the next changes; the ones after them are done.
     pub fates: VecDeque<Fate>,
+    /// While set, a change waits here before it arrives.
+    pub gate: Option<Arc<StepGate>>,
     /// Every change that arrived: its line and what it said.
     pub changes: Vec<(String, Value)>,
     /// What they started: the schedule, the job and when.
@@ -448,6 +452,22 @@ impl Platform {
         if let Some(file) = path.strip_prefix("/catalog/") {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
+        }
+        let (gate, fate) = {
+            let mut state = state.lock().unwrap();
+            let is_change = path.starts_with("/v1/cloud/schedules") && !asked.line.starts_with("GET ");
+            let fate = state.next.get_mut(&asked.line).and_then(VecDeque::pop_front);
+            (state.schedules.gate.clone().filter(|_| is_change), fate)
+        };
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        match fate {
+            Some(Fate::Lost | Fate::AnswerLost) => return Reply::Lost,
+            Some(Fate::Refused(status, code)) => {
+                return Reply::Json(status, json!({ "error": "refused", "code": code }));
+            }
+            Some(Fate::Done) | None => {}
         }
         if path.starts_with("/connector/") {
             // It serves who signed in, and only the engine holds that credential.

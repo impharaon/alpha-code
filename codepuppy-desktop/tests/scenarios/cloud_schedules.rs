@@ -432,3 +432,98 @@ fn a_schedule_the_cloud_does_not_have_any_more_says_so_and_is_made_again_on_requ
     assert_eq!(asked(), before, "nobody is signed in to ask for");
     assert!(place(&world).is_some() && !reads(&rt, &said(&rt, Message::AutomationCloudGone)));
 }
+
+/// Another window on the settings of the first automation.
+fn another_window(host: &DesktopHost) -> Runtime<WindowShell> {
+    let mut rt = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    press(&mut rt, "automation/tab#2");
+    rt
+}
+
+/// Holds the next changes the cloud is asked for until the gate opens.
+fn holds_changes(world: &World) -> Arc<StepGate> {
+    let gate = Arc::new(StepGate::default());
+    world.platform.state().schedules.gate = Some(Arc::clone(&gate));
+    gate
+}
+
+/// A schedule more would go on in the cloud with nobody here who knows of it.
+#[test]
+fn two_windows_that_move_one_automation_make_one_schedule() {
+    let world = World::new("cloud-two-windows");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    let mut other = another_window(&host);
+    let gate = holds_changes(&world);
+    press_only(&mut rt, PLACE_CLOUD);
+    gate.wait_entered(1);
+    press_only(&mut other, PLACE_CLOUD);
+    gate.open();
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), gate.overstayed()), (1, 0), "{:?}", changes(&world));
+    for rt in [&mut rt, &mut other] {
+        refresh(rt);
+        assert_eq!((place(&world).as_deref(), element(rt, AGAIN_PLACE).is_some()), (Some("sch_1"), false));
+    }
+    press(&mut rt, "automation/more");
+    press(&mut rt, &menu_item_key("automation/more", 0));
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 0), "{:?}", page(&rt));
+}
+
+/// What is chosen while an automation moves goes by where it is afterwards, whichever window says it.
+#[test]
+fn what_is_changed_while_an_automation_moves_reaches_the_cloud() {
+    let world = World::new("cloud-changed-meanwhile");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    let mut other = another_window(&host);
+    let gate = holds_changes(&world);
+    press_only(&mut rt, PLACE_CLOUD);
+    gate.wait_entered(1);
+    press_only(&mut other, "automation/repeat");
+    press_only(&mut other, "automation/repeat#1");
+    press_only(&mut other, "automation/enabled");
+    gate.open();
+    settled(&mut rt);
+    let there = kept(&world);
+    assert_eq!((there.len(), &there[0]["cron"]), (1, &json!("0 9 * * 1-5")), "{:?}", changes(&world));
+    assert_eq!(there[0]["enabled"], json!(false), "switched off, it does not go on there");
+    let task = tasks(&host).remove(0);
+    assert_eq!(
+        (task.enabled, task.schedule.clone()),
+        (false, codepuppy_automation::ScheduleSpec::cron("0 9 * * 1-5").unwrap())
+    );
+
+    // The same for a new one and the button that stops all of them.
+    world.platform.state().schedules.gate = None;
+    press(&mut other, NEW_KEY);
+    fill(&mut other, TextInput::Sentence.key(), "每天 20 点检查备份");
+    press(&mut other, PLACE_CLOUD);
+    let gate = holds_changes(&world);
+    press_only(&mut other, "automation/new-create");
+    gate.wait_entered(1);
+    press_only(&mut rt, PAUSE_KEY);
+    gate.open();
+    settled(&mut rt);
+    let on = kept(&world).iter().filter(|kept| kept["enabled"] == true).count();
+    assert_eq!((kept(&world).len(), on), (2, 0), "{:?}", changes(&world));
+    assert!(host.automation_snapshot().unwrap().paused);
+
+    // A window that has gone holds up nobody.
+    refresh(&mut other);
+    press(&mut other, "automation/tab#2");
+    let gate = holds_changes(&world);
+    press_only(&mut other, "automation/repeat");
+    press_only(&mut other, "automation/repeat#1");
+    gate.wait_entered(1);
+    press_only(&mut rt, PAUSE_KEY);
+    host.close_window(id_of(&other));
+    gate.open();
+    settled(&mut rt);
+    assert_eq!(kept(&world)[1]["cron"], json!("0 20 * * 1-5"), "{:?}", changes(&world));
+    assert!(!host.automation_snapshot().unwrap().paused, "{:?}", page(&rt));
+}

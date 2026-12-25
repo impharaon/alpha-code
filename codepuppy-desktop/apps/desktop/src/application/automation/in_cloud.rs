@@ -246,13 +246,10 @@ impl HostCore {
         Ok(self.submit(job.if_lost(move |own, _, _| own.end_press(Some(window), Some(&lost))))?)
     }
 
-    /// The automation `id` as `window` wants it: with the changes that are still on their way.
-    fn cloud_form(&self, window: WindowId, id: &AutomationId) -> Result<ScheduleForm, HostError> {
+    /// The automation `id` as the cloud is told of it once `edit` is made.
+    fn cloud_form(&self, id: &AutomationId, edit: &TaskEdit) -> Result<ScheduleForm, HostError> {
         let task = self.automations().service().and_then(|service| service.task(id));
         let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
-        let mut edit = TaskEdit::default();
-        let page = self.windows.get(&window).and_then(|state| state.parts.automation().page(id));
-        page.into_iter().flat_map(|page| page.under_way()).for_each(|change| change.add_to(&mut edit));
         form(
             edit.name.as_deref().unwrap_or(&task.name),
             edit.schedule.as_ref().unwrap_or(&task.schedule),
@@ -293,7 +290,7 @@ impl HostCore {
 
     /// Has the cloud start the automation `id` from now on.
     pub(super) fn move_to_cloud(&mut self, window: WindowId, id: AutomationId, ticket: u64) -> Result<(), HostError> {
-        let form = self.cloud_form(window, &id)?;
+        let form = self.cloud_form(&id, &TaskEdit::default())?;
         let enabled =
             self.automations().service().and_then(|service| service.task(&id)).is_some_and(|task| task.enabled);
         let on = self.is_to_start(enabled);
@@ -342,7 +339,7 @@ impl HostCore {
         edit: TaskEdit,
         ticket: u64,
     ) -> Result<(), HostError> {
-        let form = self.cloud_form(window, &id)?;
+        let form = self.cloud_form(&id, &edit)?;
         self.ask_cloud(Asked {
             window,
             press: Press::Save(ticket),
@@ -371,6 +368,11 @@ impl HostCore {
         enabled: bool,
     ) -> Result<(), HostError> {
         let press = Press::Enable(id.clone());
+        self.in_turn(window, press, Some(id.clone()), move |core| core.turn_where_it_is(window, id, enabled))
+    }
+
+    fn turn_where_it_is(&mut self, window: WindowId, id: AutomationId, enabled: bool) -> Result<(), HostError> {
+        let press = Press::Enable(id.clone());
         let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
         let on = self.is_to_start(enabled);
         let Some(place) = place.filter(|place| on || !is_gone(place)) else {
@@ -378,7 +380,7 @@ impl HostCore {
                 host.set_enabled(&id, enabled, ids, clock)
             }));
         };
-        let anew = if is_gone(&place) { Some(self.cloud_form(window, &id)?) } else { None };
+        let anew = if is_gone(&place) { Some(self.cloud_form(&id, &TaskEdit::default())?) } else { None };
         self.ask_cloud(Asked {
             window,
             press,
@@ -410,7 +412,7 @@ impl HostCore {
         if !self.begins(window, &Press::PauseAll)? {
             return Ok(());
         }
-        let begun = self.pause_on_both_sides(window, paused);
+        let begun = self.in_turn(window, Press::PauseAll, None, move |core| core.pause_on_both_sides(window, paused));
         self.has_begun(window, &Press::PauseAll, begun)
     }
 
@@ -462,6 +464,11 @@ impl HostCore {
 
     /// Removes the automation `id`, from the cloud first when that keeps it: it would go on there.
     pub(super) fn remove_automation(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
+        let press = Press::Remove(id.clone());
+        self.in_turn(window, press, Some(id.clone()), move |core| core.remove_where_it_is(window, id))
+    }
+
+    fn remove_where_it_is(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
         let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
         let Some(place) = place.filter(|place| !is_gone(place)) else { return self.delete_automation(window, id) };
         let gone = id.clone();

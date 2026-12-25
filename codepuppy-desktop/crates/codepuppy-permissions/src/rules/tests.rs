@@ -175,10 +175,7 @@ fn tier_defaults_apply_only_when_no_rule_decides() {
     let read = facts(ApprovalAction::Read, &["src/a.rs"]);
     let write = facts(ApprovalAction::Write, &["src/a.rs"]);
     let tunnel = facts(
-        ApprovalAction::NetworkTunnel {
-            destination: EgressDestination::new("db.example.com", 5432).unwrap(),
-            in_local_network: false,
-        },
+        ApprovalAction::NetworkTunnel { destination: EgressDestination::new("db.example.com", 5432).unwrap() },
         &[],
     );
     let read_only = Case::new(TierMode::ReadOnly);

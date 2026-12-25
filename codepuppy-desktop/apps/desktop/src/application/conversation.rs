@@ -987,10 +987,8 @@ impl HostCore {
                     card.allow_always = true;
                     card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
                 }
-                ApprovalAction::NetworkTunnel { destination, in_local_network } => {
-                    let site = conversation_binding::site_words(destination.host(), &catalog);
-                    let leads = in_local_network.then(|| catalog.text(Message::ApprovalLocalNetwork));
-                    card.scope_detail = format!("{}\n{site}", leads.unwrap_or_default()).trim().to_owned();
+                ApprovalAction::NetworkTunnel { destination } => {
+                    card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
                 }
                 _ => {}
             }

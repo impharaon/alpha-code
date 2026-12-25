@@ -43,8 +43,8 @@ pub enum ApprovalAction {
     PackageInstall,
     /// A request to one destination through the egress proxy.
     Outbound { destination: EgressDestination, transport: OutboundTransport },
-    /// A raw `CONNECT` tunnel to one destination, whose name leads there when it is `in_local_network`.
-    NetworkTunnel { destination: EgressDestination, in_local_network: bool },
+    /// A raw `CONNECT` tunnel to one destination.
+    NetworkTunnel { destination: EgressDestination },
     /// Drive the desktop through the computer-use driver.
     ComputerUse { class: ComputerUseClass },
     /// Load code into the host process. `verified` is true only for bundled, digest-checked code.
@@ -185,9 +185,8 @@ fn action_value(action: &ApprovalAction) -> Canonical {
             entries.push(("transport", text(carried)));
             "outbound"
         }
-        ApprovalAction::NetworkTunnel { destination, in_local_network } => {
+        ApprovalAction::NetworkTunnel { destination } => {
             entries.extend(destination_entries(destination));
-            entries.push(("inLocalNetwork", Canonical::Bool(*in_local_network)));
             "network-tunnel"
         }
         ApprovalAction::ComputerUse { class } => {

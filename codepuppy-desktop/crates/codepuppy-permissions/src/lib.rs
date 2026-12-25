@@ -31,6 +31,7 @@ pub mod tool_policy;
 pub mod unfence;
 
 pub use approval_reply::{ApprovalReplyPort, can_remember};
+pub use public_suffix::is_public_name;
 
 use std::collections::{BTreeMap, BTreeSet};
 

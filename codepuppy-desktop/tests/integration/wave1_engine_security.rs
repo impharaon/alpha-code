@@ -724,7 +724,8 @@ mod conversation {
 /// Approvals as windows answer them, and the connections of the engine that wait for them.
 mod approvals {
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -752,7 +753,8 @@ mod approvals {
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_permissions::free_writes::OpenPlace;
     use codepuppy_platform::proxy::{
-        DialFailure, DialScope, DirectDialer, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, ProxyFence,
+        DialFailure, DialScope, DirectDialer, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, Names,
+        ProxyFence,
     };
     use codepuppy_storage::PolicyDocument;
     use codepuppy_ui::components::Text;
@@ -767,7 +769,7 @@ mod approvals {
     use crate::support::*;
     use crate::wave2::{RecordingReplies, Reply, World, start_host};
 
-    fn card(part: &str) -> String {
+    pub fn card(part: &str) -> String {
         approval_part_key("conversation/approval", part)
     }
 
@@ -926,7 +928,7 @@ mod approvals {
     }
 
     /// Every destination is the server of the test: nothing leaves this computer.
-    struct ToTestServer {
+    pub struct ToTestServer {
         port: u16,
         dialled: Mutex<Vec<(String, DialScope)>>,
     }
@@ -938,12 +940,109 @@ mod approvals {
         }
     }
 
+    const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    /// Behind a VPN, as a company has it.
+    pub const OFFICE: &str = "git.example.com:443";
+    pub const OFFICE_OF_ANOTHER: &str = "git.example.org:443";
+    /// The proxy of the user (Clash, Surge) makes up an address for every name, and carries the connection by the name.
+    pub const THROUGH_A_PROXY: &str = "www.example.net:443";
+    pub const THROUGH_A_PROXY_6: &str = "six.example.net:443";
+    /// The proxy leaves this one out: a server in a laboratory, which has such an address itself.
+    pub const LABORATORY: &str = "bench.example.net:443";
+    /// Its owner answers with an address of the internet and with one of a local network.
+    pub const BOTH: &str = "both.example.net:443";
+
+    /// Nobody answers there.
+    pub const DOWN: &str = "down.example.net:443";
+
+    /// Goes by where the names lead, as the dialer of the product does, and then to the server of the test.
+    pub struct LeadsTo {
+        names: DirectDialer,
+        server: Arc<ToTestServer>,
+    }
+
+    /// Where names lead behind that proxy.
+    fn behind_a_proxy(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let of_its_own = name.bytes().fold(7_u16, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
+        let [high, low] = of_its_own.to_be_bytes();
+        let made_up: IpAddr = Ipv4Addr::new(198, 18, high, low).into();
+        let made_up_6: IpAddr = Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, of_its_own).into();
+        let (site, office): (IpAddr, IpAddr) = (Ipv4Addr::new(8, 8, 8, 8).into(), Ipv4Addr::new(10, 0, 0, 8).into());
+        let found = match name.split('.').next() {
+            Some("git") => vec![office],
+            Some("bench") => vec![Ipv4Addr::new(198, 18, 200, 1).into()],
+            Some("both") => vec![site, office],
+            Some("docs") => vec![site],
+            Some("six") => vec![made_up_6],
+            _ if name.ends_with(".bench.example.net") => return Err(std::io::ErrorKind::NotFound.into()),
+            _ => vec![made_up, made_up_6],
+        };
+        Ok(found.into_iter().map(|address| SocketAddr::from((address, port))).collect())
+    }
+
+    impl LeadsTo {
+        pub fn the_test_server(server: Arc<ToTestServer>) -> Arc<dyn EgressDialer> {
+            Self::by(behind_a_proxy, server)
+        }
+
+        fn by(
+            find: fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+            server: Arc<ToTestServer>,
+        ) -> Arc<dyn EgressDialer> {
+            let names = Names { find, is_of_the_user: |_| false, leaves_from: |_| Some([192, 168, 1, 7].into()) };
+            Arc::new(Self { names: DirectDialer { names }, server })
+        }
+    }
+
+    impl EgressDialer for LeadsTo {
+        fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
+            self.names.addresses_of(target, scope, within)?;
+            if target.authority() == DOWN {
+                Err(DialFailure::Unreachable)
+            } else {
+                self.server.dial(target, scope, within)
+            }
+        }
+    }
+
     const NOW: ProxyFence =
         ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
 
-    /// The proxy of an engine, served on a port of this computer over the documents of a data root.
-    struct Engine {
-        desk: Arc<EgressDesk>,
+    /// What proxies are served by, over the documents of a data root, and the server of the test.
+    pub struct Way {
+        pub desk: Arc<EgressDesk>,
+        dialer: Arc<ToTestServer>,
+        upstream: TcpListener,
+    }
+
+    impl Way {
+        /// It dials with what `dial` makes of the one that reaches the server of the test.
+        pub fn new(
+            composition: &Composition,
+            clock: Arc<ManualClock>,
+            dial: impl FnOnce(Arc<ToTestServer>) -> Arc<dyn EgressDialer>,
+        ) -> Self {
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = upstream.local_addr().unwrap().port();
+            let dialer = Arc::new(ToTestServer { port, dialled: Mutex::default() });
+            let (ids, dial) = (Arc::new(SequentialIdMint::default()), dial(Arc::clone(&dialer)));
+            let desk = EgressDesk::new(composition.policy.clone(), clock, ids, dial, [1; 16]);
+            Self { desk, dialer, upstream }
+        }
+
+        /// The engine that leaves through `proxy` now.
+        pub fn engine(self, proxy: Arc<EgressProxyHost>) -> Engine {
+            let Self { desk, dialer, upstream } = self;
+            let now = proxy.current_fence();
+            let port = desk.listen(&proxy, now).unwrap();
+            let lease = proxy.mint_engine_lease(now).unwrap();
+            Engine { desk, proxy, dialer, upstream, lease, port }
+        }
+    }
+
+    /// The proxy of an engine, served on a port of this computer.
+    pub struct Engine {
+        pub desk: Arc<EgressDesk>,
         proxy: Arc<EgressProxyHost>,
         dialer: Arc<ToTestServer>,
         upstream: TcpListener,
@@ -956,24 +1055,17 @@ mod approvals {
             Self::dialling(composition, clock, |server| server)
         }
 
-        /// The same, dialling with what `dial` makes of the one that reaches the server of the test.
+        /// The same, [dialling](Way::new) with what `dial` makes.
         fn dialling(
             composition: &Composition,
             clock: Arc<ManualClock>,
             dial: impl FnOnce(Arc<ToTestServer>) -> Arc<dyn EgressDialer>,
         ) -> Self {
-            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = upstream.local_addr().unwrap().port();
-            let dialer = Arc::new(ToTestServer { port, dialled: Mutex::default() });
-            let (ids, dial) = (Arc::new(SequentialIdMint::default()), dial(Arc::clone(&dialer)));
-            let desk = EgressDesk::new(composition.policy.clone(), clock, ids, dial, [1; 16]);
-            let proxy = Arc::new(EgressProxyHost::new(Box::new(CountingSecrets::default()), NOW));
-            let port = desk.listen(&proxy, NOW).unwrap();
-            let lease = proxy.mint_engine_lease(NOW).unwrap();
-            Self { desk, proxy, dialer, upstream, lease, port }
+            let proxy = EgressProxyHost::new(Box::new(CountingSecrets::default()), NOW);
+            Way::new(composition, clock, dial).engine(Arc::new(proxy))
         }
 
-        fn connect(&self, authority: &str) -> TcpStream {
+        pub fn connect(&self, authority: &str) -> TcpStream {
             self.connect_as(authority, self.lease.proxy_authorization().expose_secret())
         }
 
@@ -987,7 +1079,7 @@ mod approvals {
         }
 
         /// The far end of the tunnel `client` was given, once both directions carried bytes.
-        fn tunnelled(&self, client: &mut TcpStream) -> TcpStream {
+        pub fn tunnelled(&self, client: &mut TcpStream) -> TcpStream {
             assert!(answer(client).starts_with("HTTP/1.1 200 "));
             let (mut far, _) = self.upstream.accept().unwrap();
             far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1016,7 +1108,7 @@ mod approvals {
     }
 
     /// The whole answer of a refused connection.
-    fn refusal(mut client: TcpStream) -> String {
+    pub fn refusal(mut client: TcpStream) -> String {
         let mut text = String::new();
         client.read_to_string(&mut text).unwrap();
         text
@@ -1030,7 +1122,7 @@ mod approvals {
         }
     }
 
-    const SITE: &str = "docs.example.com:443";
+    pub const SITE: &str = "docs.example.com:443";
 
     #[test]
     fn a_connection_waits_for_a_card_in_every_chat_and_ends_the_moment_its_permission_does() {
@@ -1093,29 +1185,35 @@ mod approvals {
         assert_eq!(engine.dialled(), [SITE, SITE]);
     }
 
-    /// Whoever owns a name says where it leads, also after the user allowed it.
+    /// Whoever owns a name says where it leads, also after the user allowed it. The user themselves says it of the
+    /// names nobody can register and of those in the file of hosts: their own servers are reached as before.
     #[test]
-    fn a_site_the_user_allowed_leads_to_no_server_of_this_computer() {
-        fn rebound(_name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-            Ok(vec![(Ipv4Addr::LOCALHOST, port).into()])
-        }
+    fn a_site_the_user_allowed_leads_to_no_server_of_this_computer_unless_it_is_their_own_name() {
+        let find = |name: &str, port| {
+            let address: IpAddr = if name == "docs.example.org" { Ipv6Addr::LOCALHOST.into() } else { HERE };
+            Ok(vec![SocketAddr::from((address, port))])
+        };
+        let is_of_the_user = |name: &str| name == "dev.example.net";
+        let dialer = DirectDialer { names: Names { find, is_of_the_user, ..Names::default() } };
         let root = TempRoot::new("c5-rebound", BuildChannel::Dev);
         let composition = sealed_composition(&root);
         let world = World::new(clock());
         let host = start_host(&composition, config(Locale::ZhCn), &world);
-        let dial = |_| Arc::new(DirectDialer { names: rebound }) as Arc<dyn EgressDialer>;
-        let engine = Engine::dialling(&composition, world.clock.clone(), dial);
+        let engine = Engine::dialling(&composition, world.clock.clone(), |_| Arc::new(dialer));
         host.serve_egress(Arc::clone(&engine.desk));
         let mut rt = chat(&host, "ses_rebound");
         let own = engine.upstream.local_addr().unwrap().port();
-        engine.upstream.set_nonblocking(true).unwrap();
-        for (site, button) in [("docs.example.com", "allow-once"), ("docs.example.org", "allow-always")] {
-            let site = format!("{site}:{own}");
+        let mut asked = |name: &str, button: &str| {
+            let site = format!("{name}:{own}");
             let first = engine.connect(&site);
             poll_until(&host, "the card", |host| !pending(host).is_empty());
             refresh(&mut rt);
             press(&mut rt, &card(button));
-            for mut client in [first, engine.connect(&site)] {
+            [first, engine.connect(&site)]
+        };
+        engine.upstream.set_nonblocking(true).unwrap();
+        for (name, button) in [("docs.example.com", "allow-once"), ("docs.example.org", "allow-always")] {
+            for mut client in asked(name, button) {
                 let head = answer(&mut client);
                 assert!(head.starts_with("HTTP/1.1 403 "), "it leads to this computer: {head}");
                 let reason = refusal(client);
@@ -1126,67 +1224,78 @@ mod approvals {
         assert_eq!(names(&engine), ["example.org"], "it is the site that is allowed, and wherever else it leads");
         let came = engine.upstream.accept().unwrap_err();
         assert_eq!(came.kind(), std::io::ErrorKind::WouldBlock, "no connection came to the server here");
-    }
 
-    /// `example.com` as a company has it behind a VPN: it leads into the local network.
-    struct InTheOffice(Arc<ToTestServer>);
-
-    impl EgressDialer for InTheOffice {
-        fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
-            match scope {
-                DialScope::Approved { in_local_network: false } => Err(DialFailure::LocalNetwork),
-                _ => self.0.dial(target, scope, within),
+        engine.upstream.set_nonblocking(false).unwrap();
+        let theirs = ["app.test", "mac.local", "api.internal", "dev.example.net"];
+        for (name, button) in theirs.into_iter().zip(["allow-once", "allow-always"].into_iter().cycle()) {
+            for mut client in asked(name, button) {
+                engine.tunnelled(&mut client);
             }
         }
+        assert!(engine.desk.held().is_empty(), "and asked about once");
     }
 
+    /// Allowed on a card, once or for good, a site of a company is reached wherever it leads, and nobody is asked
+    /// again: not where it is behind the VPN from the start, and not once it moves there.
     #[test]
-    fn a_site_in_the_local_network_is_reached_once_the_user_was_told_that_it_is_there() {
-        const THERE: &str = "这个地址在你的本地网络里\nexample.com 含子域";
+    fn a_site_the_user_allowed_connects_in_the_local_network_without_another_card() {
+        static MOVED: AtomicBool = AtomicBool::new(false);
+        fn moving(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            let is_inside = name.starts_with("git.") || MOVED.load(Ordering::SeqCst);
+            let address = if is_inside { [10, 0, 0, 8] } else { [8, 8, 8, 8] };
+            Ok(vec![SocketAddr::from((address, port))])
+        }
+        const LEAVES: &str = "code.example.com:443";
+        const LEAVES_FOR_GOOD: &str = "code.example.net:443";
         let root = TempRoot::new("c5-office", BuildChannel::Dev);
         let composition = sealed_composition(&root);
         let world = World::new(clock());
         let host = start_host(&composition, config(Locale::ZhCn), &world);
-        let engine = || {
-            let engine = Engine::dialling(&composition, world.clock.clone(), |server| Arc::new(InTheOffice(server)));
+        let engine = |find: fn(&str, u16) -> _| {
+            let dial = |server| LeadsTo::by(find, server);
+            let engine = Engine::dialling(&composition, world.clock.clone(), dial);
             host.serve_egress(Arc::clone(&engine.desk));
             engine
         };
         let mut rt = chat(&host, "ses_office");
-        let mut answer = |button: &str| {
+        let mut allows = |engine: &Engine, name: &str, button: &str| {
+            let mut client = engine.connect(name);
             poll_until(&host, "the card", |host| !pending(host).is_empty());
             refresh(&mut rt);
-            let detail = text_of(&rt, &card("detail"));
             press(&mut rt, &card(button));
-            detail.unwrap_or_default()
+            engine.tunnelled(&mut client);
         };
-        let first = engine();
-        let mut client = first.connect(SITE);
-        assert_eq!(answer("allow-once"), "example.com 含子域");
-        assert_eq!(answer("allow-once"), THERE);
-        first.tunnelled(&mut client);
-        first.tunnelled(&mut first.connect(SITE));
-        assert!(first.desk.held().is_empty(), "asked about it once");
+        let first = engine(moving);
+        let sites = [
+            (OFFICE, "allow-once"),
+            (OFFICE_OF_ANOTHER, "allow-always"),
+            (LEAVES, "allow-once"),
+            (LEAVES_FOR_GOOD, "allow-always"),
+        ];
+        for (name, button) in sites {
+            allows(&first, name, button);
+        }
+        MOVED.store(true, Ordering::SeqCst);
+        for (name, _) in sites {
+            first.tunnelled(&mut first.connect(name));
+            assert!(first.desk.held().is_empty(), "{name}");
+        }
         drop(first);
 
-        // A site that is remembered as one of the internet does not lead there either, until the user said so.
-        let second = engine();
-        let mut client = second.connect(SITE);
-        assert_eq!(answer("allow-always"), "example.com 含子域");
-        assert_eq!(answer("deny"), THERE);
-        assert!(refusal(client).starts_with("HTTP/1.1 403 "));
-        client = second.connect(SITE);
-        assert_eq!(answer("allow-always"), THERE);
-        second.tunnelled(&mut client);
-        let saved = std::fs::read_to_string(composition.policy.path(PolicyDocument::EgressSites)).unwrap();
-        assert!(saved.contains(r#""inLocalNetwork":true"#), "{saved}");
-
-        let restarted = engine();
-        restarted.tunnelled(&mut restarted.connect("www.example.com:443"));
+        let restarted = engine(moving);
+        for name in [OFFICE_OF_ANOTHER, LEAVES_FOR_GOOD] {
+            restarted.tunnelled(&mut restarted.connect(name));
+        }
         assert!(restarted.desk.held().is_empty());
-        let site = restarted.desk.sites().unwrap()[0].site.clone();
-        restarted.desk.forget_site(&site).unwrap();
-        assert!(names(&restarted).is_empty(), "and it is taken back as any other");
+        assert_eq!(names(&restarted), ["example.org", "example.net"]);
+
+        // Nor does it matter what the address says of the way there: the user allowed the name.
+        let proxied = engine(behind_a_proxy);
+        allows(&proxied, SITE, "allow-once");
+        for name in [THROUGH_A_PROXY, THROUGH_A_PROXY_6, LABORATORY, BOTH] {
+            proxied.tunnelled(&mut proxied.connect(name));
+            assert!(proxied.desk.held().is_empty(), "{name}");
+        }
     }
 
     #[test]
@@ -1364,7 +1473,8 @@ mod approvals {
         let engine = Engine::new(&composition, world.clock.clone());
         let log = composition.policy.path(PolicyDocument::EgressPasses);
         let work = EgressSessionRef { generation: 1, session: session("ses_mode"), directory: workspace() };
-        let basis = EgressPassBasis::new(vec![EgressPassSession { session: work, tier: EgressPassTier::Allow }], 4);
+        let sessions = vec![EgressPassSession { session: work, tier: EgressPassTier::Allow }];
+        let basis = EgressPassBasis::new(sessions, 4);
         engine.desk.set_pass_basis(EngineGeneration::new(1), basis);
 
         // A log that cannot be read is left alone and holds no connection up; what it misses is
@@ -1528,6 +1638,7 @@ mod launch_inputs {
     use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant, SequentialIdMint};
     use codepuppy_contracts::primitives::{LeaseOwner, Sha256Digest};
     use codepuppy_contracts::telemetry::StartupMilestone;
+    use codepuppy_desktop::composition::egress::EngineEgress;
     use codepuppy_desktop::composition::engine::{
         EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineReadiness, EngineRuntimePorts,
         EngineSite, EngineStart, LazyEngine,
@@ -1651,12 +1762,19 @@ mod launch_inputs {
 
         /// The Production host on this activator.
         fn host(&self, outside: &Outside) -> DesktopHost {
-            let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
+            self.host_with(outside, outside.seams()).0
+        }
+
+        /// The same with `seams`, and the way its engines leave.
+        fn host_with(&self, outside: &Outside, seams: HostSeams) -> (DesktopHost, Arc<EngineEgress>) {
+            let seams = HostSeams { engine: Some(self.activator.clone()), ..seams };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             let instance = self.instance.lock().unwrap().take().expect("this activator has its host");
             let layout = self.root.layout();
             let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
-            composed.unwrap().desktop_host(outside.config())
+            let composed = composed.unwrap();
+            let egress = composed.environment.egress.clone().unwrap();
+            (composed.desktop_host(outside.config()), egress)
         }
 
         fn start(&self, account_epoch: AccountEpoch) -> EngineStart {
@@ -2383,18 +2501,17 @@ mod launch_inputs {
         use codepuppy_storage::PolicyDocument;
         #[cfg(target_os = "macos")]
         use {
-            crate::production::press_send,
-            codepuppy_account::Command as AccountCommand,
-            codepuppy_contracts::models::{ModelSource, ProviderId},
-        };
-        #[cfg(target_os = "macos")]
-        use {
+            crate::approvals::{
+                BOTH, DOWN, Engine as Out, LABORATORY, LeadsTo, OFFICE, SITE, THROUGH_A_PROXY, THROUGH_A_PROXY_6, Way,
+                refusal,
+            },
             codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
             codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
             codepuppy_contracts::runtime::RuntimeState,
             codepuppy_desktop::Place,
             codepuppy_desktop::bindings::workspace::READ_ONLY_KEY,
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
+            codepuppy_permissions::egress_documents::read_passes,
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
             codepuppy_session::timeline::ExecutionStatus,
             codepuppy_ui::components::{Text, Tooltip},
@@ -2405,6 +2522,12 @@ mod launch_inputs {
             feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT},
             feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab},
             feature_workspace::FeatureAction as WorkspaceAction,
+        };
+        #[cfg(target_os = "macos")]
+        use {
+            crate::production::press_send,
+            codepuppy_account::Command as AccountCommand,
+            codepuppy_contracts::models::{ModelSource, ProviderId},
         };
 
         use super::*;
@@ -2522,6 +2645,21 @@ mod launch_inputs {
                 }));
                 let answer = self.hears("codepuppy.execution.unfence.reply", |answer| answer["id"] == *id);
                 (answer["granted"].as_bool().unwrap(), answer["reason"].as_str().map(str::to_owned))
+            }
+
+            /// Says that a command of each of `sessions` is all that runs in the engine of `generation`.
+            #[cfg(target_os = "macos")]
+            fn runs(&self, generation: u64, sessions: &[(&str, &str)]) {
+                let runs = |(session, directory): &(&str, &str)| {
+                    let call = json!({ "generation": generation, "sessionID": session, "directory": directory,
+                        "messageID": "msg_1", "callID": "call_1" });
+                    json!({ "kind": "tool", "invocationID": session, "ref": call, "tool": "shell" })
+                };
+                let activities: Vec<_> = sessions.iter().map(runs).collect();
+                let seq = self.asked.get() + 1;
+                let all = json!({ "type": "codepuppy.network.snapshot", "generation": generation, "seq": seq,
+                    "activities": activities });
+                assert_eq!(self.ask(all, "codepuppy.network.activity.reply")["ok"], true);
             }
 
             /// The values of the credentials it would get if it loaded a folder now, in order; `None`
@@ -3044,7 +3182,11 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         impl<'a> Asking<'a> {
             fn new(bench: &'a Bench, outside: &Outside) -> Self {
-                let (extension, host) = (Extension::of(bench), bench.host(outside));
+                Self::with(bench, |bench| bench.host(outside))
+            }
+
+            fn with(bench: &'a Bench, host: impl FnOnce(&Bench) -> DesktopHost) -> Self {
+                let (extension, host) = (Extension::of(bench), host(bench));
                 let (window, rt) = open_drawn(&host, Surface::Conversation);
                 poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
                 let ready = |host: &DesktopHost| host.schedule_l2_restore() && host.pending_background_jobs() == 0;
@@ -3266,6 +3408,85 @@ mod launch_inputs {
                 eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
             }
             entered
+        }
+
+        /// What the automatic tier lets through by itself, and what it does not: `docs/specs/tool-network-egress`,
+        /// AC-08, AC-15 and AC-17.
+        #[cfg(target_os = "macos")]
+        const BY_ITSELF: [&str; 3] = [SITE, THROUGH_A_PROXY, THROUGH_A_PROXY_6];
+        #[cfg(target_os = "macos")]
+        const NOT_BY_ITSELF: [&str; 3] = [OFFICE, LABORATORY, BOTH];
+
+        /// `out` reaches the internet, whatever carries it there, and nothing else. Nobody is asked, and each
+        /// connection that was let through is noted, and no other.
+        #[cfg(target_os = "macos")]
+        fn goes_out_by_itself(out: &Out, passes: &std::path::Path) {
+            for site in BY_ITSELF {
+                out.tunnelled(&mut out.connect(site));
+            }
+            for site in NOT_BY_ITSELF {
+                let refused = refusal(out.connect(site));
+                assert!(refused.starts_with("HTTP/1.1 403 ") && refused.contains("not a public address"), "{refused}");
+            }
+            assert!(refusal(out.connect(DOWN)).starts_with("HTTP/1.1 502 "), "it was let through and is not there");
+            assert!(out.desk.held().is_empty(), "nobody is asked");
+            let passes = read_passes(&std::fs::read(passes).unwrap()).unwrap();
+            let noted: Vec<_> = passes.iter().map(|pass| format!("{}:{}", pass.host(), pass.port())).collect();
+            assert_eq!(noted, [&BY_ITSELF[..], &[DOWN]].concat());
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_chat_of_the_automatic_tier_goes_out_without_a_card_and_not_into_the_local_network() {
+            let (bench, outside) = (Bench::new("s3a1-automatic"), Outside::new(CountingEngine::managed()));
+            let composition = bench.root.compose();
+            let way = Way::new(&composition, outside.clock.clone(), LeadsTo::the_test_server);
+            let seams = HostSeams { egress_listener: Some(way.desk.clone()), ..outside.seams() };
+            let mut egress = None;
+            let chat = Asking::with(&bench, |bench| {
+                let (host, leaves) = bench.host_with(&outside, seams);
+                egress = Some(leaves);
+                host
+            });
+            chat.sends_to_engine(1);
+            let proxy = Arc::clone(egress.unwrap().proxy());
+            let at = chat.host.chat(chat.window).unwrap();
+            let sessions = [(at.session.as_ref().unwrap().as_str(), at.directory.as_str())];
+            chat.extension.runs(proxy.current_fence().engine_generation.get(), &sessions);
+            goes_out_by_itself(&way.engine(proxy), composition.policy.path(PolicyDocument::EgressPasses));
+            assert!(chat.host.pending_approvals().is_empty());
+        }
+
+        /// Nobody can answer a card of a run without a window, so it goes by the automatic tier whatever its chat was
+        /// set to. Beside it a chat that asks is asked for, since nobody knows whose connection it is.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_run_nobody_watches_goes_out_without_a_card_and_not_into_the_local_network() {
+            let (bench, outside) = (Bench::new("s3a1-unwatched"), Outside::new(CountingEngine::managed()));
+            let (extension, composition) = (Extension::of(&bench), bench.root.compose());
+            let way = Way::new(&composition, outside.clock.clone(), LeadsTo::the_test_server);
+            let seams = HostSeams { egress_listener: Some(way.desk.clone()), ..outside.seams() };
+            let (host, egress) = bench.host_with(&outside, seams);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            extension.hears("codepuppy.network.attached", |_| true);
+            for session in ["ses_run", "ses_ask"] {
+                let asks = prompt(session, Some("codepuppy-ask"));
+                assert_eq!(engine.prompts.submit(&asks), PromptAdmission::Admitted);
+            }
+            let unwatched = vec![unattended("ses_run")];
+            assert_eq!(engine.live.publish_unattended(unwatched, SOON), UnattendedDelivery::Acknowledged);
+            let runs = |sessions: &[&str]| {
+                let sessions: Vec<_> = sessions.iter().map(|session| (*session, "/work/repo")).collect();
+                extension.runs(engine.generation.get(), &sessions);
+            };
+            let out = way.engine(Arc::clone(egress.proxy()));
+
+            runs(&["ses_run"]);
+            goes_out_by_itself(&out, composition.policy.path(PolicyDocument::EgressPasses));
+            runs(&["ses_run", "ses_ask"]);
+            let _client = out.connect(SITE);
+            poll_until(&host, "the question", |_| !out.desk.held().is_empty());
+            bench.stop(&engine);
         }
 
         /// The card of a chat opens the folder in the engine that asks before it answers the engine, and

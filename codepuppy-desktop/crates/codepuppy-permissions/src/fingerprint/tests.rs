@@ -13,10 +13,6 @@ fn destination(host: &str, port: u16) -> EgressDestination {
     EgressDestination::new(host, port).unwrap()
 }
 
-fn network_tunnel(in_local_network: bool) -> ApprovalAction {
-    ApprovalAction::NetworkTunnel { destination: destination("db.example.com", 5432), in_local_network }
-}
-
 #[test]
 fn identical_facts_give_one_canonical_text_and_fingerprint() {
     let shown = facts(ApprovalAction::Shell { program: String::from("git status") }, &["git status --short"]);
@@ -140,8 +136,11 @@ fn risk_follows_the_1314_rule_table() {
         ("package install", facts(ApprovalAction::PackageInstall, &["left-pad"]), Mid),
         ("outbound https", facts(outbound(OutboundTransport::Https), &[]), Mid),
         ("outbound cleartext", facts(outbound(OutboundTransport::Cleartext), &[]), High),
-        ("raw tunnel", facts(network_tunnel(false), &[]), High),
-        ("raw tunnel in the local network", facts(network_tunnel(true), &[]), High),
+        (
+            "raw tunnel",
+            facts(ApprovalAction::NetworkTunnel { destination: destination("db.example.com", 5432) }, &[]),
+            High,
+        ),
         ("observe the screen", facts(ApprovalAction::ComputerUse { class: ComputerUseClass::Observe }, &[]), Mid),
         ("drive the desktop", facts(ApprovalAction::ComputerUse { class: ComputerUseClass::Act }, &[]), High),
         ("drive a page", facts(ApprovalAction::ComputerUse { class: ComputerUseClass::Page }, &[]), High),

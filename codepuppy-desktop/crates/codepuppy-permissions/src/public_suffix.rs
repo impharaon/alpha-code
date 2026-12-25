@@ -23,10 +23,27 @@ pub(crate) fn registered_domain(host: &str) -> Option<&str> {
     psl::domain_str(host)
 }
 
+/// Whether `name` lies where names are registered, so that somebody else may own it and say where it leads. One
+/// below no such ending (`app.test`, `mac.local`, `api.internal`, `nas`) is known to this computer or its network
+/// alone. `name` is normalized.
+pub fn is_public_name(name: &str) -> bool {
+    psl::suffix(name.as_bytes()).is_some_and(|suffix| suffix.is_known())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_nobody_can_register_is_not_a_public_one() {
+        for name in ["example.com", "www.a.co.uk", "alice.github.io", "example.com.cn", "xn--85x722f.xn--55qx5d.cn"] {
+            assert!(is_public_name(name), "{name}");
+        }
+        for name in ["app.test", "mac.local", "api.internal", "app.localhost", "printer.lan", "nas", "db.corp"] {
+            assert!(!is_public_name(name), "{name}");
+        }
+    }
 
     /// What V1 answers (`siteForHost` of `packages/ui-mac/src/main/network-egress-sites.ts` at e7ca59b0e8, with
     /// `tldts` 7.5.5): the site of a host, or nothing where the host stands for itself.

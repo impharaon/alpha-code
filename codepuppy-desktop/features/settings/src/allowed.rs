@@ -72,8 +72,6 @@ pub struct SiteRow {
     pub site: String,
     /// It is allowed with every name below it.
     pub is_domain: bool,
-    /// It is allowed also where it leads into the local network.
-    pub in_local_network: bool,
     pub term: SiteTerm,
     pub allowed: Moment,
     pub is_going: bool,
@@ -182,15 +180,11 @@ pub(crate) fn sites(view: &SitesView) -> Node {
             SiteTerm::ThisRun => (Message::SettingsNetworkThisRun, BadgeLook::Outline),
         };
         let key = format!("settings/site#{at}");
-        let below = row.is_domain.then_some(("settings/site-below", Message::SettingsNetworkSubdomains));
-        let local = row.in_local_network.then_some(("settings/site-local", Message::SettingsNetworkLocal));
-        let site = if below.is_none() && local.is_none() {
-            place(key, &row.site)
+        let site = if row.is_domain {
+            let below = Text::new(format!("settings/site-below#{at}"), Message::SettingsNetworkSubdomains);
+            DataCell::nodes(nodes![Text::new(key, row.site.clone()).one_line(), below.ink(Ink::Muted).one_line()])
         } else {
-            let more = below.into_iter().chain(local);
-            let more =
-                more.map(|(key, words)| Text::new(format!("{key}#{at}"), words).ink(Ink::Muted).one_line().into());
-            DataCell::nodes(nodes![Text::new(key, row.site.clone()).one_line()].into_iter().chain(more).collect())
+            place(key, &row.site)
         };
         shown.row([
             site,

@@ -89,8 +89,6 @@ pub struct EgressSiteRule {
     is_domain: bool,
     port: Option<u16>,
     pub effect: RuleEffect,
-    /// It was allowed as one that leads into the local network, and is followed there.
-    in_local_network: bool,
 }
 
 impl EgressSiteRule {
@@ -98,19 +96,13 @@ impl EgressSiteRule {
         if port == Some(0) {
             return Err(EgressError::InvalidPort);
         }
-        Ok(Self { host: normalize_egress_host(host)?, is_domain: false, port, effect, in_local_network: false })
+        Ok(Self { host: normalize_egress_host(host)?, is_domain: false, port, effect })
     }
 
     /// Lets a whole site through, on every port: `domain`, which its owner registered, and every name below it.
     /// Names that others hold below it (`bucket.s3.amazonaws.com` below `amazonaws.com`) are sites of their own.
     pub fn whole_site(domain: &str) -> Result<Self, EgressError> {
         Ok(Self { is_domain: true, ..Self::new(domain, None, RuleEffect::Allow)? })
-    }
-
-    /// The same, also where it leads into the local network when `is_there`.
-    #[must_use]
-    pub fn in_local_network(self, is_there: bool) -> Self {
-        Self { in_local_network: is_there, ..self }
     }
 
     pub fn host(&self) -> &str {
@@ -154,8 +146,8 @@ impl EgressSiteRule {
 pub enum PassBasis {
     /// An `Allow` site rule covered the destination.
     SiteRule { host: String, port: Option<u16> },
-    /// The user approved this one destination, also `in_local_network` when they were asked about that.
-    Approval { decision: DecisionId, in_local_network: bool },
+    /// The user approved this one destination.
+    Approval { decision: DecisionId },
 }
 
 /// An admitted tunnel.
@@ -281,13 +273,12 @@ impl EgressPolicy {
         }
     }
 
-    /// Issues a pass after the user approved this destination once, as one `in_local_network` when they were asked
-    /// about that. A `Deny` rule still wins.
+    /// Issues a pass after the user approved this destination once. A `Deny` rule still wins.
     pub fn approve_once(
         &mut self,
         lease: LeaseId,
         destination: &EgressDestination,
-        (decision, in_local_network): (DecisionId, bool),
+        decision: DecisionId,
         fence: &EpochFence,
         clock: &dyn ClockPort,
     ) -> Result<EgressPass, EgressError> {
@@ -295,10 +286,7 @@ impl EgressPolicy {
         if self.effective_effect(destination) == Some(RuleEffect::Deny) {
             return Err(EgressError::DeniedByRule);
         }
-        // It takes the place of what was approved there before.
-        self.passes
-            .retain(|_, pass| pass.destination != *destination || !matches!(pass.basis, PassBasis::Approval { .. }));
-        Ok(self.issue(lease, destination, PassBasis::Approval { decision, in_local_network }, clock))
+        Ok(self.issue(lease, destination, PassBasis::Approval { decision }, clock))
     }
 
     fn issue(
@@ -322,7 +310,7 @@ impl EgressPolicy {
 
     fn upsert(&mut self, rule: EgressSiteRule) {
         match self.rules.iter_mut().find(|existing| existing.same_key(&rule)) {
-            Some(existing) => *existing = rule,
+            Some(existing) => existing.effect = rule.effect,
             None => self.rules.push(rule),
         }
     }
@@ -362,26 +350,11 @@ impl EgressPolicy {
     /// The approval covers the operation, not one connection: a page that opens four connections to
     /// the host asks once.
     pub fn is_approved(&self, destination: &EgressDestination) -> bool {
-        self.approvals(destination).next().is_some()
-    }
-
-    /// Of each approval of this destination, whether it holds in the local network.
-    fn approvals(&self, destination: &EgressDestination) -> impl Iterator<Item = bool> {
-        let is_denied = self.effective_effect(destination) == Some(RuleEffect::Deny);
-        let passes = self.passes.values().filter(move |pass| !is_denied && pass.destination == *destination);
-        passes.filter_map(|pass| match pass.basis {
-            PassBasis::Approval { in_local_network, .. } => Some(in_local_network),
-            PassBasis::SiteRule { .. } => None,
-        })
-    }
-
-    /// Whether the user allowed this destination, once or as a site, and then whether they allowed it in the
-    /// local network. The name alone does not say where it leads, and its owner may change that.
-    pub fn allowed(&self, destination: &EgressDestination) -> Option<bool> {
-        let is_allowed = self.effective_effect(destination) == Some(RuleEffect::Allow);
-        let rules =
-            self.rules.iter().filter(|rule| is_allowed && rule.effect == RuleEffect::Allow && rule.covers(destination));
-        rules.map(|rule| rule.in_local_network).chain(self.approvals(destination)).reduce(|one, other| one || other)
+        self.effective_effect(destination) != Some(RuleEffect::Deny)
+            && self
+                .passes
+                .values()
+                .any(|pass| pass.destination == *destination && matches!(pass.basis, PassBasis::Approval { .. }))
     }
 
     /// Takes back everything the user allowed for `site`: its rule and the approvals of the destinations

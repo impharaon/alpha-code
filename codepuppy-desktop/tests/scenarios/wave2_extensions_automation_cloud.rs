@@ -1451,8 +1451,9 @@ mod with_the_engine_of_this_repository {
     use feature_customization::{OPTIONS_SAVE, option_input};
     use serde_json::json;
 
-    use crate::candidate::{ENGINE_PATIENCE, Machine};
+    use crate::candidate::{ENGINE_PATIENCE, Machine, connector_package, runtime_of, skill_package};
     use crate::entrypoints::*;
+    use crate::pid;
     use crate::production::account_of;
     use crate::support::*;
 
@@ -1618,6 +1619,76 @@ mod with_the_engine_of_this_repository {
         asks(&mut rt, "and now?", "it is gone");
         assert!(!heard().contains("friday"), "{}", heard());
         assert_eq!(programs(), before, "nothing starts it again");
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// The page says of a connector what the engine that runs says of it, without a test. A test has it start, and says
+    /// what one lacks that cannot.
+    #[test]
+    fn a_connector_is_ready_by_the_word_of_the_engine_and_a_test_starts_it() {
+        let machine = Machine::new("connector-test");
+        let folder = machine.world.directory();
+        let started = Path::new(folder.as_str()).join("started");
+        let starts = || std::fs::read_to_string(&started).unwrap_or_default().lines().count();
+        let (host, _activator) = machine.start();
+        let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Account);
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_tests");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
+        wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
+        choose(&mut rt, platform.0, platform.1);
+        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", folder.as_str());
+        press(&mut rt, "workspace/open-folder");
+        wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
+
+        // From here on the programs of the engine may write in the folder.
+        machine.gateway.says_next("hello");
+        asks(&mut rt, "hi", "hello");
+
+        let layout = machine.world.root.compose().layout;
+        // With the first change there is a ledger, and with each one goes what no package has: the content of one is
+        // put there right before it is installed.
+        host.install_package(&skill_package(&layout, "seed")).unwrap();
+        for (name, program) in [("notes", runtime_of(&machine.install)), ("gone", Path::new("/nowhere/program"))] {
+            host.install_package(&connector_package(&layout, program, name, &started)).unwrap();
+        }
+        let opens = |rt: &mut Runtime<WindowShell>, id: &str| {
+            go(rt, Surface::Customization);
+            open_installed(rt, &pid(id));
+        };
+
+        let clock = &machine.world.clock;
+        let says = |rt: &mut Runtime<WindowShell>, id: &str, word: Message| {
+            opens(rt, id);
+            wait(rt, word.key(), |rt| {
+                clock.advance_millis(100);
+                package_status(rt).as_deref() == Some(word.key())
+            });
+        };
+        says(&mut rt, "acme:notes", Message::CustomizationWordReady);
+        says(&mut rt, "acme:gone", Message::CustomizationConnectorFailed);
+
+        // The engine ended the one that runs as soon as it knew its tools, and starts it for the test.
+        let before = starts();
+        opens(&mut rt, "acme:notes");
+        choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTestConnection);
+        let healthy = Message::CustomizationConnectorHealthy.key();
+        wait(&mut rt, "the test", |rt| page_says(rt).as_deref() == Some(healthy));
+        assert_eq!(starts(), before + 1);
+        assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+
+        opens(&mut rt, "acme:gone");
+        choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTestConnection);
+        let because = "This test failed: A program it needs to start is missing";
+        wait(&mut rt, "the other test", |rt| page_says(rt).as_deref() == Some(because));
+        assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationConnectorFailed.key()));
+        let report = host.shutdown(PATIENCE);
+        drop((rt, host));
+        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
         machine.world.nothing_left_this_computer();
     }
 

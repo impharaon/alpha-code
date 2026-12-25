@@ -261,11 +261,16 @@ impl Played {
                 let waiting = waiting.app("Code Puppy (test)");
                 let arrives = waiting.on_open_url.unwrap();
                 let mut waiting = waiting.headless_runtime(VIEWPORT, Env::new(false, 2.0));
+                let mut links = 0;
                 let host = loop {
-                    if !self.obeys(|link| waiting.update(|window, tx| arrives(window, link, tx))) {
+                    let goes_on = self.obeys(|link| {
+                        waiting.update(|window, tx| arrives(window, link, tx));
+                        links += 1;
+                    });
+                    if !goes_on {
                         return;
                     }
-                    self.say(json!({ "waits": true, "hosts": self.hosts.get() }));
+                    self.say(json!({ "waits": true, "hosts": self.hosts.get(), "links": links }));
                     waiting.frame(0.1);
                     if let Some(host) = self.host.borrow().clone() {
                         break host;
@@ -640,7 +645,7 @@ fn a_waiting_launch_takes_the_place_of_a_process_that_died() {
     next.until("the window that says so", |said| said["waits"] == true);
     // Its clock is where the one of the other was.
     next.an_hour_passes();
-    assert_eq!(next.settled(), json!({ "waits": true, "hosts": 0 }));
+    assert_eq!(next.settled(), json!({ "waits": true, "hosts": 0, "links": 0 }));
     owner.dies();
     next.until("the application in its place", |said| {
         said["hosts"] == 1 && opened_on(said, &asked) == 1 && shows_memory(said) && said["runs"] == 1
@@ -683,6 +688,8 @@ fn a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet() {
     next.until("the window that says so", |said| said["waits"] == true);
     arrived.recv_timeout(PATIENCE).expect("its folder is on its way");
     next.opens(MEMORY);
+    // The window ends with what is acted on, unless it has something else to bring by then.
+    next.until("its link", |said| said["links"] == 1);
     let taken = owner.take_launches().pop().expect("it arrived");
     assert_eq!(taken.launch, HandedLaunch { workspace: Some(asked.clone()), deep_links: Vec::new() });
     taken.receipt.acted();

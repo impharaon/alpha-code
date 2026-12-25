@@ -78,7 +78,8 @@ use codepuppy_platform::{
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
@@ -2099,8 +2100,8 @@ impl EngineLivePort for LiveConnection {
     }
 }
 
-/// Sends the prompts of the user, and knows by the time the engine has one whether the chat works
-/// outside the fence.
+/// Sends the prompts of the user, those that waited included, and knows by the time the engine has one whether the
+/// chat works outside the fence.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
@@ -2120,13 +2121,31 @@ impl PromptTransportPort for WatchedPrompts {
         self.connection.submit(submission)
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
-        self.connection.called(directory, name)
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
+        self.connection.called(directory, name, picked)
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
         self.prompted(submission);
         self.connection.call(submission, call)
+    }
+}
+
+impl EngineControlPort for WatchedPrompts {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        if let EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request {
+            lock(&self.known.sessions).prompted(session, tier.agent_name());
+        }
+        self.connection.control(request)
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        self.connection.settle_elicitation(reply)
     }
 }
 
@@ -2223,11 +2242,12 @@ impl EngineActivatorPort for ManagedEngineActivator {
         }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+        let watched = Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known });
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
-            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known }),
-            control: connection.clone(),
+            prompts: watched.clone(),
+            control: watched,
             approvals: connection.clone(),
             registration: Arc::new(registration),
             automation: connection,

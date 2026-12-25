@@ -107,10 +107,12 @@ pub fn prepare_submission(
 /// the one their message runs in, whatever an earlier message that was not sent after all left behind. `None`:
 /// the session has the right one, or nobody knows which that is.
 pub fn agent_to_select<'a>(submission: &'a PromptSubmissionSnapshot, current: Option<&str>) -> Option<&'a str> {
-    let of_tier = || {
-        let tier = submission.tier?;
-        // A session that was never given an agent works as the engine's own.
-        tier.agent_name().or_else(|| current.map(|_| ENGINE_AGENT))
-    };
+    let of_tier = || agent_of_tier(submission.tier?, current);
     submission.agent.as_deref().or_else(of_tier).filter(|agent| current != Some(*agent))
+}
+
+/// The agent that works in `tier` in a session that has `current`. One that was never given an agent works as the
+/// engine's own, so that is not named to it.
+pub fn agent_of_tier(tier: PermissionTier, current: Option<&str>) -> Option<&'static str> {
+    tier.agent_name().or_else(|| current.map(|_| ENGINE_AGENT))
 }

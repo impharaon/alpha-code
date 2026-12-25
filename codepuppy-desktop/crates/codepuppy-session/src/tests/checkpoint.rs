@@ -2,14 +2,19 @@
 
 use std::collections::BTreeSet;
 
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
+
 use super::timeline::{generation, live, mid, pid};
-use super::{key, session};
+use super::{ScriptedEngine, definite, dir, key, session};
+use crate::composer::mentioned_in;
+use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole, PartPayload,
-    TextPart, TimelineEvent,
+    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole,
+    PartPayload, TextPart, TimelineEvent,
 };
-use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, SessionTimeline};
+use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionTimeline};
 
 /// Two questions with their answers, as of event 10, with the chat taken back to `checkpoint`.
 fn history(checkpoint: Option<&str>) -> HistorySnapshot {
@@ -84,11 +89,11 @@ fn the_text_of_an_edited_message_is_in_the_composer_once_the_engine_took_the_cha
     compose(&mut sessions, &first);
     compose(&mut sessions, &second);
 
-    let asked = sessions.edit_message(&first, &mid("msg_3"));
+    let asked = sessions.edit_message(&first, &mid("msg_3"), address);
     let revert = EngineControl::Revert { session: session("ses_1"), message: mid("msg_3") };
     assert_eq!(asked, Some(revert.clone()));
     assert_eq!(draft(&sessions, &first), (String::from("half a thought"), 1), "nothing is given up before that");
-    assert_eq!(sessions.edit_message(&second, &mid("msg_1")), None, "one at a time");
+    assert_eq!(sessions.edit_message(&second, &mid("msg_1"), address), None, "one at a time");
 
     sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
     assert_eq!(draft(&sessions, &first), (String::from("第二个问题"), 0));
@@ -97,7 +102,156 @@ fn the_text_of_an_edited_message_is_in_the_composer_once_the_engine_took_the_cha
     compose(&mut sessions, &first);
     sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
     assert_eq!(draft(&sessions, &first).0, "half a thought");
-    assert_eq!(sessions.edit_message(&first, &mid("msg_3")), Some(revert));
+    assert_eq!(sessions.edit_message(&first, &mid("msg_3"), address), Some(revert));
+}
+
+fn answered(sessions: &mut SessionService, result: Result<(), ControlFailure>) {
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result }).unwrap();
+}
+
+fn address(path: &str) -> String {
+    format!("file:///repo/{path}")
+}
+
+/// The composer of `key` holds the text of the message `edited`, as the engine took the chat back to it.
+fn edits(sessions: &mut SessionService, key: &DraftKey, seq: u64, edited: &str) {
+    assert!(sessions.edit_message(key, &mid(edited), address).is_some());
+    answered(sessions, Ok(()));
+    event(sessions, seq, moved(Some(edited)));
+}
+
+fn types(sessions: &mut SessionService, key: &DraftKey, text: &str) {
+    sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+}
+
+/// What was in the composer waits while an old message is edited in its place.
+#[test]
+fn an_edit_that_is_taken_back_leaves_the_composer_as_it_was() {
+    let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let had = (String::from("half a thought"), 1);
+    // Nothing was made of the text of the message, also when another one was edited in between.
+    for path in [&["msg_3"][..], &["msg_3", "msg_1"][..]] {
+        let mut sessions = begin(None);
+        compose(&mut sessions, &first);
+        for (seq, message) in (11..).zip(path) {
+            edits(&mut sessions, &first, seq, message);
+        }
+        assert_eq!(draft(&sessions, &first).1, 0);
+        // The way back is there in every window of the chat.
+        assert!(sessions.undo_edit(&second).is_some());
+        answered(&mut sessions, Ok(()));
+        assert_eq!((draft(&sessions, &first), draft(&sessions, &second)), (had.clone(), (String::new(), 0)));
+        event(&mut sessions, 20, moved(None));
+        assert_eq!(draft(&sessions, &first), had, "once");
+    }
+
+    // An empty composer is empty again, and what was written meanwhile is behind what was there.
+    let mut sessions = begin(None);
+    edits(&mut sessions, &first, 11, "msg_3");
+    sessions.undo_edit(&first);
+    answered(&mut sessions, Ok(()));
+    assert_eq!(draft(&sessions, &first), (String::new(), 0));
+    compose(&mut sessions, &first);
+    edits(&mut sessions, &first, 12, "msg_3");
+    types(&mut sessions, &first, "第二个问题, better");
+    sessions.undo_edit(&first);
+    answered(&mut sessions, Ok(()));
+    assert_eq!(draft(&sessions, &first), (String::from("half a thought\n\n第二个问题, better"), 1));
+}
+
+/// The text of an old message goes on mentioning what it did. A file that only went beside it does not come back, and
+/// what the text names by itself was never picked.
+#[test]
+fn an_edited_message_mentions_the_files_it_did() {
+    let key = key(1, Some("ses_1"));
+    let mut history = history(None);
+    let file = |url: String, name: &str| HistoryPart {
+        id: pid(&format!("msg_3:{url}")),
+        payload: PartPayload::Attachment(AttachmentPart { mime: String::new(), url, filename: Some(name.into()) }),
+    };
+    let text = "read @docs/我的 a.md and @src/ but not @b.md";
+    history.messages[2].parts = vec![
+        HistoryPart { id: pid("msg_3:text"), payload: PartPayload::Text(TextPart { text: text.into() }) },
+        file(address("docs/我的 a.md"), "我的 a.md"),
+        file(address("src/"), "src"),
+        file(String::from("file:///elsewhere/b.md"), "b.md"),
+    ];
+    let mut sessions = SessionService::new();
+    read(&mut sessions, history);
+    compose(&mut sessions, &key);
+    edits(&mut sessions, &key, 11, "msg_3");
+    let written = |sessions: &SessionService| {
+        let draft = &sessions.snapshot().drafts[&key];
+        let mentions = mentioned_in(&draft.text, &draft.mentions).into_iter();
+        mentions.map(|(_, mention)| mention.written.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(written(&sessions), ["@docs/我的 a.md", "@src/"]);
+    assert!(sessions.undo_edit(&key).is_some());
+    answered(&mut sessions, Ok(()));
+    assert!(sessions.snapshot().drafts[&key].mentions.is_empty(), "they were of that text");
+}
+
+/// What waited for an edit is unsent as before once the edited message went out. While that one is refused it is
+/// still edited.
+#[test]
+fn what_waited_for_an_edit_is_there_again_once_the_message_went_out() {
+    let ids = SequentialIdMint::default();
+    let answers = [definite(DefiniteSendError::Conflict), PromptAdmission::Admitted];
+    let engine = ScriptedEngine::new(answers, ReconcileOutcome::Absent);
+    let key = key(1, Some("ses_1"));
+    let mut sessions = begin(None);
+    compose(&mut sessions, &key);
+    edits(&mut sessions, &key, 11, "msg_3");
+    types(&mut sessions, &key, "第二个问题, better");
+    for is_next in [(String::from("第二个问题, better"), 0), (String::from("half a thought"), 1)] {
+        sessions.submit_prompt(&key, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        assert_eq!(draft(&sessions, &key), is_next);
+    }
+}
+
+/// Nobody heard what became of taking it back: the chat says it. One the engine refused is still edited.
+#[test]
+fn an_edit_is_over_once_the_chat_is_at_its_end_again() {
+    let key = key(1, Some("ses_1"));
+    let mut sessions = begin(None);
+    compose(&mut sessions, &key);
+    edits(&mut sessions, &key, 11, "msg_3");
+    let edited = (String::from("第二个问题"), 0);
+    for (failure, seq) in [(ControlFailure::Refused, 12), (ControlFailure::EngineOffline, 13)] {
+        assert!(sessions.undo_edit(&key).is_some());
+        answered(&mut sessions, Err(failure));
+        event(&mut sessions, seq, moved(Some("msg_3")));
+        assert_eq!(draft(&sessions, &key), edited, "{failure}");
+    }
+    assert!(sessions.undo_edit(&key).is_some());
+    answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+    assert_eq!(draft(&sessions, &key), edited);
+    event(&mut sessions, 14, moved(None));
+    assert_eq!(draft(&sessions, &key), (String::from("half a thought"), 1));
+}
+
+/// What the engine says of the one chat changes nothing in another.
+#[test]
+fn an_edit_that_cannot_be_taken_back_leaves_those_of_other_chats() {
+    let (first, second) = (key(1, Some("ses_1")), key(1, Some("ses_2")));
+    let of_second = |sessions: &mut SessionService, seq, to| {
+        sessions.apply_live_event(session("ses_2"), live(1, seq, moved(to)));
+    };
+    let mut sessions = begin(None);
+    sessions.apply(Command::ApplyHistory { session: session("ses_2"), snapshot: history(None) }).unwrap();
+    compose(&mut sessions, &second);
+    assert!(sessions.edit_message(&second, &mid("msg_3"), address).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_2"), result: Ok(()) }).unwrap();
+    of_second(&mut sessions, 11, Some("msg_3"));
+    assert!(sessions.undo_edit(&second).is_some());
+    let unheard = Command::CheckpointAnswered { session: session("ses_2"), result: Err(ControlFailure::Unconfirmed) };
+    sessions.apply(unheard).unwrap();
+
+    edits(&mut sessions, &first, 11, "msg_3");
+    assert!(sessions.undo_edit(&first).is_some());
+    answered(&mut sessions, Err(ControlFailure::Refused));
+    of_second(&mut sessions, 12, None);
+    assert_eq!(draft(&sessions, &second), (String::from("half a thought"), 1));
 }
 
 /// The answer to an edit counts for the composer as it was when the edit was asked for. What was typed or
@@ -122,7 +276,7 @@ fn an_answer_that_comes_late_takes_nothing_that_was_written_since() {
         let mut sessions = begin(None);
         let key = key(1, Some("ses_1"));
         compose(&mut sessions, &key);
-        let asked = sessions.edit_message(&key, &mid("msg_3"));
+        let asked = sessions.edit_message(&key, &mid("msg_3"), address);
         write(&mut sessions, &key);
         let written = draft(&sessions, &key);
         assert_eq!(written.0, text);
@@ -131,7 +285,7 @@ fn an_answer_that_comes_late_takes_nothing_that_was_written_since() {
 
         // The chat is at the old message now. Asked for again, it is what the user wants in the composer.
         event(&mut sessions, 11, moved(Some("msg_3")));
-        assert_eq!(sessions.edit_message(&key, &mid("msg_3")), asked);
+        assert_eq!(sessions.edit_message(&key, &mid("msg_3"), address), asked);
         sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
         assert_eq!(draft(&sessions, &key), (String::from("第二个问题"), 0));
     }
@@ -143,20 +297,20 @@ fn an_edit_the_engine_did_not_do_leaves_the_composer_as_it_is() {
         let mut sessions = begin(None);
         let key = key(1, Some("ses_1"));
         compose(&mut sessions, &key);
-        assert!(sessions.edit_message(&key, &mid("msg_1")).is_some());
+        assert!(sessions.edit_message(&key, &mid("msg_1"), address).is_some());
         sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Err(failure) }).unwrap();
         assert_eq!(draft(&sessions, &key), (String::from("half a thought"), 1), "{failure}");
-        assert!(sessions.edit_message(&key, &mid("msg_1")).is_some(), "it can be asked for again");
+        assert!(sessions.edit_message(&key, &mid("msg_1"), address).is_some(), "it can be asked for again");
     }
 }
 
 #[test]
 fn only_what_the_user_wrote_is_edited() {
     let mut sessions = begin(None);
-    assert_eq!(sessions.edit_message(&key(1, Some("ses_1")), &mid("msg_2")), None, "an answer");
-    assert_eq!(sessions.edit_message(&key(1, Some("ses_1")), &mid("msg_9")), None, "nobody said it");
-    assert_eq!(sessions.edit_message(&key(1, Some("ses_2")), &mid("msg_1")), None, "it is of another chat");
-    assert_eq!(sessions.edit_message(&key(1, None), &mid("msg_1")), None);
+    assert_eq!(sessions.edit_message(&key(1, Some("ses_1")), &mid("msg_2"), address), None, "an answer");
+    assert_eq!(sessions.edit_message(&key(1, Some("ses_1")), &mid("msg_9"), address), None, "nobody said it");
+    assert_eq!(sessions.edit_message(&key(1, Some("ses_2")), &mid("msg_1"), address), None, "it is of another chat");
+    assert_eq!(sessions.edit_message(&key(1, None), &mid("msg_1"), address), None);
     assert!(sessions.snapshot().moving.is_empty());
 }
 

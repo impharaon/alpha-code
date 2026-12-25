@@ -21,10 +21,10 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::network::cloud::attachment::attachment_path;
 use codepuppy_session::composer::ENGINE_AGENT;
-use codepuppy_session::prompt::agent_to_select;
+use codepuppy_session::prompt::{agent_of_tier, agent_to_select};
 use codepuppy_session::{
     CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -350,10 +350,11 @@ impl EngineConnectionHandle {
                     }
                     agents.push(agent);
                 }
+                // By what it is it goes out.
+                PromptPartSnapshotV1::Call { .. } => {}
             }
         }
-        let delivery = if call.is_some() { PromptDelivery::Queue } else { submission.delivery };
-        let mut body = json!({ "text": texts.join("\n"), "delivery": delivery_name(delivery) });
+        let mut body = json!({ "text": texts.join("\n"), "delivery": delivery_name(submission.delivery) });
         match call {
             Some(SlashCall { kind: CallKind::Command, name, .. }) => body["name"] = json!(name),
             Some(SlashCall { kind: CallKind::Skill, name, .. }) => body["skills"] = json!([{ "id": name }]),
@@ -537,9 +538,14 @@ impl PromptTransportPort for EngineConnectionHandle {
         self.admit(submission, None)
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
         let folder = self.directories().to_engine(directory).map_err(|_| CallsUnread)?;
-        self.called_in(&folder, name).map_err(|_| CallsUnread)
+        self.called_in(&folder, name, picked).map_err(|_| CallsUnread)
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -620,6 +626,48 @@ impl EngineConnectionHandle {
         effect
     }
 
+    /// Sends a waiting message at once, in the tier it was asked for in. One that goes on waiting changes nothing.
+    fn send_now(&self, SendNow { session, item, tier, .. }: &SendNow) -> Effect {
+        let Some(tier) = tier else { return self.go_on_with(session, item) };
+        let read = self.effect(&EngineRequest::get(&["api", "session", session.as_str()]));
+        let Effect::Done(answer) = read else { return read };
+        let info = answer.json::<Value>().and_then(|mut answer| answer.get_mut("data").map(Value::take));
+        let info = info.unwrap_or_default();
+        let current = text(&info, "agent");
+        let Some(agent) = agent_of_tier(*tier, current).filter(|agent| current != Some(*agent)) else {
+            return self.go_on_with(session, item);
+        };
+        let route = ["api", "session", session.as_str(), "agent"];
+        let is_switched = self.effect(&EngineRequest::post(&route, &json!({ "agent": agent })));
+        if !matches!(is_switched, Effect::Done(_)) {
+            return is_switched;
+        }
+        let sent = self.go_on_with(session, item);
+        if !matches!(sent, Effect::Done(_)) {
+            self.take_back_agent(session, &info);
+        }
+        sent
+    }
+
+    /// Ends what the session does and goes on with `item`. First the end: a turn that `item` began, or that took it
+    /// in, would be ended with it. The engine refuses to change one that steers already or is in the chat by now,
+    /// and both go on as it is, so its inbox says what became of `item`.
+    fn go_on_with(&self, session: &SessionId, item: &InboxItemId) -> Effect {
+        let route = ["api", "session", session.as_str(), "interrupt"];
+        let ended = self.effect(&EngineRequest::post(&route, &json!({})).query("resume", "true"));
+        if !matches!(ended, Effect::Done(_)) {
+            return ended;
+        }
+        let steered = self.set_delivery(session, item.as_str(), PromptDelivery::Steer);
+        let steers = |entry: &Value| text(entry, "delivery") == Some(delivery_name(PromptDelivery::Steer));
+        let waits = |entry: &Value| text(entry, "id") == Some(item.as_str()) && !steers(entry);
+        match &steered {
+            Effect::Done(_) => steered,
+            _ if read_inbox(self, session).is_ok_and(|waiting| !waiting.iter().any(waits)) => ended,
+            _ => steered,
+        }
+    }
+
     fn set_delivery(&self, session: &SessionId, item: &str, delivery: PromptDelivery) -> Effect {
         let body = json!({ "delivery": delivery_name(delivery) });
         self.effect(&EngineRequest::patch(&["api", "session", session.as_str(), "inbox", item], &body))
@@ -655,9 +703,7 @@ impl EngineControlPort for EngineConnectionHandle {
         let effect = match request {
             EngineControl::Interrupt { session, .. } => self.interrupt(session),
             EngineControl::StopCommand { session, message } => self.stop_command(session, message),
-            EngineControl::SetDelivery { session, item, delivery } => {
-                self.set_delivery(session, InboxItemId::as_str(item), *delivery)
-            }
+            EngineControl::SendNow(request) => self.send_now(request),
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
             EngineControl::Rename { session, name } => self.rename(session, name),
             EngineControl::Delete { session } => self.delete(session),

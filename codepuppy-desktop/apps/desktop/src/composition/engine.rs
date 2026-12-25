@@ -1937,9 +1937,14 @@ impl PromptTransportPort for LazyEngine {
         self.with_engine(demand, submit).unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
         let demand = EngineDemand::user("conversation.send");
-        self.with_engine(demand, |engine| engine.prompts.called(directory, name)).unwrap_or(Err(CallsUnread))
+        self.with_engine(demand, |engine| engine.prompts.called(directory, name, picked)).unwrap_or(Err(CallsUnread))
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -2001,7 +2006,7 @@ impl EngineControlPort for LazyEngine {
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
-            | EngineControl::SetDelivery { .. }
+            | EngineControl::SendNow(_)
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {
                 let demand = EngineDemand::user("conversation.control");

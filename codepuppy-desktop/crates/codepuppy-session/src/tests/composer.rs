@@ -169,7 +169,9 @@ fn a_pick_replaces_the_word_that_asked_for_it() {
     let picks = |text: &str, offer: &Offer| pick(text, offer, address).unwrap();
     let command = &folder().commands[1];
     let picked = picks("/dep", &Offer::Command(command.clone()));
-    assert_eq!((picked.text.as_str(), picked.mention, picked.then), ("/deploy ", None, Then::Type));
+    let of = Mentioned::Called { kind: CallKind::Command };
+    assert_eq!((picked.text.as_str(), picked.then), ("/deploy ", Then::Type));
+    assert_eq!(picked.mention, Some(Mention { written: String::from("/deploy"), of }));
 
     let file = Offer::File { path: String::from("src/a b.rs") };
     let picked = picks("看 @src", &file);
@@ -196,7 +198,8 @@ fn a_pick_replaces_the_word_that_asked_for_it() {
     assert_eq!((picked.text.as_str(), picked.then), ("", Then::ManageAgents));
 }
 
-/// An engine whose folder has a skill `pdf` and a command `deploy`, and which writes down how it was asked.
+/// An engine whose folder has a skill `pdf`, a command `deploy` and one of each called `review`, and which writes
+/// down how it was asked.
 #[derive(Default)]
 struct Naming {
     heard: Mutex<Vec<String>>,
@@ -208,11 +211,17 @@ impl PromptTransportPort for Naming {
         PromptAdmission::Admitted
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
         assert_eq!(directory, &dir());
         Ok(match name {
             "pdf" => Some(CallKind::Skill),
             "deploy" => Some(CallKind::Command),
+            "review" => picked.or(Some(CallKind::Skill)),
             _ => None,
         })
     }
@@ -243,6 +252,36 @@ fn a_name_the_folder_has_is_called_and_any_other_text_is_sent_as_it_is() {
     assert_eq!(heard, expected);
 }
 
+/// What the user picked runs, also when it was changed for the other one of its name, taken out and written again,
+/// or kept while the application was closed. A name that nobody picked goes the way of every typed one.
+#[test]
+fn what_was_picked_is_called_among_several_of_one_name() {
+    let (engine, ids) = (Naming::default(), SequentialIdMint::default());
+    let mut sessions = SessionService::new();
+    let chat = key(1, Some("ses_1"));
+    let pick = |origin| {
+        let offer = Offer::Command(FolderCommand { name: String::from("review"), description: None, origin });
+        pick("/rev", &offer, str::to_owned).unwrap()
+    };
+    let (command, skill) = (pick(CommandOrigin::Project), pick(CommandOrigin::Skill));
+    let edit = |text: &str| Command::EditDraft { key: chat.clone(), text: text.to_owned() };
+    let mut send = |steps: Vec<Command>| {
+        for step in steps {
+            sessions.apply(step).unwrap();
+        }
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+        engine.heard.lock().unwrap().pop().unwrap()
+    };
+    let picks = |picked: &Picked| Command::PickOffer { key: chat.clone(), picked: picked.clone() };
+    assert_eq!(send(vec![picks(&command), edit("/review the plan")]), "Command review(the plan)");
+    assert_eq!(send(vec![picks(&skill), edit("/review the plan")]), "Skill review(the plan)");
+    assert_eq!(send(vec![picks(&skill), picks(&command)]), "Command review()", "the last pick");
+    assert_eq!(send(vec![picks(&command), edit(""), edit("/review it")]), "Command review(it)", "it is back");
+    assert_eq!(send(vec![picks(&command), edit("/deploy it")]), "Command deploy(it)");
+    assert_eq!(send(vec![edit("/review it")]), "Skill review(it)", "nobody picked it");
+    assert_eq!(send(vec![picks(&command), edit("the /review")]), "the /review");
+}
+
 /// An engine that runs a command, loses every answer about it and says of its chat what it is told to say.
 struct Losing {
     /// How often it ran, and with which look at its chat it was looked for.
@@ -256,7 +295,7 @@ impl PromptTransportPort for Losing {
         panic!("{:?} is a command", submission.text)
     }
 
-    fn called(&self, _: &CanonicalDirectory, _: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(&self, _: &CanonicalDirectory, _: &str, _: Option<CallKind>) -> Result<Option<CallKind>, CallsUnread> {
         Ok(Some(CallKind::Command))
     }
 
@@ -341,43 +380,45 @@ fn on_its_way(chat: &DraftKey, text: &str) -> (SessionService, MessageId) {
     (sessions, message)
 }
 
-/// The engine takes no id with a command. The message it makes proves that it went out, however long its answer
-/// takes, and one whose answer is lost is found in the chat behind what that had before.
+/// The engine takes no id with a command, and a chat gets messages from others too: a subagent that is done, another
+/// command. None of them says that this one went out. Its answer does, and one without an answer is looked for.
 #[test]
-fn the_message_a_command_makes_settles_it() {
+fn only_its_answer_says_what_became_of_a_command() {
     let chat = key(1, Some("ses_1"));
     let echo = |id: &str| TimelineEvent::MessageStarted { message_id: mid(id), role: MessageRole::User, turn_id: None };
     let user = |id: &str| message(id, MessageRole::User, Vec::new());
-    let ours = "msg_00000000abcd_0000000000000001_000000000001";
+    let read = |sessions: &mut SessionService, ids: &[&str]| {
+        let snapshot = history(1, 1, ids.iter().map(|id| user(id)).collect(), HistoryExecution::Idle);
+        sessions.apply_history(session("ses_1"), snapshot).unwrap();
+    };
     let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
     assert_eq!(sessions.snapshot().call_in(&session("ses_1")).map(|call| &call.submission.message_id), Some(&sent));
-    let before = history(1, 1, vec![user("msg_old")], HistoryExecution::Idle);
-    sessions.apply_history(session("ses_1"), before).unwrap();
-    for id in ["msg_old", ours] {
-        sessions.apply_live_event(session("ses_1"), live(1, 2, echo(id)));
-        assert!(sessions.snapshot().call_in(&session("ses_1")).is_some(), "{id} is not of the command");
-    }
-    sessions.apply_live_event(session("ses_1"), live(1, 3, echo("msg_run")));
-    assert!(sessions.snapshot().submissions.is_empty() && !sessions.snapshot().drafts.contains_key(&chat));
-    let late = sessions.settle_prompt_submission(&sent, ambiguous(AmbiguousCause::Transport).into());
-    assert!(matches!(late, Ok(SubmitOutcome::Admitted { .. })), "{late:?}");
+    read(&mut sessions, &["msg_old"]);
+    sessions.apply_live_event(session("ses_1"), live(1, 2, echo("msg_notice")));
+    assert!(sessions.snapshot().call_in(&session("ses_1")).is_some(), "it is still on its way");
+    assert_eq!(sessions.take_lost(), []);
+    let outcome = sessions.settle_prompt_submission(&sent, definite(DefiniteSendError::InvalidRequest).into());
+    assert!(matches!(outcome, Ok(SubmitOutcome::Rejected { .. })), "{outcome:?}");
+    assert_eq!(sessions.snapshot().drafts[&chat].text, "/deploy now", "it is there to be sent again");
 
-    for (messages, is_found) in
-        [(vec!["msg_old"], false), (vec!["msg_old", ours], false), (vec!["msg_old", ours, "msg_run"], true)]
-    {
-        let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
-        let command =
-            SentCommand { name: String::from("deploy"), messages: ["msg_old".to_owned()].into(), ..Default::default() };
-        let receipt = PromptReceipt {
-            probed: Some(ReconcileOutcome::StillUnknown),
-            command: Some(command),
-            ..ambiguous(AmbiguousCause::Transport).into()
-        };
-        sessions.settle_prompt_submission(&sent, receipt).unwrap();
-        let snapshot = history(1, 1, messages.iter().map(|id| user(id)).collect(), HistoryExecution::Idle);
-        sessions.apply_history(session("ses_1"), snapshot).unwrap();
-        assert_eq!(sessions.snapshot().submissions.is_empty(), is_found, "{messages:?}");
-    }
+    let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
+    let command = SentCommand { name: String::from("deploy"), ..SentCommand::default() };
+    let unheard = PromptReceipt {
+        probed: Some(ReconcileOutcome::StillUnknown),
+        command: Some(command),
+        ..ambiguous(AmbiguousCause::Transport).into()
+    };
+    sessions.settle_prompt_submission(&sent, unheard).unwrap();
+    assert_eq!(sessions.take_lost(), []);
+    read(&mut sessions, &["msg_old"]);
+    assert_eq!((sessions.take_lost(), sessions.take_lost()), (vec![sent.clone()], Vec::new()), "asked for once");
+    sessions.apply_live_event(session("ses_2"), live(1, 2, echo("msg_run")));
+    assert_eq!(sessions.take_lost(), [], "another chat says nothing about it");
+    sessions.apply_live_event(session("ses_1"), live(1, 2, echo("msg_run")));
+    assert_eq!(sessions.take_lost(), std::slice::from_ref(&sent));
+    assert_eq!(sessions.snapshot().unsettled().count(), 1, "until it is found");
+    sessions.settle_reconcile_probe(&sent, ReconcileOutcome::Accepted).unwrap();
+    assert!(sessions.snapshot().submissions.is_empty() && !sessions.snapshot().drafts.contains_key(&chat));
 }
 
 /// What a command made is what the user sent as that command. What the chat had before it, what another chat has

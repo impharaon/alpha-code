@@ -3029,7 +3029,7 @@ mod tests {
         let after = prompts[index].parts.iter().skip_while(|part| !files(part));
         let texts = after.clone().filter_map(|part| match part {
             PromptPartSnapshotV1::Text { text } => Some(text.clone()),
-            PromptPartSnapshotV1::File { .. } | PromptPartSnapshotV1::Agent { .. } => None,
+            _ => None,
         });
         (after.filter(files).count(), texts.collect())
     }

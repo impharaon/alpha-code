@@ -274,14 +274,11 @@ fn the_dock_queues_steers_and_stops_while_a_turn_runs() {
         let intent = press(&mut rt, key).unwrap();
         assert_eq!(intent_action(&props, intent), Some(FeatureAction::SendWith(delivery)));
     }
-    // A queued follow-up can steer the running turn; one already steering asks for nothing.
+    // Any queued follow-up can be sent at once or withdrawn, steering or not.
     assert_eq!(element(&rt, "conversation/queue").label.as_deref(), Some("已排队，当前回答结束后发送"));
-    let steer = press(&mut rt, &action_list_key("conversation/queue", 0, "steer")).unwrap();
-    assert_eq!(intent_action(&props, steer), Some(FeatureAction::SteerQueued(InboxItemId::new("in_1").unwrap())));
-    let steered = press(&mut rt, &action_list_key("conversation/queue", 1, "steer")).unwrap();
-    assert_eq!(intent_action(&props, steered), None);
-    // Any queued follow-up can be withdrawn, steering or not.
     for (entry, id) in [(0, "in_1"), (1, "in_2")] {
+        let now = press(&mut rt, &action_list_key("conversation/queue", entry, "steer")).unwrap();
+        assert_eq!(intent_action(&props, now), Some(FeatureAction::SteerQueued(InboxItemId::new(id).unwrap())));
         let cancel = press(&mut rt, &action_list_key("conversation/queue", entry, "cancel")).unwrap();
         assert_eq!(intent_action(&props, cancel), Some(FeatureAction::CancelQueued(InboxItemId::new(id).unwrap())));
     }
@@ -301,12 +298,13 @@ fn the_dock_queues_steers_and_stops_while_a_turn_runs() {
     let idle = ViewProps { execution: ExecutionView::Idle, ..props };
     let tree = view(&idle);
     assert!(tree.find("conversation/stop").is_none() && tree.find("conversation/send-steer").is_none());
-    assert_eq!(intent_action(&idle, UiIntent::Choose { listbox: "conversation/queue", index: 0 }), None);
-    assert_eq!(
-        intent_action(&idle, UiIntent::Choose { listbox: "conversation/queue", index: 1 }),
-        Some(FeatureAction::CancelQueued(InboxItemId::new("in_1").unwrap())),
-        "an idle session can still withdraw what it queued"
-    );
+    // What a stop left waiting is sent or withdrawn all the same.
+    let first = InboxItemId::new("in_1").unwrap();
+    for (index, action) in
+        [FeatureAction::SteerQueued(first.clone()), FeatureAction::CancelQueued(first)].into_iter().enumerate()
+    {
+        assert_eq!(intent_action(&idle, UiIntent::Choose { listbox: "conversation/queue", index }), Some(action));
+    }
 }
 
 #[test]

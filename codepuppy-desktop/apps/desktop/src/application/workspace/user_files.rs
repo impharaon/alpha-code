@@ -4,7 +4,7 @@
 //! the system runs on the folder lane.
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder, save_bytes};
 use codepuppy_preview::opens_in_editor;
 use codepuppy_workspace::{LinkTarget, link_target};
 use feature_workspace::FolderChoiceView;
@@ -245,13 +245,15 @@ impl HostCore {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Reveal)
     }
 
-    /// Asks where a copy of the file at `path` goes, when there is one to copy.
+    /// Asks where a copy of the file at `path` goes, when there is one to copy: the file, or what `window`
+    /// typed in it and did not save.
     pub(super) fn save_copy(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         let (file, disk) = (self.file_in(window, path)?, self.workspace.disk.clone());
+        let is_typed = self.own::<WorkspaceScope>().unsaved(window, &file).is_some();
         let look = move || -> Settle<WorkspaceScope> {
-            let found = real_file(&disk, &file);
+            let found = if is_typed { Ok(()) } else { real_file(&disk, &file).map(drop) };
             Box::new(move |_, _, effects| match found {
-                Ok(_) => {
+                Ok(()) => {
                     let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();
                     effects.raise(HostEffect::AskSystem { window, ask: SystemAsk::SaveCopy { file, name } });
                     None
@@ -260,6 +262,19 @@ impl HostCore {
             })
         };
         Ok(self.submit(Job::on(LaneName::Folder, look).asked_in(window))?)
+    }
+
+    /// Puts a copy of `file` where the user wants it, with what `window` shows of it.
+    fn copy_to(&mut self, window: WindowId, file: DraftKey, place: CopyPlace) -> Result<(), HostError> {
+        let Some(text) = self.own::<WorkspaceScope>().unsaved(window, &file) else {
+            return self.hand_on(file, window, HandOn::CopyTo(place));
+        };
+        let write = move || -> Settle<WorkspaceScope> {
+            let written = save_bytes(&text, &place).err();
+            let refusal = written.map(|failure| HostError::OperationRefused(HandOn::CopyTo(place).refusal(failure)));
+            Box::new(move |_, _, _| refusal)
+        };
+        Ok(self.submit(Job::on(LaneName::Folder, write).asked_in(window))?)
     }
 
     /// Opens what the link in a chat of `window` names: the browser, the preview or nothing.
@@ -373,7 +388,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let done = match place {
             Ok(None) => return,
-            Ok(Some(place)) => core.hand_on(file, window, HandOn::CopyTo(CopyPlace::chosen_now(place))),
+            Ok(Some(place)) => core.copy_to(window, file, CopyPlace::chosen_now(place)),
             Err(_) => Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceFileCopyFailed)),
         };
         if let Err(error) = done {

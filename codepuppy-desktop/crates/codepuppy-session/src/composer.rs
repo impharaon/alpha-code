@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use codepuppy_contracts::session::CallKind;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 use serde::{Deserialize, Serialize};
 
@@ -336,12 +337,21 @@ pub enum Mentioned {
         url: String,
         name: String,
     },
+    /// What the text calls, which may not be the only one of its name.
+    Called {
+        kind: CallKind,
+    },
 }
 
 /// Which of `mentions` the reader of `text` sees in it, each with where. A name counts where it stands whole:
 /// `@notes.md.txt` is no mention of `notes.md`. Of several things of one name as many count as the text has places
-/// for, those that were picked last.
+/// for, those that were picked last. What it [calls](slash_call) has one place.
 pub fn mentioned_in<'a>(text: &str, mentions: &'a [Mention]) -> Vec<(usize, &'a Mention)> {
+    let name = slash_call(text).map(|(name, _)| name);
+    let is_called = |mention: &&Mention| {
+        matches!(mention.of, Mentioned::Called { .. }) && name.is_some() && mention.written.strip_prefix('/') == name
+    };
+    let called = mentions.iter().rfind(is_called).map(|mention| (text.len() - text.trim_start().len(), mention));
     let mut places: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut from = 0;
     while let Some(at) = text[from..].find('@').map(|at| from + at) {
@@ -359,7 +369,7 @@ pub fn mentioned_in<'a>(text: &str, mentions: &'a [Mention]) -> Vec<(usize, &'a 
         let shown = places.len().min(of_name(mentions, &mention.written));
         Some((*places.get(shown.checked_sub(later + 1)?)?, mention))
     };
-    mentions.iter().enumerate().filter_map(place).collect()
+    called.into_iter().chain(mentions.iter().enumerate().filter_map(place)).collect()
 }
 
 /// Whether a name that `rest` comes after is over there. A stop or a comma behind it is not of the name.
@@ -389,9 +399,29 @@ pub fn mention_parts(text: &str, mentions: &[Mention]) -> Vec<PromptPartSnapshot
                 url: url.clone(),
                 filename: Some(name.clone()),
             },
+            Mentioned::Called { kind } => PromptPartSnapshotV1::Call { kind: *kind },
         }
     };
     mentioned_in(text, mentions).into_iter().map(part).collect()
+}
+
+/// Which of the `files` of a message, each with its address and its name, its `text` mentions, as [`pick`] had them
+/// written. `address` is the address of a file by its path in the folder.
+pub fn files_named_in<'a>(
+    text: &str,
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    address: impl Fn(&str) -> String,
+) -> Vec<Mention> {
+    let ends_in = |name: &str| text.match_indices(name).map(|(at, _)| at + name.len()).collect::<Vec<_>>();
+    let mention = |(url, name): (&str, &str)| {
+        // The name of a folder has a line behind it.
+        let ends = ends_in(name).into_iter().chain(ends_in(&format!("{name}/"))).collect::<Vec<_>>();
+        let starts = text.match_indices('@').map(|(at, _)| at);
+        let places = starts.flat_map(|at| ends.iter().filter(move |end| at < **end).map(move |end| &text[at..*end]));
+        let written = places.into_iter().find(|written| address(&written[1..]) == url)?.to_owned();
+        Some(Mention { written, of: Mentioned::File { url: url.to_owned(), name: name.to_owned() } })
+    };
+    files.into_iter().filter_map(mention).collect()
 }
 
 /// What a pick makes of the text, and what it does besides.
@@ -425,7 +455,15 @@ pub fn pick(text: &str, offer: &Offer, address: impl Fn(&str) -> String) -> Opti
     };
     let turned = |name: &str, on: bool| Then::WorkAs(String::from(if on { ENGINE_AGENT } else { name }));
     Some(match offer {
-        Offer::Command(command) => Picked { text: format!("/{} ", command.name), mention: None, then: Then::Type },
+        Offer::Command(command) => {
+            let kind = match command.origin {
+                CommandOrigin::Skill => CallKind::Skill,
+                CommandOrigin::Builtin | CommandOrigin::Project | CommandOrigin::Connector => CallKind::Command,
+            };
+            let written = format!("/{}", command.name);
+            let text = format!("{written} ");
+            Picked { text, mention: Some(Mention { written, of: Mentioned::Called { kind } }), then: Then::Type }
+        }
         Offer::ManageAgents => does(Then::ManageAgents),
         Offer::Attach => does(Then::Attach),
         Offer::OpenTerminal => does(Then::OpenTerminal),
@@ -458,15 +496,6 @@ fn without_question(text: &str) -> String {
         Some(Asked::Command { .. }) => String::new(),
         None => text.to_owned(),
     }
-}
-
-/// What a message calls by the name after its `/`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CallKind {
-    /// The model reads it, and what is said to it is the message.
-    Skill,
-    /// The engine makes the message of it.
-    Command,
 }
 
 /// A message that calls something instead of being sent as it was written.

@@ -4,17 +4,21 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use codepuppy_contracts::entities::InboxItemId;
 use codepuppy_contracts::entities::{MessageId, SessionId};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{
-    DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
 
-use super::{ambiguous, definite, dir, key};
+use super::timeline::live;
+use super::{ambiguous, definite, dir, key, session};
 use crate::composer::{Mention, Mentioned, Picked, Then};
+use crate::dock::{InboxEvent, QueuedPrompt};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome};
+use crate::timeline::{MessageRole, TimelineEvent};
 use crate::{AttachmentRef, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 
 /// The user types `text` behind what the composer of `key` shows.
@@ -109,6 +113,58 @@ fn what_does_not_arrive_is_in_the_composer_before_what_was_typed_since() {
     assert_eq!(shown(&sessions, &chat), "said\n\nnext", "no engine came up for it");
 }
 
+/// The chat shows what left the composer until the engine reports it: one that is not handed over yet waits, and so
+/// does whatever has the turn that runs or another message before it.
+#[test]
+fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
+    let shows = |sessions: &SessionService, chat: &DraftKey| {
+        let sent = sessions.snapshot().on_its_way(chat).into_iter();
+        sent.map(|sent| (sent.said.text.clone(), sent.waits)).collect::<Vec<_>>()
+    };
+    let of = |text: &str, waits| (text.to_owned(), waits);
+    let ids = SequentialIdMint::default();
+    let (mut sessions, chat) = (SessionService::new(), key(1, Some("ses_1")));
+    let send = |sessions: &mut SessionService, text| {
+        types(sessions, &chat, text);
+        press(sessions, &chat, &ids)
+    };
+    let first = send(&mut sessions, "one");
+    assert_eq!(shows(&sessions, &chat), [of("one", true)], "no engine has it");
+    let message = first.submission().message_id.clone();
+    sessions.begin_prompt_submission(first);
+    assert_eq!(shows(&sessions, &chat), [of("one", false)]);
+    let second = send(&mut sessions, "two");
+    let later = second.submission().message_id.clone();
+    sessions.begin_prompt_submission(second);
+    assert_eq!(shows(&sessions, &chat), [of("one", false), of("two", true)]);
+
+    let heard = |sessions: &mut SessionService, seq, event| {
+        sessions.apply_live_event(session("ses_1"), live(1, seq, event));
+    };
+    let echo = TimelineEvent::MessageStarted { message_id: message, role: MessageRole::User, turn_id: None };
+    heard(&mut sessions, 1, echo);
+    assert_eq!(shows(&sessions, &chat), [of("two", false)]);
+    heard(&mut sessions, 2, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(shows(&sessions, &chat), [of("two", true)], "the turn that runs comes before it");
+    let queued = QueuedPrompt {
+        id: InboxItemId::new(later.as_str()).unwrap(),
+        text: String::from("two"),
+        delivery: PromptDelivery::Queue,
+    };
+    heard(&mut sessions, 3, TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued }));
+    assert_eq!(shows(&sessions, &chat), [], "it stands in the queue of the engine");
+
+    // The engine answers a command when that is done, and calls its message as it likes.
+    let mut sessions = SessionService::new();
+    let command = send(&mut sessions, "/deploy now");
+    sessions.begin_prompt_submission(command);
+    assert_eq!(shows(&sessions, &chat), [of("/deploy now", false)]);
+    heard(&mut sessions, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(shows(&sessions, &chat), [], "the turn that runs is its own");
+    let _next = send(&mut sessions, "then this");
+    assert_eq!(shows(&sessions, &chat), [of("then this", true)]);
+}
+
 /// Adding, taking away and replacing are what a page asks of a draft; nobody else writes its text.
 #[test]
 fn a_draft_is_written_by_adding_taking_away_and_replacing() {
@@ -140,7 +196,7 @@ fn what_comes_back_is_in_the_order_it_was_said() {
         });
         let on_its_way = |sessions: &SessionService| {
             let sent = sessions.snapshot().on_its_way(&chat).into_iter();
-            sent.map(|(_, said)| said.text.clone()).collect::<Vec<_>>()
+            sent.map(|sent| sent.said.text.clone()).collect::<Vec<_>>()
         };
         types(&mut sessions, &chat, "three");
         assert_eq!(on_its_way(&sessions), ["one", "two"]);

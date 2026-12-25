@@ -527,7 +527,7 @@ pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
 /// The messages of the chat of `window` the engine did not say it has yet.
 pub fn on_its_way(host: &DesktopHost, window: WindowId) -> Vec<String> {
     let (session, key) = (host.session_snapshot(), host.draft_key(window).unwrap());
-    session.on_its_way(&key).into_iter().map(|(_, sent)| sent.text.clone()).collect()
+    session.on_its_way(&key).into_iter().map(|sent| sent.said.text.clone()).collect()
 }
 
 /// Lets queued settings writes and memory jobs land and redraws, as the window's poll would.

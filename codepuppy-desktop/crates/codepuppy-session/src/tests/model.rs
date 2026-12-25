@@ -200,7 +200,7 @@ fn a_late_answer_settles_the_chat_it_is_for_and_not_the_next_new_chat() {
             };
             assert_eq!(is_untouched(&sessions, &slot), Ok(()));
             let on_its_way: Vec<_> =
-                sessions.snapshot().on_its_way(&bound).iter().map(|(_, said)| &said.text).collect();
+                sessions.snapshot().on_its_way(&bound).iter().map(|sent| &sent.said.text).collect();
             assert_eq!(on_its_way, ["one"]);
             assert_eq!(sessions.snapshot().chats_in(&dir(), "one").len(), 1, "it can be gone back to");
 

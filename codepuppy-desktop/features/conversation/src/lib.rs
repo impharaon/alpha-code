@@ -372,13 +372,15 @@ pub struct QueuedPromptView {
     pub delivery: PromptDelivery,
 }
 
-/// The message that is on its way to the engine. The page shows it as the last question at once.
+/// A message that is on its way to the engine. The page shows it as a question of the chat at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendingView {
     /// The id it will have in the chat.
     pub message: MessageId,
     pub text: String,
     pub attachments: Vec<AttachmentChipView>,
+    /// Something comes before it.
+    pub waits: bool,
 }
 
 /// The chat was taken back to one of its messages.
@@ -558,7 +560,8 @@ pub struct ViewProps {
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     pub execution: ExecutionView,
-    pub sending: Option<SendingView>,
+    /// In the order they were sent.
+    pub sending: Vec<SendingView>,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
     pub checkpoint: Option<CheckpointView>,
@@ -622,7 +625,7 @@ impl ViewProps {
             turns: BTreeMap::new(),
             newest: None,
             execution: ExecutionView::Idle,
-            sending: None,
+            sending: Vec::new(),
             queued: Vec::new(),
             checkpoint: None,
             moving: false,
@@ -675,7 +678,7 @@ impl ViewProps {
 
     /// Whether the page only greets: there is no chat yet.
     fn is_first(&self) -> bool {
-        self.session.is_none() && self.total_rows == 0 && self.sending.is_none()
+        self.session.is_none() && self.total_rows == 0 && self.sending.is_empty()
     }
 
     /// The rows of the chat the page has.
@@ -900,7 +903,7 @@ fn checkpoint_line(checkpoint: &CheckpointView, is_moving: bool) -> DockLine {
 fn notice(props: &ViewProps) -> Option<ChatNotice> {
     let name = props.title.clone().map_or(ChoiceLabel::from(Message::ConversationUntitled), ChoiceLabel::from);
     Some(match props.history {
-        _ if !props.timeline.is_empty() || props.sending.is_some() => return None,
+        _ if !props.timeline.is_empty() || !props.sending.is_empty() => return None,
         // What was said is about to arrive.
         HistoryView::Known if props.newest.is_some() && props.checkpoint.is_none() => return None,
         HistoryView::Known => ChatNotice::new("conversation/begins", name).hint(Message::ConversationEmptyHint),

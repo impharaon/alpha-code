@@ -327,6 +327,8 @@ fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
         assert!(run.shows(HELD), "{text}: the window says that it waits");
         run.rt.invalidate();
         run.rt.frame(0.1);
+        let in_the_chat = run.rt.elements().iter().filter(|info| info.text.as_deref() == Some(text)).count();
+        assert_eq!((run.draft().as_str(), in_the_chat), ("", 1), "{text}: it stands in the chat");
         press_only(&mut run.rt, STOP);
         assert!(!run.shows(HELD) && !run.shows(STOP), "{text}: taken back");
         starts.open();

@@ -492,7 +492,7 @@ fn a_chat_begins_with_what_its_first_command_asks() {
     let chat = key(1, Some(begun.as_str()));
     assert_eq!(sessions.snapshot().latest_submission(&chat).map(|record| &record.submission.message_id), Some(&sent));
     let on_its_way = sessions.snapshot().on_its_way(&chat);
-    assert_eq!(on_its_way.iter().map(|(_, said)| said.text.as_str()).collect::<Vec<_>>(), ["/deploy now"]);
+    assert_eq!(on_its_way.iter().map(|sent| sent.said.text.as_str()).collect::<Vec<_>>(), ["/deploy now"]);
 }
 
 /// A prompt that is held back before the engine is no submission, unless it went out before: that it may have

@@ -72,7 +72,8 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
     let starts: Vec<usize> = starts(rows).collect();
     let ends = starts.iter().skip(1).copied().chain([rows.len()]);
     // Only the last turn of a chat goes on, and it is only here when the page has the end of the chat.
-    let has_end = props.rows().end >= props.total_rows && props.sending.is_none();
+    // A message that waits comes after it.
+    let has_end = props.rows().end >= props.total_rows && props.sending.iter().all(|sending| sending.waits);
     // A chat begins without a line. What stands before the first row here ended with another question.
     let is_first = |start: usize| start == 0 && props.rows().start == 0;
     let unknown = TurnView::default();
@@ -83,7 +84,10 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
         turn(rows, facts, going, props.moving, is_first(*start), catalog)
     });
     let turns: Vec<Node> = turns.collect();
-    let sending = props.sending.as_ref().map(|sending| begun(sending, at(props), props.total_rows == 0, catalog));
+    let sending = props.sending.iter().enumerate().map(|(index, sending)| {
+        let going = (!sending.waits).then(|| at(props));
+        begun(sending, going, index == 0 && props.total_rows == 0, catalog)
+    });
     turns.into_iter().chain(sending).collect()
 }
 
@@ -146,16 +150,19 @@ fn at(props: &ViewProps) -> Going {
     }
 }
 
-/// The turn of a message that is on its way: it looks like one that has just begun.
-fn begun(sending: &SendingView, going: Going, is_first: bool, catalog: &I18nCatalog) -> Node {
+/// The turn of a message that is on its way: it looks like one that has just begun, or says that it waits.
+fn begun(sending: &SendingView, going: Option<Going>, is_first: bool, catalog: &I18nCatalog) -> Node {
     let key = turn_key(&sending.message);
     // The engine calls the text of a message like this, so the bubble stays when it arrives.
     let text = keyed("item", &format!("{}:text:0", sending.message));
     let files = sending.attachments.iter().enumerate();
     let files = files.map(|(index, file)| chip(format!("{text}:file-{index}"), file).sent().into());
-    let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect());
-    let course = Course { going: Some(going), is_answering: false, has_failed: false, time: TimeView::default() };
-    let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
+    let waits = sending.waits.then_some(Message::ConversationWaitsToGo);
+    let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect()).meta(waits);
+    let steps = going.and_then(|going| {
+        let course = Course { going: Some(going), is_answering: false, has_failed: false, time: TimeView::default() };
+        steps::node(format!("{key}:steps"), &[], course, catalog)
+    });
     let nodes = again(&key, is_first, None, catalog).into_iter().chain([question.into()]).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
 }

@@ -385,8 +385,9 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
     assert!(element(&rt, CUT_OFF).role == "status" && shows(&rt, "这一轮已中断，发条消息就能接着做"));
     assert_eq!(does(&mut rt, &page, SEND), Some(FeatureAction::Send));
     assert!(find(&rt, STOP).is_none() && find(&rt, READ_AGAIN).is_none());
-    let next = SendingView { message: message("msg_2"), text: text("接着做"), attachments: Vec::new() };
-    let sent = ViewProps { sending: Some(next), submission: SubmissionState::Sending, ..page };
+    let next =
+        SendingView { message: message("msg_2"), text: text("接着做"), attachments: Vec::new(), waits: false };
+    let sent = ViewProps { sending: vec![next], submission: SubmissionState::Sending, ..page };
     assert!(find(&runtime(&sent), CUT_OFF).is_none(), "the next one is not cut off");
 
     // While another one is still tried there is nothing to press.
@@ -408,16 +409,18 @@ fn a_chat_without_its_engine_says_how_it_goes_on() {
 #[test]
 fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     let attachments = vec![AttachmentChipView { name: text("报价.csv"), status: ChipStatus::Plain }];
-    let sending =
-        SendingView {
-            message: message("msg_new"), text: text("改成从配置读取"), attachments: attachments.clone()
-        };
+    let sending = SendingView {
+        message: message("msg_new"),
+        text: text("改成从配置读取"),
+        attachments: attachments.clone(),
+        waits: false,
+    };
     let draft = ViewProps {
         draft: text("改成从配置读取"),
         attachments,
         submission: SubmissionState::Sending,
         newest: Some(text("msg_new")),
-        sending: Some(sending),
+        sending: vec![sending],
         ..ViewProps::new(None)
     };
     let rt = runtime(&draft);
@@ -656,6 +659,35 @@ fn the_whole_answer_of_a_turn_is_copied() {
     assert_eq!(copied(vec![asked("msg_1", "建个文件夹")]), None, "nothing was made");
 }
 
+/// What is sent while the engine starts or a turn runs stands in the chat with its text and says that it waits. The
+/// turn that runs goes on.
+#[test]
+fn a_message_that_waits_stands_in_the_chat_and_says_so() {
+    let waiting = |number: usize| SendingView {
+        message: message(&format!("msg_{number}")),
+        text: format!("第 {number} 条"),
+        attachments: Vec::new(),
+        waits: true,
+    };
+    let bubble = |page: &ViewProps, number: usize| {
+        let key = item_key(&PartId::new(format!("msg_{number}:text:0")).unwrap());
+        let bubble = view(page).component::<codepuppy_ui::components::QuestionBubble>(&key).unwrap().clone();
+        (bubble.text, bubble.meta)
+    };
+    let mark = || Some(Message::ConversationWaitsToGo.into());
+    let starts =
+        ViewProps { sending: vec![waiting(7), waiting(8)], submission: SubmissionState::Held, ..chat(Vec::new()) };
+    assert_eq!([7, 8].map(|number| bubble(&starts, number)), [(text("第 7 条"), mark()), (text("第 8 条"), mark())]);
+    let rt = runtime(&starts);
+    assert!(shows(&rt, "等待发送") && find(&rt, "conversation/turn-msg_7:steps").is_none());
+
+    let runs = ViewProps { execution: ExecutionView::Running, ..chat(vec![asked("msg_1", "看看")]) };
+    let both = ViewProps { sending: vec![waiting(7)], ..runs.clone() };
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&runtime(&both), steps), label(&runtime(&runs), steps));
+    assert_eq!(bubble(&both, 7), (text("第 7 条"), mark()));
+}
+
 #[test]
 fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     let begins = |number: usize| format!("conversation/turn-msg_{number}:begins");
@@ -666,10 +698,11 @@ fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     // What is before the turns on the page counts too.
     let part = ViewProps { first_row: 2, timeline: whole.timeline[2..].to_vec(), ..whole.clone() };
     assert!(find(&runtime(&part), &begins(1)).is_some());
-    let sending = SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new() };
-    let next = ViewProps { sending: Some(sending.clone()), ..whole };
+    let sending =
+        SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new(), waits: false };
+    let next = ViewProps { sending: vec![sending.clone()], ..whole };
     assert_eq!(label(&runtime(&next), &begins(3)), "新一轮");
-    let first = ViewProps { sending: Some(sending), ..chat(Vec::new()) };
+    let first = ViewProps { sending: vec![sending], ..chat(Vec::new()) };
     assert!(find(&runtime(&first), &begins(3)).is_none());
 }
 

@@ -27,7 +27,7 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, ScrollAnchor, Snapshot as SessionSnapshot,
+    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, OnItsWay, ScrollAnchor, Snapshot as SessionSnapshot,
     TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
@@ -624,9 +624,11 @@ pub fn props(
     };
     let admitted = id.as_ref().and_then(|id| session.admitted.get(id)?.last());
     let sent = key.and_then(|key| session.latest_submission(key));
-    let newest = sent.map(|record| &record.submission.message_id).or(admitted);
+    let on_its_way = key.map(|key| session.on_its_way(key)).unwrap_or_default();
+    let newest = on_its_way.last().map(|sent| sent.message);
+    let newest = newest.or(sent.map(|record| &record.submission.message_id)).or(admitted);
     props.newest = newest.map(ToString::to_string);
-    props.sending = key.and_then(|key| on_its_way(session, key, timeline));
+    props.sending = on_its_way.into_iter().map(sending).collect();
     if let Some(timeline) = timeline {
         props.execution = match timeline.status() {
             // A chat that was taken back says itself how it goes on.
@@ -657,7 +659,9 @@ pub fn props(
         {
             // Nothing runs that it could wait for: a chat begins with it. A message keeps the id it waits with.
             let QueuedPromptView { text, .. } = props.queued.remove(0);
-            props.sending.get_or_insert(SendingView { message, text, attachments: Vec::new() });
+            if props.sending.iter().all(|sent| sent.message != message) {
+                props.sending.insert(0, SendingView { message, text, attachments: Vec::new(), waits: false });
+            }
         }
     }
     // What a message calls is at work before the engine says anything of a turn. What was written since goes out
@@ -691,18 +695,13 @@ fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<Attachmen
     draft.attachments.iter().map(file).collect()
 }
 
-/// The message `key` sent that the engine did not report yet. While a turn runs it is one that waits.
-fn on_its_way(session: &SessionSnapshot, key: &DraftKey, timeline: Option<&SessionTimeline>) -> Option<SendingView> {
-    let sent = session.latest_submission(key).filter(|record| record.state == SessionSubmission::Sending)?;
-    let message = &sent.submission.message_id;
-    if timeline.is_some_and(|timeline| timeline.is_running() || timeline.message(message).is_some()) {
-        return None;
-    }
-    Some(SendingView {
+fn sending(OnItsWay { message, said, waits }: OnItsWay<'_>) -> SendingView {
+    SendingView {
         message: message.clone(),
-        text: sent.confirmed.text.clone(),
-        attachments: files_of(&sent.confirmed, |_| ChipStatus::Plain),
-    })
+        text: said.text.clone(),
+        attachments: files_of(said, |_| ChipStatus::Plain),
+        waits,
+    }
 }
 
 /// How many of the last rows of a chat are looked at for a call of the tool an approval is about.

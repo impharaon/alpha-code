@@ -17,7 +17,10 @@ use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapsho
 use crate::comments::{Claim, is_comments};
 use crate::composer::{SentCommand, mention_parts};
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, probe_submission};
-use crate::{Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, Snapshot, SubmissionRecord, SubmissionState};
+use crate::{
+    Draft, DraftKey, PromptReconcilePort, ReconcileOutcome, SessionTimeline, Snapshot, SubmissionRecord,
+    SubmissionState, slash_call,
+};
 
 /// What stands between a text that comes back and what was written since.
 const BETWEEN: &str = "\n\n";
@@ -171,26 +174,49 @@ impl SubmissionRecord {
     }
 }
 
+/// A message that left the composer and is not the engine's yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnItsWay<'a> {
+    pub message: &'a MessageId,
+    /// The draft as it was sent.
+    pub said: &'a Draft,
+    /// Something comes before it: an engine that starts, the turn that runs or a message sent before.
+    pub waits: bool,
+}
+
 impl Snapshot {
-    /// The messages that left the composer in the chat of `key`, in whatever window, and of which the engine did not
-    /// say yet that it has them, in the order they were sent, each as it was then.
-    pub fn on_its_way(&self, key: &DraftKey) -> Vec<(&MessageId, &Draft)> {
+    /// The messages that left the composer in the chat of `key`, in whatever window, and that the engine did not
+    /// report yet, in the order they were sent.
+    pub fn on_its_way(&self, key: &DraftKey) -> Vec<OnItsWay<'_>> {
         let is_here = |of: &DraftKey, session: Option<&SessionId>| {
             of == key || key.session.as_ref().is_some_and(|chat| session == Some(chat))
         };
+        let chat = self.session_of(key).and_then(|session| self.timeline(&session));
+        let runs = chat.is_some_and(SessionTimeline::is_running);
+        // The engine answers a command when that is done, and gives its message another id.
+        let is_the_turn = |sent: &SubmissionRecord| runs && slash_call(&sent.submission.text).is_some();
         let waiting = self
             .waiting
             .iter()
             .filter(|(id, sent)| is_here(&sent.key, sent.session.as_ref()) && !self.is_admitted(id))
-            .map(|(id, sent)| (id, &sent.draft));
+            .map(|(message, sent)| OnItsWay { message, said: &sent.draft, waits: true });
         let going = self
             .submissions
             .iter()
             .filter(|(_, sent)| sent.is_on_its_way() && is_here(&sent.key, sent.submission.session_id.as_ref()))
-            .map(|(id, sent)| (id, &sent.confirmed));
-        let mut messages: Vec<_> = waiting.chain(going).collect();
+            .filter(|(_, sent)| !is_the_turn(sent))
+            .map(|(message, sent)| OnItsWay { message, said: &sent.confirmed, waits: false });
+        let is_reported = |message: &MessageId| {
+            let queue = chat.filter(|_| runs).map(|chat| chat.dock().queue()).unwrap_or_default();
+            chat.is_some_and(|chat| chat.message(message).is_some())
+                || queue.iter().any(|queued| queued.id.as_str() == message.as_str())
+        };
+        let mut messages: Vec<_> = waiting.chain(going).filter(|sent| !is_reported(sent.message)).collect();
         // An id says when it was made.
-        messages.sort_by_key(|(id, _)| *id);
+        messages.sort_by_key(|sent| sent.message);
+        for (index, sent) in messages.iter_mut().enumerate() {
+            sent.waits |= runs || index > 0;
+        }
         messages
     }
 

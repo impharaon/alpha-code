@@ -105,8 +105,13 @@ pub trait PtySupervisor: Send + Sync {
     /// the program writes anything.
     fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError>;
 
-    /// `wake` is called from now on whenever a session has output nobody took yet, or ended: on any
-    /// thread, and once for however much comes before it is taken. One that never calls it is asked now
+    /// Whether the terminal of `session` is set up by now, and takes a size.
+    fn takes_size(&self, _session: PtySessionHandle) -> bool {
+        true
+    }
+
+    /// `wake` is called from now on whenever a session has output nobody took yet, takes a size, or ended: on
+    /// any thread, and once for however much comes before it is taken. One that never calls it is asked now
     /// and then.
     fn wake_on_output(&self, _wake: Arc<dyn Fn() + Send + Sync>) {}
 
@@ -339,6 +344,11 @@ impl Output {
         let mut state = locked(&self.state);
         let up = read.iter().position(|byte| *byte == UP).filter(|_| !state.is_up);
         state.is_up |= up.is_some();
+        drop(state);
+        if up.is_some() {
+            // The program may never write anything, and its size waits for this.
+            self.tell();
+        }
         up.map_or([read, &[]], |up| [&read[..up], &read[up + 1..]])
     }
 
@@ -777,6 +787,10 @@ impl PtySupervisor for SystemPtySupervisor {
         }
     }
 
+    fn takes_size(&self, session: PtySessionHandle) -> bool {
+        self.sessions().running.get(&session).is_some_and(|session| locked(&session.output.state).is_up)
+    }
+
     fn wake_on_output(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         self.shared.heard.set(wake).ok();
     }
@@ -1068,20 +1082,22 @@ mod tests {
         #[test]
         fn a_size_told_while_a_terminal_sets_itself_up_is_the_one_its_program_finds() {
             for waits in ["", "/bin/sleep 0.4; "] {
-                let terminals = supervisor();
+                let (terminals, (wake, woken)) = (supervisor(), channel());
+                terminals.wake_on_output(Arc::new(move || drop(wake.send(()))));
                 let asked = shell(&["-c", "read _; stty size; echo done=1."]);
                 let (program, mut args) = on_a_terminal(asked.program, asked.args, asked.size);
                 let boot = args.iter().position(|arg| arg == BOOT).unwrap();
                 args[boot] = OsString::from(format!("{waits}{BOOT}"));
                 let spec = args.into_iter().fold(ProcessSpec::new(program, "/usr/share"), ProcessSpec::arg);
                 let session = PtySessionHandle::from(&lease(1));
-                let started = Session::over(ManagedChild::spawn(&spec).unwrap(), false, &Arc::default()).unwrap();
+                let started =
+                    Session::over(ManagedChild::spawn(&spec).unwrap(), false, &terminals.shared.heard).unwrap();
                 terminals.sessions().running.insert(session, started);
-                let deadline = Instant::now() + LONG;
-                while let Err(refused) = terminals.resize(session, PtySize { columns: 120, rows: 40 }) {
-                    assert!(refused != PtyError::UnknownSession && Instant::now() < deadline, "{refused:?}");
-                    thread::sleep(Duration::from_millis(1));
+                // The program writes nothing, and it is said all the same when it takes a size.
+                while !terminals.takes_size(session) {
+                    woken.recv_timeout(LONG).expect("nobody says that the terminal is set up");
                 }
+                terminals.resize(session, PtySize { columns: 120, rows: 40 }).unwrap();
                 // The program reads this once it runs, after all that came before.
                 terminals.write(session, b"\r").unwrap();
                 let text = read_until(&terminals, session, &mut 0, |text| text.contains("done=1."));

@@ -3736,6 +3736,9 @@ mod tests {
         fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
             self.0.resize(session, size)
         }
+        fn takes_size(&self, session: PtySessionHandle) -> bool {
+            self.0.takes_size(session)
+        }
         fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
             self.0.take_output(session)
         }

@@ -85,7 +85,7 @@ function railBody(page: Page) {
 async function settledPlacement(page: Page, before?: { x: number; y: number; width: number; height: number }) {
   const previous = before ? JSON.stringify(before) : undefined
   let last = ""
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 400; i++) {
     const current = await page.evaluate(() => {
       const placement = (window as unknown as { __placements: Array<{ host: string | null; targetId: string | null; cssBounds: unknown }> }).__placements.at(-1)
       return placement?.host === "railPreview" && placement.targetId ? JSON.stringify(placement.cssBounds) : ""
@@ -249,6 +249,12 @@ test("终端:点进去后画布铺满输出区,提示符下面是一整块深底
     await canvas.waitFor()
     await canvas.click({ position: { x: 40, y: 10 } })
     // 尺寸变化 100ms 合并、画布下一帧重画:等它停下来。
+    const gap = () =>
+      page.evaluate(() => {
+        const output = document.querySelector("[data-codepuppy-terminal-output]")!
+        return output.getBoundingClientRect().bottom - output.querySelector("canvas")!.getBoundingClientRect().bottom
+      })
+    await reached(page, gap, (short) => short < 20)
     await page.waitForTimeout(600)
     const box = await page.evaluate(() => {
       const rect = (el: Element) => {
@@ -352,12 +358,21 @@ test("终端:有键盘焦点时外框换成焦点色,焦点离开就恢复;输�
 
 type TerminalHarness = { __ptySizes: Array<{ cols: number; rows: number }>; __ptyInput: string[] }
 
+/**
+ * 等到 `done` 认可读到的值,最多 30 秒:机器忙时拖拽、重算列数、重画各要多久说不准,后面固定的停顿只留给收尾。
+ * 到时仍不认可就往下走,由断言报。
+ */
+async function reached<T>(page: Page, read: () => Promise<T>, done: (value: T) => boolean) {
+  for (const end = Date.now() + 30_000; !done(await read()) && Date.now() < end; ) await page.waitForTimeout(50)
+}
+
 /** 打开终端页签,等真画布出来、首个尺寸交给 PTY 并合并稳定。 */
 async function openTerminal(page: Page) {
   await page.goto(`${base}rail-preview.html?scene=terminal`, { waitUntil: "networkidle" })
   await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
   await page.getByRole("tab", { name: /终端/ }).click()
   await page.locator("[data-codepuppy-terminal-output] canvas").waitFor()
+  await reached(page, () => lastPtySize(page), (size) => (size?.cols ?? 0) > 10)
   await page.waitForTimeout(600)
 }
 
@@ -404,6 +419,8 @@ test("I-16 终端:右栏改窄、改宽后列数跟着变,新尺寸交给 PTY", 
     const wide = await railWidth(page)
     await page.locator(".a-swk-rail-grip").focus()
     for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight")
+    const narrowed = async () => ({ px: wide - (await railWidth(page)), cols: before!.cols - (await lastPtySize(page))!.cols })
+    await reached(page, narrowed, ({ px, cols }) => px >= 48 && cols >= Math.floor(px / cell) - 1)
     await page.waitForTimeout(600)
     const shrunk = wide - (await railWidth(page))
     expect(shrunk, "右栏没变窄 —— 本次测量作废").toBeGreaterThanOrEqual(48)
@@ -411,12 +428,13 @@ test("I-16 终端:右栏改窄、改宽后列数跟着变,新尺寸交给 PTY", 
     expect(before!.cols - narrower!.cols, `右栏窄了 ${shrunk}px(约 ${Math.floor(shrunk / cell)} 列),列数 ${before!.cols} → ${narrower!.cols}`).toBeGreaterThanOrEqual(Math.floor(shrunk / cell) - 1)
     expect(narrower!.rows).toBe(before!.rows)
     for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowLeft")
+    await reached(page, () => lastPtySize(page), (size) => size!.cols === before!.cols)
     await page.waitForTimeout(600)
     expect(await lastPtySize(page), "拖回原宽后列数没回到原来的值").toEqual(before)
   } finally {
     await page.close()
   }
-}, 20_000)
+})
 
 // INT-desktop I-17:从「审查」切回「终端」时黑屏,而且敲键没反应(要切换对话再回来才恢复)。
 // 右栏切到别的页签时终端正文被卸下(视图元素搬走),切回来:画面还在(提示符可见)、键盘直接打进终端;
@@ -434,12 +452,15 @@ test("I-17 终端:切到别的页签再切回来,画面还在、键盘直接能�
     await page.locator("[data-codepuppy-terminal-output] canvas").waitFor({ state: "detached" })
     await page.locator(".a-swk-rail-grip").focus()
     for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight")
+    await reached(page, () => railWidth(page), (width) => wide - width >= 48)
     await page.waitForTimeout(300)
     const shrunk = wide - (await railWidth(page))
     expect(shrunk, "右栏没变窄 —— 本次测量作废").toBeGreaterThanOrEqual(48)
 
     await page.getByRole("tab", { name: /终端/ }).click()
     await page.locator("[data-codepuppy-terminal-output] canvas").waitFor()
+    await reached(page, () => promptBrightness(page), (light) => light > 100)
+    await reached(page, () => lastPtySize(page), (size) => before!.cols - size!.cols >= Math.floor(shrunk / cell) - 1)
     await page.waitForTimeout(600)
     expect(await promptBrightness(page), "切回终端后黑屏(提示符不见了)").toBeGreaterThan(100)
     const sizes = await page.evaluate(() => (window as unknown as TerminalHarness).__ptySizes)
@@ -451,7 +472,7 @@ test("I-17 终端:切到别的页签再切回来,画面还在、键盘直接能�
   } finally {
     await page.close()
   }
-}, 20_000)
+})
 
 // ───────────────────────── 0.3.7 #file-preview-code:代码文件 ─────────────────────────
 

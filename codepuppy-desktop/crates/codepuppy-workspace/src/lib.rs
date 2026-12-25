@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{
-    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, LineChange, ParkedPage, SaveRecord, SaveState, TypedLine, WindowWork,
-    missing_unsaved_entries,
+    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, FileRevision, LineChange, ParkedPage, SaveRecord, SaveState,
+    TypedLine, WindowWork, missing_unsaved_entries,
 };
 
 pub use app_state::{
@@ -68,8 +68,8 @@ pub use review::{
 pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
 pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
 pub use terminal_input::{
-    MAX_TERMINAL_INPUT_QUEUE, MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput,
-    TerminalKey, TerminalModes, TerminalMods,
+    MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
+    TerminalModes, TerminalMods,
 };
 pub use unsaved::UnsavedFiles;
 
@@ -511,13 +511,24 @@ mod work {
         Unconfirmed,
     }
 
-    /// What the last save of a window belongs to: one file, its state, and (when saved) the digest written.
+    /// Whole-file revision used to match a save record against a shown preview.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FileRevision {
+        /// SHA-256 of the whole file's bytes (when the preview read the entire file).
+        Content(Sha256Digest),
+        /// Whole-file filesystem revision stamp (when the preview only read a 4 MiB excerpt).
+        Disk(Sha256Digest),
+    }
+
+    /// What the last save of a window belongs to: one file, its state, and (when saved) the whole-file revision.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct SaveRecord {
         pub file: Option<DraftKey>,
         pub state: SaveState,
-        /// Digest of the bytes written when `state == SaveState::Saved`.
+        /// Whole-file content digest of the bytes written when `state == SaveState::Saved`.
         pub revision: Option<Sha256Digest>,
+        /// Whole-file disk stamp observed when `state == SaveState::Saved`, for truncated previews.
+        pub disk_revision: Option<Sha256Digest>,
     }
 
     /// Unsaved file paths under `folder` that are absent from the listed filesystem entries, together with
@@ -599,9 +610,9 @@ mod work {
             }
         }
 
-        /// Save status to show for `shown` (whose previewed bytes have digest `shown_revision` when ready).
-        /// Status belongs strictly to one file and, for `Saved`, strictly to the saved revision.
-        pub fn save_for(&self, shown: Option<&DraftKey>, shown_revision: Option<Sha256Digest>) -> SaveState {
+        /// Save status to show for `shown` (whose whole-file revision is `shown_revision` when ready).
+        /// Status belongs strictly to one file and, for `Saved`, strictly to the saved whole-file revision.
+        pub fn save_for(&self, shown: Option<&DraftKey>, shown_revision: Option<FileRevision>) -> SaveState {
             let Some(key) = shown else { return SaveState::None };
             if self.is_saving_file(key) {
                 return SaveState::Saving;
@@ -628,15 +639,17 @@ mod work {
                     None => SaveState::None,
                 };
             }
-            if self.save.state == SaveState::Saved
-                && self.save.file.as_ref() == Some(key)
-                && self.save.revision.is_some()
-                && self.save.revision == shown_revision
-            {
-                SaveState::Saved
-            } else {
-                SaveState::None
+            if self.save.state == SaveState::Saved && self.save.file.as_ref() == Some(key) {
+                let matches = match shown_revision {
+                    Some(FileRevision::Content(digest)) => self.save.revision == Some(digest),
+                    Some(FileRevision::Disk(stamp)) => self.save.disk_revision == Some(stamp),
+                    None => false,
+                };
+                if matches {
+                    return SaveState::Saved;
+                }
             }
+            SaveState::None
         }
 
         /// Whether the window still holds something of `key` that is not in the file.
@@ -665,7 +678,7 @@ mod work {
                     FileSave { file: key.clone(), expected: draft.base.clone(), bytes: draft.bytes(), sent: false }
                 }
             };
-            self.save = SaveRecord { file: Some(key.clone()), state: SaveState::Saving, revision: None };
+            self.save = SaveRecord { file: Some(key.clone()), state: SaveState::Saving, ..SaveRecord::default() };
             Some(save)
         }
 
@@ -673,11 +686,22 @@ mod work {
         pub fn save_not_sent(&mut self, key: &DraftKey) {
             let unknown = self.drafts.get(key).is_some_and(|draft| draft.error() == Some(FileError::Unconfirmed));
             let state = if unknown { SaveState::Unconfirmed } else { SaveState::Failed };
-            self.save = SaveRecord { file: Some(key.clone()), state, revision: None };
+            self.save = SaveRecord { file: Some(key.clone()), state, ..SaveRecord::default() };
         }
 
         /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
         pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
+            self.settle_save_at(save, outcome, None)
+        }
+
+        /// Like [`Self::settle_save`], also recording the whole-file `disk_revision` observed after a
+        /// successful save so truncated (>4 MiB) previews still recognize the saved revision.
+        pub fn settle_save_at(
+            &mut self,
+            save: FileSave,
+            outcome: SaveOutcome,
+            disk_revision: Option<Sha256Digest>,
+        ) -> Option<FileError> {
             let problem = match outcome {
                 SaveOutcome::Saved => None,
                 SaveOutcome::Conflict { now } => Some(SaveProblem::Conflict { now }),
@@ -691,7 +715,8 @@ mod work {
                 Some(_) => SaveState::Failed,
             };
             let revision = error.is_none().then(|| Sha256Digest::hash_bytes(&save.bytes));
-            self.save = SaveRecord { file: Some(save.file.clone()), state, revision };
+            let disk_revision = if error.is_none() { disk_revision } else { None };
+            self.save = SaveRecord { file: Some(save.file.clone()), state, revision, disk_revision };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
                 draft.problem = problem;
                 if error.is_none() {
@@ -1130,14 +1155,19 @@ mod work {
             assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
 
             let next = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(next, SaveOutcome::Saved), None);
-            let saved_rev = Sha256Digest::hash_bytes(b"three\n");
-            let other_rev = Sha256Digest::hash_bytes(b"outside\n");
+            let disk_stamp = Sha256Digest::hash_bytes(b"disk-v1");
+            let other_stamp = Sha256Digest::hash_bytes(b"disk-v2");
+            assert_eq!(work.settle_save_at(next, SaveOutcome::Saved, Some(disk_stamp)), None);
+            let saved_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"three\n"));
+            let other_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"outside\n"));
             assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
             work.drafts.remove(&key);
             assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
             assert_eq!(work.save_for(Some(&key), Some(other_rev)), SaveState::None);
             assert_eq!(work.save_for(Some(&other), Some(saved_rev)), SaveState::None);
+            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(disk_stamp))), SaveState::Saved);
+            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(other_stamp))), SaveState::None);
+            assert_eq!(work.save_for(Some(&other), Some(FileRevision::Disk(disk_stamp))), SaveState::None);
         }
 
         /// A window that opened `file` and typed `typed` in its first line.

@@ -630,6 +630,7 @@ impl Own<'_, WorkspaceScope> {
         workspace: WorkspaceId,
         save: FileSave,
         outcome: SaveOutcome,
+        disk_revision: Option<Sha256Digest>,
         effects: &mut Effects,
     ) -> Option<HostError> {
         let in_view = self.shows(window, Surface::Workspace);
@@ -642,7 +643,7 @@ impl Own<'_, WorkspaceScope> {
         let (scope, part) = self.both(window)?;
         let (error, done) = scope.service.with_work(window, |work| {
             follow_typing(work, &part.typed);
-            (work.settle_save(save, outcome), !work.is_changed(&key))
+            (work.settle_save_at(save, outcome, disk_revision), !work.is_changed(&key))
         });
         if let Some(error) = error {
             let is_said = in_view && self.file_in(window).as_ref() == Some(&key);
@@ -722,10 +723,10 @@ fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) ->
     Job::on(LaneName::Folder, work).within(&[])
 }
 
-/// Reads the bytes of one preview, on a lane, obeying an optional excerpt limit and cancellation token.
+/// Reads the bytes of one preview, on a lane, obeying a read policy and cancellation token.
 type PreviewSource = Box<
     dyn FnOnce(
-            Option<u64>,
+            codepuppy_preview::ReadLimit,
             &codepuppy_preview::CancellationToken,
         ) -> Result<Option<codepuppy_preview::ReadPart>, codepuppy_preview::PreviewReadError>
         + Send,
@@ -1139,8 +1140,11 @@ impl HostCore {
     fn preview_source(&self, grant: &codepuppy_preview::ReadGrant) -> Option<PreviewSource> {
         if let Some((_, text)) = self.workspace.answers.text_of(&grant.resource) {
             return Some(Box::new(move |_, cancel| {
-                Ok((!cancel.is_cancelled())
-                    .then(|| codepuppy_preview::ReadPart { chunks: vec![text.into_bytes()], more: false }))
+                Ok((!cancel.is_cancelled()).then(|| codepuppy_preview::ReadPart {
+                    chunks: vec![text.into_bytes()],
+                    more: false,
+                    ..codepuppy_preview::ReadPart::default()
+                }))
             }));
         }
         // Only a part of a message has such a text; the authority is asked about nothing else again.
@@ -1149,8 +1153,11 @@ impl HostCore {
         {
             let text = text.to_owned();
             return Some(Box::new(move |_, cancel| {
-                Ok((!cancel.is_cancelled())
-                    .then(|| codepuppy_preview::ReadPart { chunks: vec![text.into_bytes()], more: false }))
+                Ok((!cancel.is_cancelled()).then(|| codepuppy_preview::ReadPart {
+                    chunks: vec![text.into_bytes()],
+                    more: false,
+                    ..codepuppy_preview::ReadPart::default()
+                }))
             }));
         }
         let is_file = grant.location.is_some() && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. });
@@ -1169,9 +1176,8 @@ impl HostCore {
         check: codepuppy_preview::ReadCheck,
     ) -> Result<(), TaskSubmitError> {
         let read = move || -> Settle<WorkspaceScope> {
-            let is_markdown = check.is_markdown();
             let cancel = check.cancel().clone();
-            let limit = check.excerpt_limit();
+            let limit = check.read_limit();
             let read = match source(limit, &cancel) {
                 Ok(None) => return Box::new(|_, _, _| None),
                 Ok(Some(part)) => match check.check_part(part) {
@@ -1185,7 +1191,11 @@ impl HostCore {
                 return Box::new(|_, _, _| None);
             }
             // Here as well, for a large text takes longer to read than a window may go undrawn.
-            let text = read.as_ref().ok().filter(|_| is_markdown).and_then(codepuppy_preview::CheckedRead::text);
+            let text = read
+                .as_ref()
+                .ok()
+                .filter(|checked| checked.is_markdown())
+                .and_then(codepuppy_preview::CheckedRead::text);
             let page = text.map(|text| (Arc::clone(text), MarkdownFile::read(text)));
             if cancel.is_cancelled() {
                 return Box::new(|_, _, _| None);
@@ -1318,7 +1328,16 @@ impl HostCore {
                 _ => FileEdit::No,
             };
             let shown_revision = pane.as_ref().and_then(|pane| match &pane.status {
-                codepuppy_preview::PreviewStatus::Ready(ready) => ready.content.map(|content| content.digest),
+                codepuppy_preview::PreviewStatus::Ready(ready) => {
+                    let content = ready.content?;
+                    let is_truncated =
+                        matches!(&ready.body, codepuppy_preview::PreviewBody::Text { truncated: true, .. });
+                    if is_truncated {
+                        content.file_revision.map(codepuppy_workspace::FileRevision::Disk)
+                    } else {
+                        Some(codepuppy_workspace::FileRevision::Content(content.digest))
+                    }
+                }
                 _ => None,
             });
             let left = self.workspace.service.left_in(&directory);
@@ -1937,15 +1956,23 @@ impl HostCore {
         let (of, sent) = (chat.workspace.clone(), save.clone());
         let write = move || -> Settle<WorkspaceScope> {
             let outcome = disk.save(&save, &closes(&protected));
+            let disk_revision = (outcome == SaveOutcome::Saved)
+                .then(|| {
+                    codepuppy_platform::workspace_file_revision(
+                        Path::new(chat.directory.as_str()),
+                        Path::new(&save.file().path),
+                    )
+                })
+                .flatten();
             let found = look.run(&chat.directory);
             Box::new(move |own, _, effects| {
                 let shown = own.show_found(&chat.workspace, found);
-                own.save_settled(window, chat.workspace, save, outcome, effects).or(shown)
+                own.save_settled(window, chat.workspace, save, outcome, disk_revision, effects).or(shown)
             })
         };
         // The worker ended with it: it may have written the file before.
         let write = Job::on(LaneName::Folder, write).asked_in(window).if_lost(move |own, _, effects| {
-            own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, effects);
+            own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, None, effects);
         });
         let unsent = key.clone();
         let write = write.if_not_begun(move |own, _, _| {
@@ -3956,10 +3983,23 @@ mod tests {
         act(WorkspaceAction::EditLine { index: lines - 1 });
         host.core.borrow_mut().type_in_workspace(window, String::from("the end"));
         act(WorkspaceAction::SaveFile);
+        assert_eq!(
+            props(&host, window).auto_save,
+            feature_workspace::AutoSaveStatus::Saved,
+            "saving a >4 MiB text file must show Saved"
+        );
         let saved = folder.read("log.txt");
         assert!(saved.len() > 4 * 1024 * 1024 && saved.starts_with("a line of text\n"));
         assert!(saved.ends_with("a line of text\nthe end\n"));
         assert_eq!(saved.lines().count(), lines);
+        // Modifying past the 4 MiB preview excerpt must clear Saved when reloaded.
+        run_tool("/bin/sh", &["-c", "printf 'outside\\n' >> log.txt"], &folder.0);
+        act(WorkspaceAction::OpenFile { path: String::from("log.txt") });
+        assert_eq!(
+            props(&host, window).auto_save,
+            feature_workspace::AutoSaveStatus::Off,
+            "external change past 4 MiB must clear Saved"
+        );
     }
 
     #[test]
@@ -5114,15 +5154,19 @@ mod tests {
                 &self,
                 grant: &codepuppy_preview::ReadGrant,
             ) -> Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError> {
-                self.read_bounded(grant, None, &codepuppy_preview::CancellationToken::new())?
-                    .map(|part| part.chunks)
-                    .ok_or(codepuppy_preview::PreviewReadError::Io)
+                self.read_bounded(
+                    grant,
+                    codepuppy_preview::ReadLimit::Whole,
+                    &codepuppy_preview::CancellationToken::new(),
+                )?
+                .map(|part| part.chunks)
+                .ok_or(codepuppy_preview::PreviewReadError::Io)
             }
 
             fn read_bounded(
                 &self,
                 grant: &codepuppy_preview::ReadGrant,
-                _limit: Option<u64>,
+                _limit: codepuppy_preview::ReadLimit,
                 cancel: &codepuppy_preview::CancellationToken,
             ) -> Result<Option<codepuppy_preview::ReadPart>, codepuppy_preview::PreviewReadError> {
                 let is_big = matches!(
@@ -5130,7 +5174,11 @@ mod tests {
                     PreviewResourceRef::WorkspaceFile { relative_path, .. } if relative_path == "slow.html"
                 );
                 if !is_big {
-                    return Ok(Some(codepuppy_preview::ReadPart { chunks: vec![b"small\n".to_vec()], more: false }));
+                    return Ok(Some(codepuppy_preview::ReadPart {
+                        chunks: vec![b"small\n".to_vec()],
+                        more: false,
+                        ..codepuppy_preview::ReadPart::default()
+                    }));
                 }
                 let mut chunks = Vec::new();
                 for index in 0..96 {
@@ -5148,7 +5196,7 @@ mod tests {
                         }
                     }
                 }
-                Ok(Some(codepuppy_preview::ReadPart { chunks, more: false }))
+                Ok(Some(codepuppy_preview::ReadPart { chunks, more: false, ..codepuppy_preview::ReadPart::default() }))
             }
         }
 
@@ -5402,5 +5450,84 @@ mod tests {
         no_views_host.flush_background();
         assert_eq!(page_state(&no_views_host, w2), PreviewPaneState::Unsupported);
         unsupported_card(&no_views_host, w2);
+    }
+
+    /// Repair #1: file kind is decided by the real symlink target, not the link's name, for both preview and edit.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_decides_preview_kind_and_edit_eligibility() {
+        let folder = Folder::new("symlink-kind", &[("notes.md", "# Title\nhello\n"), ("plain_target", "opaque\n")]);
+        let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
+        run_tool("/bin/cp", &[&format!("{samples}reportlab.pdf"), "report.pdf"], &folder.0);
+        run_tool("/bin/ln", &["-s", "report.pdf", "latest"], &folder.0);
+        run_tool("/bin/ln", &["-s", "notes.md", "current"], &folder.0);
+        run_tool("/bin/ln", &["-s", "plain_target", "no_ending"], &folder.0);
+        run_tool("/bin/ln", &["-s", "report.pdf", "misleading.txt"], &folder.0);
+
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        let open = |path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+            settle(&host);
+        };
+
+        // Extensionless link to a PDF must open as a PDF preview (not Unsupported) and must not offer Edit.
+        open("latest");
+        assert!(
+            matches!(
+                page_state(&host, window),
+                PreviewPaneState::Ready {
+                    format: feature_workspace::PreviewFormat::Office(feature_workspace::OfficeKindView::Pdf),
+                    ..
+                }
+            ),
+            "latest -> report.pdf must preview as PDF, got {:?}",
+            page_state(&host, window)
+        );
+        assert_eq!(props(&host, window).edit, feature_workspace::FileEdit::No);
+
+        // Misleading .txt link to a PDF must still classify by real target report.pdf.
+        open("misleading.txt");
+        assert!(
+            matches!(
+                page_state(&host, window),
+                PreviewPaneState::Ready {
+                    format: feature_workspace::PreviewFormat::Office(feature_workspace::OfficeKindView::Pdf),
+                    ..
+                }
+            ),
+            "misleading.txt -> report.pdf must preview as PDF, got {:?}",
+            page_state(&host, window)
+        );
+        assert_eq!(props(&host, window).edit, feature_workspace::FileEdit::No);
+
+        // Extensionless link to Markdown must preview as Markdown, parse Markdown, and allow Edit -> Save.
+        open("current");
+        assert!(
+            matches!(
+                page_state(&host, window),
+                PreviewPaneState::Ready {
+                    format: feature_workspace::PreviewFormat::Markdown,
+                    body: PreviewBodyView::Text { laid: feature_workspace::TextLaid::Page(_), .. },
+                    ..
+                }
+            ),
+            "current -> notes.md must preview as laid-out Markdown, got {:?}",
+            page_state(&host, window)
+        );
+        assert_eq!(shown_text(&host, window).as_deref(), Some("# Title\nhello\n"));
+        assert_eq!(props(&host, window).edit, feature_workspace::FileEdit::Yes);
+        host.workspace_action(window, WorkspaceAction::EditFile).unwrap();
+        settle(&host);
+        host.core.borrow_mut().type_in_workspace(window, String::from("# Updated"));
+        host.workspace_action(window, WorkspaceAction::SaveFile).unwrap();
+        settle(&host);
+        assert_eq!(folder.read("notes.md"), "# Updated\nhello\n");
+
+        // Extensionless link pointing to an extensionless file stays Unsupported and uneditable.
+        open("no_ending");
+        assert_eq!(page_state(&host, window), PreviewPaneState::Unsupported);
+        assert_eq!(props(&host, window).edit, feature_workspace::FileEdit::No);
     }
 }

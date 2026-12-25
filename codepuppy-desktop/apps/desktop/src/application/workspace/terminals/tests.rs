@@ -303,18 +303,151 @@ fn input_the_terminal_did_not_take_is_not_reported_as_taken() {
     assert_eq!(received.len(), ONE_MIB + 2, "every byte of the 1 MiB+1 paste and Enter must arrive");
     assert_eq!(&received[ONE_MIB..], b"Z\r", "paste tail and following key stay in order");
 
-    // A paste that exceeds the bounded pending queue while the PTY is blocked is refused honestly.
-    programs.input_capacity.store(0, Ordering::SeqCst);
-    let oversized = "b".repeat(codepuppy_workspace::MAX_TERMINAL_INPUT_QUEUE + 1);
-    assert!(!host.paste_in_terminal(window, &oversized, screen), "overflowing paste must not report taken");
-    programs.input_capacity.store(usize::MAX, Ordering::SeqCst);
-
-    // Once the session refuses writes (ended), paste, key and IME commit are NOT reported as taken.
+    // Once the session refuses writes (ended), paste, key and IME commit are NOT reported as taken
+    // and report the refusal via record_intent_result.
     *programs.write_error.lock().unwrap() = Some(PtyError::UnknownSession);
     assert!(!host.paste_in_terminal(window, "lost", screen), "failed paste must not report taken");
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
+    host.record_intent_result(window, Ok(()));
     assert!(!host.key_in_terminal(window, &enter, screen), "failed key must not report taken");
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
+    host.record_intent_result(window, Ok(()));
     assert!(
         !host.ime_in_terminal(window, &Ime::Commit(String::from("词")), screen),
         "failed IME must not report taken"
     );
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
+}
+
+/// Repair #2: mouse, wheel and terminal auto-answers go through the same TerminalInput queue as pastes,
+/// never interleaving into the middle of an in-flight paste.
+#[test]
+fn wheel_mouse_and_terminal_answers_wait_behind_an_in_flight_paste() {
+    let (host, programs) = host("single-pty-writer");
+    let window = host.open_window(Surface::Workspace).window();
+    let lease = terminal(&host, window);
+    let screen = Some(TERMINAL_SCREEN_KEY);
+
+    // Enable SGR mouse + wheel reporting on the terminal screen.
+    programs.have.lock().unwrap().insert(lease, Has::Said("\x1b[?1000h\x1b[?1006h"));
+    turn(&host);
+
+    const ONE_MIB: usize = 1024 * 1024;
+    programs.input_capacity.store(ONE_MIB, Ordering::SeqCst);
+    let payload = "a".repeat(2 * ONE_MIB);
+    assert!(host.paste_in_terminal(window, &payload, screen));
+    // Free just enough room for a small wheel/mouse/DSR report while the second 1 MiB of the paste is still queued.
+    programs.pending_bytes.store(ONE_MIB - 128, Ordering::SeqCst);
+
+    let at = TerminalPlace { point: TerminalPoint { line: 0, column: 2 }, row: 3 };
+    host.terminal_act(
+        window,
+        UiIntent::Terminal {
+            terminal: TERMINAL_SCREEN_KEY,
+            act: TerminalAct::Wheel { at, lines: -1, held: HeldKeys::default() },
+        },
+    );
+    // Also trigger a terminal DSR query (\x1b[6n -> answer \x1b[4;3R or \x1b[1;1R) while the paste is still queued.
+    programs.have.lock().unwrap().insert(lease, Has::Said("\x1b[6n"));
+    // Run the round (without clearing input_capacity first so paste stays partially queued while round finishes).
+    host.core.borrow_mut().draw_terminal(lease);
+    host.flush_background();
+
+    // Now drain the PTY buffer in polls until all queued bytes arrive.
+    for _ in 0..8 {
+        programs.pending_bytes.store(0, Ordering::SeqCst);
+        turn(&host);
+    }
+
+    let received = programs.written.lock().unwrap().clone();
+    assert!(
+        received.len() > 2 * ONE_MIB,
+        "paste plus trailing wheel and DSR reports must all arrive: {}",
+        received.len()
+    );
+    assert!(
+        received[..2 * ONE_MIB] == *payload.as_bytes(),
+        "2 MiB paste must arrive byte-for-byte without interleaved wheel/mouse/DSR bytes"
+    );
+    let tail = String::from_utf8_lossy(&received[2 * ONE_MIB..]);
+    assert!(tail.starts_with("\x1b[<65;"), "wheel report must follow the paste, got tail {tail:?}");
+    assert!(tail.contains("\x1b[") && tail.ends_with('R'), "DSR answer must also follow the paste, got tail {tail:?}");
+}
+
+/// Repair #3: no 4 MiB cap on terminal pastes (4 MiB+1 and 20 MiB arrive whole in order), Ctrl+C drops
+/// remaining queued input and goes first, pre-start input waits without size cap, and an ended terminal
+/// reports the refusal via record_intent_result.
+#[test]
+fn unbounded_paste_ctrl_c_interrupt_and_ended_terminal_notice() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let screen = Some(TERMINAL_SCREEN_KEY);
+
+    // 1) Pre-start input >4 MiB waits in queue and delivers once the shell starts.
+    let (host, programs) = host("unbounded-and-interrupt");
+    let window = host.open_window(Surface::Workspace).window();
+    host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
+    let pre_start = "p".repeat(4 * ONE_MIB + 1);
+    assert!(host.paste_in_terminal(window, &pre_start, screen), "pre-start 4 MiB+1 paste must be accepted");
+    crate::application::workspace::tests::has_room(&host, window);
+    turn(&host);
+    assert_eq!(programs.written.lock().unwrap().len(), 4 * ONE_MIB + 1);
+    assert_eq!(programs.written.lock().unwrap().as_slice(), pre_start.as_bytes());
+    programs.written.lock().unwrap().clear();
+
+    // 2) Running terminal: 4 MiB + 1 byte and 20 MiB pastes arrive whole and in order under 1 MiB backpressure.
+    programs.input_capacity.store(ONE_MIB, Ordering::SeqCst);
+    let four_plus = "x".repeat(4 * ONE_MIB) + "!";
+    assert!(host.paste_in_terminal(window, &four_plus, screen), "4 MiB+1 paste must be accepted");
+    for _ in 0..8 {
+        programs.pending_bytes.store(0, Ordering::SeqCst);
+        turn(&host);
+    }
+    assert_eq!(programs.written.lock().unwrap().as_slice(), four_plus.as_bytes());
+    programs.written.lock().unwrap().clear();
+
+    let twenty_mib = "m".repeat(20 * ONE_MIB - 1) + "Z";
+    assert!(host.paste_in_terminal(window, &twenty_mib, screen), "20 MiB paste must be accepted");
+    for _ in 0..24 {
+        programs.pending_bytes.store(0, Ordering::SeqCst);
+        turn(&host);
+    }
+    let got_twenty = programs.written.lock().unwrap().clone();
+    assert_eq!(got_twenty.len(), 20 * ONE_MIB);
+    assert!(got_twenty.starts_with(b"mmmm") && got_twenty.ends_with(b"mmmZ"));
+    assert!(got_twenty[..20 * ONE_MIB - 1].iter().all(|b| *b == b'm'));
+    programs.written.lock().unwrap().clear();
+
+    // 3) Ctrl+C drops the rest of a pending paste and sends \x03 first.
+    let two_mib = "q".repeat(2 * ONE_MIB);
+    assert!(host.paste_in_terminal(window, &two_mib, screen));
+    assert_eq!(programs.written.lock().unwrap().len(), ONE_MIB);
+    programs.pending_bytes.store(0, Ordering::SeqCst);
+    let ctrl_c = KeyEvent {
+        key: Key::Text(String::from("c")),
+        mods: codepuppy_ui::host::Mods { ctrl: true, ..codepuppy_ui::host::Mods::NONE },
+    };
+    assert!(host.key_in_terminal(window, &ctrl_c, screen));
+    for _ in 0..4 {
+        programs.pending_bytes.store(0, Ordering::SeqCst);
+        turn(&host);
+    }
+    let after_interrupt = programs.written.lock().unwrap().clone();
+    assert_eq!(after_interrupt.len(), ONE_MIB + 1, "remaining queued paste must be dropped on Ctrl+C");
+    assert_eq!(after_interrupt[ONE_MIB], 0x03, "Ctrl+C must arrive immediately after the already-sent bytes");
+
+    // 4) Ended terminal reports refusal to the user via record_intent_result (never silent).
+    let lease = host.window_leases(window).last().unwrap().lease_id;
+    programs.have.lock().unwrap().insert(lease, Has::Ended);
+    turn(&host);
+    host.record_intent_result(window, Ok(()));
+    assert_eq!(host.job_error(window), None);
+    let enter = KeyEvent { key: Key::Enter, mods: codepuppy_ui::host::Mods::NONE };
+    assert!(!host.paste_in_terminal(window, "lost", screen));
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
+    host.record_intent_result(window, Ok(()));
+    assert!(!host.key_in_terminal(window, &enter, screen));
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
+    host.record_intent_result(window, Ok(()));
+    assert!(!host.ime_in_terminal(window, &Ime::Commit(String::from("词")), screen));
+    assert_eq!(host.job_error(window), Some(HostError::Workspace(DomainError::UnknownLease)));
 }

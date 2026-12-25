@@ -105,7 +105,8 @@ impl LocalPreviewAuthority {
         if !stays_below(relative) {
             return Err(refused);
         }
-        // Path resolution, link containment and size checks run in the background reader, never on the frame.
+        // Path resolution, link containment, target-name classification and size checks run in the
+        // background reader, never on the frame; `name` is only a fallback for non-resolving test readers.
         let real_path = Path::new(root.as_str()).join(relative).to_string_lossy().into_owned();
         let name = Path::new(relative)
             .file_name()

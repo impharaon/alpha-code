@@ -86,7 +86,7 @@ pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
     installed_program, own_executable, packaged_resources,
 };
-pub use preview_read::PlatformPreviewReader;
+pub use preview_read::{PlatformPreviewReader, workspace_file_revision};
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };

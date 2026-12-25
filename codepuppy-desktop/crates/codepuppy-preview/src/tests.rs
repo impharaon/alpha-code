@@ -749,10 +749,42 @@ fn leaving_a_fetch_cancels_its_token_and_unrecorded_text_sets_an_excerpt_limit()
     let opened = open(&mut service, &adapter, resource);
     let (_, check) = fetch_of(&opened).0;
     assert_eq!(check.excerpt_limit(), Some(MAX_TEXT_PREVIEW_BYTES as u64));
+    assert_eq!(check.read_limit(), ReadLimit::ByResolvedName { text_excerpt: Some(MAX_TEXT_PREVIEW_BYTES as u64) });
     assert!(!check.cancel().is_cancelled());
     service.apply(Command::Close { window: WINDOW }, &adapter).unwrap();
     assert!(check.cancel().is_cancelled());
-    assert_eq!(check.check_part(ReadPart { chunks: vec![b"hello".to_vec()], more: false }).unwrap(), None);
+    assert_eq!(
+        check.check_part(ReadPart { chunks: vec![b"hello".to_vec()], more: false, ..ReadPart::default() }).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn workspace_file_classification_follows_resolved_target_name() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    let link = file("latest");
+    adapter.serve(Entry {
+        resource: link.clone(),
+        location: Some(ResolvedLocation { root: root(), real_path: format!("{}/latest", root().as_str()) }),
+        plan: ReadPlan::Bytes { facts: facts("latest"), integrity: ExpectedIntegrity::default() },
+        owner: None,
+    });
+    let opened = open(&mut service, &adapter, link);
+    let ((request, check), _) = fetch_of(&opened);
+    let checked = check
+        .check_part(ReadPart {
+            chunks: vec![b"# Notes\n".to_vec()],
+            more: false,
+            resolved_name: Some(String::from("notes.md")),
+            file_revision: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(checked.is_markdown());
+    service.apply(Command::ReadEnded { window: WINDOW, request, read: Ok(checked) }, &adapter).unwrap();
+    let PreviewStatus::Ready(ready) = status(&service) else { panic!("expected ready") };
+    assert_eq!(ready.kind, ContentKind::MarkdownDoc);
 }
 
 #[test]

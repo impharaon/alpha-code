@@ -37,7 +37,7 @@ enum Stage {
         cancel: CancellationToken,
     },
     Converting {
-        job: OfficeConversionJob,
+        job: Box<OfficeConversionJob>,
         content: VerifiedContent,
         pages: Vec<RenderedPage>,
         advisories: Vec<OfficeAdvisory>,
@@ -496,7 +496,8 @@ impl PreviewService {
         out: &mut Outcome,
     ) {
         let read = ReadGrant { resource: resource.clone(), fence, location: grant.location };
-        let (kind, form, integrity) = match grant.plan {
+        let cancel = CancellationToken::new();
+        let (kind, progress, check) = match grant.plan {
             ReadPlan::McpApp { view_id } => {
                 let body = PreviewBody::Web {
                     profile: WebSurfaceProfile::McpAppSandbox,
@@ -506,47 +507,77 @@ impl PreviewService {
                 self.set_status(window, PreviewStatus::Ready(ready));
                 return;
             }
-            ReadPlan::RichBlock { kind, integrity } => (ContentKind::RichBlock { kind }, TextForm::Lines, integrity),
-            ReadPlan::Bytes { facts, integrity } => match classify(&facts) {
-                Some(kind) => (kind, TextForm::of(&facts), integrity),
-                None => {
+            ReadPlan::Bytes { facts, integrity }
+                if read.location.is_some()
+                    && facts.detected_media_type.is_none()
+                    && facts.claimed_media_type.is_none() =>
+            {
+                let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
+                let provisional = classify(&facts).unwrap_or(ContentKind::PlainCodeOrDiff);
+                let check = match ReadCheck::for_workspace_file(
+                    facts,
+                    integrity,
+                    MAX_PREVIEW_BYTES,
+                    self.office_limits.max_bytes,
+                    cancel.clone(),
+                ) {
+                    Ok(check) => check,
+                    Err(_) => {
+                        self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
+                        return;
+                    }
+                };
+                (provisional, progress, check)
+            }
+            plan => {
+                let (kind, form, integrity) = match plan {
+                    ReadPlan::RichBlock { kind, integrity } => {
+                        (ContentKind::RichBlock { kind }, TextForm::Lines, integrity)
+                    }
+                    ReadPlan::Bytes { facts, integrity } => match classify(&facts) {
+                        Some(kind) => (kind, TextForm::of(&facts), integrity),
+                        None => {
+                            self.set_status(window, PreviewStatus::Unsupported);
+                            return;
+                        }
+                    },
+                    ReadPlan::McpApp { .. } => unreachable!(),
+                };
+                if let ContentKind::Recording { format } = kind
+                    && !self.laid_out.contains(&PageFormat::Media(format))
+                {
                     self.set_status(window, PreviewStatus::Unsupported);
                     return;
                 }
-            },
-        };
-        if let ContentKind::Recording { format } = kind
-            && !self.laid_out.contains(&PageFormat::Media(format))
-        {
-            self.set_status(window, PreviewStatus::Unsupported);
-            return;
-        }
-        if let ContentKind::OfficeDocument { format } = kind
-            && let Some(digest) =
-                integrity.final_digest.filter(|_| !self.laid_out.contains(&PageFormat::Office(format)))
-            && let Some(rendition) = self.office_cache.get(&digest, format)
-        {
-            // The recorded digest of the current bytes already has pages: nothing is read again.
-            let content = VerifiedContent {
-                digest,
-                byte_len: integrity.total_bytes.unwrap_or_default(),
-                status: crate::IntegrityStatus::Verified,
-            };
-            let ready = ReadyPreview { kind, content: Some(content), body: PreviewBody::Office(rendition) };
-            self.set_status(window, PreviewStatus::Ready(ready));
-            return;
-        }
-        let ceiling = match kind {
-            ContentKind::OfficeDocument { .. } => self.office_limits.max_bytes,
-            _ => MAX_PREVIEW_BYTES,
-        };
-        let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
-        let cancel = CancellationToken::new();
-        let check = match ReadCheck::new(kind, form, integrity, ceiling, cancel.clone()) {
-            Ok(check) => check,
-            Err(_) => {
-                self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
-                return;
+                if let ContentKind::OfficeDocument { format } = kind
+                    && let Some(digest) =
+                        integrity.final_digest.filter(|_| !self.laid_out.contains(&PageFormat::Office(format)))
+                    && let Some(rendition) = self.office_cache.get(&digest, format)
+                {
+                    // The recorded digest of the current bytes already has pages: nothing is read again.
+                    let content = VerifiedContent {
+                        digest,
+                        byte_len: integrity.total_bytes.unwrap_or_default(),
+                        status: crate::IntegrityStatus::Verified,
+                        file_revision: None,
+                    };
+                    let ready = ReadyPreview { kind, content: Some(content), body: PreviewBody::Office(rendition) };
+                    self.set_status(window, PreviewStatus::Ready(ready));
+                    return;
+                }
+                let ceiling = match kind {
+                    ContentKind::OfficeDocument { .. } => self.office_limits.max_bytes,
+                    _ => MAX_PREVIEW_BYTES,
+                };
+                let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
+                let check = match ReadCheck::new(kind, form, integrity, ceiling, cancel.clone()) {
+                    Ok(check) => check,
+                    Err(_) => {
+                        self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
+                        return;
+                    }
+                };
+                (kind, progress, check)
             }
         };
         let request = self.mint_request();
@@ -565,12 +596,20 @@ impl PreviewService {
         read: Result<CheckedRead, DomainError>,
         out: &mut Outcome,
     ) {
-        let Some(Load { resource, kind, .. }) = self.take_load(window, request) else { return };
-        let CheckedRead { content, kept } = match read {
+        let Some(Load { resource, .. }) = self.take_load(window, request) else { return };
+        let CheckedRead { kind, content, kept } = match read {
             Ok(read) => read,
             Err(DomainError::Unread(error)) => return self.set_status(window, unread_status(error)),
             Err(error) => return self.set_status(window, failure_status(&error)),
         };
+        let Some(kind) = kind else {
+            return self.set_status(window, PreviewStatus::Unsupported);
+        };
+        if let ContentKind::Recording { format } = kind
+            && !self.laid_out.contains(&PageFormat::Media(format))
+        {
+            return self.set_status(window, PreviewStatus::Unsupported);
+        }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
         let shown = |profile, format| {
             let target = NativeTarget::Document { resource: resource.clone(), digest: content.digest, format };
@@ -655,7 +694,7 @@ impl PreviewService {
         };
         out.effects.push(Effect::ConvertOffice(job.clone()));
         if let Some(pane) = self.panes.get_mut(&window) {
-            let stage = Stage::Converting { job, content, pages: Vec::new(), advisories };
+            let stage = Stage::Converting { job: Box::new(job), content, pages: Vec::new(), advisories };
             pane.load = Some(Load { request, resource, kind, stage });
         }
         PreviewStatus::Converting { request, format, pages_ready: 0 }

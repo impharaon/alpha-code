@@ -6,19 +6,24 @@ use std::collections::VecDeque;
 
 /// Maximum bytes handed to a PTY in one write so large pastes never exceed the PTY input buffer.
 pub const TERMINAL_INPUT_CHUNK: usize = 16 * 1024;
-/// Maximum bytes held waiting for a terminal whose PTY buffer is full or still starting.
-pub const MAX_TERMINAL_INPUT_QUEUE: usize = 4 * 1024 * 1024;
 
-/// Ordered, bounded byte queue for one terminal's pending input (early typing and chunked pastes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QueuedEntry {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+/// Ordered FIFO byte queue for one terminal's pending input (keys, pastes, mouse, wheel, and answers).
+/// Each entry is kept whole in memory and handed to the PTY in [`TERMINAL_INPUT_CHUNK`] slices as room opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalInput {
-    chunks: VecDeque<Vec<u8>>,
+    entries: VecDeque<QueuedEntry>,
     pending: usize,
 }
 
 impl TerminalInput {
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn pending_bytes(&self) -> usize {
@@ -26,38 +31,42 @@ impl TerminalInput {
     }
 
     pub fn clear(&mut self) {
-        self.chunks.clear();
+        self.entries.clear();
         self.pending = 0;
     }
 
-    /// Queues `bytes` in order as chunks of at most [`TERMINAL_INPUT_CHUNK`]. All-or-nothing:
-    /// returns `false` without enqueuing anything if the queue would exceed [`MAX_TERMINAL_INPUT_QUEUE`].
-    pub fn enqueue(&mut self, bytes: &[u8]) -> bool {
+    /// Queues `bytes` as one FIFO entry to be delivered in [`TERMINAL_INPUT_CHUNK`] pieces.
+    pub fn enqueue(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
-            return true;
+            return;
         }
-        if self.pending.checked_add(bytes.len()).is_none_or(|total| total > MAX_TERMINAL_INPUT_QUEUE) {
-            return false;
-        }
-        for chunk in bytes.chunks(TERMINAL_INPUT_CHUNK) {
-            self.chunks.push_back(chunk.to_vec());
-        }
-        self.pending += bytes.len();
-        true
+        self.pending = self.pending.saturating_add(bytes.len());
+        self.entries.push_back(QueuedEntry { bytes: bytes.to_vec(), offset: 0 });
     }
 
-    /// Drains queued chunks in FIFO order using `write`. Stops cleanly without losing order when
-    /// `is_would_block` reports backpressure. Clears the queue and returns `Err` on any other error.
+    /// Drops any waiting input and places `bytes` (such as Ctrl+C `\x03`) first in the queue.
+    pub fn interrupt(&mut self, bytes: &[u8]) {
+        self.clear();
+        self.enqueue(bytes);
+    }
+
+    /// Drains queued entries in FIFO order in slices of at most [`TERMINAL_INPUT_CHUNK`]. Stops cleanly
+    /// without losing order when `is_would_block` reports backpressure. Clears the queue and returns `Err`
+    /// on any other error.
     pub fn flush<E>(
         &mut self,
         mut write: impl FnMut(&[u8]) -> Result<(), E>,
         is_would_block: impl Fn(&E) -> bool,
     ) -> Result<(), E> {
-        while let Some(chunk) = self.chunks.front() {
-            match write(chunk) {
+        while let Some(front) = self.entries.front_mut() {
+            let end = (front.offset + TERMINAL_INPUT_CHUNK).min(front.bytes.len());
+            let piece = &front.bytes[front.offset..end];
+            match write(piece) {
                 Ok(()) => {
-                    if let Some(sent) = self.chunks.pop_front() {
-                        self.pending = self.pending.saturating_sub(sent.len());
+                    front.offset = end;
+                    self.pending = self.pending.saturating_sub(piece.len());
+                    if front.offset >= front.bytes.len() {
+                        self.entries.pop_front();
                     }
                 }
                 Err(error) if is_would_block(&error) => return Ok(()),
@@ -417,11 +426,11 @@ mod tests {
     }
 
     #[test]
-    fn queued_terminal_input_chunks_preserves_order_and_rejects_overflow_atomically() {
+    fn queued_terminal_input_streams_in_order_without_size_cap_and_interrupts_cleanly() {
         let mut queue = TerminalInput::default();
         let paste = vec![b'a'; TERMINAL_INPUT_CHUNK * 3 + 5];
-        assert!(queue.enqueue(&paste));
-        assert!(queue.enqueue(b"\r"));
+        queue.enqueue(&paste);
+        queue.enqueue(b"\r");
         assert_eq!(queue.pending_bytes(), paste.len() + 1);
 
         let mut sent = Vec::new();
@@ -443,10 +452,10 @@ mod tests {
         assert_eq!(sent.len(), TERMINAL_INPUT_CHUNK * 2);
         assert!(!queue.is_empty());
 
-        // Overflow is rejected atomically without disturbing already-queued bytes.
-        let before = queue.pending_bytes();
-        assert!(!queue.enqueue(&vec![b'x'; MAX_TERMINAL_INPUT_QUEUE]));
-        assert_eq!(queue.pending_bytes(), before);
+        // Large entries (>4 MiB) are accepted and stay queued behind earlier bytes.
+        let large = vec![b'b'; 5 * 1024 * 1024];
+        queue.enqueue(&large);
+        assert_eq!(queue.pending_bytes(), (paste.len() + 1 - sent.len()) + large.len());
 
         assert_eq!(
             queue.flush::<&str>(
@@ -459,11 +468,27 @@ mod tests {
             Ok(())
         );
         assert!(queue.is_empty());
-        assert_eq!(sent.len(), paste.len() + 1);
-        assert!(sent.ends_with(b"aaaaa\r"));
+        assert_eq!(sent.len(), paste.len() + 1 + large.len());
+        assert_eq!(&sent[paste.len()..paste.len() + 2], b"\rb");
+
+        // Interrupt drops remaining pending bytes and places Ctrl+C first.
+        queue.enqueue(&vec![b'z'; TERMINAL_INPUT_CHUNK * 4]);
+        queue.interrupt(&[0x03]);
+        let mut interrupted = Vec::new();
+        assert_eq!(
+            queue.flush::<&str>(
+                |chunk| {
+                    interrupted.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |_| false,
+            ),
+            Ok(())
+        );
+        assert_eq!(interrupted, [0x03]);
 
         // Non-backpressure errors clear the queue and surface the error.
-        assert!(queue.enqueue(b"lost"));
+        queue.enqueue(b"lost");
         assert_eq!(queue.flush(|_| Err("closed"), |error| *error == "would-block"), Err("closed"));
         assert!(queue.is_empty());
     }

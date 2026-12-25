@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
-use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
+use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError,
-    GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
-    missing_unsaved_entries,
+    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, FileRevision, GitChange,
+    GitChangeKind, GitError, GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind,
+    TypedLine, WindowWork, missing_unsaved_entries,
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
@@ -320,10 +320,6 @@ pub fn hunks_with_omitted(hunks: Vec<GitHunk>) -> (Vec<UnifiedDiffHunkView>, usi
     (shown, omitted)
 }
 
-pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
-    hunks_with_omitted(hunks).0
-}
-
 /// What the workspace page reads besides the window's own choices.
 #[derive(Clone, Debug)]
 pub struct WorkspaceSources<'a> {
@@ -410,7 +406,7 @@ pub fn show_work(
     work: &WindowWork,
     left: BTreeSet<String>,
     shown: Option<&DraftKey>,
-    shown_revision: Option<Sha256Digest>,
+    shown_revision: Option<FileRevision>,
 ) {
     props.switching = work.line == TypedLine::Folder;
     props.auto_save = match work.save_for(shown, shown_revision) {

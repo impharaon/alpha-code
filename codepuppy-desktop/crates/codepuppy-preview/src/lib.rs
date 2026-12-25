@@ -51,7 +51,7 @@ pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind, PageZoom,
 };
-pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadPart, TextLayout};
+pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
 
@@ -467,18 +467,30 @@ pub trait PreviewReadPort: Send + Sync {
     fn read_bounded(
         &self,
         grant: &ReadGrant,
-        limit: Option<u64>,
+        limit: ReadLimit,
         cancel: &CancellationToken,
     ) -> Result<Option<ReadPart>, PreviewReadError> {
         if cancel.is_cancelled() {
             return Ok(None);
         }
+        let max = match limit {
+            ReadLimit::Whole => None,
+            ReadLimit::AtMost(max) => Some(max),
+            ReadLimit::ByResolvedName { text_excerpt } => match &grant.resource {
+                PreviewResourceRef::WorkspaceFile { relative_path, .. } => match kind_of_extension(relative_path) {
+                    None => return Ok(Some(ReadPart::default())),
+                    Some(kind) if kind.is_text() => text_excerpt,
+                    Some(_) => None,
+                },
+                _ => None,
+            },
+        };
         let chunks = self.read_chunks(grant)?;
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let Some(limit) = limit else {
-            return Ok(Some(ReadPart { chunks, more: false }));
+        let Some(limit) = max else {
+            return Ok(Some(ReadPart { chunks, more: false, ..ReadPart::default() }));
         };
         let mut kept = Vec::new();
         let mut total = 0_u64;
@@ -503,7 +515,7 @@ pub trait PreviewReadPort: Send + Sync {
                 break;
             }
         }
-        Ok(Some(ReadPart { chunks: kept, more }))
+        Ok(Some(ReadPart { chunks: kept, more, ..ReadPart::default() }))
     }
 }
 

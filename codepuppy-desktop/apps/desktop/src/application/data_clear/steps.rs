@@ -16,7 +16,7 @@ use crate::application::*;
 use crate::composition::PackagesLedger;
 use crate::composition::engine::EngineDemand;
 use crate::composition::managed_engine::end_engines_left_behind;
-use crate::runtime::ResourceKind;
+use crate::runtime::{ResourceKind, Shut};
 
 /// What still runs as a clear begins and could write to the data root.
 #[derive(Default)]
@@ -109,11 +109,8 @@ impl Wipe {
     pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
         let is_data = self.level == ClearLevel::Data;
-        // An engine starts for whoever is signed in, so before that account goes, and while the gate is open:
-        // it may wait for what goes through there.
-        let signed_out = if is_data { None } else { root.sign_out_of_connectors(self.running.engine.as_deref()) };
-        let until = if signed_out.is_some() { Instant::now() + CLEAR_WITHIN } else { self.until };
-        let alone = writes.shut(until);
+        let (signed_out, until, alone) =
+            if is_data { (None, self.until, writes.shut(self.until)) } else { self.sign_out(root, writes) };
         let runs = if alone.is_none() {
             Some(ClearSubsystem::BackgroundWriters)
         } else {
@@ -143,6 +140,40 @@ impl Wipe {
             }),
         };
         ClearReceipt { ticket: self.ticket, ended }
+    }
+
+    /// Has the engine remove the sign-ins of the connectors and lets nobody write behind that: whether none is left
+    /// ([`ClearedRoot::sign_out_of_connectors`]), how long the rest has, and nobody else when nobody writes any more.
+    /// The user can still ask for another sign-in meanwhile, which the engine may keep after it answered; then all of
+    /// it is done again, and what is not over in time counts as left.
+    fn sign_out<'gate>(
+        &self,
+        root: &ClearedRoot,
+        writes: &'gate WriteGate,
+    ) -> (Option<bool>, Instant, Option<Shut<'gate>>) {
+        let (last_try, mut until, mut is_gone) = (Instant::now() + CLEAR_WITHIN, self.until, None);
+        loop {
+            let turn = root.end_sign_in();
+            // It may be answered as it ends, so it is over before the engine is asked what it keeps.
+            if writes.shut(until).is_none() {
+                return (is_gone, until, None);
+            }
+            // An engine starts for whoever is signed in, so before that account goes, and while the gate is open: it
+            // may wait for what goes through there.
+            is_gone = root.sign_out_of_connectors(self.running.engine.as_deref());
+            if is_gone.is_some() {
+                until = Instant::now() + CLEAR_WITHIN;
+            }
+            root.end_sign_in();
+            let alone = writes.shut(until);
+            let is_last = root.end_sign_in() <= turn + 2;
+            if is_last || alone.is_none() {
+                return (is_gone, until, alone);
+            }
+            if Instant::now() >= last_try {
+                return (Some(false), until, alone);
+            }
+        }
     }
 }
 
@@ -226,6 +257,12 @@ impl ClearedRoot {
             engine.on_connection(EngineDemand::user("settings.clear"), EngineConnectionHandle::forget_sign_ins)
         });
         Some(matches!(forgotten, Some(Ok(true))))
+    }
+
+    /// Ends the sign-in with the service of a connector that waits for the user, as cancelled. Returns its number:
+    /// the user asked for none in between when the next one follows it.
+    fn end_sign_in(&self) -> u64 {
+        self.extensions().end_sign_in()
     }
 
     /// Removes the keys of the installed packages, and what the ledger knows of the sign-ins of their connectors.

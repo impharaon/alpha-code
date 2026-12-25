@@ -644,6 +644,10 @@ pub struct EngineState {
     pub sign_ins: BTreeMap<String, String>,
     /// It does not let go of a sign-in.
     pub clings: bool,
+    /// While set, its answers to what sign-ins it keeps wait here: what it says was so as it was asked.
+    pub lists: Option<Arc<StepGate>>,
+    /// The user agrees to a sign-in only as it is being given up.
+    pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
     /// The repositories it knows, as it lists them.
@@ -769,7 +773,8 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
-            let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
             drop(state);
             gate.iter().for_each(|gate| gate.pass());
@@ -861,7 +866,10 @@ impl Engine {
             ("POST", ["integration", id, "connect", "oauth"]) => {
                 data(json!({ "attemptID": "con_1", "url": format!("https://{id}.example.test/authorize?state=s") }))
             }
-            ("GET", ["integration", id, "connect", "oauth", _]) => {
+            ("GET", ["integration", _, "connect", "oauth", _]) if state.agrees_late => {
+                data(json!({ "status": "pending" }))
+            }
+            ("GET" | "DELETE", ["integration", id, "connect", "oauth", _]) => {
                 // The user agreed on the page: the engine holds the token from now on.
                 state.connectors.insert((*id).to_owned(), "disabled");
                 state.sign_ins.insert(format!("cred_{id}"), (*id).to_owned());

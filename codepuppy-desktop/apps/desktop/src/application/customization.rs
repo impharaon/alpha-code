@@ -917,13 +917,15 @@ impl HostCore {
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
         };
-        Ok(self.extensions.step(press, save, move |own, saved, _| {
+        let save = self.extensions.step(press, save, move |own, saved, _| {
             if let Some(page) = own.window(window).filter(|page| page.selected.as_ref() == Some(&item)) {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
             }
             Step::Ends(None)
-        }))
+        });
+        // A key among them is the account's, and is not stored once that has gone.
+        Ok(save.for_its_account())
     }
 
     /// Reads the file whose path the window of `press` typed and asks there for consent to what it becomes,

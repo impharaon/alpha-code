@@ -2023,6 +2023,12 @@ impl ExtensionsHost {
         self.settle(committed, at)
     }
 
+    /// Ends the sign-in that waits for the user as cancelled. Returns the number of this turn, each one more than the
+    /// one before; a sign-in the user asks for takes one as well.
+    pub(super) fn end_sign_in(&self) -> u64 {
+        self.services.authorizer.as_ref().map_or(0, |authorizer| authorizer.take_turn())
+    }
+
     /// Takes back every credential the packages were given and every sign-in of their connectors the ledger
     /// knows of. A sign-in that still waits for the user ends as cancelled.
     pub(super) fn forget_credentials(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {

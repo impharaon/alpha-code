@@ -95,6 +95,12 @@ fn a_newer_app_brings_its_packages_up_to_date_and_leaves_what_the_user_decided()
     host.set_enabled(&key("package:office"), false, NOW).unwrap();
     host.uninstall(&key("package:dev-kit"), NOW).unwrap();
     drop(host);
+    // The next start of the same app brings the removed one no more than a newer app does.
+    let decided = desk.start(SHIPPED);
+    assert_eq!(decided.not_preinstalled(), []);
+    let is_on = |id: &str| installed(&decided).iter().find(|row| row.0 == id).map(|row| row.3);
+    assert_eq!(["package:dev-kit", "package:office", "package:video"].map(is_on), [None, Some(false), Some(true)]);
+    drop(decided);
     let newer = desk.ships(|package| {
         if package["id"] != "package:video" {
             package["version"] = json!("2.0.0");

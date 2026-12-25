@@ -196,4 +196,5 @@ use_cases! {
     Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
     Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
     DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
+    Runtimes(RuntimesScope, (), RuntimesEffect): runtimes, runtimes_effect;
 }

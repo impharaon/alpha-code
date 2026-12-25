@@ -17,7 +17,7 @@ use codepuppy_platform::disk_image::copy_from_image;
 use codepuppy_platform::{contained_file, own_files};
 use serde_json::{Value, json};
 
-use super::super::pinned_files::NotThere;
+use super::super::pinned_files::{NotThere, PinnedFile};
 use super::{DocumentKit, Documents, Now, Used, below, fresh_name, own_folder, projection, put_json, said, text};
 
 /// Where the programs are, below the folder of the documents. The fence is closed for it.
@@ -102,6 +102,43 @@ impl DocumentKit {
     fn place(&self) -> PathBuf {
         self.root.join(PROGRAMS).join(&self.office.target).join(&self.office.version)
     }
+}
+
+/// What a program that was unpacked and tried out was made from.
+fn record_of(pin: &PinnedFile) -> Value {
+    json!({ "pinId": pin.id, "pinSha256": pin.sha256, "version": pin.version })
+}
+
+fn record_in(place: &Path) -> Option<Value> {
+    serde_json::from_slice(&own_files::read(&place.join(RECORD)).ok()?).ok()
+}
+
+/// What lies unpacked where a data root makes its documents.
+pub(in super::super) enum UnpackedOffice {
+    None,
+    /// Only one of this version.
+    Other(String),
+    /// The pinned one, in this folder. It was tried out.
+    Whole(PathBuf),
+}
+
+/// What of the program `pin` lies unpacked below `documents`.
+pub(in super::super) fn unpacked_office(documents: &Path, pin: &PinnedFile) -> UnpackedOffice {
+    let programs = documents.join(PROGRAMS).join(&pin.target);
+    let mut other = UnpackedOffice::None;
+    for version in own_files::entries(&programs).into_iter().map(|entry| entry.name) {
+        let place = programs.join(&version);
+        let Some(record) = record_in(&place) else { continue };
+        let is_whole = record == record_of(pin) && own_files::missing(&place.join(PROGRAM).join(ENTRY)).is_none();
+        if is_whole {
+            return UnpackedOffice::Whole(place);
+        }
+        // A damaged one of the pinned version is as good as none.
+        if version != pin.version {
+            other = UnpackedOffice::Other(version);
+        }
+    }
+    other
 }
 
 impl Documents {
@@ -202,7 +239,7 @@ impl Documents {
             .map_err(|fault| if self.is_closed() { NoOffice::Closed } else { fault.into() })?;
         self.publish(DocumentRuntimeState::preparing(DocumentRuntimeStage::Verify));
         self.try_out(&staging.folder)?;
-        put_json(&staging.folder, RECORD, &self.record())?;
+        put_json(&staging.folder, RECORD, &record_of(pin))?;
         match own_files::place_folder(&staging.folder, &place) {
             // Another engine had the same one ready first.
             Err(error) if !self.is_whole(&place) => Err(said(error).into()),
@@ -210,15 +247,8 @@ impl Documents {
         }
     }
 
-    fn record(&self) -> Value {
-        let pin = &self.kit.office;
-        json!({ "pinId": pin.id, "pinSha256": pin.sha256, "version": pin.version })
-    }
-
     fn is_whole(&self, place: &Path) -> bool {
-        let record = own_files::read(&place.join(RECORD)).ok();
-        let record = record.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        record.is_some_and(|record| record == self.record())
+        record_in(place).is_some_and(|record| record == record_of(&self.kit.office))
     }
 
     /// Has the engine try out the program in `runtime`, for a folder whose chats wait for it.

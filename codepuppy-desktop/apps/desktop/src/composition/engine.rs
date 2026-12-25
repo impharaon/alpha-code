@@ -50,6 +50,7 @@ use codepuppy_session::{
     CallKind, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReceipt,
     PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall, send_prepared,
 };
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatch};
 
 use super::PlatformWriteHardening;
@@ -281,6 +282,11 @@ pub trait EngineActivatorPort: Send + Sync {
     }
     /// The folder of the packages the installation of the engine comes with.
     fn preinstalled_packages(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The large parts the installation of the engine fetches. An activator that runs no installation of its own
+    /// has none.
+    fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
         None
     }
     /// What the installation of the engine has for `connector`. An activator that runs no installation of its
@@ -1003,6 +1009,11 @@ impl LazyEngine {
     /// The folder of the packages the installation comes with.
     pub(crate) fn preinstalled_packages(&self) -> Option<PathBuf> {
         self.activator.preinstalled_packages()
+    }
+
+    /// The large parts the installation fetches.
+    pub(crate) fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        self.activator.runtimes()
     }
 
     /// What the installation the engine of `generation` runs from has for `connector`.

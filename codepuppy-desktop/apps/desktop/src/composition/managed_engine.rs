@@ -69,6 +69,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
 use codepuppy_ui::system::show_screen_access;
 use serde::Serialize;
@@ -87,6 +88,7 @@ use super::free_places::tool_variables;
 use super::launches::{Launches, Proxied};
 use super::local::data_root_fence_of;
 use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
+use super::runtimes::PinnedRuntimes;
 use super::services::{Installed, Services};
 use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::WriteFence;
@@ -1942,6 +1944,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn preinstalled_packages(&self) -> Option<PathBuf> {
         let folder = self.config.install.entry.with_file_name(PREINSTALLED_PACKAGES);
         folder.is_dir().then_some(folder)
+    }
+
+    fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        let resources = self.config.install.entry.parent()?;
+        Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
     }
 
     fn app_places(&self, instance: EngineInstanceId, connector: &str) -> AppPlaces {

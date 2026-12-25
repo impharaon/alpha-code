@@ -32,6 +32,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
@@ -63,6 +64,7 @@ pub mod managed_engine;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+mod runtimes;
 mod services;
 mod terminals;
 pub mod uploads;
@@ -303,6 +305,7 @@ impl Composition {
             preview_reader,
             preview_views,
             account_link,
+            runtimes,
             diagnostics,
             start,
         } = environment;
@@ -351,6 +354,7 @@ impl Composition {
             user_files,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start,
             runtime_snapshot: self.runtime_snapshot.clone(),
@@ -520,6 +524,8 @@ pub struct HostEnvironment {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
+    /// The large parts of the application that are fetched; `None` where nothing fetches them.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
 }
@@ -559,6 +565,7 @@ impl HostEnvironment {
             preview_reader: None,
             preview_views: None,
             account_link: None,
+            runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
             start: StartOrder::BeforeFirstFrame,
         }
@@ -626,6 +633,7 @@ pub(crate) struct HostParts {
     pub user_files: UserFiles,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,

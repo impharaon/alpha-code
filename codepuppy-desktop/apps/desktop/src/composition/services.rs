@@ -53,6 +53,22 @@ struct PackedLaunchers {
     files: BTreeMap<String, Sha256Digest>,
 }
 
+impl PackedLaunchers {
+    fn is_for(&self) -> Option<LauncherPlatform> {
+        let known = [LauncherPlatform::MacOsArm64, LauncherPlatform::WindowsX64];
+        known.into_iter().find(|platform| platform.as_str() == self.platform)
+    }
+}
+
+fn packed_in(resources: &Path) -> Option<PackedLaunchers> {
+    read_json(&resources.join(LAUNCHERS).join(LAUNCHERS_LIST))
+}
+
+/// The computers the installation that carries `resources` is for.
+pub(super) fn platform_of(resources: &Path) -> Option<LauncherPlatform> {
+    packed_in(resources)?.is_for()
+}
+
 #[derive(Deserialize)]
 struct Declarations {
     formats: BTreeMap<String, Declaration>,
@@ -110,9 +126,8 @@ impl Services {
     ) -> Option<Self> {
         let Installed { node, resources } = installed;
         let folder = resources.join(LAUNCHERS);
-        let packed: PackedLaunchers = read_json(&folder.join(LAUNCHERS_LIST))?;
-        let platform = [LauncherPlatform::MacOsArm64, LauncherPlatform::WindowsX64];
-        let platform = platform.into_iter().find(|platform| platform.as_str() == packed.platform)?;
+        let packed = packed_in(resources)?;
+        let platform = packed.is_for()?;
         let python = files.listed()?.into_iter();
         let python = python.filter(|file| file.family == "python").find(|file| file.target == platform.as_str())?;
         if packed.schema_version != 1 {

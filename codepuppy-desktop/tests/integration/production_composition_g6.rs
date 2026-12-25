@@ -82,6 +82,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
+use codepuppy_settings::runtimes::{self, RuntimeId};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
@@ -1266,6 +1267,11 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
     assert_eq!(served("GET /api/event"), 1, "{output:?}");
     assert!(served("GET /api/info") >= 1, "{output:?}");
+    // This installation pins none of the large parts, and the page says so.
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    let parts: Vec<_> = host.runtimes().into_iter().map(|part| (part.id, part.state)).collect();
+    assert_eq!(parts, RuntimeId::ALL.map(|id| (id, runtimes::RuntimeState::Unsupported)));
     let diagnostics = host.runtime_diagnostics();
     assert_eq!(diagnostics.unintended_activations(), 0);
     assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));

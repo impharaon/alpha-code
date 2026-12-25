@@ -41,6 +41,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
 };
@@ -147,9 +148,9 @@ impl BrowserOpener for NoNetwork {
 }
 
 /// Counts a seam's use on the UI thread, where none of these may run (ADR-059, zero per run).
-struct Watched<S: ?Sized> {
-    seam: Arc<S>,
-    diagnostics: Arc<RuntimeDiagnostics>,
+pub(super) struct Watched<S: ?Sized> {
+    pub(super) seam: Arc<S>,
+    pub(super) diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl HttpExchangePort for Watched<dyn HttpExchangePort> {
@@ -293,6 +294,8 @@ pub struct ProductionPorts {
     pub workspace_fs: Option<Wired<dyn WorkspaceFsPorts>>,
     pub preview_reader: Option<Wired<dyn PreviewReadPort>>,
     pub cloud_transport: Option<Wired<dyn CloudTransportPort>>,
+    /// The large parts the installation of the engine fetches.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
 }
 
 /// What one capability runs on in Production.
@@ -427,6 +430,7 @@ impl HostEnvironment {
             preview_reader: ports.preview_reader.map(Wired::into_port),
             preview_views: Some(Arc::new(previews)),
             account_link: Some(ports.account_link),
+            runtimes: ports.runtimes,
             diagnostics: ports.diagnostics,
             start: StartOrder::AfterFirstFrame,
         })
@@ -822,6 +826,9 @@ pub fn production_ports(
         .and_then(|registry| Some(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str().to_owned()));
     let wallet = web.as_deref().and_then(|origin| WebOrigin::parse(origin).ok());
     let preinstalled = engine.as_ref().and_then(|engine| engine.preinstalled_packages());
+    let runtimes = engine.as_ref().and_then(|engine| engine.runtimes());
+    let runtimes =
+        runtimes.map(|seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn RuntimesPort>);
     let connectors = engine.clone().map(|engine| {
         Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), composition.runtime_snapshot.clone()))
     });
@@ -875,6 +882,7 @@ pub fn production_ports(
         workspace_fs: Some(Wired::<dyn WorkspaceFsPorts>::of(Arc::new(PlatformWorkspaceFs))),
         preview_reader: Some(Wired::<dyn PreviewReadPort>::of(Arc::new(workspace_file_reader()))),
         cloud_transport: Some(Wired::<dyn CloudTransportPort>::of(Arc::new(cloud))),
+        runtimes,
     }
 }
 

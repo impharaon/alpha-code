@@ -27,6 +27,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use self::office::Trial;
+pub(super) use self::office::{UnpackedOffice, unpacked_office};
 use self::projection::Projection;
 use super::pinned_files::{PinnedFile, PinnedFiles};
 use super::services::Services;
@@ -118,6 +119,14 @@ pub(super) struct DocumentKit {
     template: OnceLock<Option<Template>>,
 }
 
+/// The office program among `files` for `platform`.
+pub(super) fn office_file(files: Vec<PinnedFile>, platform: LauncherPlatform) -> Option<PinnedFile> {
+    // It comes as a disk image of this system, and in no other form that is unpacked here.
+    let is_unpacked = platform == LauncherPlatform::MacOsArm64;
+    let mut files = files.into_iter().filter(|_| is_unpacked);
+    files.find(|file| file.family == OFFICE_FAMILY && file.target == platform.as_str())
+}
+
 impl DocumentKit {
     /// What the installation of `services` has for an engine that works on `data_root`, for the user whose home is
     /// `home`. `None` for one without it.
@@ -128,10 +137,8 @@ impl DocumentKit {
         home: &Path,
     ) -> Option<Self> {
         let resources = services.resources();
-        // The office program comes as a disk image of this system, and in no other form that is unpacked here.
-        let platform = Some(services.launchers().platform()).filter(|at| *at == LauncherPlatform::MacOsArm64)?;
-        let mut listed = files.listed()?.into_iter();
-        let office = listed.find(|file| file.family == OFFICE_FAMILY && file.target == platform.as_str())?;
+        let platform = services.launchers().platform();
+        let office = office_file(files.listed()?, platform)?;
         let [assets, scripts] = [ASSETS, SCRIPTS].map(|name| resources.join(name));
         let python = own_files::real(&resources.join(OFFICE_PYTHON)).ok()?;
         if !assets.join(ASSETS_LIST).is_file() || !scripts.is_dir() {

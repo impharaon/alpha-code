@@ -111,6 +111,7 @@ use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::pages::{Drawing, Place};
 use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
+use self::runtimes::{RuntimesEffect, RuntimesScope};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::startup::StagedStart;
@@ -141,6 +142,7 @@ mod models;
 pub(crate) mod pages;
 mod palette;
 mod receipts;
+mod runtimes;
 mod settings;
 pub(crate) mod settings_writer;
 mod shell;
@@ -304,6 +306,7 @@ struct HostCore {
     shell: ShellScope,
     palette: PaletteScope,
     data_clear: ClearScope,
+    runtimes: RuntimesScope,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -365,6 +368,7 @@ impl DesktopHost {
             user_files,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start: order,
         } = parts;
@@ -474,6 +478,7 @@ impl DesktopHost {
             shell,
             palette: PaletteScope::default(),
             data_clear: ClearScope::start(wiper),
+            runtimes: RuntimesScope::start(runtimes),
         };
         if !is_staged {
             core.load_custom_providers();

@@ -83,6 +83,10 @@ fn file_name(segment: &str) -> Option<String> {
     plain.then_some(name)
 }
 
+fn place_below_the_root(file: &PinnedFile) -> Option<PathBuf> {
+    Some(Path::new(relative_path(LayoutKey::PinnedFiles)).join(file.id.as_str()).join(file.name()?))
+}
+
 /// Why a file, or its content, is not there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotThere {
@@ -214,6 +218,11 @@ impl PinnedFiles {
         self.listed()?.into_iter().find(|file| file.id == *key)
     }
 
+    /// Where `file` lies, or would once it is there. `None` when its address names no file.
+    pub fn place_of(&self, file: &PinnedFile) -> Option<PathBuf> {
+        Some(self.root.join(place_below_the_root(file)?))
+    }
+
     /// The pinned file `key`, checked byte for byte now, and where it came from. It is fetched when it is not
     /// there, for as long as `is_wanted`; `received` hears how much of it is here, and of how much.
     pub fn ensure(
@@ -298,8 +307,7 @@ impl PinnedFiles {
         goes_on: &mut dyn FnMut(u64) -> bool,
     ) -> Result<(PathBuf, PinnedFileSource), NotThere> {
         let invalid = || NotThere::unknown("the pinned file manifest is not valid");
-        let folder = Path::new(relative_path(LayoutKey::PinnedFiles)).join(file.id.as_str());
-        let place = folder.join(file.name().ok_or_else(invalid)?);
+        let place = place_below_the_root(file).ok_or_else(invalid)?;
         let path = file.origin_url.strip_prefix("https://").and_then(|rest| rest.split_once('/'));
         let relayed = format!("https://{GITHUB_RELAY_HOST}/{}", path.ok_or_else(invalid)?.1);
         let mut ended = Err(NotThere::CANCELLED);

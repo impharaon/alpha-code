@@ -1456,7 +1456,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "安装状态、开关、卸载、选项、信任、宿主代码授权和隔离可用。不能只开关包里的一个组件，也不显示组件清单、版本和发布者。没有内置能力开关、代次回滚、残留清理、占用查看、运行时安装和诊断导出。撤下的包如果已安装，页面不会提示。项目信任给出后不能在页面上收回。模型要在围栏外运行包管理器命令时，`package_manager` 的 `Authorize` 总是回答 `UNAVAILABLE`：命令留在围栏里运行，页面用 `unserved_shell` 提示写出没有照批准执行的命令。",
+      "gap": "安装状态、开关、卸载、选项、信任、宿主代码授权和隔离可用。不能只开关包里的一个组件，也不显示组件清单、版本和发布者。没有内置能力开关、代次回滚、残留清理、占用查看和诊断导出。文档转换组件和本地语音识别模型的状态、下载和停止已经接好，设置的“运行环境”页还没有显示这两行。撤下的包如果已安装，页面不会提示。项目信任给出后不能在页面上收回。模型要在围栏外运行包管理器命令时，`package_manager` 的 `Authorize` 总是回答 `UNAVAILABLE`：命令留在围栏里运行，页面用 `unserved_shell` 提示写出没有照批准执行的命令。",
       "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。",
       "absentInNative": ["residuals_check", "list_generations"]
     },

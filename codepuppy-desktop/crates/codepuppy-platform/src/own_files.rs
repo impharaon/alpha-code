@@ -72,6 +72,16 @@ pub fn entries(folder: &Path) -> Vec<Entry> {
     fs::read_dir(folder).into_iter().flatten().flatten().filter_map(named).collect()
 }
 
+/// How many bytes what is at `path` holds, a folder with all that is in it. A link counts for itself, and what cannot
+/// be read for nothing.
+pub fn bytes_of(path: &Path) -> u64 {
+    let Ok(facts) = fs::symlink_metadata(path) else { return 0 };
+    if !facts.is_dir() {
+        return facts.len();
+    }
+    fs::read_dir(path).into_iter().flatten().flatten().map(|entry| bytes_of(&entry.path())).sum()
+}
+
 /// Removes `folder` with all that is in it, if it is there.
 pub fn remove_folder(folder: &Path) -> io::Result<()> {
     match fs::remove_dir_all(folder) {
@@ -121,6 +131,8 @@ mod tests {
 
         symlink(outside.join("secret"), own.join("note")).unwrap();
         assert_eq!(entries(&own), [Entry { name: String::from("note"), is_file: false }]);
+        let link = outside.join("secret").as_os_str().len() as u64;
+        assert_eq!([&outside, &own, &root.0.join("none")].map(|path| bytes_of(path)), [6, link, 0]);
         put(&own, "note", b"ours").unwrap();
         assert_eq!(entries(&own), [Entry { name: String::from("note"), is_file: true }]);
         assert_eq!(

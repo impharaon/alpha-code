@@ -42,8 +42,10 @@ use codepuppy_permissions::egress_documents::{
     EgressDialRecord, EgressDialResult, EgressGrantRecord, EgressLogRecord, EgressPassBasis, EgressPassRecord,
     EgressSite, EgressSitesDocument, LogLines, log_lines,
 };
+use codepuppy_permissions::egress_notice::{EgressNotice, EgressTold, EgressWord};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::OpenPlace;
+use codepuppy_permissions::network_activity::RunningWork;
 use codepuppy_permissions::partitions::partitions_of;
 use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
@@ -1039,6 +1041,7 @@ impl HeldConnection {
 /// The question about one destination, and the connections that wait for its answer.
 struct Question {
     held: HeldConnection,
+    told: EgressTold,
     proxy: usize,
     fence: ProxyFence,
     asked: MonotonicInstant,
@@ -1059,9 +1062,32 @@ struct ServedProxy {
     policy: EgressPolicy,
 }
 
+/// How an engine is told what became of a connection.
+pub type TellEngine = Arc<dyn Fn(EgressNotice) + Send + Sync>;
+
+/// The engine that hears what becomes of the connections of its proxy, and what runs in it.
+struct Hearer {
+    engine: EngineGeneration,
+    proxy: usize,
+    tell: TellEngine,
+    running: Vec<RunningWork>,
+}
+
+impl Hearer {
+    /// Has it hear `word` about `told`, a connection of `proxy` under `fence`, when that is one of its own.
+    fn hear(&self, proxy: usize, fence: ProxyFence, told: &mut EgressTold, word: EgressWord) {
+        if (proxy, fence.engine_generation) == (self.proxy, self.engine)
+            && let Some(notice) = told.say(word, &self.running)
+        {
+            (self.tell)(notice);
+        }
+    }
+}
+
 #[derive(Default)]
 struct EgressState {
     served: Vec<ServedProxy>,
+    hearer: Option<Hearer>,
     /// `None` until the document was read, and while it cannot be.
     sites: Option<EgressSitesDocument>,
     questions: Vec<Question>,
@@ -1152,6 +1178,14 @@ impl EgressState {
         question.allowed.is_none() && !question.expired(now) && current == Some(question.fence)
     }
 
+    /// Has the engine hear what became of the question `request`.
+    fn say(&mut self, request: &ApprovalRequestId, word: EgressWord) {
+        let Self { hearer: Some(hearer), questions, .. } = self else { return };
+        for question in questions.iter_mut().filter(|question| &question.held.request == request) {
+            hearer.hear(question.proxy, question.fence, &mut question.told, word);
+        }
+    }
+
     /// One connection stops waiting for `request`; the question goes with the last.
     fn leave(&mut self, request: &ApprovalRequestId) {
         for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
@@ -1210,7 +1244,11 @@ impl EgressDesk {
 
     /// The connections that wait for the user now, oldest first.
     pub fn held(&self) -> Vec<HeldConnection> {
-        let (state, now) = (lock(&self.state), self.clock.monotonic());
+        self.open_questions(&lock(&self.state))
+    }
+
+    fn open_questions(&self, state: &EgressState) -> Vec<HeldConnection> {
+        let now = self.clock.monotonic();
         let open = state.questions.iter().filter(|question| state.is_open(question, now));
         open.map(|question| question.held.clone()).collect()
     }
@@ -1325,6 +1363,28 @@ impl EgressDesk {
         }
     }
 
+    /// The engine of `generation`, which `proxy` leads out, hears by `tell` from here on what becomes of the
+    /// connections nobody had allowed. `tell` is called under the lock of this desk, so that what it is handed comes
+    /// in the order it was decided: it neither waits nor asks this desk.
+    pub fn speak_to(&self, proxy: &Arc<EgressProxyHost>, generation: EngineGeneration, tell: TellEngine) {
+        let mut state = lock(&self.state);
+        let is_latest = state.hearer.as_ref().is_none_or(|hearer| hearer.engine <= generation);
+        let served = state.served.iter().position(|served| Arc::ptr_eq(&served.proxy, proxy));
+        if let Some(proxy) = served.filter(|_| is_latest) {
+            state.hearer = Some(Hearer { engine: generation, proxy, tell, running: Vec::new() });
+        }
+    }
+
+    /// What runs in `engine` now. Whatever joins while a connection waits hears that it does.
+    pub fn set_running(&self, engine: EngineGeneration, work: Vec<RunningWork>) {
+        let mut state = lock(&self.state);
+        let Some(hearer) = state.hearer.as_mut().filter(|hearer| hearer.engine == engine) else { return };
+        hearer.running = work;
+        for held in self.open_questions(&state) {
+            state.say(&held.request, EgressWord::Waiting);
+        }
+    }
+
     /// Closes every tunnel the policy no longer admits.
     fn close_refused(&self) {
         let proxies: Vec<Arc<EgressProxyHost>> =
@@ -1356,7 +1416,7 @@ impl EgressDesk {
                 question.proxy == proxy && question.fence == fence && question.held.destination == *destination
             };
             let open = state.questions.iter().position(|held| same(held) && state.is_open(held, asked));
-            if let Some(question) = open.and_then(|index| state.questions.get_mut(index)) {
+            let request = if let Some(question) = open.and_then(|index| state.questions.get_mut(index)) {
                 question.waiting += 1;
                 question.held.request.clone()
             } else {
@@ -1364,9 +1424,13 @@ impl EgressDesk {
                     return denied(EgressDenyReason::ApprovalUnavailable);
                 };
                 let held = HeldConnection { request: request.clone(), destination: destination.clone() };
-                state.questions.push(Question { held, proxy, fence, asked, waiting: 1, allowed: None });
+                let told = EgressTold::new(request.clone(), destination.clone());
+                state.questions.push(Question { held, told, proxy, fence, asked, waiting: 1, allowed: None });
                 request
-            }
+            };
+            // It is told before its client can give up.
+            state.say(&request, EgressWord::Waiting);
+            request
         };
         loop {
             // Asks the proxy and the socket, so not under the lock.
@@ -1375,6 +1439,7 @@ impl EgressDesk {
             let question = state.questions.iter().find(|question| question.held.request == request);
             let (answer, expired) = question
                 .map_or((Some(false), true), |question| (question.allowed, question.expired(self.clock.monotonic())));
+            let is_last = question.is_none_or(|question| question.waiting == 1);
             let judged = state.judge(proxy, fence, destination);
             let decision = match (answer, judged) {
                 _ if !wanted => Some(denied(EgressDenyReason::Unregistered)),
@@ -1383,6 +1448,15 @@ impl EgressDesk {
                 (_, decided) => Some(decided),
             };
             if let Some(decision) = decision {
+                match decision {
+                    // It gave up by itself. Others may still wait for the answer.
+                    EgressDecision::Deny { reason: EgressDenyReason::Unregistered } if !is_last => {}
+                    EgressDecision::Deny { reason: EgressDenyReason::UserDenied } => {
+                        state.say(&request, EgressWord::UserDenied);
+                    }
+                    EgressDecision::Deny { .. } => state.say(&request, EgressWord::TimedOut),
+                    _ => state.say(&request, EgressWord::Allowed),
+                }
                 state.leave(&request);
                 return decision;
             }
@@ -1530,6 +1604,16 @@ impl EgressDecisionPort for EgressGate {
         lock(&desk.state).unwritten.push(EgressLogRecord::Dial(record));
         desk.write_log();
     }
+
+    fn leads_astray(&self, context: &EgressRequestContext, target: &EgressTarget, failure: DialFailure) {
+        let word = if failure == DialFailure::ThisComputer { EgressWord::ThisComputer } else { EgressWord::NonPublic };
+        let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else { return };
+        // Nobody is asked about it, so no question has a name for it.
+        let Some(request) = desk.mint_request() else { return };
+        if let Some(hearer) = &lock(&desk.state).hearer {
+            hearer.hear(self.proxy, context.fence, &mut EgressTold::new(request, destination), word);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1542,6 +1626,8 @@ mod tests {
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::UtcTimestamp;
     use codepuppy_permissions::egress_cua::ComputerUseClass;
+    use codepuppy_permissions::egress_documents::EgressSessionRef;
+    use codepuppy_permissions::network_activity::WorkKind;
     use codepuppy_platform::OsSecretSource;
     use codepuppy_platform::proxy::DirectDialer;
 
@@ -1746,6 +1832,59 @@ mod tests {
         egress.proxy.advance_fence(T2);
         assert_eq!(egress.answer(&mut desk, &card, ApprovalChoice::Once), Err(ApprovalError::Unknown));
         assert_eq!(connection.join().unwrap(), denied(EgressDenyReason::Unregistered));
+    }
+
+    #[test]
+    fn an_engine_hears_of_its_own_connections_for_as_long_as_somebody_waits() {
+        let egress = Egress::new();
+        let work = |shell: &str| {
+            let directory = CanonicalDirectory::new("/work").unwrap();
+            let session = EgressSessionRef { generation: 1, session: session("ses_a"), directory };
+            RunningWork::new(WorkKind::Shell(shell.to_owned()), session)
+        };
+        let heard: Arc<Mutex<Vec<EgressNotice>>> = Arc::default();
+        let hears = Arc::clone(&heard);
+        let engine = T1.engine_generation;
+        egress.desk.speak_to(&egress.proxy, engine, Arc::new(move |notice| lock(&hears).push(notice)));
+        let said = || -> Vec<_> {
+            std::mem::take(&mut *lock(&heard)).into_iter().map(|notice| (notice.word, notice.to.len())).collect()
+        };
+        egress.desk.set_running(engine, vec![work("one")]);
+
+        // A second connection to it is no news, a second program is.
+        let target = to("shared.example.com", 443);
+        let is_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (gate, open, wanted) = (egress.gate(), Arc::clone(&is_open), target.clone());
+        let context = EgressRequestContext { lease: egress.lease, fence: T1 };
+        let gives_up = std::thread::spawn(move || {
+            gate.await_decision(&context, &wanted, &|| open.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        egress.held(1);
+        let stays = egress.connect(&target);
+        egress.held(2);
+        assert_eq!(said(), [(EgressWord::Waiting, 1)]);
+        egress.desk.set_running(engine, vec![work("one"), work("two")]);
+        egress.desk.set_running(engine, vec![work("two")]);
+        assert_eq!(said(), [(EgressWord::Waiting, 2)]);
+
+        // One gives up while the card is still there; then nobody decides.
+        is_open.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(gives_up.join().unwrap(), denied(EgressDenyReason::Unregistered));
+        assert_eq!(said(), []);
+        egress.clock.advance_millis(45_000);
+        assert_eq!((stays.join().unwrap(), said()), (TIMED_OUT, vec![(EgressWord::TimedOut, 2)]));
+
+        // The terminals of the user leave through a proxy of their own, and an engine that is gone has no say.
+        let terminals = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
+        egress.desk.listen(&terminals, T1).unwrap();
+        let gate = EgressGate { desk: Arc::downgrade(&egress.desk), proxy: 1 };
+        gate.leads_astray(&context, &target, DialFailure::NonPublic);
+        assert_eq!(said(), []);
+        let late = Arc::new(|_| panic!("an engine another took the place of"));
+        egress.desk.speak_to(&egress.proxy, EngineGeneration::new(0), late);
+        egress.desk.set_running(EngineGeneration::new(0), Vec::new());
+        egress.gate().leads_astray(&context, &target, DialFailure::NonPublic);
+        assert_eq!(said(), [(EgressWord::NonPublic, 1)]);
     }
 
     /// The engine's approval endpoint, which can refuse a reply.

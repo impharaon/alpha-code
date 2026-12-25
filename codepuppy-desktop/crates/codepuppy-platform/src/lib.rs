@@ -26,6 +26,7 @@ pub mod network;
 pub mod own_files;
 pub mod package_managers;
 pub mod packaging;
+pub mod preview_read;
 pub mod process;
 pub mod programs;
 pub mod proxy;
@@ -58,8 +59,8 @@ pub use fence::{
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
 pub use filesystem::{
-    DEFAULT_PREVIEW_CHUNK_BYTES, PlacesSought, PlatformFolderGit, PlatformPreviewReader, PlatformWorkspaceFs,
-    find_place, make_directory, own_folder, plan_directory, restat_directory, restat_within,
+    DEFAULT_PREVIEW_CHUNK_BYTES, PlacesSought, PlatformFolderGit, PlatformWorkspaceFs, find_place, make_directory,
+    own_folder, plan_directory, restat_directory, restat_within,
 };
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
@@ -85,6 +86,7 @@ pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
     installed_program, own_executable, packaged_resources,
 };
+pub use preview_read::PlatformPreviewReader;
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };

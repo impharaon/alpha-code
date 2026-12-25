@@ -1,0 +1,243 @@
+//! Bounded, cancellable background preview reads over real workspace files.
+//!
+//! Containment is checked on the background thread (never on the UI frame) against the attached
+//! canonical root: internal symlinks inside the root stay readable, while replacing the root
+//! itself with a symlink to another folder or linking outside the root is refused. Unrecorded
+//! text previews pass an explicit `limit` and stop reading as soon as that excerpt is filled.
+
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+
+use codepuppy_preview::{CancellationToken, MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant, ReadPart};
+
+use crate::filesystem::DEFAULT_PREVIEW_CHUNK_BYTES;
+use crate::fs_identity::{ContainmentError, canonical_path, open_contained_file, resolve_contained_file};
+
+/// Reads granted workspace files in chunks, supporting early cancellation and bounded text excerpts.
+#[derive(Clone, Copy, Debug)]
+pub struct PlatformPreviewReader {
+    chunk_bytes: usize,
+    ceiling: u64,
+}
+
+impl Default for PlatformPreviewReader {
+    fn default() -> Self {
+        Self::new(DEFAULT_PREVIEW_CHUNK_BYTES)
+    }
+}
+
+impl PlatformPreviewReader {
+    /// A reader delivering `chunk_bytes` per chunk (at least one byte) up to [`MAX_PREVIEW_BYTES`].
+    pub const fn new(chunk_bytes: usize) -> Self {
+        Self { chunk_bytes: if chunk_bytes == 0 { 1 } else { chunk_bytes }, ceiling: MAX_PREVIEW_BYTES }
+    }
+
+    /// Lowers the largest file this reader opens when no excerpt limit is given; never above [`MAX_PREVIEW_BYTES`].
+    pub const fn with_ceiling(mut self, ceiling: u64) -> Self {
+        self.ceiling = if ceiling < MAX_PREVIEW_BYTES { ceiling } else { MAX_PREVIEW_BYTES };
+        self
+    }
+
+    pub const fn ceiling(&self) -> u64 {
+        self.ceiling
+    }
+}
+
+fn unread(error: std::io::Error) -> PreviewReadError {
+    ContainmentError::from(error).into()
+}
+
+impl PreviewReadPort for PlatformPreviewReader {
+    fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError> {
+        self.read_bounded(grant, None, &CancellationToken::new())?.map(|part| part.chunks).ok_or(PreviewReadError::Io)
+    }
+
+    fn read_bounded(
+        &self,
+        grant: &ReadGrant,
+        limit: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ReadPart>, PreviewReadError> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        // Only a workspace file carries a location; any other grant names no root to read below.
+        let location = grant.location.as_ref().ok_or(PreviewReadError::NotContained)?;
+        let root = Path::new(location.root.as_str());
+        let authorised = Path::new(&location.real_path);
+        let relative = authorised.strip_prefix(root).map_err(|_| PreviewReadError::NotContained)?;
+        // The authorised root was a real path. If it now leads elsewhere (e.g. replaced by a symlink
+        // to another folder), containment in that other directory proves nothing.
+        if canonical_path(root).map_err(unread)? != root {
+            return Err(PreviewReadError::NotContained);
+        }
+        let contained = resolve_contained_file(root, relative)?;
+        if contained.root != root {
+            return Err(PreviewReadError::NotContained);
+        }
+        if limit.is_none() && contained.bytes > self.ceiling {
+            return Err(PreviewReadError::TooLarge);
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let (mut file, opened) = open_contained_file(&contained)?;
+        if limit.is_none() && opened.len() > self.ceiling {
+            return Err(PreviewReadError::TooLarge);
+        }
+        let mut chunks = Vec::new();
+        let mut total: u64 = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if let Some(max) = limit
+                && total >= max
+            {
+                let mut probe = [0_u8; 1];
+                loop {
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    match file.read(&mut probe) {
+                        Ok(0) => return Ok(Some(ReadPart { chunks, more: false })),
+                        Ok(_) => return Ok(Some(ReadPart { chunks, more: true })),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => return Err(unread(error)),
+                    }
+                }
+            }
+            let want = match limit {
+                Some(max) => usize::try_from(max.saturating_sub(total)).unwrap_or(usize::MAX).min(self.chunk_bytes),
+                None => self.chunk_bytes,
+            };
+            let mut chunk = vec![0_u8; want];
+            let mut filled = 0;
+            while filled < chunk.len() {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                match file.read(&mut chunk[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => filled += read,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => return Err(unread(error)),
+                }
+            }
+            if filled == 0 {
+                return Ok(Some(ReadPart { chunks, more: false }));
+            }
+            total = total.saturating_add(filled as u64);
+            if limit.is_none() && total > self.ceiling {
+                return Err(PreviewReadError::TooLarge);
+            }
+            chunk.truncate(filled);
+            chunks.push(chunk);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use codepuppy_contracts::entities::{
+        AccountEpoch, CanonicalDirectory, EngineGeneration, PreviewResourceRef, WorkspaceId,
+    };
+    use codepuppy_contracts::primitives::EpochFence;
+    use codepuppy_preview::ResolvedLocation;
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("cp-preview-read-{name}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(canonical_path(&dir).unwrap())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn grant(root: &Path, relative: &str) -> ReadGrant {
+        let canonical_root = CanonicalDirectory::new(root.to_string_lossy().into_owned()).unwrap();
+        let workspace_id = WorkspaceId::new("ws_preview_read").unwrap();
+        ReadGrant {
+            resource: PreviewResourceRef::WorkspaceFile {
+                workspace_id: workspace_id.clone(),
+                relative_path: relative.to_owned(),
+            },
+            fence: EpochFence {
+                account_epoch: AccountEpoch::new(1),
+                engine_generation: EngineGeneration::new(1),
+                workspace_id: Some(workspace_id),
+            },
+            location: Some(ResolvedLocation {
+                root: canonical_root,
+                real_path: root.join(relative).to_string_lossy().into_owned(),
+            }),
+        }
+    }
+
+    #[test]
+    fn bounded_read_stops_at_excerpt_limit_even_above_ceiling_and_respects_cancellation() {
+        let scratch = Scratch::new("bounded");
+        let big = scratch.0.join("big.txt");
+        std::fs::write(&big, vec![b'a'; 10_000]).unwrap();
+        let reader = PlatformPreviewReader::new(256).with_ceiling(4_096);
+        let read_grant = grant(&scratch.0, "big.txt");
+
+        assert_eq!(reader.read_chunks(&read_grant), Err(PreviewReadError::TooLarge));
+        let part = reader.read_bounded(&read_grant, Some(1_024), &CancellationToken::new()).unwrap().unwrap();
+        let bytes: usize = part.chunks.iter().map(Vec::len).sum();
+        assert_eq!((bytes, part.more), (1_024, true));
+
+        let exact = scratch.0.join("exact.txt");
+        std::fs::write(&exact, vec![b'b'; 1_024]).unwrap();
+        let exact_part = reader
+            .read_bounded(&grant(&scratch.0, "exact.txt"), Some(1_024), &CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!((exact_part.chunks.iter().map(Vec::len).sum::<usize>(), exact_part.more), (1_024, false));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(reader.read_bounded(&read_grant, Some(1_024), &cancelled).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_symlinks_open_while_root_swap_and_escape_links_are_refused() {
+        let folder_a = Scratch::new("root-a");
+        let folder_b = Scratch::new("root-b");
+        std::fs::write(folder_a.0.join("note.txt"), b"from A").unwrap();
+        std::fs::write(folder_b.0.join("note.txt"), b"from B").unwrap();
+        std::os::unix::fs::symlink("note.txt", folder_a.0.join("inside.txt")).unwrap();
+        std::os::unix::fs::symlink(folder_b.0.join("note.txt"), folder_a.0.join("escape.txt")).unwrap();
+
+        let reader = PlatformPreviewReader::default();
+        let inside = reader.read_chunks(&grant(&folder_a.0, "inside.txt")).unwrap();
+        assert_eq!(inside.concat(), b"from A");
+        assert_eq!(reader.read_chunks(&grant(&folder_a.0, "escape.txt")), Err(PreviewReadError::NotContained));
+
+        // Replace folder A with a symlink to folder B: the grant still names A's canonical path.
+        let archived = folder_a.0.with_extension("moved");
+        std::fs::rename(&folder_a.0, &archived).unwrap();
+        std::os::unix::fs::symlink(&folder_b.0, &folder_a.0).unwrap();
+        let swapped = reader.read_chunks(&grant(&folder_a.0, "note.txt"));
+        std::fs::remove_file(&folder_a.0).unwrap();
+        std::fs::rename(&archived, &folder_a.0).unwrap();
+        assert_eq!(swapped, Err(PreviewReadError::NotContained));
+    }
+}

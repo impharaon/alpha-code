@@ -191,6 +191,7 @@ impl ImageSummary {
             [0xff, 0xd8, 0xff, ..] => raster("image/jpeg", jpeg(bytes)),
             [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => raster("image/gif", gif(bytes)),
             [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => raster("image/webp", webp(bytes)),
+            _ if is_avif(bytes) => raster("image/avif", avif(bytes)),
             _ => svg(bytes).unwrap_or_default(),
         }
     }
@@ -243,6 +244,65 @@ fn webp(bytes: &[u8]) -> Option<(u32, u32)> {
         b"VP8X" => Some((little(bytes, 24, 3)? + 1, little(bytes, 27, 3)? + 1)),
         _ => None,
     }
+}
+
+fn iso_box(bytes: &[u8], at: usize, limit: usize) -> Option<([u8; 4], usize, usize)> {
+    if at.checked_add(8)? > limit {
+        return None;
+    }
+    let size32 = big(bytes, at, 4)?;
+    let kind: [u8; 4] = bytes.get(at + 4..at + 8)?.try_into().ok()?;
+    let (header, end) = match size32 {
+        0 => (8_usize, limit),
+        1 => {
+            let hi = u64::from(big(bytes, at + 8, 4)?);
+            let lo = u64::from(big(bytes, at + 12, 4)?);
+            let size = usize::try_from((hi << 32) | lo).ok()?;
+            (16, at.checked_add(size)?)
+        }
+        n => (8, at.checked_add(usize::try_from(n).ok()?)?),
+    };
+    (end >= at.checked_add(header)?).then_some((kind, at + header, end.min(limit)))
+}
+
+/// ISO BMFF AVIF container: an `ftyp` box whose major or compatible brand is `avif` or `avis`.
+fn is_avif(bytes: &[u8]) -> bool {
+    let Some((kind, body, end)) = iso_box(bytes, 0, bytes.len()) else { return false };
+    if &kind != b"ftyp" {
+        return false;
+    }
+    let is_brand = |brand: &[u8]| matches!(brand, b"avif" | b"avis");
+    if bytes.get(body..body.saturating_add(4)).is_some_and(is_brand) {
+        return true;
+    }
+    let compat_start = body.saturating_add(8);
+    bytes.get(compat_start..end).is_some_and(|compat| compat.as_chunks::<4>().0.iter().any(|brand| is_brand(brand)))
+}
+
+/// Image Spatial Extents (`ispe`) inside `meta -> iprp -> ipco -> ispe`.
+fn avif(bytes: &[u8]) -> Option<(u32, u32)> {
+    fn find_box(bytes: &[u8], mut at: usize, limit: usize, wanted: &[u8; 4]) -> Option<(usize, usize)> {
+        while let Some((kind, body, end)) = iso_box(bytes, at, limit) {
+            if &kind == wanted {
+                return Some((body, end));
+            }
+            if end <= at {
+                return None;
+            }
+            at = end;
+        }
+        None
+    }
+    let (meta_body, meta_end) = find_box(bytes, 0, bytes.len(), b"meta")?;
+    let (iprp_body, iprp_end) = find_box(bytes, meta_body.checked_add(4)?, meta_end, b"iprp")?;
+    let (ipco_body, ipco_end) = find_box(bytes, iprp_body, iprp_end, b"ipco")?;
+    let (ispe_body, ispe_end) = find_box(bytes, ipco_body, ipco_end, b"ispe")?;
+    let dims = ispe_body.checked_add(4)?;
+    if dims.checked_add(8)? > ispe_end {
+        return None;
+    }
+    let (width, height) = (big(bytes, dims, 4)?, big(bytes, dims + 4, 4)?);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn svg(bytes: &[u8]) -> Option<ImageSummary> {
@@ -325,6 +385,15 @@ mod tests {
          e43df73e9afbde3200e26a0f20a7e3f9b31c6f41be66beeabd00541bf6b5ec1bfc68ae663c6662461ef9feff \
          fd2f7fdca71fa9ecffc4eb99cbe8f3fdb8bfd9aff48fa35a4a49815bf3080000";
 
+    /// Real 48 by 32 AVIF encoded by macOS 26.3.1 `/usr/bin/sips -s format avif` from `samples/pillow.png`.
+    const AVIF: &str = "000000206674797061766966000000004d695072617669666d6961666d696631000001216d65746100000000 \
+         0000002168646c72000000000000000070696374000000000000000000000000000000002464696e660000001c6472656600000000000000 \
+         010000000c75726c20000000010000000e7069746d0000000000010000002369696e6600000000000100000015696e666502000000000100 \
+         0061763031000000008169707270000000606970636f00000013636f6c726e636c78000200020006800000000c636c6c6900cb0040000000 \
+         14697370650000000000000030000000200000000969726f7400000000107069786900000000030808080000000c6176314381000c000000 \
+         001969706d6100000000000000010001068102030586840000001e696c6f6300000000440000010001000000010000015100000029000000 \
+         016d646174000000000000003912000a0d00000002a5ff3ffe0408081a1032161001920008208220b28b49cf237242568990fb863d5e";
+
     fn bytes_of(hexadecimal: &str) -> Vec<u8> {
         let digits: Vec<char> = hexadecimal.chars().filter(|digit| !digit.is_whitespace()).collect();
         digits.chunks(2).map(|pair| u8::from_str_radix(&pair.iter().collect::<String>(), 16).unwrap()).collect()
@@ -339,6 +408,7 @@ mod tests {
             ("image/webp", bytes_of(LOSSY_WEBP)),
             ("image/webp", bytes_of(LOSSLESS_WEBP)),
             ("image/webp", bytes_of(ALPHA_WEBP)),
+            ("image/avif", bytes_of(AVIF)),
         ];
         for (media_type, bytes) in samples {
             let summary = ImageSummary::of(&bytes);

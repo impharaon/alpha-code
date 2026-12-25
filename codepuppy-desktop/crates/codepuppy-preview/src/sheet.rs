@@ -18,6 +18,8 @@ pub struct TextTable {
     pub rows: Arc<[Vec<String>]>,
     /// Whether the file has more rows.
     pub more: bool,
+    /// Whether at least one shown row has more columns.
+    pub more_columns: bool,
 }
 
 impl TextTable {
@@ -26,7 +28,7 @@ impl TextTable {
     pub(crate) fn of(text: &str, by: Option<char>) -> Self {
         let by = by.unwrap_or_else(|| divider(text));
         let mut table = Rows::default();
-        let (mut row, mut cell, mut is_quoted) = (Vec::new(), String::new(), false);
+        let (mut row, mut cell, mut is_quoted, mut row_cut) = (Vec::new(), String::new(), false, false);
         let mut letters = text.chars().peekable();
         while let Some(letter) = letters.next() {
             match letter {
@@ -36,18 +38,18 @@ impl TextTable {
                 '"' if cell.is_empty() => is_quoted = true,
                 '\r' if !is_quoted && letters.peek() == Some(&'\n') => {}
                 '\r' | '\n' if !is_quoted => {
-                    end_cell(&mut row, &mut cell);
-                    if !table.take(std::mem::take(&mut row)) {
+                    end_cell(&mut row, &mut cell, &mut row_cut);
+                    if !table.take(std::mem::take(&mut row), std::mem::take(&mut row_cut)) {
                         return table.into();
                     }
                 }
-                _ if letter == by && !is_quoted => end_cell(&mut row, &mut cell),
+                _ if letter == by && !is_quoted => end_cell(&mut row, &mut cell, &mut row_cut),
                 _ => cell.push(letter),
             }
         }
         if !row.is_empty() || !cell.is_empty() {
-            end_cell(&mut row, &mut cell);
-            table.take(row);
+            end_cell(&mut row, &mut cell, &mut row_cut);
+            table.take(row, row_cut);
         }
         table.into()
     }
@@ -58,32 +60,36 @@ impl TextTable {
 struct Rows {
     rows: Vec<Vec<String>>,
     more: bool,
+    more_columns: bool,
 }
 
 impl From<Rows> for TextTable {
-    fn from(Rows { rows, more }: Rows) -> Self {
-        Self { rows: rows.into(), more }
+    fn from(Rows { rows, more, more_columns }: Rows) -> Self {
+        Self { rows: rows.into(), more, more_columns }
     }
 }
 
 impl Rows {
     /// Whether there is room for more rows after `row`.
-    fn take(&mut self, row: Vec<String>) -> bool {
+    fn take(&mut self, row: Vec<String>, row_cut: bool) -> bool {
         if matches!(row.as_slice(), [only] if only.is_empty()) {
             return true;
         }
         self.more = self.rows.len() > MAX_ROWS;
         if !self.more {
+            self.more_columns |= row_cut;
             self.rows.push(row);
         }
         !self.more
     }
 }
 
-fn end_cell(row: &mut Vec<String>, cell: &mut String) {
+fn end_cell(row: &mut Vec<String>, cell: &mut String, row_cut: &mut bool) {
     let cell = std::mem::take(cell);
     if row.len() < MAX_COLUMNS {
         row.push(cell);
+    } else {
+        *row_cut = true;
     }
 }
 
@@ -490,10 +496,13 @@ mod tests {
     fn a_long_table_is_cut_after_its_first_rows_and_says_so() {
         let text: String = (0..=MAX_ROWS).map(|row| format!("{row}\n")).collect();
         let table = TextTable::of(&text, None);
-        assert_eq!((table.rows.len(), table.more), (MAX_ROWS + 1, false));
+        assert_eq!((table.rows.len(), table.more, table.more_columns), (MAX_ROWS + 1, false, false));
         let table = TextTable::of(&format!("{text}one more"), None);
-        assert_eq!((table.rows.len(), table.more), (MAX_ROWS + 1, true));
-        assert_eq!(rows(&"x,".repeat(MAX_COLUMNS + 5), None)[0].len(), MAX_COLUMNS);
+        assert_eq!((table.rows.len(), table.more, table.more_columns), (MAX_ROWS + 1, true, false));
+        let exact_wide = TextTable::of(&vec!["x"; MAX_COLUMNS].join(","), None);
+        assert_eq!((exact_wide.rows[0].len(), exact_wide.more_columns), (MAX_COLUMNS, false));
+        let wide = TextTable::of(&"x,".repeat(MAX_COLUMNS + 5), None);
+        assert_eq!((wide.rows[0].len(), wide.more, wide.more_columns), (MAX_COLUMNS, false, true));
     }
 
     #[test]

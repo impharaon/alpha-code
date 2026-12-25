@@ -713,6 +713,46 @@ fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
         service.apply(failed, &adapter).unwrap();
         assert!(is_named(status(&service)), "{name} is named when the view could not show it");
     }
+
+    // AVIF uses the platform media view when available, and reports Unsupported otherwise.
+    let avif = b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1miaf";
+    let picture = artifact("job_1", "art_job_1_0_photo0avif");
+    let chunks = serve_artifact(&adapter, &picture, "photo.avif", avif, 1);
+    service.lay_out_documents(Vec::new());
+    let opened = open(&mut service, &adapter, picture.clone());
+    deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks);
+    assert_eq!(status(&service), PreviewStatus::Unsupported);
+
+    service.lay_out_documents(PageFormat::all().collect());
+    let opened = open(&mut service, &adapter, picture);
+    deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks);
+    let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { target, .. }, .. }) = status(&service) else {
+        panic!("AVIF must use the platform view when laid_out includes it")
+    };
+    let NativeTarget::Document { digest, format: shown, .. } = target else { panic!() };
+    assert_eq!(shown, Some(PageFormat::Media(MediaFormat::Avif)));
+    service.apply(Command::LayoutEnded { window: WINDOW, source_digest: digest, is_drawn: false }, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::Unsupported);
+}
+
+#[test]
+fn leaving_a_fetch_cancels_its_token_and_unrecorded_text_sets_an_excerpt_limit() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    let resource = file("big.log");
+    adapter.serve(Entry {
+        resource: resource.clone(),
+        location: Some(ResolvedLocation { root: root(), real_path: format!("{}/big.log", root().as_str()) }),
+        plan: ReadPlan::Bytes { facts: facts("big.log"), integrity: ExpectedIntegrity::default() },
+        owner: None,
+    });
+    let opened = open(&mut service, &adapter, resource);
+    let (_, check) = fetch_of(&opened).0;
+    assert_eq!(check.excerpt_limit(), Some(MAX_TEXT_PREVIEW_BYTES as u64));
+    assert!(!check.cancel().is_cancelled());
+    service.apply(Command::Close { window: WINDOW }, &adapter).unwrap();
+    assert!(check.cancel().is_cancelled());
+    assert_eq!(check.check_part(ReadPart { chunks: vec![b"hello".to_vec()], more: false }).unwrap(), None);
 }
 
 #[test]

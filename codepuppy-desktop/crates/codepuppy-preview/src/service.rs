@@ -14,7 +14,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
-use crate::content::{Carrier, ContentKind, OfficeFormat, PageFormat, TextForm, classify};
+use crate::content::{Carrier, ContentKind, MediaFormat, OfficeFormat, PageFormat, TextForm, classify};
 use crate::image::{ImageSummary, PictureJob, PictureState};
 use crate::integrity::{ChunkProgress, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
@@ -33,7 +33,9 @@ use crate::{
 
 #[derive(Clone, Debug)]
 enum Stage {
-    Fetching,
+    Fetching {
+        cancel: CancellationToken,
+    },
     Converting {
         job: OfficeConversionJob,
         content: VerifiedContent,
@@ -539,7 +541,8 @@ impl PreviewService {
             _ => MAX_PREVIEW_BYTES,
         };
         let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
-        let check = match ReadCheck::new(kind, form, integrity, ceiling) {
+        let cancel = CancellationToken::new();
+        let check = match ReadCheck::new(kind, form, integrity, ceiling, cancel.clone()) {
             Ok(check) => check,
             Err(_) => {
                 self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
@@ -549,7 +552,7 @@ impl PreviewService {
         let request = self.mint_request();
         if let Some(pane) = self.panes.get_mut(&window) {
             pane.status = PreviewStatus::Loading { request, kind, progress };
-            pane.load = Some(Load { request, resource, kind, stage: Stage::Fetching });
+            pane.load = Some(Load { request, resource, kind, stage: Stage::Fetching { cancel } });
             out.effects.push(Effect::Fetch { window, request, grant: read, check });
         }
     }
@@ -589,6 +592,7 @@ impl PreviewService {
             {
                 shown(WebSurfaceProfile::HtmlPreviewSandbox, image.media().map(PageFormat::Media))
             }
+            Carrier::Native if image.media() == Some(MediaFormat::Avif) => PreviewStatus::Unsupported,
             Carrier::Native => {
                 let picture = if image.is_decoded() {
                     self.decode(window, content.digest, out)
@@ -673,6 +677,7 @@ impl PreviewService {
             PageFormat::Office(format) => {
                 self.convert(window, resource, format, content, vec![OfficeAdvisory::LayoutFailed], out)
             }
+            PageFormat::Media(MediaFormat::Avif) => PreviewStatus::Unsupported,
             PageFormat::Media(format) if format.is_picture() => {
                 let bytes = self.documents.document(&source_digest).unwrap_or_default();
                 let body = PreviewBody::Image { summary: ImageSummary::of(&bytes), picture: PictureState::NotDecoded };
@@ -826,7 +831,10 @@ impl PreviewService {
     fn abort_load(&mut self, window: WindowId, out: &mut Outcome) -> bool {
         let Some(load) = self.panes.get_mut(&window).and_then(|pane| pane.load.take()) else { return false };
         match load.stage {
-            Stage::Fetching => out.effects.push(Effect::CancelFetch { window, request: load.request }),
+            Stage::Fetching { cancel } => {
+                cancel.cancel();
+                out.effects.push(Effect::CancelFetch { window, request: load.request });
+            }
             Stage::Converting { job, .. } => {
                 job.cancel.cancel();
                 out.effects.push(Effect::CancelConversion { window, request: load.request });

@@ -38,9 +38,7 @@ use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
     own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
 };
-use codepuppy_preview::{
-    AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
-};
+use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_settings::SettingsService;
 use codepuppy_storage::io::classify;
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, write_durable};
@@ -107,24 +105,18 @@ impl LocalPreviewAuthority {
         if !stays_below(relative) {
             return Err(refused);
         }
-        // A file that is gone or closed to the user is not one this application refuses.
-        let contained = codepuppy_platform::resolve_contained_file(Path::new(root.as_str()), Path::new(relative))
-            .map_err(PreviewReadError::from)?;
-        let (real_root, real) = (contained.root, contained.file);
-        let root = CanonicalDirectory::new(real_root.to_string_lossy().into_owned()).map_err(|_| refused.clone())?;
-        let real_path = real.to_string_lossy().into_owned();
-        let name = real.file_name().map_or_else(|| relative.to_owned(), |name| name.to_string_lossy().into_owned());
+        // Path resolution, link containment and size checks run in the background reader, never on the frame.
+        let real_path = Path::new(root.as_str()).join(relative).to_string_lossy().into_owned();
+        let name = Path::new(relative)
+            .file_name()
+            .map_or_else(|| relative.to_owned(), |name| name.to_string_lossy().into_owned());
         Ok(AuthorisedResource {
             fence: fence.clone(),
             location: Some(ResolvedLocation { root, real_path }),
             // A workspace file has no recorded digest: its bytes are shown as unverified.
             plan: ReadPlan::Bytes {
                 facts: ContentFacts { name, ..ContentFacts::default() },
-                integrity: ExpectedIntegrity {
-                    total_bytes: Some(contained.bytes),
-                    final_digest: None,
-                    chunk_digests: Vec::new(),
-                },
+                integrity: ExpectedIntegrity::default(),
             },
         })
     }

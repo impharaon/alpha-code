@@ -7,11 +7,20 @@ use crate::DomainError;
 use crate::content::{ContentKind, TextForm};
 use crate::image::ImageSummary;
 use crate::integrity::{ExpectedIntegrity, IntegrityVerifier, VerifiedContent};
+use crate::office::CancellationToken;
 use crate::sheet::{JsonTree, TextTable};
 
 /// Most bytes of a text entry shown, as in the released client (`shared/file-viewer.ts`); the rest is still read
-/// and verified.
+/// and verified when a digest is recorded.
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes delivered by a [`crate::PreviewReadPort::read_bounded`] call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadPart {
+    pub chunks: Vec<Vec<u8>>,
+    /// More bytes follow in the source past what was read.
+    pub more: bool,
+}
 
 /// What the bytes of one read have to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +29,7 @@ pub struct ReadCheck {
     form: TextForm,
     integrity: ExpectedIntegrity,
     ceiling: u64,
+    cancel: CancellationToken,
 }
 
 impl ReadCheck {
@@ -29,9 +39,10 @@ impl ReadCheck {
         form: TextForm,
         integrity: ExpectedIntegrity,
         ceiling: u64,
+        cancel: CancellationToken,
     ) -> Result<Self, DomainError> {
         IntegrityVerifier::new(integrity.clone(), ceiling)?;
-        Ok(Self { kind, form, integrity, ceiling })
+        Ok(Self { kind, form, integrity, ceiling, cancel })
     }
 
     /// Whether it is a text in Markdown.
@@ -39,29 +50,64 @@ impl ReadCheck {
         self.kind == ContentKind::MarkdownDoc
     }
 
+    /// Cancellation flag flipped when the pane leaves or closes this load.
+    pub fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Byte limit a reader should stop at when no recorded digest or size requires reading the whole source.
+    pub fn excerpt_limit(&self) -> Option<u64> {
+        (self.kind.is_text() && !self.integrity.is_recorded() && self.integrity.total_bytes.is_none())
+            .then_some(MAX_TEXT_PREVIEW_BYTES as u64)
+    }
+
     /// Checks `chunks` against everything recorded of them. They are the whole content, in order.
     pub fn check(self, chunks: &[Vec<u8>]) -> Result<CheckedRead, DomainError> {
-        let Self { kind, form, integrity, ceiling } = self;
+        let Self { kind, form, integrity, ceiling, .. } = self;
+        Self { kind, form, integrity, ceiling, cancel: CancellationToken::new() }
+            .check_slices(chunks, false)?
+            .ok_or(DomainError::Unread(crate::PreviewReadError::Io))
+    }
+
+    /// Checks a (possibly bounded) read against everything recorded of it. Returns `Ok(None)` when cancelled.
+    pub fn check_part(self, part: ReadPart) -> Result<Option<CheckedRead>, DomainError> {
+        self.check_slices(&part.chunks, part.more)
+    }
+
+    fn check_slices(self, chunks: &[Vec<u8>], more: bool) -> Result<Option<CheckedRead>, DomainError> {
+        let Self { kind, form, integrity, ceiling, cancel } = self;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let mut verifier = IntegrityVerifier::new(integrity, ceiling)?;
         // The verifier takes no more than its ceiling, which bounds every other kind.
         let limit = if kind.is_text() { MAX_TEXT_PREVIEW_BYTES } else { usize::MAX };
-        let (mut kept, mut truncated) = (Vec::new(), false);
+        let (mut kept, mut truncated) = (Vec::new(), more);
         for (index, bytes) in (0..).zip(chunks) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
             verifier.accept(index, bytes)?;
             let (shown, rest) = bytes.split_at(bytes.len().min(limit.saturating_sub(kept.len())));
             kept.extend_from_slice(shown);
             truncated |= !rest.is_empty();
         }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let content = verifier.finish()?;
         let kept = if kind.is_text() {
             let text = decode_text(kept, truncated);
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
             let laid = text.as_deref().map(|text| TextLayout::of(text, form)).unwrap_or_default();
             Kept::Text { text, truncated, laid }
         } else {
             let image = if kind == ContentKind::ImageMedia { ImageSummary::of(&kept) } else { ImageSummary::default() };
             Kept::Document { bytes: Arc::from(kept), image }
         };
-        Ok(CheckedRead { content, kept })
+        Ok(Some(CheckedRead { content, kept }))
     }
 }
 

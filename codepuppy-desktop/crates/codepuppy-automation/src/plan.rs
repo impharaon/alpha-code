@@ -146,6 +146,17 @@ pub fn upcoming(schedule: &ScheduleSpec, now: UtcTimestamp, zone: &LocalZone, co
         .collect()
 }
 
+/// The zone whose clock on the wall the cloud goes by. It is told so with every schedule.
+pub const CLOUD_ZONE: &str = "Asia/Shanghai";
+const CLOUD_OFFSET_MINUTES: i32 = 480;
+
+/// The next `count` times after `now` that the cloud comes for `schedule`; none for one it cannot come at.
+pub fn upcoming_in_cloud(schedule: &ScheduleSpec, now: UtcTimestamp, count: usize) -> Vec<UtcTimestamp> {
+    let schedule = cloud_cron(schedule).and_then(|expression| ScheduleSpec::cron(&expression).ok());
+    let zone = LocalZone::fixed(CLOUD_OFFSET_MINUTES);
+    schedule.map(|schedule| upcoming(&schedule, now, &zone, count)).unwrap_or_default()
+}
+
 /// `schedule` as the cloud takes it; `None` for one it cannot come at.
 pub fn cloud_cron(schedule: &ScheduleSpec) -> Option<String> {
     match schedule {
@@ -220,6 +231,13 @@ mod tests {
             upcoming(&hourly, now, &zone, 2),
             [at(now.epoch_millis() + 3_600_000), at(now.epoch_millis() + 7_200_000)]
         );
+        // The cloud comes at the full quarters, and at nine where it counts.
+        let quarterly = ScheduleSpec::Interval { every_minutes: 15 };
+        let late = at(now.epoch_millis() + 7 * 60_000);
+        let quarter = now.epoch_millis() + 15 * 60_000;
+        assert_eq!(upcoming_in_cloud(&quarterly, late, 2), [at(quarter), at(quarter + 15 * 60_000)]);
+        assert_eq!(upcoming_in_cloud(&cron("0 9 * * *"), now, 1), [at(nine)]);
+        assert_eq!(upcoming_in_cloud(&ScheduleSpec::Interval { every_minutes: 90 }, now, 1), []);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use codepuppy_automation::{
     AutomationService, AutomationTask, CloudJobState, CloudPlace, CloudRun, CronDays, EndedRun, GONE, LinkedCloudJob,
     LocalTime, LocalZone, Plan, Repeat, RunFailureReason, RunPhase, RunRecord, SaidTime, ScheduleSpec, TaskOptions,
-    limits, read_schedule, upcoming,
+    limits, read_schedule, upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -397,7 +397,10 @@ impl Shown<'_> {
             notify: new.notify,
             max_minutes: TaskOptions::default().max_minutes,
         };
-        let upcoming = schedule.as_ref().map(|schedule| upcoming(schedule, self.now, self.view.zone(), UPCOMING));
+        let upcoming = schedule.as_ref().map(|schedule| match new.in_cloud {
+            true => upcoming_in_cloud(schedule, self.now, UPCOMING),
+            false => upcoming(schedule, self.now, self.view.zone(), UPCOMING),
+        });
         let upcoming = upcoming.unwrap_or_default();
         NewView {
             sentence: new.sentence.clone(),

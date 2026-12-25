@@ -27,7 +27,7 @@ pub mod words;
 
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
-pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming};
+pub use plan::{CLOUD_ZONE, Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
 pub use runner::{
     AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, CloudPlace, CloudRun, DueWork,
     EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit,

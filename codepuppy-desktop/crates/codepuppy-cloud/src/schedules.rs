@@ -19,6 +19,8 @@ pub struct ScheduleForm {
     pub name: String,
     /// A cron expression of five fields.
     pub cron: String,
+    /// The zone it counts in, by its IANA name.
+    pub zone: String,
     pub question: String,
 }
 
@@ -61,6 +63,7 @@ struct ScheduleWire {
     id: String,
     name: Option<String>,
     cron: Option<String>,
+    tz: Option<String>,
     enabled: bool,
     next_fire_at: Option<i64>,
     disabled_reason: Option<String>,
@@ -71,14 +74,14 @@ impl ScheduleWire {
     fn kept(self) -> Result<KeptSchedule, DomainError> {
         let said = |path: &str| self.envelope.as_ref()?.pointer(path)?.as_str().map(str::to_owned);
         let (key, question) = (said("/idempotency_key"), said("/input/question"));
-        let does = self.name.zip(self.cron).zip(question);
+        let does = self.name.zip(self.cron).zip(self.tz.zip(question));
         Ok(KeptSchedule {
             id: CloudScheduleId::new(self.id)?,
             enabled: self.enabled,
             next_fire_at: self.next_fire_at.map(UtcTimestamp::from_epoch_millis),
             stopped_by: self.disabled_reason,
             key,
-            does: does.map(|((name, cron), question)| ScheduleForm { name, cron, question }),
+            does: does.map(|((name, cron), (zone, question))| ScheduleForm { name, cron, zone, question }),
         })
     }
 }
@@ -113,7 +116,7 @@ fn document(form: &ScheduleForm, key: &IdempotencyKey) -> Value {
         "kind": "research",
         "input": { "question": form.question },
     });
-    json!({ "name": form.name, "cron": form.cron, "envelope": envelope })
+    json!({ "name": form.name, "cron": form.cron, "tz": form.zone, "envelope": envelope })
 }
 
 /// What one request about schedules is about.

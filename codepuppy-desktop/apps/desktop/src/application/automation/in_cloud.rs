@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CloudJobState, CloudPlace, CloudRun, GONE, ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
+    AutomationTask, CLOUD_ZONE, CloudJobState, CloudPlace, CloudRun, GONE, ScheduleSpec, TaskEdit, TaskOptions,
+    cloud_cron,
 };
 use codepuppy_cloud::delivery::MadeFile;
 use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
@@ -65,7 +66,7 @@ fn is_gone(place: &CloudPlace) -> bool {
 fn form(name: &str, schedule: &ScheduleSpec, prompt: &str) -> Result<ScheduleForm, HostError> {
     let cron = cloud_cron(schedule).ok_or(HostError::OperationRefused(Message::AutomationCloudInterval))?;
     let name = name.trim().chars().take(NAME_CHARS).collect();
-    Ok(ScheduleForm { name, cron, question: prompt.to_owned() })
+    Ok(ScheduleForm { name, cron, zone: CLOUD_ZONE.to_owned(), question: prompt.to_owned() })
 }
 
 /// One schedule the cloud is to switch.

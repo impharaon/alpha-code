@@ -752,3 +752,35 @@ fn a_list_of_files_that_was_refused_is_asked_for_again() {
     assert_eq!(says(&rt), "a.md, b.md", "{:?}", page(&rt));
     assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_a/content"), 1, "what is there is not fetched again");
 }
+
+/// The page says when the cloud really comes: at the times of what it was sent, in the zone it counts in.
+#[test]
+fn what_comes_next_is_what_the_cloud_goes_by() {
+    let world = World::new("cloud-upcoming");
+    // Noon where the cloud counts, and seven minutes; on the wall here it is an hour later.
+    world.clock.advance_millis(7 * 60_000);
+    world.clock.move_to_offset(540);
+    let (_host, mut rt) = opened_on(&world);
+    let times = |rt: &Runtime<WindowShell>| {
+        let at = |at: usize| text_of(rt, &format!("automation/upcoming-{at}")).unwrap_or_default();
+        [at(0), at(1)].map(|said| said.rsplit(' ').next().unwrap().to_owned())
+    };
+    press(&mut rt, "automation/repeat");
+    press(&mut rt, "automation/repeat#4");
+    press(&mut rt, "automation/every");
+    press(&mut rt, "automation/every#1");
+    press(&mut rt, PLACE_HERE);
+    assert_eq!(times(&rt), ["13:37", "14:07"], "from now on");
+    press(&mut rt, PLACE_CLOUD);
+    assert_eq!(times(&rt), ["13:30", "14:00"], "twice an hour by the clock of the cloud");
+    press(&mut rt, "automation/repeat");
+    press(&mut rt, "automation/repeat#0");
+    assert_eq!(times(&rt), ["10:00", "10:00"], "nine where the cloud counts");
+    press(&mut rt, PLACE_HERE);
+    assert_eq!(times(&rt), ["09:00", "09:00"]);
+    press(&mut rt, PLACE_CLOUD);
+    fill(&mut rt, TextInput::Sentence.key(), "总结昨天的新闻");
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    assert_eq!(kept(&world)[0]["cron"], json!("0 9 * * *"), "{:?}", page(&rt));
+}

@@ -3271,6 +3271,17 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(texts(b)).toEqual([])
   }))
 
+  // The engine asks for a command itself, so the first thing a user says no to may be a card the extension never raised. The
+  // step ends on it all the same: the model is not asked to go on after a no.
+  it.live("a rejection of the engine's own ask is the user's stop, also when it is the first one", () => Effect.gen(function* () {
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], rules: [ALLOW_ALL, { action: "shell", resource: "*", effect: "ask" }] })
+    const fiber = yield* Effect.forkChild(shellCall(session.id, { command: "echo never" }, "call_no"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ action: "shell", resources: ["echo never"] })
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "reject" })
+    expect((failure(yield* E.Fiber.join(fiber)) as { error?: unknown } | undefined)?.error).toBeInstanceOf(Permission.DeclinedError)
+  }))
+
   it.live("approving a shared card gives every waiting call the retry instruction", () => Effect.gen(function* () {
     const r6 = fakeWriteScope()
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })

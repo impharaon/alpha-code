@@ -735,6 +735,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           }
           if (!networkNotice) attachNetFailure(event as never)
           const facts = await factsFor(event.tool)
+          // A tool of the engine asks by itself. What the user says no to there is their stop, as at an ask of the extension.
+          if (event.status === "error" && facts && facts.identity.source !== "plugin") secrets.engineDecline(event.error.error)
           // Design §4.12: one grounding sentence for a call that did not finish; the masking fallback keeps it (S6).
           const grounding = attachFailureGrounding(event as never, approvedRefusedWrites.delete(toolCallKey(event)), facts)
           const notes = grounding === undefined ? [] : [grounding]

@@ -401,6 +401,7 @@ impl ApprovalDesk {
     /// waits, none for one that no longer does. Returns whether any card came or went.
     pub fn follow_held(&mut self, shown: &BTreeSet<SessionId>, fence: &EpochFence, clock: &dyn ClockPort) -> bool {
         let Some(egress) = &self.egress else { return false };
+        egress.set_has_viewer(!shown.is_empty());
         let held = egress.held();
         let card = |pending: &PendingApproval| pending.asker == ApprovalAsker::Egress;
         let cards = |pending: &[PendingApproval]| -> Vec<(ApprovalRequestId, SessionId)> {
@@ -1183,6 +1184,9 @@ struct EgressState {
     revision: u64,
     /// The last change of the sites did not reach the disk.
     is_unsaved: bool,
+    /// Whether at least one visible surface can currently display a held network approval card.
+    /// `None` before any host reports visibility.
+    has_viewer: Option<bool>,
 }
 
 /// The egress policy of this computer. It serves the engines' proxies on loopback ports, lets through
@@ -1335,6 +1339,16 @@ impl EgressDesk {
     /// Lets the connections to what `known` names through without a question. The first one stays.
     pub fn send_engines_to(&self, known: Arc<dyn KnownDestinations>) {
         self.known.set(known).ok();
+    }
+
+    /// Reports whether any visible surface can currently show a held network approval card.
+    /// When `false`, waiting connections fail immediately with `ApprovalUnavailable`.
+    pub fn set_has_viewer(&self, has_viewer: bool) {
+        let mut state = lock(&self.state);
+        if state.has_viewer != Some(has_viewer) {
+            state.has_viewer = Some(has_viewer);
+            self.changed.notify_all();
+        }
     }
 
     /// The connections that wait for the user now, oldest first.
@@ -1516,6 +1530,9 @@ impl EgressDesk {
         let started = self.clock.monotonic();
         let request = {
             let mut state = lock(&self.state);
+            if state.has_viewer == Some(false) {
+                return denied(EgressDenyReason::ApprovalUnavailable);
+            }
             let same = |question: &Question| {
                 question.proxy == proxy && question.fence == fence && question.held.destination == *destination
             };
@@ -1544,10 +1561,14 @@ impl EgressDesk {
             let expired = self.clock.monotonic().saturating_elapsed_since(started) >= HELD_CONNECTION_MILLIS * 1_000_000;
             let answer = question.map_or(Some(false), |question| question.allowed);
             let is_last = question.is_none_or(|question| question.waiting == 1);
+            let unavailable = state.has_viewer == Some(false);
             let judged = state.judge(proxy, fence, destination);
             let decision = match (answer, judged) {
                 _ if !wanted => Some(denied(EgressDenyReason::Unregistered)),
                 (Some(false), _) => Some(denied(EgressDenyReason::UserDenied)),
+                (_, EgressDecision::NeedsApproval { .. }) if unavailable => {
+                    Some(denied(EgressDenyReason::ApprovalUnavailable))
+                }
                 (_, EgressDecision::NeedsApproval { .. }) => expired.then(|| denied(EgressDenyReason::ApprovalTimeout)),
                 (_, decided) => Some(decided),
             };
@@ -1560,6 +1581,11 @@ impl EgressDesk {
                     }
                     EgressDecision::Deny { .. } => state.say(&request, EgressWord::TimedOut),
                     _ => state.say(&request, EgressWord::Allowed),
+                }
+                if decision == denied(EgressDenyReason::ApprovalUnavailable) {
+                    for question in state.questions.iter_mut().filter(|question| question.held.request == request) {
+                        question.allowed.get_or_insert(false);
+                    }
                 }
                 state.leave(&request);
                 return decision;

@@ -540,7 +540,11 @@ impl HostCore {
         if self.kernel.lanes.decision.pending() > 0 {
             return;
         }
-        let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
+        let chats = self
+            .windows
+            .values()
+            .filter(|state| state.shows(Surface::Conversation))
+            .filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let (changed, answered) = {
@@ -1604,5 +1608,97 @@ pub(super) mod tests {
         assert_eq!(said.words, codepuppy_ui::Message::AppRecordUnreadable.into());
         let kept = policy.read(PolicyDocument::CapabilityRules);
         assert_eq!(kept, Ok(RawReadOutcome::Bytes(b"{ \"version\": 99 }".to_vec())));
+    }
+
+    /// Item 8: a chat in a window showing another page (e.g. Settings) must not count as on-screen,
+    /// so held egress connections fail immediately with `ApprovalUnavailable` instead of hanging 45s.
+    #[test]
+    fn egress_connection_fails_fast_when_only_chat_window_is_on_another_page() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+        use codepuppy_contracts::primitives::UtcTimestamp;
+        use codepuppy_platform::OsSecretSource;
+        use codepuppy_platform::proxy::{DirectDialer, EgressProxyHost, ProxyFence};
+
+        use crate::application::approval_desk::EgressDesk;
+        use crate::composition::egress::EgressListener;
+
+        let folder = repository("egress-hidden-chat");
+        let layout = DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new(std::path::PathBuf::from(format!("{}-data", folder.as_str()))).unwrap(),
+        };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.clock = clock.clone();
+        let config = crate::bootstrap::launch_config(Some(Path::new(folder.as_str()))).unwrap();
+        let host = composition.desktop_host(config, environment);
+
+        let ids = Arc::new(SequentialIdMint::default());
+        let desk = EgressDesk::new(composition.policy.clone(), clock, ids, Arc::new(DirectDialer::default()), [9; 16]);
+        let fence = ProxyFence {
+            account_epoch: host.core.borrow().fence().account_epoch,
+            engine_generation: host.core.borrow().fence().engine_generation,
+        };
+        let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+        let port = desk.listen(&proxy, fence).unwrap();
+        let lease = proxy.mint_engine_lease(fence).unwrap();
+        host.serve_egress(Arc::clone(&desk));
+
+        let session = SessionId::new("ses_hidden").unwrap();
+        let rt = chat_window(&host, &session);
+        let window = rt.state.window();
+        host.set_surface(window, Surface::Settings);
+        assert!(!host.shows(window, Surface::Conversation));
+        assert!(host.core.borrow().windows.get(&window).unwrap().chat.is_some());
+        host.poll_background();
+
+        let connect = |authority: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
+            let auth = lease.proxy_authorization();
+            let bearer = auth.expose_secret();
+            let head =
+                format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {bearer}\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            stream
+        };
+
+        let mut hidden = connect("hidden.example.com:443");
+        host.poll_background();
+        let mut response = String::new();
+        let read = hidden.read_to_string(&mut response);
+        assert!(
+            read.is_ok() && response.starts_with("HTTP/1.1 403 ") && response.contains("conversation approval is unavailable"),
+            "hidden chat on Settings must fail fast with ApprovalUnavailable instead of hanging: read={read:?}, response={response:?}, pending={:?}",
+            host.pending_approvals()
+        );
+        assert!(host.pending_approvals().is_empty(), "hidden chat must not receive an egress approval card");
+
+        // Returning to Conversation makes the chat visible again so the next connection gets a card.
+        host.set_surface(window, Surface::Conversation);
+        host.poll_background();
+        let mut visible = connect("visible.example.com:443");
+        let started = std::time::Instant::now();
+        while host.pending_approvals().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "visible chat never received card");
+            std::thread::sleep(Duration::from_millis(10));
+            host.poll_background();
+        }
+        assert_eq!(host.pending_approvals()[0].session, session);
+
+        // Switching away while a connection waits fails it fast with ApprovalUnavailable too.
+        host.set_surface(window, Surface::Settings);
+        host.poll_background();
+        let mut later = String::new();
+        let read_later = visible.read_to_string(&mut later);
+        assert!(
+            read_later.is_ok() && later.starts_with("HTTP/1.1 403 ") && later.contains("conversation approval is unavailable"),
+            "switching away from Conversation must fail waiting connection fast: read={read_later:?}, response={later:?}"
+        );
     }
 }

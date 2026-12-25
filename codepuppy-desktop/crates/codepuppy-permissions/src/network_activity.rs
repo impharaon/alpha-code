@@ -120,6 +120,11 @@ impl EngineWork {
         true
     }
 
+    /// The sessions of what runs.
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionId> {
+        self.running.values().map(|work| &work.session().session)
+    }
+
     /// The end of a shell may have overtaken its beginning.
     fn begin(&mut self, work: RunningWork) {
         if !work.shell().is_some_and(|shell| self.ended_shells.contains(shell)) {

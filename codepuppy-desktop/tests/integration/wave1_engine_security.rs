@@ -2274,6 +2274,7 @@ mod launch_inputs {
         use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, FenceGrantFailure};
         use codepuppy_permissions::tool_policy::ToolPolicyPartition;
         use codepuppy_permissions::unfence::UNSANDBOXED_AGENT;
+        use codepuppy_session::timeline::TimelineEvent;
         use codepuppy_storage::PolicyDocument;
         #[cfg(target_os = "macos")]
         use {
@@ -2500,6 +2501,47 @@ mod launch_inputs {
             // Nobody waits any more for an answer that took this long, so it is no yes.
             extension.request("GET", "/test/slow-sessions", Value::Null);
             assert_eq!(asks("ses_open", "shell"), no("unknown-session"));
+            bench.stop(&engine);
+        }
+
+        /// SPEC-safety-4tier-scheme-b AC-03: whoever asks in the process of the engine, a chat the user took back
+        /// into the fence stays in it from its next turn on.
+        #[test]
+        fn no_call_of_a_chat_the_user_took_back_leaves_the_fence_whoever_asks() {
+            let (bench, outside) = (Bench::new("s3a1-taken-back"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            extension.hears("codepuppy.network.attached", |_| true);
+            let sends = |number: u32, agent: Option<&str>| {
+                let message_id = MessageId::new(format!("msg_turn_{number}")).unwrap();
+                let turn = PromptSubmissionSnapshot { message_id, ..prompt("ses_chat", agent) };
+                assert_eq!(engine.prompts.submit(&turn), PromptAdmission::Admitted);
+                // This engine is done with a turn as soon as it has it.
+                let deadline = Instant::now() + SOON;
+                let is_over = |said: EngineLiveNotification| {
+                    matches!(said, EngineLiveNotification::SessionEvent { event, .. }
+                        if event.event == TimelineEvent::ExecutionIdle)
+                };
+                while !engine.live.next_notification().is_some_and(is_over) {
+                    assert!(Instant::now() < deadline, "turn {number} never ended");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            sends(1, Some(UNSANDBOXED_AGENT));
+            let child = json!({ "id": "ses_child", "parentID": "ses_chat", "location": { "directory": "/work/repo" } });
+            extension.request("POST", "/api/session", child);
+            let now = engine.generation.get();
+            let asks = |session: &str| extension.unfence(now, session, "/work/repo", "shell");
+            assert_eq!((asks("ses_chat"), asks("ses_child")), (YES, YES));
+
+            for (number, agent) in [(2, Some("codepuppy-readonly")), (4, Some("codepuppy-ask")), (6, None)] {
+                sends(number, agent);
+                let refused = no("undeclared");
+                assert_eq!((asks("ses_chat"), asks("ses_child")), (refused.clone(), refused), "{agent:?}");
+                sends(number + 1, Some(UNSANDBOXED_AGENT));
+                assert_eq!(asks("ses_chat"), YES, "the user may take it out again");
+            }
             bench.stop(&engine);
         }
 

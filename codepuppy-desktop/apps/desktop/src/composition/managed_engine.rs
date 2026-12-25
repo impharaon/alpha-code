@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner, SessionId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
 };
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
@@ -29,7 +29,7 @@ use codepuppy_contracts::layout::{
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
-use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
@@ -70,9 +70,10 @@ use codepuppy_platform::{
     RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
     prepare_channel_root, restat_within, user_home, user_proxy,
 };
-use codepuppy_session::timeline::HistorySnapshot;
+use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
-    CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    CallKind, CallsUnread, InboxEvent, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand,
+    SlashCall,
 };
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::{
@@ -444,6 +445,15 @@ struct OpenWork {
     lineages: BTreeMap<SessionId, Vec<SessionId>>,
 }
 
+impl OpenWork {
+    /// Whether anything runs for `session` still, its subagents included.
+    fn is_at_work_for(&self, session: &SessionId) -> bool {
+        self.work.sessions().any(|at_work| {
+            at_work == session || self.lineages.get(at_work).is_some_and(|lineage| lineage.contains(session))
+        })
+    }
+}
+
 /// The tables an engine was handed since its start.
 struct Handed {
     /// The last one that was sent, which says nothing yet of what the engine works by.
@@ -667,6 +677,24 @@ impl KnownEngine {
         let ok = lock(&self.work).work.take(self.generation.get(), seq, work);
         self.vouch();
         NetworkActivityReply { seq, ok }
+    }
+
+    /// Notes where the turns of its sessions stand: that says how long a chat is outside the fence.
+    fn follow_turns(&self, said: &EngineLiveNotification) {
+        let EngineLiveNotification::SessionEvent { session, event, .. } = said else { return };
+        match &event.event {
+            TimelineEvent::ExecutionStarted { .. } => lock(&self.sessions).turn_began(session),
+            TimelineEvent::Inbox(InboxEvent::Delivered { id }) => {
+                lock(&self.sessions).taken_up(session, InboxItemId::as_str(id));
+            }
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => self.turn_ended(session),
+            _ => {}
+        }
+    }
+
+    fn turn_ended(&self, session: &SessionId) {
+        let leaves_work = lock(&self.work).is_at_work_for(session);
+        lock(&self.sessions).turn_ended(session, leaves_work);
     }
 
     /// Says whether its connections need a question now: that depends on what runs and on the tier of each.
@@ -1794,11 +1822,18 @@ impl EngineLivePort for LiveConnection {
                 return Some(EngineLiveNotification::FolderReady { directory });
             }
         }
-        self.events.recv_timeout(Duration::ZERO)
+        let said = self.events.recv_timeout(Duration::ZERO)?;
+        self.known.follow_turns(&said);
+        Some(said)
     }
 
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
-        self.connection.fetch_history_snapshot(session)
+        let history = self.connection.fetch_history_snapshot(session)?;
+        if history.execution == HistoryExecution::Idle {
+            // Its end may be among the events that were missed.
+            self.known.turn_ended(session);
+        }
+        Ok(history)
     }
 
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
@@ -1855,22 +1890,32 @@ struct WatchedPrompts {
 }
 
 impl WatchedPrompts {
-    fn prompted(&self, submission: &PromptSubmissionSnapshot) {
+    /// Has `send` send `submission`, whose message is called `message` there.
+    fn watch(
+        &self,
+        submission: &PromptSubmissionSnapshot,
+        message: Option<&MessageId>,
+        send: impl FnOnce() -> PromptAdmission,
+    ) -> PromptAdmission {
         if let Some(door) = &self.door {
             // One that stays closed keeps no prompt back: the turn finds out what it may do there.
             door.open_project(&submission.directory, FENCE_REVISION);
         }
-        if let Some(session) = &submission.session_id {
-            lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
-            self.known.vouch();
+        let Some(session) = &submission.session_id else { return send() };
+        let is_first = lock(&self.known.sessions).prompted(session, submission.agent.as_deref(), message);
+        self.known.vouch();
+        let sent = send();
+        if is_first && matches!(sent, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } }) {
+            // No turn comes of it.
+            self.known.turn_ended(session);
         }
+        sent
     }
 }
 
 impl PromptTransportPort for WatchedPrompts {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
-        self.prompted(submission);
-        self.connection.submit(submission)
+        self.watch(submission, Some(&submission.message_id), || self.connection.submit(submission))
     }
 
     fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
@@ -1878,8 +1923,9 @@ impl PromptTransportPort for WatchedPrompts {
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
-        self.prompted(submission);
-        self.connection.call(submission, call)
+        // The engine names what a command makes.
+        let message = Some(&submission.message_id).filter(|_| call.kind != CallKind::Command);
+        self.watch(submission, message, || self.connection.call(submission, call))
     }
 }
 

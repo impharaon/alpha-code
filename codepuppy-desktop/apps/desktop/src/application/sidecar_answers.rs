@@ -959,7 +959,7 @@ mod tests {
         };
         let unfence = |admitted: &AdmittedAnswer, generation: u64| {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
+            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT), None);
             let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
                 "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },

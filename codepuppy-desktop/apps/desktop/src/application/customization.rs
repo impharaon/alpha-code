@@ -20,8 +20,8 @@ use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{Toast, ToastLook};
 use feature_customization::{
-    BuiltinChange, CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, PageDialog, Reading, Shown,
-    SkillRef, option_field,
+    BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
+    OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
@@ -176,6 +176,17 @@ impl CustomizationWindow {
 
     pub const fn dialog(&self) -> Option<PageDialog> {
         self.dialog
+    }
+
+    /// The dialog the field keyed `key` is in, and what it is about.
+    pub fn dialog_of(&self, key: &str) -> Option<(&Shown, PageDialog)> {
+        let is_in = |dialog: &PageDialog| match dialog {
+            PageDialog::Options => option_field(key).is_some(),
+            PageDialog::Import => key == IMPORT_INPUT_KEY,
+            PageDialog::Rewrite(_) => key == BUILTIN_TEXT_KEY,
+            PageDialog::DisableDefault | PageDialog::Defaults => false,
+        };
+        Some((&self.shown, self.dialog.filter(is_in)?))
     }
 
     pub fn search(&self) -> &str {
@@ -1180,8 +1191,7 @@ impl HostCore {
 
     /// The options of the entry `window` has selected.
     fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
-        let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
-        let selected = state.parts.extensions().selected()?;
+        let selected = self.windows.get(&window)?.parts.extensions().selected()?;
         let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
         rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
     }
@@ -1189,6 +1199,12 @@ impl HostCore {
     /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
     /// from: what is not shown is typed anew.
     pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+        self.windows.get(&window).filter(|state| state.shows(Surface::Customization))?;
+        self.kept_option_text(window, key)
+    }
+
+    /// [`Self::option_text`], whether the window shows the page or not.
+    pub(super) fn kept_option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
         let field = option_field(key)?;
         let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
         let draft = self.windows.get(&window)?.parts.extensions().option_drafts.get(&row.key);
@@ -1681,13 +1697,13 @@ mod tests {
         ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
         menu_item_key, open_key,
     };
-    use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use feature_customization::{
-        ADD_KEY, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CONSENT_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE,
-        option_input, option_switch,
+        ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
     };
     use serde_json::{Value, json};
 
+    use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
@@ -4131,6 +4147,78 @@ mod tests {
         .unwrap();
         press(&mut rt, IMPORT_KEY);
         assert_eq!((error(&rt), page(&rt).find("customization/consent").is_some()), (None, true));
+    }
+
+    /// The page is left by a key command, by the press on a notice or for another field while letters are composed
+    /// in a field of a dialog: they stay in the field they were written in, and never go into that of another
+    /// dialog that has the same key.
+    #[test]
+    fn unfinished_letters_stay_with_the_dialog_they_were_written_in() {
+        let desk = Desk::new("options-composed");
+        let mut offer = Offer::connector(false);
+        let option = |title: &str, secret: bool| json!({ "type": "string", "title": title, "description": title, "required": false, "sensitive": secret });
+        offer.definition["options"] = json!({ "a_folder": option("Folder", false), "b_key": option("Key", true) });
+        let mut second = offer.clone();
+        (second.definition["id"], second.definition["name"]) = (json!("package:second"), json!("second"));
+        let [own, other] = [&offer, &second].map(|offer| ItemRef { id: offer.key().id, scope: offer.key().scope });
+        desk.web.publish(1, &[offer, second]);
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let act = |rt: &mut Runtime<WindowShell>, action: CustomizationAction| {
+            host(rt).customization_action(window, action).unwrap();
+            settle(rt);
+        };
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        act(&mut rt, CustomizationAction::Install(own.clone()));
+        act(&mut rt, CustomizationAction::Install(other.clone()));
+        act(&mut rt, CustomizationAction::OpenOptions(own.clone()));
+        assert_eq!(error(&rt), None);
+        let compose = |rt: &mut Runtime<WindowShell>, at: &str| {
+            press_only(rt, at);
+            rt.ime(Ime::Preedit(String::from("zi ti"), None, Vec::new()));
+            rt.frame(0.0);
+        };
+
+        compose(&mut rt, option_input(0));
+        host(&rt).set_surface(window, Surface::Settings);
+        assert!(system_ended(&mut rt), "the system goes on with it");
+        host(&rt).set_surface(window, Surface::Customization);
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("zi ti"), "left by a key command");
+
+        compose(&mut rt, option_input(0));
+        rt.update(|_, tx| tx.focus(option_input(1), true));
+        assert!(system_ended(&mut rt));
+        compose(&mut rt, option_input(1));
+        host(&rt).set_surface(window, Surface::Settings);
+        assert!(system_ended(&mut rt));
+        host(&rt).set_surface(window, Surface::Customization);
+        settle(&mut rt);
+        let both = |rt: &Runtime<WindowShell>| [0, 1].map(|at| field(rt, option_input(at)).unwrap());
+        assert_eq!(both(&rt), ["zi tizi ti", ""], "a secret one keeps no dots");
+
+        compose(&mut rt, option_input(0));
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other)).unwrap();
+        system_ended(&mut rt);
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "the other package was never typed for");
+        act(&mut rt, CustomizationAction::OpenOptions(own));
+        compose(&mut rt, option_input(0));
+        press(&mut rt, "customization/options-cancel");
+        press(&mut rt, "customization/detail-options");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "what was given up is not there again");
+        press(&mut rt, "customization/options-cancel");
+
+        // The words for one ability of the engine are not those for the next.
+        press(&mut rt, "app/customize-agents");
+        act(&mut rt, CustomizationAction::Open(PageDialog::Rewrite(0)));
+        compose(&mut rt, BUILTIN_TEXT_KEY);
+        host(&rt).customization_action(window, CustomizationAction::Open(PageDialog::Rewrite(1))).unwrap();
+        system_ended(&mut rt);
+        settle(&mut rt);
+        let words = page(&rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
+        assert_eq!(words, "");
     }
 
     /// `PluginOption` of the kernel: a number is one, and what does not fit saves none of the form.

@@ -206,6 +206,8 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             asked_by: Vec::new(),
             order: None,
             stop_wanted: false,
+            caller: None,
+            attempts: 0,
         }],
         ..PendingRunsDocument::default()
     };
@@ -691,27 +693,74 @@ fn keywords_are_read_with_the_archive_credential_and_belong_to_one_account() {
 
 #[test]
 fn a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor() {
+    use crate::jobs::ReconcileFinding;
     use crate::video_archive::ArchiveTurnOutcome;
     let h = Harness::new(1);
     let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
     let planner = CloudRequestPlanner::new(&limits, &consents);
     let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
-    let account = AccountId::new("acc_a").unwrap();
+    let account = account(1);
     let turn = turn("帮我看看这段代码");
     let enabled = h.clock.now_utc();
     let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
-    let archive = |at| jobs.archive_turn(&account, &turn, at, &planner, &h.ctx());
 
-    assert_eq!(archive(enabled), Ok(ArchiveTurnOutcome::NotDue), "history is not backfilled");
+    assert_eq!(jobs.archive_turn(&account, &turn, enabled, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue), "history is not backfilled");
+    // Ambiguous send + lookup NotReceived keeps original request_id and does not move the cursor.
     h.transport.answer(ambiguous_timeout());
+    h.transport.find(ReconcileFinding::NotReceived);
     let retry = ArchiveResponseClass::RetryLater { after_ms: None };
-    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::Sent(retry)));
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::Sent(retry)));
+    let first_id = h.transport.sent(0).request_id().clone();
+
+    // Account switch in flight freezes without advancing cursor.
     h.transport.switch_account_during_next_send();
-    assert_eq!(archive(later), Err(DomainError::StaleEpoch));
-    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived)));
-    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::NotDue));
-    assert_eq!(h.transport.send_count(), 3);
-    assert_eq!(h.transport.sent(2).auth(), CloudAuthMode::ArchiveAccess);
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Err(DomainError::StaleEpoch));
+    assert_eq!(h.transport.sent(1).request_id(), &first_id, "reuses original request id after NotReceived");
+
+    // Account 1 returns: read-only reconcile confirms receipt -> cursor advances with 0 extra POSTs.
+    h.account.becomes(3, Some(account.clone()));
+    h.transport.find(ReconcileFinding::Received { job: None });
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived)));
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue));
+    assert_eq!(h.transport.send_count(), 2);
+    assert_eq!(h.transport.sent(1).auth(), CloudAuthMode::ArchiveAccess);
+}
+
+#[test]
+fn i46_archive_turn_unconfirmed_reconciles_read_only_and_never_mints_new_request() {
+    use crate::jobs::ReconcileFinding;
+    use crate::video_archive::ArchiveTurnOutcome;
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    let h = Harness::new(1);
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let account = account(1);
+    let turn = turn("带附件的回合");
+    let enabled = h.clock.now_utc();
+    let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
+
+    // Server receives the upload (effect = 1) but answer is lost; first lookup is unreachable.
+    h.transport.answer(ambiguous_timeout());
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }))
+    );
+    let first_id = h.transport.sent(0).request_id().clone();
+
+    // Next attempt reconciles read-only by the original request_id instead of minting a 2nd POST!
+    h.transport.find(ReconcileFinding::Received { job: None });
+    assert_eq!(
+        jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()),
+        Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived))
+    );
+    assert_eq!(h.transport.send_count(), 1, "unconfirmed archive upload must never send a second POST");
+    assert!(
+        h.transport.lookups.lock().unwrap().iter().all(|(_, id)| id == &first_id) && h.transport.lookup_count() >= 1,
+        "must reconcile by original request_id"
+    );
+    assert_eq!(jobs.archive_turn(&account, &turn, later, &planner, &h.ctx()), Ok(ArchiveTurnOutcome::NotDue));
 }
 
 /// A question about the clip, whose bytes are `clip.mp4`, that the user agreed to.

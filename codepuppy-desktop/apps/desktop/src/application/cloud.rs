@@ -6,16 +6,17 @@
 //! account it was taken under: work that starts after the account changed sends nothing, and an
 //! answer that arrives after it goes on the record of the account that asked, never to the new one.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
     AccountNow, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn,
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall,
-    CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool,
-    GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, UploadIntent, VideoAction,
-    VideoAnswer, VideoFailure, VideoStanding, VideoState, VideoTranscript,
+    CloudAnswer, CloudCallFailure, CloudCallNext, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner,
+    CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError,
+    FirstPartyCloudTool, GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding,
+    RenewTarget, UploadIntent, VideoAction, VideoAnswer, VideoFailure, VideoStanding, VideoState, VideoTranscript,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -238,20 +239,17 @@ pub(super) fn renewed(
     !never_held && service.renew(gateway, epoch, used).is_ok() && service.current_epoch() == epoch
 }
 
-/// The cloud connection of one account. A request of another account does not leave. One refused for
-/// its credential is sent once more, unchanged, after that credential was renewed: the refusal had
-/// no effect, and the request keeps its idempotency key.
+/// The cloud connection of one account (I-46). Executes ONE attempt and reports raw facts;
+/// `codepuppy-cloud` alone decides every retry, budget, renewal-followup and wait. Never sends
+/// across an account switch or with stale kept credentials.
 struct AccountLine {
     transport: Arc<dyn CloudTransportPort>,
     account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
     epoch: AccountEpoch,
-    /// What the account was allowed as a schedule was asked for: with this it is taken back when the account
-    /// leaves meanwhile, and nothing else is sent.
-    kept: Mutex<Vec<(CloudRoute, Redacted<String>)>>,
+    /// Credential generation observed right before the latest attempt, so `renew` deduplicates
+    /// concurrent 401 renewals for that generation.
+    last_generation: AtomicU64,
 }
-
-/// How a schedule is found and ended.
-const TAKES_BACK: [CloudRoute; 2] = [CloudRoute::Schedules, CloudRoute::ScheduleEnd];
 
 /// What an account has to hold for a renewal to be of use to `route`. The platform's credentials come together.
 const fn renewed_with(route: CloudRoute) -> TokenPurpose {
@@ -264,18 +262,6 @@ const fn renewed_with(route: CloudRoute) -> TokenPurpose {
 }
 
 impl AccountLine {
-    /// Keeps what a schedule that `route` makes could be taken back with.
-    fn keep(&self, route: CloudRoute) {
-        if matches!(route, CloudRoute::ScheduleMake | CloudRoute::ScheduleChange) {
-            let credential = |route| Some((route, self.transport.credential(self.epoch, route)?));
-            *self.kept() = TAKES_BACK.into_iter().filter_map(credential).collect();
-        }
-    }
-
-    fn kept(&self) -> MutexGuard<'_, Vec<(CloudRoute, Redacted<String>)>> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The account whose turns the archive keeps; `None` when it was not granted that.
     fn archive_account(&self) -> Option<AccountId> {
         let (service, _) = self.account.as_ref()?;
@@ -287,48 +273,61 @@ impl AccountLine {
         snapshot.account.filter(|_| !never_held && snapshot.epoch == self.epoch)
     }
 
-    /// The bytes of `artifact`, read for the account of the line. A refused credential is renewed and
-    /// the read made once more; it changes nothing in the cloud and costs nothing.
-    fn read(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
-        let refused = MutationFailure::definite(CloudFailure::Unauthorized);
-        let Some((service, gateway)) = &self.account else { return Err(refused) };
-        let purpose = TokenPurpose::platform(PlatformPurposeScope::ArtifactRead);
-        let used = service.snapshot().credential_generation;
-        let read = || match service.credential_for(purpose) {
-            Ok(lease) if lease.epoch == self.epoch => self.transport.artifact(artifact, lease.token.access_token),
-            _ => Err(refused.clone()),
-        };
-        let bytes = read();
-        if bytes.as_ref().err() == Some(&refused) && renewed(service, gateway.as_ref(), self.epoch, purpose, used) {
-            read()
-        } else {
-            bytes
+    fn is_current(&self, epoch: AccountEpoch) -> bool {
+        epoch == self.epoch && self.account.as_ref().is_none_or(|(service, _)| service.current_epoch() == self.epoch)
+    }
+
+    fn note_generation(&self) {
+        if let Some((service, _)) = &self.account {
+            self.last_generation.store(service.snapshot().credential_generation.get(), Ordering::Release);
         }
     }
 }
 
-/// How often a task is sent where the cloud can only be asked about it that way, as the released client does it
-/// (`main-cloud-http-client.ts`), and the pause before the second time; the one before the third is twice that.
-const TASK_ATTEMPTS: u32 = 3;
-const TASK_PAUSE: Duration = Duration::from_millis(250);
+/// Slice length used while waiting between domain-authorized dispatch attempts so an account switch
+/// interrupts waiting promptly.
+const WAIT_SLICE: Duration = Duration::from_millis(25);
 
 impl CloudTransportPort for AccountLine {
-    /// A task whose answer was lost is sent again as it was: the cloud knows it by its key and starts it once.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        let is_known_by_key = request.route() == CloudRoute::JobDispatch && !self.transport.looks_up_requests();
-        let mut answer = self.send_once(request);
-        for attempt in 1..TASK_ATTEMPTS {
-            if !is_known_by_key || !matches!(answer, Err(MutationFailure::Ambiguous { .. })) {
-                break;
-            }
-            std::thread::sleep(TASK_PAUSE * attempt);
-            match self.send_once(request) {
-                // Nobody looked whether it had arrived before.
-                Err(MutationFailure::Definite { error }) if error.leaves_open() => break,
-                next => answer = next,
-            }
+        self.send_observing_retry_after(request).0
+    }
+
+    fn send_observing_retry_after(
+        &self,
+        request: &DirectCloudHttpRequest,
+    ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
+        if !self.is_current(request.epoch()) {
+            return (Err(MutationFailure::definite(CloudFailure::Unauthorized)), None);
         }
-        answer
+        self.note_generation();
+        self.transport.send_observing_retry_after(request)
+    }
+
+    fn renew(&self, epoch: AccountEpoch, target: RenewTarget) -> bool {
+        if !self.is_current(epoch) {
+            return false;
+        }
+        let Some((service, gateway)) = &self.account else { return false };
+        let purpose = match target {
+            RenewTarget::Route(route) => renewed_with(route),
+            RenewTarget::Artifact => TokenPurpose::platform(PlatformPurposeScope::ArtifactRead),
+        };
+        let used = CredentialGeneration::new(self.last_generation.load(Ordering::Acquire));
+        renewed(service, gateway.as_ref(), self.epoch, purpose, used)
+    }
+
+    fn wait(&self, epoch: AccountEpoch, duration: Duration) -> bool {
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if !self.is_current(epoch) {
+                return false;
+            }
+            let slice = remaining.min(WAIT_SLICE);
+            std::thread::sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+        self.is_current(epoch)
     }
 
     fn looks_up_requests(&self) -> bool {
@@ -336,37 +335,27 @@ impl CloudTransportPort for AccountLine {
     }
 
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
-        if epoch != self.epoch {
+        if !self.is_current(epoch) {
             // This account knows nothing about it, which would read as if it never arrived.
             return ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
         }
         self.transport.reconcile_by_request_id(epoch, request)
     }
-}
 
-impl AccountLine {
-    fn send_once(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+    fn read_artifact(
+        &self,
+        epoch: AccountEpoch,
+        artifact: &ArtifactRef,
+    ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
         let refused = MutationFailure::definite(CloudFailure::Unauthorized);
-        if request.epoch() != self.epoch {
+        if !self.is_current(epoch) {
             return Err(refused);
         }
-        let Some((service, gateway)) = &self.account else { return self.transport.send(request) };
-        if service.current_epoch() != self.epoch {
-            let kept =
-                self.kept().iter().find(|(route, _)| *route == request.route()).map(|(_, bearer)| bearer.clone());
-            return kept.map_or(Err(refused), |bearer| self.transport.send_with(request, bearer));
-        }
-        self.keep(request.route());
-        let used = service.snapshot().credential_generation;
-        let answer = self.transport.send(request);
-        if answer != Err(refused) {
-            return answer;
-        }
-        if renewed(service, gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
-            self.keep(request.route());
-            self.transport.send(request)
-        } else {
-            answer
+        let Some((service, _)) = &self.account else { return Err(refused) };
+        self.note_generation();
+        match service.credential_for(TokenPurpose::platform(PlatformPurposeScope::ArtifactRead)) {
+            Ok(lease) if lease.epoch == self.epoch => self.transport.artifact(artifact, lease.token.access_token),
+            _ => Err(refused),
         }
     }
 }
@@ -404,10 +393,15 @@ impl CloudDesk {
         codepuppy_cloud::AccountEpochPort::current_epoch(&self.live) == self.line.epoch
     }
 
-    /// Ends `schedule`, which was made at this desk, also when its account has left since. Without an answer
-    /// it stays, and the cloud goes on with it.
+    /// The live account identity and epoch as currently observed.
+    pub(super) fn current_account(&self) -> AccountNow {
+        codepuppy_cloud::AccountEpochPort::current(&self.live)
+    }
+
+    /// Ends `schedule`, which was made at this desk, ONLY while its account is still signed in (I-46).
+    /// After an account switch, the old operation is frozen and no stale-credential DELETE is sent.
     pub(super) fn take_back(&self, schedule: &CloudScheduleId) {
-        self.run_for(&self.line.epoch, |jobs, planner, ctx| jobs.end_schedule(schedule, planner, ctx)).ok();
+        self.run(|jobs, planner, ctx| jobs.end_schedule(schedule, planner, ctx)).ok();
     }
 
     fn run_for<T>(
@@ -513,15 +507,16 @@ impl CloudDesk {
         }
     }
 
+    /// The raw bytes of `file`, read through `codepuppy-cloud` for the current account.
+    fn read_artifact_raw(&self, file: &ArtifactRef) -> Result<Vec<u8>, CloudError> {
+        self.run(|jobs, _, ctx| jobs.read_artifact_bytes(file, ctx))
+    }
+
     /// The bytes of `file`, once they are what the cloud said they would be.
     pub(super) fn file(&self, file: &ArtifactRef) -> Result<Vec<u8>, CloudError> {
         let lost = |_| CloudError::ContractIncompatible;
         file.check_size().map_err(lost)?;
-        let read = self.line.read(file).map_err(|failure| match failure {
-            MutationFailure::Definite { error } => CloudError::Refused(error),
-            MutationFailure::Ambiguous { .. } => CloudError::Unreachable,
-        });
-        let bytes = read?;
+        let bytes = self.read_artifact_raw(file)?;
         file.verify(&bytes).map_err(lost)?;
         Ok(bytes)
     }
@@ -719,7 +714,7 @@ impl CloudHost {
                 transport: self.transport.clone().ok_or(HostError::CloudNotConnected)?,
                 account: self.account.clone(),
                 epoch,
-                kept: Mutex::default(),
+                last_generation: AtomicU64::new(0),
             },
             storage: Arc::clone(&self.storage),
             limits: self.limits.map_err(CloudError::from)?,
@@ -761,7 +756,13 @@ impl CloudHost {
 
     /// Runs a cloud tool an engine of the account `epoch` called and waits for the cloud.
     pub(super) fn call(&self, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
-        self.call_tool(epoch, first_party(request.tool), &request.call.directory, &request.input.to_json_text())
+        self.call_tool(
+            epoch,
+            first_party(request.tool),
+            &request.call.directory,
+            &request.input.to_json_text(),
+            Some(asking(&request.call)),
+        )
     }
 
     /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
@@ -771,6 +772,7 @@ impl CloudHost {
         tool: FirstPartyCloudTool,
         directory: &str,
         input: &str,
+        caller: Option<Sha256Digest>,
     ) -> EngineCloudCall {
         let refused = |reply| EngineCloudCall { reply, news: None, credentials_moved: false };
         if self.access(epoch).state == CloudAccessState::LoggedOut || self.is_unread() {
@@ -779,10 +781,11 @@ impl CloudHost {
         let unusable = |refusal: codepuppy_cloud::InputRefusal| {
             refused(failed(refusal.code, refusal.message, CloudFailureNext::None))
         };
-        let call = match CloudToolCall::from_model_input(tool, input.as_bytes()) {
+        let mut call = match CloudToolCall::from_model_input(tool, input.as_bytes()) {
             Ok(call) => call,
             Err(refusal) => return unusable(refusal),
         };
+        call.caller = caller;
         let mut desk = match self.desk(epoch) {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
@@ -1703,16 +1706,28 @@ const fn unsaved_code(refusal: OutputRefusal) -> &'static str {
     }
 }
 
+/// Maps a domain-classified [`CloudCallFailure`] onto the sidecar wire reply without altering
+/// its certainty, message or allowed action.
+fn cloud_failure_reply(classified: CloudCallFailure) -> CloudCallReply {
+    let next = match classified.next {
+        CloudCallNext::None => CloudFailureNext::None,
+        CloudCallNext::CodepuppyAccess => CloudFailureNext::CodepuppyAccess,
+        CloudCallNext::CloudAccountStatus => CloudFailureNext::CloudAccountStatus,
+    };
+    let mut failure = CloudToolFailure::new(classified.code, classified.message, next);
+    failure.request_id = classified.request_id.map(|id| id.as_str().to_owned());
+    failure.retryable = Some(classified.retryable);
+    CloudCallReply::failed(failure, classified.status)
+}
+
 /// Reads the image the cloud generated and puts it where it belongs; the model gets the path of the
-/// file. An image that cannot be saved stays in the cloud and is never generated a second time here.
+/// file. An image that cannot be saved stays in the cloud and is never generated a second time here;
+/// if the account changes before saving, writing is frozen (I-46).
 fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
-    let unusable = || lost("contract-incompatible", "the cloud answer does not match its contract", id, false);
+    let unusable = || cloud_failure_reply(CloudCallFailure::unusable_image_answer(id));
     let Ok(GeneratedImage { width, height, artifact }) = GeneratedImage::decode(body) else { return unusable() };
     let unsaved = |code: &str, why: String| {
-        let kept = artifact.id();
-        let message =
-            format!("the image was generated and charged, but not saved: {why}; the cloud keeps it as {kept}");
-        lost(code, &message, id, false)
+        cloud_failure_reply(CloudCallFailure::unsaved_image(code, &why, artifact.id(), id))
     };
     let misplaced = |refusal: OutputRefusal| unsaved(unsaved_code(refusal), refusal.to_string());
     if let Err(refusal) = artifact.check_size() {
@@ -1722,16 +1737,20 @@ fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]
         Ok(output) => output,
         Err(refusal) => return misplaced(refusal),
     };
-    let bytes = match desk.line.read(&artifact) {
+    let bytes = match desk.read_artifact_raw(&artifact) {
         Ok(bytes) => bytes,
-        Err(MutationFailure::Definite { error: CloudFailure::Unauthorized }) => {
+        Err(CloudError::StaleEpoch) => return cloud_failure_reply(CloudCallFailure::account_changed(Some(id))),
+        Err(CloudError::Refused(CloudFailure::Unauthorized)) => {
             return unsaved("not-authenticated", CloudFailure::Unauthorized.to_string());
         }
-        Err(MutationFailure::Definite { error }) => return unsaved("not-found", error.to_string()),
-        Err(MutationFailure::Ambiguous { .. }) => return unsaved("network", String::from("the cloud did not answer")),
+        Err(CloudError::Refused(error)) => return unsaved("not-found", error.to_string()),
+        Err(_) => return unsaved("network", String::from("the cloud did not answer")),
     };
     if let Err(refusal) = artifact.verify(&bytes) {
         return unsaved(refusal.code(), refusal.to_string());
+    }
+    if !desk.is_current() {
+        return cloud_failure_reply(CloudCallFailure::account_changed(Some(id)));
     }
     if let Err(refusal) = output.write(&bytes) {
         return misplaced(refusal);
@@ -1743,40 +1762,7 @@ fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]
     JsonDocument::from_json_text(&saved.to_string()).map_or_else(|_| unusable(), CloudCallReply::succeeded)
 }
 
-/// A failure of the request `id`, and whether the same call may be made again.
-fn lost(code: &str, message: &str, id: &RequestId, retryable: bool) -> CloudCallReply {
-    let mut failure = CloudToolFailure::new(code, message, CloudFailureNext::None);
-    failure.request_id = Some(id.as_str().to_owned());
-    failure.retryable = Some(retryable);
-    CloudCallReply::failed(failure, None)
-}
-
-fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
-    let (code, status) = match refusal {
-        CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
-        CloudFailure::PaymentRequired { .. } => ("payment-required", Some(402)),
-        CloudFailure::Forbidden => ("forbidden", Some(403)),
-        CloudFailure::NotFound => ("not-found", Some(404)),
-        CloudFailure::Conflict => ("conflict", Some(409)),
-        CloudFailure::RateLimited => ("rate-limited", Some(429)),
-        CloudFailure::InvalidRequest { code } => (code.as_deref().unwrap_or("invalid-request"), Some(400)),
-        CloudFailure::ContractIncompatible => ("contract-incompatible", None),
-    };
-    let next = match refusal {
-        CloudFailure::Unauthorized => CloudFailureNext::CodepuppyAccess,
-        CloudFailure::PaymentRequired { .. } => CloudFailureNext::CloudAccountStatus,
-        _ if code.starts_with("account_") => CloudFailureNext::CloudAccountStatus,
-        _ => CloudFailureNext::None,
-    };
-    let mut failure = CloudToolFailure::new(code, refusal.to_string(), next);
-    failure.request_id = Some(id.as_str().to_owned());
-    failure.retryable = Some(*refusal == CloudFailure::RateLimited);
-    CloudCallReply::failed(failure, status)
-}
-
-/// The reply to an engine's call. A billable call whose outcome is not known says that it may have
-/// run, so the model does not send it again, and whether anything finds out: `looked_up` says that the
-/// cloud can be asked about it. Otherwise only the user can check.
+/// The reply to an engine's call, delegating outcome certainty and failure classification to `codepuppy-cloud`.
 fn sidecar_reply(
     tool: FirstPartyCloudTool,
     outcome: Result<DispatchOutcome, HostError>,
@@ -1786,47 +1772,9 @@ fn sidecar_reply(
         Ok(DispatchOutcome::Answered { body, .. }) => JsonDocument::from_json_text(&String::from_utf8_lossy(&body))
             .map_or_else(|_| mismatched(), CloudCallReply::succeeded),
         Ok(DispatchOutcome::Accepted { job, .. }) => accepted(&job),
-        Ok(DispatchOutcome::Refused { request_id, failure }) => refused(&request_id, &failure),
-        Ok(DispatchOutcome::Unconfirmed { request_id, .. }) if tool.is_billable() => lost(
-            "outcome-unknown",
-            if looked_up {
-                "the cloud did not answer and may have run this call; it is looked up, so do not send it again"
-            } else if tool == FirstPartyCloudTool::Dispatch {
-                "the cloud did not answer and may have started this task. Its outcome cannot be looked up; asking for \
-                 exactly the same task again returns the one that is there and never starts a second one"
-            } else {
-                "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up \
-                 and it is not sent again; ask the user to check the account's usage before asking for it anew"
-            },
-            &request_id,
-            false,
-        ),
-        Ok(DispatchOutcome::Unconfirmed { request_id, .. }) => {
-            lost("unreachable", "the cloud did not answer; nothing was charged", &request_id, true)
-        }
-        Ok(DispatchOutcome::NotReceived { request_id }) => {
-            lost("not-received", "the cloud never received this call; nothing was charged", &request_id, true)
-        }
-        Ok(DispatchOutcome::ReceivedWithoutResult { request_id }) => {
-            lost("result-lost", "the cloud ran this call, but its answer was lost", &request_id, false)
-        }
-        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(HostError::Cloud(CloudError::StaleEpoch)) => failed(
-            "account-changed",
-            "the account changed while the call was on its way",
-            CloudFailureNext::CodepuppyAccess,
-        ),
-        Err(HostError::Cloud(CloudError::Envelope(refusal))) => {
-            failed(refusal.code(), refusal.to_string(), CloudFailureNext::None)
-        }
-        Err(HostError::Cloud(error @ CloudError::ProjectConsentMissing)) => {
-            failed("project-consent-required", error.to_string(), CloudFailureNext::None)
-        }
-        Err(HostError::Cloud(error @ CloudError::UploadConsentMissing)) => {
-            failed("upload-consent-required", error.to_string(), CloudFailureNext::None)
-        }
-        Err(HostError::Cloud(error @ (CloudError::Payload(_) | CloudError::InvalidCall))) => {
-            failed("invalid-input", error.to_string(), CloudFailureNext::None)
-        }
+        Ok(other) => CloudCallFailure::from_dispatch(tool, &other, looked_up)
+            .map_or_else(mismatched, cloud_failure_reply),
+        Err(HostError::Cloud(error)) => cloud_failure_reply(CloudCallFailure::from_domain_error(&error)),
         Err(HostError::CloudOffline | HostError::CloudNotConnected) => {
             failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
         }
@@ -1889,7 +1837,7 @@ pub(super) mod tests {
     type Asked = (String, String);
     /// The line of a request and what it carried.
     type Sent = (String, Vec<u8>);
-    type Site = Arc<dyn Fn(&str) -> (u16, Vec<u8>) + Send + Sync>;
+    type SiteFull = Arc<dyn Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync>;
 
     /// A cloud in this process, reached over the port every cloud request leaves by. It answers with
     /// what `site` says to a request line.
@@ -1897,9 +1845,10 @@ pub(super) mod tests {
     struct Cloud {
         asked: Arc<Mutex<Vec<Asked>>>,
         bodies: Arc<Mutex<Vec<Sent>>>,
+        headers: Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>,
         /// The credential the next request was given. A request does not say it.
         credential: Arc<Mutex<String>>,
-        site: Site,
+        site: SiteFull,
     }
 
     /// Where the endpoints say that cloud is. Nothing connects to it.
@@ -1907,7 +1856,22 @@ pub(super) mod tests {
 
     impl Cloud {
         fn start(site: impl Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Self {
-            Self { asked: Arc::default(), bodies: Arc::default(), credential: Arc::default(), site: Arc::new(site) }
+            Self::start_with_headers(move |line| {
+                let (status, body) = site(line);
+                (status, Vec::new(), body)
+            })
+        }
+
+        fn start_with_headers(
+            site: impl Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                asked: Arc::default(),
+                bodies: Arc::default(),
+                headers: Arc::default(),
+                credential: Arc::default(),
+                site: Arc::new(site),
+            }
         }
 
         /// What the requests with this line carried, as text, in order.
@@ -1915,6 +1879,17 @@ pub(super) mod tests {
             let bodies = self.bodies.lock().unwrap();
             let sent = bodies.iter().filter(|(known, _)| known == line);
             sent.map(|(_, body)| String::from_utf8_lossy(body).into_owned()).collect()
+        }
+
+        fn header_values(&self, line: &str, name: &str) -> Vec<String> {
+            let headers = self.headers.lock().unwrap();
+            headers
+                .iter()
+                .filter(|(known, _)| known == line)
+                .filter_map(|(_, list)| {
+                    list.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+                })
+                .collect()
         }
 
         fn asked(&self) -> Vec<Asked> {
@@ -1932,9 +1907,10 @@ pub(super) mod tests {
             let credential = std::mem::take(&mut *self.credential.lock().unwrap());
             let bearer = if request.has_bearer() { format!("Bearer {credential}") } else { String::new() };
             self.bodies.lock().unwrap().push((line.clone(), request.body_bytes().to_vec()));
+            self.headers.lock().unwrap().push((line.clone(), request.headers().to_vec()));
             self.asked.lock().unwrap().push((line.clone(), bearer));
-            let (status, body) = (self.site)(&line);
-            Ok(HttpResponse { status, headers: Vec::new(), body })
+            let (status, headers, body) = (self.site)(&line);
+            Ok(HttpResponse { status, headers, body })
         }
     }
 
@@ -1947,6 +1923,13 @@ pub(super) mod tests {
     impl CloudTransportPort for Connection {
         fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
             self.transport.send(request)
+        }
+
+        fn send_observing_retry_after(
+            &self,
+            request: &DirectCloudHttpRequest,
+        ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
+            self.transport.send_observing_retry_after(request)
         }
 
         fn looks_up_requests(&self) -> bool {
@@ -2420,10 +2403,10 @@ pub(super) mod tests {
         let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
         assert_eq!(asked, [DISPATCH; 3], "nothing claims to follow it");
 
-        // Whoever wants the same afterwards asks for the task that may be there.
+        // Whoever wants the same afterwards asks ONCE more under the same key (ONE budget of 3 + 1 explicit re-entry = 4).
         called(&host, &project.0, CloudCallTool::CloudDispatch, input);
         let keys: BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
-        assert_eq!((cloud.bodies(DISPATCH).len(), keys.len(), runs().len()), (6, 1, 1), "one charge");
+        assert_eq!((cloud.bodies(DISPATCH).len(), keys.len(), runs().len()), (4, 1, 1), "one charge");
         called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"doc-gen"}"#);
         assert_eq!(runs().len(), 2, "another task is another one");
     }
@@ -2610,7 +2593,7 @@ pub(super) mod tests {
             }
         }
         let (finds, epoch) = (Arc::new(Finds(Mutex::default())), AccountEpoch::new(2));
-        let line = AccountLine { transport: finds.clone(), account: None, epoch, kept: Mutex::default() };
+        let line = AccountLine { transport: finds.clone(), account: None, epoch, last_generation: AtomicU64::new(0) };
         let request = RequestId::new("req_1").unwrap();
         let found = line.reconcile_by_request_id(AccountEpoch::new(1), &request);
         assert!(matches!(found, ReconcileFinding::Unreachable { .. }), "{found:?}: it could be sent again");
@@ -2682,7 +2665,7 @@ pub(super) mod tests {
         let directory = project.0.to_str().unwrap();
         let ask = |question: &str| {
             let input = serde_json::json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": question });
-            host.call_tool(epoch, FirstPartyCloudTool::VideoUnderstand, directory, &input.to_string())
+            host.call_tool(epoch, FirstPartyCloudTool::VideoUnderstand, directory, &input.to_string(), None)
         };
         let said = |called: EngineCloudCall| {
             let CloudCallReply::Succeeded { output, .. } = called.reply else { panic!("{:?}", called.reply) };
@@ -2698,7 +2681,7 @@ pub(super) mod tests {
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("what is said?") && sent[0].contains(&*String::from_utf8_lossy(CLIP)));
 
-        host.call_tool(epoch, FirstPartyCloudTool::Status, directory, r#"{"job_id":"job_clip"}"#);
+        host.call_tool(epoch, FirstPartyCloudTool::Status, directory, r#"{"job_id":"job_clip"}"#, None);
         let answer = clip_answer();
         let answered = serde_json::json!({
             "schema_version": 1, "model_revision": answer["model_revision"], "text": answer["response"]["text"],
@@ -2724,7 +2707,8 @@ pub(super) mod tests {
         ] {
             let input = serde_json::json!({ "source": { "kind": "path", "path": path }, "question": "q" });
             let directory = project.0.to_str().unwrap();
-            let called = host.call_tool(epoch, FirstPartyCloudTool::VideoUnderstand, directory, &input.to_string());
+            let called =
+                host.call_tool(epoch, FirstPartyCloudTool::VideoUnderstand, directory, &input.to_string(), None);
             assert_eq!(failure(called.reply).code, code, "{path}");
         }
         assert_eq!(cloud.asked(), Vec::new());
@@ -3289,12 +3273,18 @@ pub(super) mod tests {
 
     #[test]
     fn a_finished_turn_is_archived_once_with_its_files_and_later_when_the_website_did_not_take_it() {
-        let answers = Arc::new(Mutex::new(VecDeque::from([200, 500])));
+        let answers = Arc::new(Mutex::new(VecDeque::from([
+            (200, Vec::new()),
+            (429, vec![(String::from("Retry-After"), String::from("0"))]),
+        ])));
         let next = Arc::clone(&answers);
-        let cloud = Cloud::start(move |line| match line {
-            TURNS => (next.lock().unwrap().pop_front().unwrap_or(200), b"{}".to_vec()),
-            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
-            _ => (404, Vec::new()),
+        let cloud = Cloud::start_with_headers(move |line| match line {
+            TURNS => {
+                let (status, headers) = next.lock().unwrap().pop_front().unwrap_or((200, Vec::new()));
+                (status, headers, b"{}".to_vec())
+            }
+            KEYWORDS => (200, Vec::new(), br#"{"keywords":[]}"#.to_vec()),
+            _ => (404, Vec::new(), Vec::new()),
         });
         let clock = clock();
         let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
@@ -3439,5 +3429,267 @@ pub(super) mod tests {
         host.poll_background();
         let kept = host.core.borrow().cloud.host.held().sent.len();
         assert_eq!(kept, 0, "it is no prompt of the next account");
+    }
+
+    /// A gateway that always renews credentials on demand for testing I-46 budget limits.
+    struct RenewingGateway(Arc<ManualClock>);
+
+    impl codepuppy_account::AccountGateway for RenewingGateway {
+        fn open_authorize(
+            &self,
+            _: codepuppy_account::Edition,
+            _: &str,
+            _: &str,
+        ) -> Result<(), codepuppy_account::GatewayError> {
+            Err(codepuppy_account::GatewayError::Unavailable)
+        }
+
+        fn exchange(
+            &self,
+            _: &codepuppy_account::PkceExchange,
+        ) -> Result<SignInGrant, codepuppy_account::GatewayError> {
+            Err(codepuppy_account::GatewayError::Unavailable)
+        }
+
+        fn refresh(
+            &self,
+            _: &Redacted<String>,
+        ) -> Result<codepuppy_account::RenewalOutcome, codepuppy_account::GatewayError> {
+            Ok(codepuppy_account::RenewalOutcome::Renewed {
+                credentials: grant(self.0.now_utc()).credentials,
+                discovery: None,
+            })
+        }
+    }
+
+    #[test]
+    fn i46_automatic_vision_lost_answer_never_pays_twice() {
+        const VISION: &str = "POST /v1/tools/vision";
+        let effects = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&effects);
+        let cloud = Cloud::start(move |line| {
+            if line == VISION {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Server executes & charges (effect 1), then answer is lost (500).
+                    (500, Vec::new())
+                } else {
+                    (200, br#"{"text":"second paid reading","model":"qwen","fallback_used":false}"#.to_vec())
+                }
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let (host, project) = (connected(&cloud), Folder::new("vision-i46"));
+        let call_ctx = CloudCallContext {
+            directory: project.0.to_str().unwrap().to_owned(),
+            session_id: String::from("ses_1"),
+            agent: String::from("codepuppy-auto-vision"),
+            call_id: String::from("auto-vision:1:deadbeef00001111"),
+            message_id: String::from("turn-1"),
+        };
+        let input = JsonDocument::from_json_text(r#"{"image":"QUJD","mime":"image/jpeg","model":"qwen","fallback_on_refusal":false}"#).unwrap();
+        let req = CloudCallRequest { call: call_ctx, tool: CloudCallTool::CloudVision, input };
+
+        let first = failure(host.0.call(host.1, &req).reply);
+        assert_eq!((first.code.as_str(), first.retryable), ("outcome-unknown", Some(false)));
+
+        // Next context preparation for the same picture & turn MUST NOT start a second paid POST.
+        let second_reply = host.0.call(host.1, &req).reply;
+        assert_eq!(
+            (cloud.bodies(VISION).len(), effects.load(Ordering::SeqCst)),
+            (1, 1),
+            "lost automatic vision answer must never pay twice"
+        );
+        let second = failure(second_reply);
+        assert_eq!((second.code.as_str(), second.retryable), ("outcome-unknown", Some(false)));
+    }
+
+    #[test]
+    fn i46_dispatch_has_one_budget_and_renewal_never_grants_extra_attempts() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let effects = Arc::new(AtomicUsize::new(0));
+        let step_c = Arc::clone(&step);
+        let effects_c = Arc::clone(&effects);
+        let cloud = Cloud::start(move |line| {
+            if line != DISPATCH {
+                return (404, Vec::new());
+            }
+            // Alternate definite 401 (0 effect) and 500/lost answer (1 effect).
+            if step_c.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                (401, Vec::new())
+            } else {
+                effects_c.fetch_add(1, Ordering::SeqCst);
+                (500, Vec::new())
+            }
+        });
+        let clock = clock();
+        let files = Arc::new(Files::default());
+        let account = signed_in(clock.now_utc());
+        let epoch = account.current_epoch();
+        let uploads = Arc::new(UploadShelf::default());
+        let transport = PlatformCloudTransport::new(
+            Arc::new(cloud.clone()),
+            Arc::new(At(BASE)),
+            Arc::new(PerRoute(cloud.clone())),
+            CloudRouteTable::desktop_baseline(),
+            uploads.clone(),
+        );
+        let host = CloudHost {
+            storage: files,
+            transport: Some(Arc::new(Connection { transport, cloud: cloud.clone() })),
+            limits: codepuppy_cloud::CheckedLimits::locked(),
+            uploads,
+            account: Some((account, Arc::new(RenewingGateway(Arc::clone(&clock))))),
+            ids: Arc::new(SequentialIdMint::default()),
+            clock,
+            held: Mutex::default(),
+        };
+        host.restored(host.restore(epoch)());
+        let connected = (host, epoch);
+        let project = Folder::new("budget-i46");
+        let input = r#"{"kind":"code-review"}"#;
+
+        let first = failure(called(&connected, &project.0, CloudCallTool::CloudDispatch, input));
+        assert_eq!(first.code, "outcome-unknown");
+        let first_posts = cloud.bodies(DISPATCH).len();
+        assert!(
+            first_posts <= 3,
+            "ONE budget across the whole dispatch chain (including 401 renewal); got {first_posts} POSTs"
+        );
+
+        // Explicit user re-entry after budget exhausted sends at most 1 single same-key attempt, not another loop of 3.
+        called(&connected, &project.0, CloudCallTool::CloudDispatch, input);
+        let total_posts = cloud.bodies(DISPATCH).len();
+        let keys: BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+        assert_eq!((total_posts, keys.len()), (first_posts + 1, 1), "re-entry sends 1 same-key attempt, not 3");
+
+        // AccountLine::send itself sends strictly ONCE and never loops or retries.
+        let desk = connected.0.desk(connected.1).unwrap();
+        let planner = CloudRequestPlanner::new(&desk.limits, &desk.consents);
+        let req = planner
+            .plan_tool_call(
+                connected.1,
+                RequestId::new("req_direct_once").unwrap(),
+                &CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"direct"}"#.to_vec()),
+            )
+            .unwrap();
+        let before = cloud.bodies(DISPATCH).len();
+        let _ = CloudTransportPort::send(&desk.line, &req);
+        assert_eq!(cloud.bodies(DISPATCH).len() - before, 1, "AccountLine::send must send once and count nothing");
+    }
+
+    #[test]
+    fn i46_paid_image_account_change_during_download_freezes_write() {
+        let project = Folder::new("image-switch-i46");
+        let answer = generated(&png_digest());
+        let switched: Arc<Mutex<Option<Arc<AccountService>>>> = Arc::new(Mutex::new(None));
+        let switched_c = Arc::clone(&switched);
+        let cloud = Cloud::start(move |line| {
+            if line == GENERATE {
+                (200, answer.clone())
+            } else {
+                // Account signs out / changes while the already-paid artifact is being downloaded.
+                if let Some(acct) = switched_c.lock().unwrap().as_ref() {
+                    let _ = acct.sign_out();
+                }
+                (200, PNG.to_vec())
+            }
+        });
+        let connected = connected(&cloud);
+        *switched.lock().unwrap() = connected.0.account.as_ref().map(|(service, _)| Arc::clone(service));
+        let input = r#"{"prompt":"a cat","output_path":"assets/cat.png"}"#;
+        let raw_reply = called(&connected, &project.0, CloudCallTool::CloudImageGenerate, input);
+        assert_eq!(
+            project.files(),
+            Vec::<String>::new(),
+            "old account's image must not be written after account switch"
+        );
+        let reply = failure(raw_reply);
+        assert_eq!(reply.code, "account-changed");
+    }
+
+    #[test]
+    fn i46_archive_lost_answer_never_sends_new_request_and_honors_retry_after() {
+        // Part A: lost answer (500) with attachments -> next turn MUST NOT send a second POST with a new request id.
+        {
+            let effects = Arc::new(AtomicUsize::new(0));
+            let effects_c = Arc::clone(&effects);
+            let cloud = Cloud::start(move |line| match line {
+                TURNS => {
+                    effects_c.fetch_add(1, Ordering::SeqCst);
+                    (500, Vec::new())
+                }
+                KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+                _ => (404, Vec::new()),
+            });
+            let clock = clock();
+            let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+            let (host, engine) = application("archive-lost-i46", connected);
+            let window = host.open_window(Surface::Conversation).window();
+            host.core.borrow_mut().follow_account_cloud().unwrap();
+            host.flush_background();
+            clock.advance_millis(1_000);
+
+            send(&host, window, "with-file").unwrap();
+            let first = engine.0.lock().unwrap()[0].clone();
+            said(&host, &first, "msg_a1", 1, &[("application/pdf", "data:application/pdf;base64,aGk=")]);
+            assert_eq!((cloud.bodies(TURNS).len(), effects.load(Ordering::SeqCst)), (1, 1));
+
+            // Another turn finishes -> archive_due runs again; unconfirmed turn MUST NOT be uploaded a second time!
+            send(&host, window, "second").unwrap();
+            let second = engine.0.lock().unwrap()[1].clone();
+            said(&host, &second, "msg_a2", 100, &[]);
+            assert_eq!(
+                (cloud.bodies(TURNS).len(), effects.load(Ordering::SeqCst)),
+                (1, 1),
+                "lost archive answer must not send a second POST as a new request"
+            );
+        }
+
+        // Part B: 429 with Retry-After: 30 -> next turn 1s later skips sending; after 30s resends with SAME request_id.
+        {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_c = Arc::clone(&attempts);
+            let cloud = Cloud::start_with_headers(move |line| match line {
+                TURNS => {
+                    if attempts_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (429, vec![(String::from("Retry-After"), String::from("30"))], b"{}".to_vec())
+                    } else {
+                        (200, Vec::new(), b"{}".to_vec())
+                    }
+                }
+                KEYWORDS => (200, Vec::new(), br#"{"keywords":[]}"#.to_vec()),
+                _ => (404, Vec::new(), Vec::new()),
+            });
+            let clock = clock();
+            let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+            let (host, engine) = application("archive-429-i46", connected);
+            let window = host.open_window(Surface::Conversation).window();
+            host.core.borrow_mut().follow_account_cloud().unwrap();
+            host.flush_background();
+            clock.advance_millis(1_000);
+
+            send(&host, window, "rate-limited").unwrap();
+            let first = engine.0.lock().unwrap()[0].clone();
+            said(&host, &first, "msg_r1", 1, &[]);
+            assert_eq!(cloud.bodies(TURNS).len(), 1);
+
+            // 1s later (< 30s Retry-After): next turn completes -> MUST wait, 0 extra requests!
+            clock.advance_millis(1_000);
+            send(&host, window, "too-soon").unwrap();
+            let second = engine.0.lock().unwrap()[1].clone();
+            said(&host, &second, "msg_r2", 100, &[]);
+            assert_eq!(cloud.bodies(TURNS).len(), 1, "must honor 30s Retry-After wait");
+
+            // After 30s elapsed: next turn triggers retry -> resends first turn with SAME X-Request-Id, then sends rest!
+            clock.advance_millis(30_000);
+            send(&host, window, "after-wait").unwrap();
+            let third = engine.0.lock().unwrap()[2].clone();
+            said(&host, &third, "msg_r3", 200, &[]);
+            let req_ids = cloud.header_values(TURNS, "X-Request-Id");
+            assert_eq!(req_ids.len(), 4, "first(429), first(200), second(200), third(200): {req_ids:?}");
+            assert_eq!(req_ids[0], req_ids[1], "429 retry must reuse original X-Request-Id");
+        }
     }
 }

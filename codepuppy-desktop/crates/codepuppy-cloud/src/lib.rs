@@ -29,6 +29,7 @@ pub mod envelope;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
+pub mod outcome;
 pub mod preflight;
 pub mod schedules;
 pub mod tasks;
@@ -40,14 +41,15 @@ pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument,
-    PendingState, ReconcileFinding, RecoveryReport, SettledRun,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DISPATCH_MAX_ATTEMPTS, DispatchOutcome, LostResult,
+    PendingRun, PendingRunsDocument, PendingState, ReconcileFinding, RecoveryReport, SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
+pub use outcome::{CallCertainty, CloudCallFailure, CloudCallNext};
 pub use preflight::{TaskAdmission, Verdict};
 pub use schedules::{FiredJob, KeptSchedule, PassedOver, ScheduleForm};
-pub use tasks::{Lacks, TaskControl, TaskField, TaskForm, TaskOrder};
+pub use tasks::{Lacks, PreparedTask, TaskControl, TaskField, TaskForm, TaskOrder};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
@@ -56,9 +58,9 @@ pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
     ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
     LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
-    ModerationVerdict, SourceRange, SpendSource, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure,
-    VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
-    daily_spend, decode_ledger_page, spend_sources,
+    ModerationVerdict, PendingArchive, PendingArchiveState, SourceRange, SpendSource, VideoAction, VideoAnswer,
+    VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript,
+    WalletSessionGrant, WalletTicketExchange, daily_spend, decode_ledger_page, spend_sources,
 };
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, CloudJobId, IdError, RequestId};
@@ -209,10 +211,26 @@ impl AccountEpochPort for AccountEpoch {
     }
 }
 
+/// Which credential family to renew after a definite 401 refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RenewTarget {
+    Route(CloudRoute),
+    Artifact,
+}
+
 /// Sends direct HTTP cloud requests. Only [`DirectCloudHttpRequest`]s cross this port.
+/// Adapters execute one attempt and report facts; `codepuppy-cloud` owns every retry, budget,
+/// renewal-followup and backoff decision (I-46).
 pub trait CloudTransportPort: Send + Sync {
-    /// Sends `request` once. The adapter never retries a mutating request with another key.
+    /// Sends `request` once. The adapter never retries or loops.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
+    /// Sends `request` once and reports any `Retry-After` seconds value returned with HTTP 429.
+    fn send_observing_retry_after(
+        &self,
+        request: &DirectCloudHttpRequest,
+    ) -> (Result<CloudAnswer, MutationFailure<CloudFailure>>, Option<u64>) {
+        (self.send(request), None)
+    }
     /// The computer the requests go to, by its name. `None` while there is none to send to.
     fn host(&self) -> Option<String> {
         None
@@ -221,13 +239,15 @@ pub trait CloudTransportPort: Send + Sync {
     fn credential(&self, _epoch: AccountEpoch, _route: CloudRoute) -> Option<Redacted<String>> {
         None
     }
-    /// [`Self::send`] with a [credential](Self::credential) kept from before its account left.
-    fn send_with(
-        &self,
-        _request: &DirectCloudHttpRequest,
-        _bearer: Redacted<String>,
-    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        Err(MutationFailure::definite(CloudFailure::Unauthorized))
+    /// Renews credentials for `epoch` and `target` once after a definite 401. Returns `true` only
+    /// when a fresh credential is now held for the same `epoch`; never sends any cloud request.
+    fn renew(&self, _epoch: AccountEpoch, _target: RenewTarget) -> bool {
+        false
+    }
+    /// Waits `duration` before an allowed same-key dispatch attempt, returning `false` when the
+    /// account changed or the operation was cancelled.
+    fn wait(&self, _epoch: AccountEpoch, _duration: std::time::Duration) -> bool {
+        true
     }
     /// Whether the cloud can say what it recorded for a request id. Without it an unknown outcome
     /// stays unknown: nothing asks for it, and only the user can find out.
@@ -242,6 +262,14 @@ pub trait CloudTransportPort: Send + Sync {
         &self,
         _artifact: &ArtifactRef,
         _bearer: Redacted<String>,
+    ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+        Err(MutationFailure::definite(CloudFailure::ContractIncompatible))
+    }
+    /// Reads the bytes of `artifact` once for `epoch` using its current artifact credential.
+    fn read_artifact(
+        &self,
+        _epoch: AccountEpoch,
+        _artifact: &ArtifactRef,
     ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
         Err(MutationFailure::definite(CloudFailure::ContractIncompatible))
     }

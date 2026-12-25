@@ -1,0 +1,246 @@
+//! Domain-owned classification of cloud tool call failures (I-46).
+//!
+//! `codepuppy-cloud` alone decides what is known about a call's execution certainty (definitely
+//! not run, already ran and charged but unsaved, ran with answer lost, or outcome unknown) and
+//! what next action is allowed. Adapters and extensions present this classification verbatim
+//! without inventing retry counts or falsely claiming a paid call did not run.
+
+use codepuppy_contracts::entities::RequestId;
+
+use crate::DomainError;
+use crate::jobs::{CloudFailure, DispatchOutcome};
+use crate::tools::FirstPartyCloudTool;
+
+/// What is known about whether the cloud ran and charged a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallCertainty {
+    /// The cloud definitely did not run this call; nothing was charged.
+    NotRun,
+    /// The cloud ran and charged the call, but its output could not be saved locally.
+    ChargedUnsaved,
+    /// The cloud ran the call, but its answer was lost.
+    RanResultLost,
+    /// It is unknown whether the cloud ran or charged this call.
+    OutcomeUnknown,
+}
+
+/// Which follow-up tool, if any, the model should call next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloudCallNext {
+    None,
+    CodepuppyAccess,
+    CloudAccountStatus,
+}
+
+/// Domain-classified failure of a first-party cloud tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudCallFailure {
+    pub certainty: CallCertainty,
+    pub code: String,
+    pub status: Option<u16>,
+    pub message: String,
+    pub retryable: bool,
+    pub request_id: Option<RequestId>,
+    pub next: CloudCallNext,
+}
+
+impl CloudCallFailure {
+    /// Classifies a definite cloud refusal (nothing ran or was charged).
+    pub fn from_refusal(id: &RequestId, refusal: &CloudFailure) -> Self {
+        let (code, status) = match refusal {
+            CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
+            CloudFailure::PaymentRequired { .. } => ("payment-required", Some(402)),
+            CloudFailure::Forbidden => ("forbidden", Some(403)),
+            CloudFailure::NotFound => ("not-found", Some(404)),
+            CloudFailure::Conflict => ("conflict", Some(409)),
+            CloudFailure::RateLimited => ("rate-limited", Some(429)),
+            CloudFailure::InvalidRequest { code } => (code.as_deref().unwrap_or("invalid-request"), Some(400)),
+            CloudFailure::ContractIncompatible => ("contract-incompatible", None),
+        };
+        let next = match refusal {
+            CloudFailure::Unauthorized => CloudCallNext::CodepuppyAccess,
+            CloudFailure::PaymentRequired { .. } => CloudCallNext::CloudAccountStatus,
+            _ if code.starts_with("account_") => CloudCallNext::CloudAccountStatus,
+            _ => CloudCallNext::None,
+        };
+        Self {
+            certainty: CallCertainty::NotRun,
+            code: code.to_owned(),
+            status,
+            message: refusal.to_string(),
+            retryable: *refusal == CloudFailure::RateLimited,
+            request_id: Some(id.clone()),
+            next,
+        }
+    }
+
+    /// Classifies a non-success [`DispatchOutcome`]; returns `None` for `Answered` and `Accepted`.
+    pub fn from_dispatch(tool: FirstPartyCloudTool, outcome: &DispatchOutcome, looked_up: bool) -> Option<Self> {
+        match outcome {
+            DispatchOutcome::Answered { .. } | DispatchOutcome::Accepted { .. } => None,
+            DispatchOutcome::Refused { request_id, failure } => Some(Self::from_refusal(request_id, failure)),
+            DispatchOutcome::Unconfirmed { request_id, .. } if tool.is_billable() => Some(Self {
+                certainty: CallCertainty::OutcomeUnknown,
+                code: String::from("outcome-unknown"),
+                status: None,
+                message: String::from(if looked_up {
+                    "the cloud did not answer and may have run this call; it is looked up, so do not send it again"
+                } else if tool == FirstPartyCloudTool::Dispatch {
+                    "the cloud did not answer and may have started this task. Its outcome cannot be looked up; asking \
+                     for exactly the same task again returns the one that is there and never starts a second one"
+                } else {
+                    "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up \
+                     and it is not sent again; ask the user to check the account's usage before asking for it anew"
+                }),
+                retryable: false,
+                request_id: Some(request_id.clone()),
+                next: CloudCallNext::None,
+            }),
+            DispatchOutcome::Unconfirmed { request_id, .. } => Some(Self {
+                certainty: CallCertainty::NotRun,
+                code: String::from("unreachable"),
+                status: None,
+                message: String::from("the cloud did not answer; nothing was charged"),
+                retryable: true,
+                request_id: Some(request_id.clone()),
+                next: CloudCallNext::None,
+            }),
+            DispatchOutcome::NotReceived { request_id } => Some(Self {
+                certainty: CallCertainty::NotRun,
+                code: String::from("not-received"),
+                status: None,
+                message: String::from("the cloud never received this call; nothing was charged"),
+                retryable: true,
+                request_id: Some(request_id.clone()),
+                next: CloudCallNext::None,
+            }),
+            DispatchOutcome::ReceivedWithoutResult { request_id } => Some(Self {
+                certainty: CallCertainty::RanResultLost,
+                code: String::from("result-lost"),
+                status: None,
+                message: String::from("the cloud ran this call, but its answer was lost"),
+                retryable: false,
+                request_id: Some(request_id.clone()),
+                next: CloudCallNext::None,
+            }),
+            DispatchOutcome::DiscardedStaleEpoch { request_id } => Some(Self::account_changed(Some(request_id))),
+        }
+    }
+
+    /// Classifies a domain error returned before or during a tool call.
+    pub fn from_domain_error(error: &DomainError) -> Self {
+        match error {
+            DomainError::StaleEpoch => Self::account_changed(None),
+            DomainError::Envelope(refusal) => Self::not_run(refusal.code(), refusal.to_string()),
+            DomainError::ProjectConsentMissing => Self::not_run("project-consent-required", error.to_string()),
+            DomainError::UploadConsentMissing => Self::not_run("upload-consent-required", error.to_string()),
+            DomainError::Payload(_) | DomainError::InvalidCall => Self::not_run("invalid-input", error.to_string()),
+            other => Self::not_run("cloud_failed", other.to_string()),
+        }
+    }
+
+    /// A paid image was generated and charged, but saving it locally failed.
+    pub fn unsaved_image(code: &str, why: &str, artifact_id: &str, id: &RequestId) -> Self {
+        Self {
+            certainty: CallCertainty::ChargedUnsaved,
+            code: code.to_owned(),
+            status: None,
+            message: format!("the image was generated and charged, but not saved: {why}; the cloud keeps it as {artifact_id}"),
+            retryable: false,
+            request_id: Some(id.clone()),
+            next: CloudCallNext::None,
+        }
+    }
+
+    /// A paid image call answered 2xx, but the answer could not be decoded.
+    pub fn unusable_image_answer(id: &RequestId) -> Self {
+        Self {
+            certainty: CallCertainty::ChargedUnsaved,
+            code: String::from("contract-incompatible"),
+            status: None,
+            message: String::from("the image was generated and charged, but not saved: the cloud answer does not match its contract"),
+            retryable: false,
+            request_id: Some(id.clone()),
+            next: CloudCallNext::None,
+        }
+    }
+
+    /// The account changed while the call was in flight; the operation is frozen.
+    pub fn account_changed(id: Option<&RequestId>) -> Self {
+        Self {
+            certainty: CallCertainty::OutcomeUnknown,
+            code: String::from("account-changed"),
+            status: None,
+            message: String::from("the account changed while the call was on its way"),
+            retryable: false,
+            request_id: id.cloned(),
+            next: CloudCallNext::CodepuppyAccess,
+        }
+    }
+
+    fn not_run(code: &str, message: String) -> Self {
+        Self {
+            certainty: CallCertainty::NotRun,
+            code: code.to_owned(),
+            status: None,
+            message,
+            retryable: false,
+            request_id: None,
+            next: CloudCallNext::None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::primitives::AmbiguousCause;
+
+    use super::*;
+
+    fn req() -> RequestId {
+        RequestId::new("req_1").unwrap()
+    }
+
+    #[test]
+    fn outcome_classification_distinguishes_charged_lost_unknown_and_not_run() {
+        let unsaved = CloudCallFailure::unsaved_image("disk", "disk full", "art_1", &req());
+        assert_eq!((unsaved.certainty, unsaved.retryable), (CallCertainty::ChargedUnsaved, false));
+        assert!(unsaved.message.contains("generated and charged, but not saved"));
+
+        let lost = CloudCallFailure::from_dispatch(
+            FirstPartyCloudTool::WebSearch,
+            &DispatchOutcome::ReceivedWithoutResult { request_id: req() },
+            true,
+        )
+        .unwrap();
+        assert_eq!((lost.certainty, lost.code.as_str(), lost.retryable), (CallCertainty::RanResultLost, "result-lost", false));
+
+        let unknown = CloudCallFailure::from_dispatch(
+            FirstPartyCloudTool::Vision,
+            &DispatchOutcome::Unconfirmed { request_id: req(), cause: AmbiguousCause::Timeout },
+            false,
+        )
+        .unwrap();
+        assert_eq!((unknown.certainty, unknown.code.as_str(), unknown.retryable), (CallCertainty::OutcomeUnknown, "outcome-unknown", false));
+
+        let refused = CloudCallFailure::from_dispatch(
+            FirstPartyCloudTool::WebSearch,
+            &DispatchOutcome::Refused { request_id: req(), failure: CloudFailure::RateLimited },
+            false,
+        )
+        .unwrap();
+        assert_eq!((refused.certainty, refused.code.as_str(), refused.retryable), (CallCertainty::NotRun, "rate-limited", true));
+
+        let stale = CloudCallFailure::from_dispatch(
+            FirstPartyCloudTool::ImageGenerate,
+            &DispatchOutcome::DiscardedStaleEpoch { request_id: req() },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (stale.certainty, stale.code.as_str(), stale.next, stale.retryable),
+            (CallCertainty::OutcomeUnknown, "account-changed", CloudCallNext::CodepuppyAccess, false)
+        );
+    }
+}

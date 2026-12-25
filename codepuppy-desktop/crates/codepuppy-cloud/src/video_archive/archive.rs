@@ -12,12 +12,12 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, MessageId, RequestId, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
-use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
+use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService, ReconcileFinding};
 use crate::limits::PayloadRejection;
 use crate::tools::{CloudRequestPlanner, CloudRoute, DirectCloudHttpRequest, RequestSpec};
 use crate::{CloudStoragePorts, DomainError};
@@ -28,6 +28,28 @@ pub const CURSOR_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_RATE_LIMIT_BACKOFF_MS: u64 = 60_000;
 /// Longest wait honoured within one idle pass.
 pub const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 300_000;
+
+/// Standing of an archive upload whose answer was not final (I-46).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PendingArchiveState {
+    /// Sent and answer lost; never re-sent as a new request without read-only proof of non-receipt.
+    Unconfirmed,
+    /// Definitely refused with 429; may resend with the same request id after `Retry-After`.
+    RateLimited,
+    /// Definitely not received (401 after renewal failed, or lookup returned NotReceived); may
+    /// resend with the same request id.
+    NotReceived,
+}
+
+/// One in-flight or unresolved turn upload kept per session on the archive cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingArchive {
+    pub assistant: MessageId,
+    pub request_id: RequestId,
+    pub state: PendingArchiveState,
+}
 
 /// The cursor file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,11 +62,20 @@ pub struct ChatArchiveCursor {
     /// SHA-256 of the account id the cursor belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_tag: Option<Sha256Digest>,
+    /// Session → unresolved upload keeping its original request id across lost answers and 429 waits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending: BTreeMap<SessionId, PendingArchive>,
 }
 
 impl ChatArchiveCursor {
     fn fresh(now: UtcTimestamp, identity_tag: Option<Sha256Digest>) -> Self {
-        Self { schema_version: CURSOR_SCHEMA_VERSION, enabled_at: now, sessions: BTreeMap::new(), identity_tag }
+        Self {
+            schema_version: CURSOR_SCHEMA_VERSION,
+            enabled_at: now,
+            sessions: BTreeMap::new(),
+            identity_tag,
+            pending: BTreeMap::new(),
+        }
     }
 }
 
@@ -94,7 +125,10 @@ pub enum ArchiveTurnOutcome {
 
 /// How the transport's answer to an upload counts. What never left this machine is not a final
 /// answer, so its turn is kept.
-fn classify_upload(answer: &Result<CloudAnswer, MutationFailure<CloudFailure>>) -> ArchiveResponseClass {
+fn classify_upload(
+    answer: &Result<CloudAnswer, MutationFailure<CloudFailure>>,
+    retry_after_s: Option<u64>,
+) -> ArchiveResponseClass {
     let status = match answer {
         Ok(_) => Some(200),
         Err(MutationFailure::Definite { error }) => match error {
@@ -109,7 +143,7 @@ fn classify_upload(answer: &Result<CloudAnswer, MutationFailure<CloudFailure>>) 
         },
         Err(MutationFailure::Ambiguous { .. }) => None,
     };
-    classify_archive_response(status, None)
+    classify_archive_response(status, retry_after_s)
 }
 
 /// One message of an archived turn.
@@ -403,6 +437,27 @@ impl ChatArchiveCoordinator {
         Ok(CursorStep::Advanced)
     }
 
+    fn set_pending(
+        &mut self,
+        session: &SessionId,
+        pending: PendingArchive,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
+        let previous = self.cursor.pending.insert(session.clone(), pending);
+        if let Err(error) = self.save(storage) {
+            match previous {
+                Some(previous) => self.cursor.pending.insert(session.clone(), previous),
+                None => self.cursor.pending.remove(session),
+            };
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn clear_pending(&mut self, session: &SessionId) {
+        self.cursor.pending.remove(session);
+    }
+
     fn save(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
         let bytes = serde_json::to_vec_pretty(&self.cursor).map_err(|_| DomainError::ContractIncompatible)?;
         storage.write(CloudStateFile::ChatArchiveCursor, &bytes).map_err(DomainError::from)
@@ -418,9 +473,12 @@ fn byte_len_bytes(bytes: &[u8]) -> u64 {
 }
 
 impl CloudJobService {
-    /// Uploads a completed turn of `account` once. The cursor is opened first, so a turn it
-    /// already covers is not sent, and it is not moved by an answer that arrives after the account
-    /// changed.
+    /// Uploads a completed turn of `account` once (I-46).
+    /// - Honors server `Retry-After` backoff on monotonic clock without sending early.
+    /// - Pre-commits the turn's `request_id` before sending; on lost answer, reconciles read-only
+    ///   when supported and NEVER sends a second POST as a new request.
+    /// - Reuses the original `request_id` (and idempotency key) after definite 429/401/NotReceived.
+    /// - Freezes immediately if the account changes while in flight.
     pub fn archive_turn(
         &self,
         account: &AccountId,
@@ -429,18 +487,147 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<ArchiveTurnOutcome, DomainError> {
-        let epoch = ctx.account.current_epoch();
+        let now_account = ctx.account.current();
+        if !now_account.is(account) {
+            return Err(DomainError::StaleEpoch);
+        }
+        let epoch = now_account.epoch;
         let mut archive = ChatArchiveCoordinator::open(ctx.storage, Some(account), ctx.clock)?;
         let assistant = &turn.assistant.message_id;
         if !archive.should_upload(&turn.session, assistant, completed_at) {
             return Ok(ArchiveTurnOutcome::NotDue);
         }
-        let request = archive.plan_upload(planner, epoch, ctx.ids.mint_request_id()?, turn)?;
-        let class = classify_upload(&ctx.transport.send(&request));
+        // Honor any active 429 Retry-After deadline for this epoch before sending anything.
+        let mono_now = ctx.clock.monotonic();
+        if let Some((wait_epoch, until)) = self.ledger().archive_wait_until
+            && wait_epoch == epoch
+            && until.nanos() > mono_now.nanos()
+        {
+            let remaining_ns = until.nanos().saturating_sub(mono_now.nanos());
+            let remaining_ms = remaining_ns.div_ceil(1_000_000).max(1);
+            return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: Some(remaining_ms) }));
+        }
+        // Check whether this turn already has a recorded pending upload.
+        let request_id = if let Some(pending) =
+            archive.cursor.pending.get(&turn.session).filter(|pending| &pending.assistant == assistant).cloned()
+        {
+            match pending.state {
+                PendingArchiveState::Unconfirmed => {
+                    if !ctx.transport.looks_up_requests() {
+                        return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }));
+                    }
+                    let finding = ctx.transport.reconcile_by_request_id(epoch, &pending.request_id);
+                    if ctx.account.current_epoch() != epoch {
+                        return Err(DomainError::StaleEpoch);
+                    }
+                    match finding {
+                        ReconcileFinding::Received { .. } => {
+                            archive.clear_pending(&turn.session);
+                            archive.settle_upload(&turn.session, assistant, ArchiveResponseClass::Archived, ctx.storage)?;
+                            return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived));
+                        }
+                        ReconcileFinding::NotReceived => {
+                            archive.set_pending(
+                                &turn.session,
+                                PendingArchive { state: PendingArchiveState::NotReceived, ..pending.clone() },
+                                ctx.storage,
+                            )?;
+                            pending.request_id
+                        }
+                        ReconcileFinding::Unreachable { .. } => {
+                            return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::RetryLater { after_ms: None }));
+                        }
+                    }
+                }
+                PendingArchiveState::RateLimited | PendingArchiveState::NotReceived => pending.request_id,
+            }
+        } else {
+            ctx.ids.mint_request_id()?
+        };
+
+        let request = archive.plan_upload(planner, epoch, request_id.clone(), turn)?;
+        archive.set_pending(
+            &turn.session,
+            PendingArchive {
+                assistant: assistant.clone(),
+                request_id: request_id.clone(),
+                state: PendingArchiveState::Unconfirmed,
+            },
+            ctx.storage,
+        )?;
+        let (answer, retry_after_s) = self.send_once_or_renew(&request, ctx);
         if ctx.account.current_epoch() != epoch {
             return Err(DomainError::StaleEpoch);
         }
-        archive.settle_upload(&turn.session, assistant, class, ctx.storage)?;
-        Ok(ArchiveTurnOutcome::Sent(class))
+        let class = classify_upload(&answer, retry_after_s);
+        match class {
+            ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. } => {
+                archive.clear_pending(&turn.session);
+                self.ledger().archive_wait_until = None;
+                archive.settle_upload(&turn.session, assistant, class, ctx.storage)?;
+                Ok(ArchiveTurnOutcome::Sent(class))
+            }
+            ArchiveResponseClass::RetryLater { after_ms: Some(wait_ms) } => {
+                archive.set_pending(
+                    &turn.session,
+                    PendingArchive {
+                        assistant: assistant.clone(),
+                        request_id,
+                        state: PendingArchiveState::RateLimited,
+                    },
+                    ctx.storage,
+                )?;
+                let until = MonotonicInstant::from_nanos(
+                    ctx.clock.monotonic().nanos().saturating_add(wait_ms.saturating_mul(1_000_000)),
+                );
+                self.ledger().archive_wait_until = Some((epoch, until));
+                Ok(ArchiveTurnOutcome::Sent(class))
+            }
+            ArchiveResponseClass::StopUntilIdle => {
+                archive.set_pending(
+                    &turn.session,
+                    PendingArchive {
+                        assistant: assistant.clone(),
+                        request_id,
+                        state: PendingArchiveState::NotReceived,
+                    },
+                    ctx.storage,
+                )?;
+                Ok(ArchiveTurnOutcome::Sent(class))
+            }
+            ArchiveResponseClass::RetryLater { after_ms: None } => {
+                if ctx.transport.looks_up_requests() {
+                    let finding = ctx.transport.reconcile_by_request_id(epoch, &request_id);
+                    if ctx.account.current_epoch() != epoch {
+                        return Err(DomainError::StaleEpoch);
+                    }
+                    match finding {
+                        ReconcileFinding::Received { .. } => {
+                            archive.clear_pending(&turn.session);
+                            archive.settle_upload(
+                                &turn.session,
+                                assistant,
+                                ArchiveResponseClass::Archived,
+                                ctx.storage,
+                            )?;
+                            return Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived));
+                        }
+                        ReconcileFinding::NotReceived => {
+                            archive.set_pending(
+                                &turn.session,
+                                PendingArchive {
+                                    assistant: assistant.clone(),
+                                    request_id,
+                                    state: PendingArchiveState::NotReceived,
+                                },
+                                ctx.storage,
+                            )?;
+                        }
+                        ReconcileFinding::Unreachable { .. } => {}
+                    }
+                }
+                Ok(ArchiveTurnOutcome::Sent(class))
+            }
+        }
     }
 }

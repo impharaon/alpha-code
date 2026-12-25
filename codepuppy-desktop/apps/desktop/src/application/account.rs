@@ -1029,14 +1029,6 @@ mod tests {
             Some(Redacted::new(format!("{route:?} of {}", epoch.get())))
         }
 
-        fn send_with(
-            &self,
-            request: &DirectCloudHttpRequest,
-            bearer: Redacted<String>,
-        ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-            self.answer(request.route(), bearer.expose_secret().clone())
-        }
-
         fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
             ReconcileFinding::NotReceived
         }
@@ -1291,9 +1283,10 @@ mod tests {
 
     // ── what the cloud keeps for an account ─────────────────────────────────────────────────
 
-    /// The ledger is whoever's is signed in when it is written, and the schedule is whoever's asked for it.
+    /// Under I-46, an account leaving before the schedule is on record freezes the old operation:
+    /// no stale-credential DELETE is sent and the schedule is not recorded under the new state.
     #[test]
-    fn a_schedule_made_for_an_account_that_left_before_it_was_on_record_ends_with_its_own_credential() {
+    fn a_schedule_made_for_an_account_that_left_before_it_was_on_record_freezes_without_stale_delete() {
         use feature_automation::{FeatureAction, Setting, TextInput};
         for signs_out_first in [false, true] {
             let root = Root::new();
@@ -1333,8 +1326,11 @@ mod tests {
             release.send(()).unwrap();
             desktop.settle();
             assert_eq!(cloud.asked(CloudRoute::ScheduleMake).len(), 1);
-            let own = format!("ScheduleEnd of {}", asked.get());
-            assert_eq!(cloud.asked(CloudRoute::ScheduleEnd), [own], "signed out first: {signs_out_first}");
+            assert_eq!(
+                cloud.asked(CloudRoute::ScheduleEnd),
+                Vec::<String>::new(),
+                "signed out first: {signs_out_first}"
+            );
             assert_eq!(desktop.host.automation_snapshot().unwrap().tasks, []);
         }
     }

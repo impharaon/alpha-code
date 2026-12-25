@@ -621,3 +621,50 @@ fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
     assert!(received.iter().all(|request| request.header("authorization").is_some()));
     assert_eq!(credentials.asked.lock().unwrap().len(), 8);
 }
+
+#[test]
+fn i46_platform_reports_retry_after_header_on_429_and_handles_bad_input_safely() {
+    struct ScriptedHttp(Mutex<std::collections::VecDeque<HttpResponse>>);
+    impl HttpExchangePort for ScriptedHttp {
+        fn exchange(&self, _: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+            Ok(self.0.lock().unwrap().pop_front().unwrap())
+        }
+    }
+
+    let http = Arc::new(ScriptedHttp(Mutex::new(std::collections::VecDeque::from([
+        HttpResponse {
+            status: 429,
+            headers: vec![(String::from("Retry-After"), String::from(" 45 "))],
+            body: b"{}".to_vec(),
+        },
+        HttpResponse {
+            status: 429,
+            headers: vec![(String::from("retry-after"), String::from("not-a-number"))],
+            body: b"{}".to_vec(),
+        },
+        HttpResponse {
+            status: 200,
+            headers: vec![(String::from("Retry-After"), String::from("99"))],
+            body: br#"{"results":[]}"#.to_vec(),
+        },
+    ]))));
+    let transport = PlatformCloudTransport::new(
+        http,
+        Arc::new(Endpoints(String::from("http://127.0.0.1:9"))),
+        Arc::new(Credentials { token: TOKEN.to_owned(), asked: Mutex::default() }),
+        CloudRouteTable::desktop_baseline(),
+        Arc::new(Files::default()),
+    );
+    assert_eq!(
+        transport.send_observing_retry_after(&search("req_ra_1")),
+        (Err(MutationFailure::definite(CloudFailure::RateLimited)), Some(45))
+    );
+    assert_eq!(
+        transport.send_observing_retry_after(&search("req_ra_2")),
+        (Err(MutationFailure::definite(CloudFailure::RateLimited)), None)
+    );
+    assert_eq!(
+        transport.send_observing_retry_after(&search("req_ra_3")),
+        (Ok(CloudAnswer::Body(br#"{"results":[]}"#.to_vec())), None)
+    );
+}

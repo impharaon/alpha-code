@@ -195,7 +195,7 @@ impl CloudJobService {
         if let Some(schedule) = about.schedule {
             request = request.about(schedule.clone());
         }
-        let answer = ctx.transport.send(&request);
+        let (answer, _) = self.send_once_or_renew(&request, ctx);
         if ctx.account.current_epoch() != epoch {
             return Err(DomainError::StaleEpoch);
         }
@@ -207,8 +207,9 @@ impl CloudJobService {
         }
     }
 
-    /// Has the cloud start `automation`, as `form` says, from now on, at the times of the clock on the wall here. When
-    /// the account leaves meanwhile, nobody here knows of the schedule, so it ends again.
+    /// Has the cloud start `automation`, as `form` says, from now on, at the times of the clock on the wall here.
+    /// If the account changes while in flight, the operation freezes with [`DomainError::StaleEpoch`] and sends
+    /// no stale-credential follow-up or DELETE (I-46).
     pub fn make_schedule(
         &self,
         automation: &AutomationId,
@@ -217,16 +218,7 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<KeptSchedule, DomainError> {
-        let epoch = ctx.account.current_epoch();
-        let asker = CloudContext { account: &epoch, ..*ctx };
-        let made = self.make(automation, form, enabled, planner, &asker);
-        if ctx.account.current_epoch() == epoch {
-            return made;
-        }
-        if let Ok(made) = made {
-            self.end_schedule(&made.id, planner, &asker).ok();
-        }
-        Err(DomainError::StaleEpoch)
+        self.make(automation, form, enabled, planner, ctx)
     }
 
     /// One that an earlier attempt left there is made to do as `form` says, and stays the only one.

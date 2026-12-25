@@ -475,6 +475,8 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         asked_by: Vec::new(),
         order: None,
         stop_wanted: false,
+        caller: None,
+        attempts: 0,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
     let document = PendingRunsDocument {
@@ -568,4 +570,43 @@ fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
         service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
         assert!(service.runs().is_empty() && service.unwanted(&account(1)).is_empty());
     }
+}
+
+#[test]
+fn i46_scoped_vision_call_reconciles_or_reports_lost_result_without_second_paid_post() {
+    use codepuppy_contracts::primitives::Sha256Digest;
+
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let scope = Sha256Digest::hash_bytes(b"ses_1:auto-vision:1:img_a");
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::Vision, br#"{"image":"QUJD"}"#.to_vec());
+    call.caller = Some(scope);
+
+    // 1st call loses its answer; immediate lookup is unreachable -> stays Unconfirmed.
+    h.transport.answer(ambiguous(AmbiguousCause::Timeout));
+    h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
+    let first = service.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    let req_id = h.transport.sent(0).request_id().clone();
+    assert_eq!(first, DispatchOutcome::Unconfirmed { request_id: req_id.clone(), cause: AmbiguousCause::Timeout });
+
+    // 2nd call with same scope reconciles read-only (0 extra POSTs) and learns server ran it (answer lost).
+    h.transport.find(ReconcileFinding::Received { job: None });
+    let second = service.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!(second, DispatchOutcome::ReceivedWithoutResult { request_id: req_id.clone() });
+    assert_eq!(h.transport.send_count(), 1);
+    assert_eq!(h.transport.lookup_count(), 2);
+
+    // 3rd call (even after reload from disk) remembers LostResult and makes 0 POSTs and 0 lookups!
+    let reloaded = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let third = reloaded.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!(third, DispatchOutcome::ReceivedWithoutResult { request_id: req_id });
+    assert_eq!((h.transport.send_count(), h.transport.lookup_count()), (1, 2));
+
+    // Another account is isolated and pays its own call.
+    h.account.switch_to(2);
+    h.transport.answer(Ok(CloudAnswer::Body(br#"{"text":"b"}"#.to_vec())));
+    let b = reloaded.dispatch(&call, &fixture.planner(), &h.ctx()).unwrap();
+    assert!(matches!(b, DispatchOutcome::Answered { .. }));
+    assert_eq!(h.transport.send_count(), 2);
 }

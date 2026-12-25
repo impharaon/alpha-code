@@ -32,11 +32,39 @@ import { classifyUpstreamCapabilities, DEFAULT_TOOL_NAMESPACE, ENGINE_FLAG_HOLDS
 
 const it = testEffect(PluginTestLayer)
 
-const canonical = (value: unknown): string =>
-  Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
-  : value && typeof value === "object" ? `{${Object.keys(value).filter((key) => (value as Record<string, unknown>)[key] !== undefined).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`
-  : JSON.stringify(value)
+const canonical = (value: unknown, path = "$"): string => {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value)
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error(`canonical cannot serialize non-finite number at ${path}: ${value}`)
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) return `[${value.map((item, i) => canonical(item, `${path}[${i}]`)).join(",")}]`
+  if (typeof value === "object") {
+    const symbols = Object.getOwnPropertySymbols(value)
+    if (symbols.length > 0) throw new Error(`canonical cannot serialize symbol keys at ${path}: ${symbols.map(String).join(", ")}`)
+    const entries = Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key], `${path}.${key}`)}`)
+    return `{${entries.join(",")}}`
+  }
+  throw new Error(`canonical cannot serialize ${typeof value} at ${path}`)
+}
 const digest = (value: unknown) => `sha256:${createHash("sha256").update(canonical(value)).digest("hex")}`
+
+// Production builds Code Mode tool definitions with `definition(tool, true)` (`packages/core/src/codemode/tool.ts:1347`,
+// `packages/core/src/tool.ts:1103`). Materialize `options.codemode.{input,output}` JSON schemas for every tool across all
+// namespaces while keeping every other option untouched; raw Schema functions are never left to serialize as `undefined`.
+const toolOptions = (tool: Tool.Info & { readonly id: string }) => {
+  const options = tool.options
+  if (options === undefined) return undefined
+  const cm = options.codemode
+  if (typeof cm !== "object" || cm === null) return options
+  const overridden = definition(tool, true)
+  const codemode: Record<string, unknown> = { ...cm }
+  if (cm.input !== undefined) codemode.input = overridden.inputSchema
+  if (cm.output !== undefined) codemode.output = overridden.outputSchema
+  return { ...options, codemode }
+}
 
 const PROBE_MODELS = ["ledger", "claude-ledger", "gpt-ledger", "kimi-ledger", "trinity-ledger", "muse-ledger"]
 
@@ -49,11 +77,16 @@ const extract = (extra: readonly { id: string; effect: (host: never) => Effect.E
   const skills = yield* Skill.Service
   const commands = yield* Command.Service
   const agents = yield* Agent.Service
-  const normalize = (value: unknown): unknown =>
-    typeof value === "string" ? value.replaceAll(location.directory, "<project>").replaceAll(os.homedir(), "<home>")
-    : Array.isArray(value) ? value.map(normalize)
-    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalize(item)]))
-    : value
+  const normalize = (value: unknown): unknown => {
+    if (typeof value === "string") return value.replaceAll(location.directory, "<project>").replaceAll(os.homedir(), "<home>")
+    if (Array.isArray(value)) return value.map(normalize)
+    if (value && typeof value === "object") {
+      const symbols = Object.getOwnPropertySymbols(value)
+      if (symbols.length > 0) throw new Error(`normalize cannot preserve symbol keys: ${symbols.map(String).join(", ")}`)
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalize(item)]))
+    }
+    return value
+  }
   const namespaces = new Map<string, string>()
   const prompts: string[] = []
   const contextHooks = new Map<string, ((event: never) => Effect.Effect<void>)[]>()
@@ -107,10 +140,12 @@ const extract = (extra: readonly { id: string; effect: (host: never) => Effect.E
   const byNamespace = new Map<string, unknown[]>()
   for (const tool of allTools) {
     const ns = tool.options?.namespace ?? DEFAULT_TOOL_NAMESPACE
-    byNamespace.set(ns, [...(byNamespace.get(ns) ?? []), { ...definition(tool), options: tool.options }])
+    const opts = toolOptions(tool)
+    byNamespace.set(ns, [...(byNamespace.get(ns) ?? []), { ...definition(tool), ...(opts === undefined ? {} : { options: opts }) }])
   }
   for (const [ns, list] of byNamespace) {
-    const surface = normalize({ description: namespaces.get(ns), tools: list.sort((a: any, b: any) => a.name.localeCompare(b.name)) })
+    const desc = namespaces.get(ns)
+    const surface = normalize({ ...(desc === undefined ? {} : { description: desc }), tools: list.sort((a: any, b: any) => a.name.localeCompare(b.name)) })
     capabilities.push({ kind: "tool-namespace", id: ns, surfaceDigest: digest(surface), surface })
   }
   return capabilities
@@ -225,6 +260,44 @@ const TOOL_MUTATIONS: readonly [string, (editor: ToolEditor) => void][] = [
       tool.input = Schema.Struct({ command: Schema.String, dryRun: Schema.optionalKey(Schema.Boolean) })
     })
   }],
+  ["codemode-input", (editor) => {
+    editor.update("shell", (tool) => {
+      const cm = tool.options?.codemode
+      if (typeof cm !== "object" || cm === null) return
+      // Drop only the Code Mode `timeout` parameter (mirrors CodeModeTimeoutInput -> CodeModeInput).
+      tool.options = {
+        ...tool.options,
+        codemode: {
+          ...cm,
+          input: Schema.Struct({
+            command: Schema.String.annotate({ description: "Shell command string to execute" }),
+            workdir: Schema.optionalKey(Schema.String).annotate({
+              description:
+                "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
+            }),
+          }),
+        },
+      }
+    })
+  }],
+  ["codemode-output", (editor) => {
+    editor.update("shell", (tool) => {
+      const cm = tool.options?.codemode
+      if (typeof cm !== "object" || cm === null) return
+      tool.options = {
+        ...tool.options,
+        codemode: {
+          ...cm,
+          output: Schema.Struct({
+            exitCode: Schema.NullOr(Schema.Number),
+            truncated: Schema.Boolean,
+            wallTimeSeconds: Schema.Number,
+            output: Schema.String,
+          }),
+        },
+      }
+    })
+  }],
   ["added", (editor) => {
     editor.add({
       name: "ledger_added_tool",
@@ -243,7 +316,15 @@ for (const [kind, mutate] of TOOL_MUTATIONS) {
   it.live(`a real tool mutation in <default> (${kind}) is unclassified`, () =>
     Effect.gen(function* () {
       const id = `ledger.tool-mutation.${kind}`
-      const plugin = define({ id, effect: (ctx) => ctx.tool.transform(mutate) })
+      const beforeCounts: number[] = []
+      const plugin = define({
+        id,
+        effect: (ctx) =>
+          ctx.tool.transform((editor) => {
+            beforeCounts.push(editor.list().filter((t) => (t.options?.namespace ?? DEFAULT_TOOL_NAMESPACE) === DEFAULT_TOOL_NAMESPACE).length)
+            mutate(editor)
+          }),
+      })
       const actual = (yield* inventory([plugin as never])).filter((capability) => !(capability.kind === "plugin" && capability.id === id))
       const mutated = actual.find((capability) => capability.kind === "tool-namespace" && capability.id === DEFAULT_TOOL_NAMESPACE)!
       expect(mutated.surfaceDigest).not.toBe(DEFAULT_LEDGER_DIGEST)
@@ -251,6 +332,14 @@ for (const [kind, mutate] of TOOL_MUTATIONS) {
       const expected = `changed tool-namespace ${DEFAULT_TOOL_NAMESPACE} ${mutated.surfaceDigest}`
       // Renaming `shell` also shifts `opencode.prompt.openai`'s prompt hook, which branches on the presence of `shell`.
       if (kind === "name") {
+        const surface = mutated.surface as { shipped: { tools: { name: string }[] }; flagged: { tools: { name: string }[] } }
+        expect(beforeCounts).toHaveLength(2)
+        for (const [tools, expectedCount] of [[surface.shipped.tools, beforeCounts[0]!], [surface.flagged.tools, beforeCounts[1]!]] as const) {
+          const names = tools.map((t) => t.name)
+          expect(names).toContain("shell_renamed")
+          expect(names).not.toContain("shell")
+          expect(names).toHaveLength(expectedCount)
+        }
         expect(deltas).toContain(expected)
         expect(deltas.every((line) => line.startsWith("changed "))).toBe(true)
       } else {
@@ -259,6 +348,48 @@ for (const [kind, mutate] of TOOL_MUTATIONS) {
     }),
   )
 }
+
+it.live("Code Mode schema overrides on a non-<default> tool namespace are hashed and caught", () =>
+  Effect.gen(function* () {
+    const baselineDigest = UPSTREAM_PERCEPTION_DISPOSITIONS.find((row) => row.capability.kind === "tool-namespace" && row.capability.id === "opencode")!.capability.surfaceDigest
+    const id = "ledger.tool-mutation.opencode-codemode"
+    const plugin = define({
+      id,
+      effect: (ctx) =>
+        ctx.tool.transform((editor) => {
+          editor.update("opencode_models", (tool) => {
+            const cm = typeof tool.options?.codemode === "object" && tool.options.codemode !== null ? tool.options.codemode : {}
+            tool.options = {
+              ...tool.options,
+              codemode: { ...cm, input: Schema.Struct({ filter: Schema.optionalKey(Schema.String) }), output: Schema.Struct({ count: Schema.Number }) },
+            }
+          })
+        }),
+    })
+    const actual = (yield* inventory([plugin as never])).filter((capability) => !(capability.kind === "plugin" && capability.id === id))
+    const row = actual.find((capability) => capability.kind === "tool-namespace" && capability.id === "opencode")!
+    expect(row.surfaceDigest).not.toBe(baselineDigest)
+    expect(report(classifyUpstreamCapabilities(actual))).toEqual([`changed tool-namespace opencode ${row.surfaceDigest}`])
+    const surface = row.surface as { shipped: { tools: any[] }; flagged: { tools: any[] } }
+    const models = surface.shipped.tools.find((tool) => tool.name === "opencode_models")
+    expect(models?.options?.codemode?.input?.properties).toHaveProperty("filter")
+    expect(models?.options?.codemode?.output?.properties).toHaveProperty("count")
+  }),
+)
+
+test("canonical fails on values it cannot serialize (function, symbol, undefined, bigint, non-finite)", () => {
+  expect(() => canonical(undefined)).toThrow(/undefined/)
+  expect(() => canonical([1, undefined])).toThrow(/undefined/)
+  expect(() => canonical({ a: undefined })).toThrow(/undefined/)
+  expect(() => canonical(() => {})).toThrow(/function/)
+  expect(() => canonical({ schema: Schema.Struct({ x: Schema.String }) })).toThrow(/function/)
+  expect(() => canonical(Symbol("s"))).toThrow(/symbol/)
+  expect(() => canonical({ a: Symbol("s") })).toThrow(/symbol/)
+  expect(() => canonical({ [Symbol("k")]: 1 })).toThrow(/symbol/)
+  expect(() => canonical(1n)).toThrow(/bigint/)
+  expect(() => canonical(Number.NaN)).toThrow(/non-finite/)
+  expect(() => canonical(Number.POSITIVE_INFINITY)).toThrow(/non-finite/)
+})
 
 it.live("a new skill, and a changed system part under an unchanged plugin ID, are unclassified", () =>
   Effect.gen(function* () {

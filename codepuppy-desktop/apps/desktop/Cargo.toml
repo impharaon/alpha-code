@@ -231,5 +231,9 @@ name = "candidate_core_journey"
 path = "../../tests/scenarios/candidate_core_journey.rs"
 
 [[test]]
+name = "candidate_permissions"
+path = "../../tests/scenarios/candidate_permissions.rs"
+
+[[test]]
 name = "candidate_runtime_benchmarks"
 path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"

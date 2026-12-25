@@ -4,6 +4,8 @@
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../support/asking.rs"]
+mod asking;
 #[path = "../support/candidate.rs"]
 mod candidate;
 #[path = "../support/entrypoints.rs"]
@@ -22,39 +24,22 @@ mod wave2;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use asking::*;
 use candidate::*;
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::WindowShell;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
-use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::{SaveStatus, Select, SettingRow, Text};
-use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key, list_item_key};
+use codepuppy_ui::host::Runtime;
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, list_item_key};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::TIER_BUTTON;
 use feature_settings::allowed::SITES;
-use production::account_of;
-use serde_json::{Value, json};
+use serde_json::Value;
 use support::*;
 
 const SHELL: &str = "tool:builtin::shell";
 const READ: &str = "tool:builtin::read";
-
-/// The application on `machine`, with a window on the chat and one on the page of the tools.
-struct Run<'a> {
-    machine: &'a Machine,
-    host: DesktopHost,
-    chat: Runtime<WindowShell>,
-    tools: Runtime<WindowShell>,
-}
-
-/// A window on the page of the tools, in the folder of the last chat, with every tool there.
-fn tools_of(host: &DesktopHost) -> Runtime<WindowShell> {
-    let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
-    press(&mut rt, "settings/tab-tools");
-    until_within(&mut rt, ENGINE_PATIENCE, "the tools", |rt| row(rt, SHELL).is_some());
-    rt
-}
 
 fn row(rt: &Runtime<WindowShell>, rule: &str) -> Option<SettingRow> {
     let key = format!("settings/tool-row:{rule}");
@@ -82,71 +67,12 @@ fn is(state: Message) -> (Option<ChoiceLabel>, SaveStatus, bool) {
     (Some(state.into()), SaveStatus::Idle, false)
 }
 
-impl<'a> Run<'a> {
-    fn start(machine: &'a Machine) -> Self {
-        let (host, _) = machine.start();
-        let mut chat = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
-        if account_of(&host).is_none() {
-            go(&mut chat, Surface::Account);
-            sign_in(&machine.world, &mut chat, "account/sign-in", "acct_a");
-        }
-        go(&mut chat, Surface::Models);
-        press(&mut chat, "models/picker");
-        let offered = |rt: &Runtime<WindowShell>| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-        until_within(&mut chat, ENGINE_PATIENCE, "the models", |rt| offered(rt).is_some());
-        choose(&mut chat, "models/picker-option-platform", "DeepSeek V4 Flash");
-        go(&mut chat, Surface::Workspace);
-        // The next start opens it again by itself.
-        if element(&chat, "workspace/folder-input").is_some() {
-            fill(&mut chat, "workspace/folder-input", machine.world.directory().as_str());
-            press(&mut chat, "workspace/open-folder");
-        }
-        until_within(&mut chat, ENGINE_PATIENCE, "the folder", |rt| {
-            offers(rt, "workspace/file", "notes.txt").is_some()
-        });
-        go(&mut chat, Surface::Conversation);
-        let tools = tools_of(&host);
-        Self { machine, host, chat, tools }
-    }
-
+impl Run<'_> {
     /// The user chooses `state` for `rule`, and the page has it back from the engine.
     fn chooses(&mut self, rule: &str, state: &str, shows: Message) {
         let key = control(&self.tools, rule).0;
         choose_in(&mut self.tools, &key, state);
         until_within(&mut self.tools, ENGINE_PATIENCE, "the choice", |rt| shown(rt, rule) == is(shows));
-    }
-
-    /// Has the model run `command` as the call `name`. Every card that comes is answered with the next of
-    /// `answers`. Returns what the cards asked for and what the model was told of the call.
-    fn runs(&mut self, name: &str, command: &str, answers: &[&str]) -> (Vec<String>, String) {
-        let input = json!({ "command": command, "description": "do it" });
-        self.machine.gateway.calls_next(&format!("call_{name}"), "shell", &input);
-        let reply = format!("said after {name}");
-        self.machine.gateway.says_next(&reply);
-        fill(&mut self.chat, COMPOSER, &format!("do {name}"));
-        press(&mut self.chat, "conversation/send");
-        let card = |part: &str| approval_part_key("conversation/approval", part);
-        let is_over = |rt: &Runtime<WindowShell>| {
-            let host = host_of(rt);
-            let session = host.chat(id_of(rt)).and_then(|chat| chat.session);
-            let snapshot = host.session_snapshot();
-            let timeline = session.and_then(|session| snapshot.timeline(&session));
-            shows(rt, &reply) && timeline.is_some_and(|timeline| timeline.status() == &ExecutionStatus::Idle)
-        };
-        let mut asked: Vec<String> = Vec::new();
-        loop {
-            let title = |rt: &Runtime<WindowShell>| text_of(rt, &card("title"));
-            let last = asked.last().cloned();
-            until_within(&mut self.chat, ENGINE_PATIENCE, &reply, |rt| {
-                is_over(rt) || title(rt).is_some_and(|title| Some(title) != last)
-            });
-            if is_over(&self.chat) {
-                return (asked, self.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap());
-            }
-            let answer = answers.get(asked.len()).unwrap_or_else(|| panic!("nobody expects {:?}", title(&self.chat)));
-            asked.push(title(&self.chat).unwrap());
-            press(&mut self.chat, &card(answer));
-        }
     }
 
     /// Has the model run a command that writes `file`, and says whether the user was asked. They allow it once.
@@ -156,28 +82,9 @@ impl<'a> Run<'a> {
         (!asked.is_empty(), told)
     }
 
-    /// Has a command of the model connect to `site`: what the cards asked for, and what the proxy said.
-    fn connects(&mut self, name: &str, site: &str, answers: &[&str]) -> (Vec<String>, bool) {
-        let command = format!("curl -s -m 20 -w 'proxy said %{{http_connect}}' https://{site}/");
-        let (asked, told) = self.runs(name, &command, answers);
-        assert!(told.contains("proxy said "), "{told}");
-        (asked, told.contains("proxy said 200"))
-    }
-
     fn is_there(&self, file: &str) -> bool {
         Path::new(self.machine.world.directory().as_str()).join(file).exists()
     }
-
-    fn quits(self) {
-        let report = self.host.shutdown(PATIENCE);
-        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
-    }
-}
-
-fn machine(name: &str) -> Machine {
-    let machine = Machine::new(name);
-    write(&Path::new(machine.world.directory().as_str()).join("notes.txt"), b"friday\n");
-    machine
 }
 
 /// The documents of the rules, wherever they lie below the folder the extension reads them from.

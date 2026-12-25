@@ -854,12 +854,13 @@
         "codepuppy-desktop/tests/scenarios/tool_rules.rs::the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart",
         "codepuppy-desktop/tests/scenarios/tool_rules.rs::no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+        "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs::a_rule_that_is_taken_back_is_gone_under_every_name_of_the_project_at_once"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "审批、始终允许和收回规则可用。每个工具的规则可以在「工具与网络」页逐个改、还原，文档损坏时可以重置，真实引擎从下一次调用起照它执行。没有给目录里的扩展按会话临时授权：正式版只给目录里标了 `session-grant` 的连接器这个开关，它读的第 2 版目录里没有这样的条目，所以开关从不出现，授权也从不发出。候选包上没有走过收回规则和按工具改规则。",
+      "gap": "审批、始终允许和收回规则可用。每个工具的规则可以在「工具与网络」页逐个改、还原，文档损坏时可以重置，真实引擎从下一次调用起照它执行。没有给目录里的扩展按会话临时授权：正式版只给目录里标了 `session-grant` 的连接器这个开关，它读的第 2 版目录里没有这样的条目，所以开关从不出现，授权也从不发出。按工具改规则、收回规则、换账户后规则分开，都在候选包的引擎上走过；这几条不在候选验收里，要另外跑。",
       "absentInNative": ["SessionGrantView"]
     },
     {
@@ -923,12 +924,13 @@
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_running_engine_learns_what_its_fence_makes_of_the_real_path",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_project_is_written_from_the_moment_the_user_opens_it_unless_the_application_keeps_it",
         "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
+        "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::one_answer_opens_every_folder_a_command_was_refused_in_or_none",
         "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "候选包上批准一个项目外的文件夹后，同一个引擎的写入和命令都能用它；没有批准的文件夹会再问；`FullUnsandboxed` 不受围栏限制。用户打开的项目当场可写，不能写的在标题栏标「只读」并说明原因，候选包上没有走过。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。",
+      "gap": "候选包上批准一个项目外的文件夹后，同一个引擎的写入和命令都能用它；没有批准的文件夹会再问；`FullUnsandboxed` 不受围栏限制。用户打开的项目当场可写，不能写的在标题栏标「只读」并说明原因，候选包上没有走过。一次批准多个文件夹时全部放行或全部拒绝，在候选包的引擎上走过；这一条不在候选验收里，要另外跑。Windows 和 Linux 没有系统级围栏。",
       "justification": "引擎直接向宿主确认围栏改版，没有页面要另行通知。"
     },
     {
@@ -976,7 +978,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/tool_rules.rs::a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。已允许的网站列在「工具与网络」页，收回后它的连接立即断开。自动和不受限两档不询问，去过哪里列在同一页。始终允许一个网站，同一主域名下的主机名都不再问，主域名按公共后缀表判断，和发布版一样；托管平台上各用户的网站各算一个。候选包上没有走过。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理）不支持：连接失败并说明原因，不会绕过它直连。",
+      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。已允许的网站列在「工具与网络」页，收回后它的连接立即断开。自动和不受限两档不询问，去过哪里列在同一页。始终允许一个网站，同一主域名下的主机名都不再问，主域名按公共后缀表判断，和发布版一样；托管平台上各用户的网站各算一个。在候选包的引擎上走过，不在候选验收里。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理）不支持：连接失败并说明原因，不会绕过它直连。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {
@@ -4297,7 +4299,7 @@
       "proofSide": "native",
       "evidenceLevel": "⑥",
       "closedBy": ["#2062", "#2063"],
-      "gap": "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。",
+      "gap": "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，在候选包的引擎上走过；这一条不在候选验收里，要另外跑。Windows 和 Linux 没有系统级围栏。",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/managed.rs",
@@ -4321,6 +4323,7 @@
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_engine_without_its_host_leaves_the_fence",
         "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/tests/execution.rs::a_new_fence_arrives_whole_and_is_confirmed_or_refused_by_its_revision",
         "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
+        "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::one_answer_opens_every_folder_a_command_was_refused_in_or_none",
         "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
@@ -4416,7 +4419,7 @@
           "equals": []
         }
       ],
-      "correction": "就绪报告给⑥且没有缺口，那是旧提交的候选包，当时没有 EP-04 的在线围栏改版 `fence-revision` 和 EP-09 的 `FullUnsandboxed` 解围。#2062、#2063 接通两项后，已在 `a0cf8108e1` 构建的候选包上重跑：当前是⑥，一次批准多个文件夹仍只到③。",
+      "correction": "就绪报告给⑥且没有缺口，那是旧提交的候选包，当时没有 EP-04 的在线围栏改版 `fence-revision` 和 EP-09 的 `FullUnsandboxed` 解围。#2062、#2063 接通两项后，已在 `a0cf8108e1` 构建的候选包上重跑：当前是⑥。一次批准多个文件夹由 `candidate_permissions.rs` 走，候选验收还不跑它。",
       "requires": [
         { "file": "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs", "contains": ["fence-revision"] },
         { "file": "codepuppy-desktop/crates/codepuppy-engine/src/managed.rs", "contains": ["revise_fence"] },

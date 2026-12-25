@@ -49,6 +49,7 @@ use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_settings::runtimes::RuntimeState;
 use codepuppy_ui::Message;
+use codepuppy_ui::components::Toasts;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::system::ScreenAccess;
 use docker::{Container, PlayedDocker, calendar};
@@ -462,7 +463,10 @@ impl Run<'_> {
         choose_only(&mut self.rt, DETAIL_MENU, Message::CustomizationTestConnection);
         let host = self.host.clone();
         self.wait("the end of the test", |_| host.pending_background_jobs() == 0);
-        let said = page_says(&self.rt).unwrap();
+        let page = host_of(&self.rt).page(id_of(&self.rt)).unwrap();
+        let notice = page.component::<Toasts>("customization/notices").unwrap().toasts.first().unwrap();
+        // The second line says what is missing and what to do.
+        let said = words_of(notice.detail.as_ref().unwrap_or(&notice.title));
         go(&mut self.rt, Surface::Conversation);
         said
     }
@@ -554,7 +558,7 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     write(&layout.path(LayoutKey::Packages).join(digest.to_hex()).join(".mcp.json"), declared);
     run.host.install_package(&install(&definition, false, false)).unwrap();
     run.sends("hi", "hello");
-    assert_ne!(run.tests(&id), HEALTHY, "there is no Docker");
+    assert_eq!(run.tests(&id), "customization.failure.docker-missing");
 
     let docker = PlayedDocker::at(&socket, calendar);
     run.finds_again("calendar");
@@ -578,7 +582,7 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     let had = docker.quits();
     let gone = run.calls("calendar", "ask_day", &json!({}));
     assert!(!gone.contains("Thursday"), "{gone}");
-    assert_ne!(run.tests(&id), HEALTHY);
+    assert_eq!(run.tests(&id), "customization.failure.docker-missing");
     let docker = PlayedDocker::at(&socket, calendar);
     docker.change(|state| *state = had);
     run.finds_again("calendar");
@@ -643,9 +647,9 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     run.host.install_package(&package).unwrap();
     run.sends("hi", "hello");
     // It answers all the same, and its tools would come to nothing.
-    assert_ne!(run.tests(&id), HEALTHY, "it is not installed");
+    assert_eq!(run.tests(&id), "customization.failure.app-missing");
     let bundle = apps.bundle("Applications", "Drawing", &identifier);
-    assert_ne!(run.tests(&id), HEALTHY, "it is not open");
+    assert_eq!(run.tests(&id), "customization.failure.app-closed");
 
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let elsewhere = other.local_addr().unwrap().port();
@@ -660,7 +664,7 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     assert_eq!(run.tests(&id), HEALTHY);
 
     apps.quit(first);
-    assert_ne!(run.tests(&id), HEALTHY, "it was closed");
+    assert_eq!(run.tests(&id), "customization.failure.app-closed");
     let second = apps.open(&bundle, "second", "0");
     assert_ne!(second.port, first.port);
     assert_eq!(connects(&mut run, second.port), "done", "nothing had to be started anew by the user");

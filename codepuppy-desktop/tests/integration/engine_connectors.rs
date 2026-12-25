@@ -614,6 +614,9 @@ fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
     is_now(AppState::Closed);
     engine.said.lock().unwrap().connects_to = "failed";
     assert_eq!(refused().as_deref(), Some("app_closed"));
+    // It did not come as far as the application: that is what has to be mended first.
+    engine.said.lock().unwrap().why = "[codepuppy:dependency_missing] ENOENT: no such file or directory";
+    assert_eq!(refused().as_deref(), Some("dependency_missing"));
     // The user opens it: nothing else has to be started anew.
     is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
     *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };

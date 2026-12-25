@@ -1055,27 +1055,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_font_set_in_the_settings_is_the_one_the_window_draws_with() {
-        let folder = Folder::new("fonts");
-        let host = host_at(folder.0.clone());
-        let mut rt = live(&host, Surface::Settings);
-        let window = rt.state.window();
-        let drawn = |rt: &Runtime<WindowShell>| {
-            let fonts = rt.elements().into_iter().filter_map(|info| info.text_style?.family);
-            fonts.collect::<BTreeSet<_>>()
-        };
-        let before = drawn(&rt);
-        let field = SettingsTextField::from_key("settings/font-sans").unwrap();
-        let apply = field.apply(String::from("ui-monospace, Inter")).unwrap();
-        host.settings_action(window, apply).unwrap();
-        host.flush_background();
-        rt.frame(0.0);
-        let after = drawn(&rt);
-        // What neither font has, such as Chinese, is drawn in another one before and after.
-        assert!(before.contains("System Font") && !after.contains("System Font"), "{before:?} and {after:?}");
-    }
-
-    #[test]
     fn undo_goes_back_step_by_step_and_never_into_another_text() {
         let host = host("undo");
         let mut rt = live(&host, Surface::Conversation);
@@ -1375,16 +1354,16 @@ pub(super) mod tests {
             assert!(system_ended(&mut rt), "{field}: the system goes on with it");
         };
         leaves(Surface::Conversation, ATTACHMENT_INPUT, Surface::Settings);
-        let appearance = SettingsSectionTab::Appearance;
-        host.settings_action(window, feature_settings::FeatureAction::SelectSection(appearance)).unwrap();
-        let font = SettingsTextField::from_key("settings/font-sans").unwrap();
-        let before = host.focused_settings_field(window, Some(font.key())).unwrap().1;
-        leaves(Surface::Settings, font.key(), Surface::Models);
+        let diagnostics = SettingsSectionTab::Diagnostics;
+        host.settings_action(window, feature_settings::FeatureAction::SelectSection(diagnostics)).unwrap();
+        let address = SettingsTextField::from_key("settings/endpoint-web").unwrap();
+        let before = host.focused_settings_field(window, Some(address.key())).unwrap().1;
+        leaves(Surface::Settings, address.key(), Surface::Models);
         host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
         let form = [CustomProviderField::Name, CustomProviderField::ApiKey];
         form.iter().for_each(|field| leaves(Surface::Models, field.key(), Surface::Settings));
 
-        let after = host.focused_settings_field(window, Some(font.key())).unwrap().1;
+        let after = host.focused_settings_field(window, Some(address.key())).unwrap().1;
         assert_eq!(after, format!("{before}zi ti"));
         assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "zi ti");
         let filled = |field| read(&host, window, |state| state.parts.models().form().unwrap().text(field).to_owned());

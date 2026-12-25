@@ -272,7 +272,9 @@ impl Part for Glyph {
 pub(crate) fn framed(draw: &Draw<'_>, mark: &Mark, frame: LogoSize, is_quiet: bool) -> El {
     let palette = draw.palette();
     let (side, corner, inner) = match (frame, is_quiet) {
-        (LogoSize::Small, _) => (28.0, radius::SM, 16.0),
+        // A line icon on the grey ground is one size smaller than the mark of a product.
+        (LogoSize::Small, false) => (28.0, radius::SM, 16.0),
+        (LogoSize::Small, true) => (28.0, radius::SM, 14.0),
         (LogoSize::Medium, false) => (36.0, radius::MD, 20.0),
         (LogoSize::Medium, true) => (34.0, radius::MD, 18.0),
         (LogoSize::Large, false) => (48.0, radius::LG, 24.0),

@@ -102,12 +102,28 @@ name = "data_clear"
 path = "../../tests/scenarios/data_clear.rs"
 
 [[test]]
+name = "settings_rows"
+path = "../../tests/scenarios/settings_rows.rs"
+
+[[test]]
 name = "failure_reasons"
 path = "../../tests/scenarios/failure_reasons.rs"
 
 [[test]]
 name = "account_usage"
 path = "../../tests/scenarios/account_usage.rs"
+
+[[test]]
+name = "own_updates"
+path = "../../tests/scenarios/own_updates.rs"
+
+[[test]]
+name = "diagnosis"
+path = "../../tests/scenarios/diagnosis.rs"
+
+[[test]]
+name = "recovery_window"
+path = "../../tests/scenarios/recovery_window.rs"
 
 [[test]]
 name = "wallet_window"

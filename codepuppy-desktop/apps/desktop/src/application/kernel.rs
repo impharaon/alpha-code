@@ -52,12 +52,15 @@ pub(super) enum LaneName {
     /// The list of the providers a user can bring a key of is fetched here, and a provider is asked whether it
     /// answers: neither waits for the platform, nor keeps an engine from starting.
     Models,
+    /// A newer release of the application is looked for, fetched and laid out here, which takes minutes. It
+    /// lies outside the data root, and quitting does not wait for it: the next start goes on with it.
+    Update,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 14 + COMMANDS + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 15 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -76,6 +79,7 @@ impl LaneName {
         Self::ConnectorSignIn,
         Self::ExtensionIo,
         Self::Models,
+        Self::Update,
         Self::Request(0),
         Self::Request(1),
         Self::Request(2),
@@ -93,7 +97,10 @@ impl LaneName {
     /// ever: no clear waits for that. On the engine lane a clear itself is done, so nothing else is there
     /// meanwhile.
     const fn may_write(self) -> bool {
-        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_))
+        !matches!(
+            self,
+            Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_) | Self::Update
+        )
     }
 
     /// What the lane is called where its load is reported.
@@ -121,6 +128,7 @@ impl LaneName {
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
             Self::Models => "models",
+            Self::Update => "update",
         }
     }
 
@@ -177,6 +185,8 @@ pub(super) struct Lanes {
     pub(super) extension_io: HostLane,
     /// The questions to the providers of models.
     pub(super) models: HostLane,
+    /// The updates of the application.
+    pub(super) update: HostLane,
 }
 
 /// Work a lane did not begin, because its account had gone, comes back without a receipt.
@@ -201,6 +211,7 @@ impl Lanes {
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
             models: LaneName::Models.start(diagnostics, writes, waker),
+            update: LaneName::Update.start(diagnostics, writes, waker),
         }
     }
 }

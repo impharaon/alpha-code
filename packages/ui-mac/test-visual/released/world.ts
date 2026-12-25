@@ -31,6 +31,13 @@ const nine = (days: number) => new Date(NOW).setHours(9, 0, 0, 0) + minutes(60 *
 
 // ── main ────────────────────────────────────────────────────────────────────────────────────
 
+/** 一台 Mac 上「运行环境」的四个组件,字段与文字同 `src/main/runtimes-ipc.ts`。 */
+const runtimes = [
+  { id: "libreoffice", state: "ready", version: "26.8.3", bytes: 299_927_705, actions: [] },
+  { id: "sensevoice", state: "missing", version: "2024-07-17", bytes: 163_002_883, actions: ["install"] },
+  { id: "cli", state: "missing", actions: ["install"] },
+  { id: "wsl", state: "unsupported", detail: "只在 Windows 上可用", actions: [] },
+]
 /** `given` 里没有的能力照样能调用(订阅回退订函数,别的回 `undefined`),并记下名字,好知道画面缺的是哪份数据。 */
 function surface(path: string, given: object): unknown {
   return new Proxy(given as Record<string, unknown>, {
@@ -69,7 +76,8 @@ const catalog = {
   presetIds: catalogJson.byokCatalog.providers.filter((provider) => provider.preset).map((provider) => provider.id),
   liveSync: { status: "cache" },
   pricingBasisModelId: page === "models-failed" ? null : "deepseek-v4-flash",
-  applied: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
+  // 「settings-problems」一页:这台电脑从未取到过平台的模型清单。
+  applied: { platformFetchedAt: page === "settings-problems" ? null : new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
   downloaded: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
 }
 const auth =
@@ -167,7 +175,7 @@ const api = {
   onMenuCommand: listen,
   engineInternalDirectories: async () => ({ scratch: [], defaultWorkspace: [DEFAULT_FOLDER] }),
   appVersion: async () => "0.3.10",
-  buildIdentity: async () => ({ version: "0.3.10", channel: "prod", commit: "", builtAt: "", os: "macOS", arch: "arm64" }),
+  buildIdentity: async () => ({ version: "0.3.10", channel: "prod", commit: "95b142c", date: "2026-12-16", origin: "release", os: "macOS 26.3", arch: "arm64", engine: "2.6.7" }),
   endpoints: async () => null,
   environment: async () => ({ environment: "prod" }),
   updater: { subscribe: async () => () => {}, check: async () => ({ status: "idle" }) },
@@ -202,7 +210,7 @@ const api = {
     dailyUsage: () => accountSays({ days: [6, 5, 4, 3, 2, 1, 0].map(spentOn) }),
     transactions: () => accountSays({ transactions }),
   },
-  models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
+  models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: page === "settings-problems" ? { code: "http-503" } : null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
   providers: { keyStatus: async () => ({ ...keyStatus, ...(isKeyed ? { gateway: saved("0002") } : {}) }), listCustom: async () => customs, test: providerAnswers, testSaved: providerAnswers },
   moderation: { check: async () => false },
   sessionInspector: {
@@ -213,7 +221,7 @@ const api = {
   // 后台
   activity: { snapshot: async () => ({ revision: 1, items: [] }), onUpdate: listen },
   memory: { list: async () => [], onChange: listen },
-  runtimes: { status: async () => [], onChange: listen },
+  runtimes: { status: async () => runtimes, onChange: listen },
   mcp: { consents: async () => [], onConsentsChanged: listen, tasks: async () => [], onTaskChanged: listen, toolView: async () => undefined, toolIcons: async () => ({}) },
   mcpView: { act: async () => ({ ok: false }), subscribe: listen },
   networkEgress: { subscribe: listen, listApprovals: async () => ({ ok: true, value: [] }) },

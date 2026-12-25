@@ -44,7 +44,7 @@ use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{CustomProviderField, FeatureAction as ModelsAction, PickerAction};
-use feature_settings::{FeatureAction as SettingsAction, FontSlot};
+use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use production::*;
 use support::*;
@@ -249,7 +249,7 @@ fn the_first_choice_after_a_clear_is_saved_like_any_other() {
     let outside = Outside::new(CountingEngine::managed());
     let (host, first, rt) = start(&outside, &root, &Arc::default());
     let second = host.open_window(Surface::Settings).window();
-    let mono = |family: &str| SettingsAction::SetFont(FontSlot::Mono, family.to_owned());
+    let opens_with = |editor: &str| SettingsAction::SetOpenFilesWith(editor.to_owned());
     let save = |window, action| {
         host.settings_action(window, action).unwrap();
         host.flush_settings();
@@ -257,19 +257,19 @@ fn the_first_choice_after_a_clear_is_saved_like_any_other() {
     // Each window saves for the first time where there are no settings yet.
     save(first, SettingsAction::SetFontSize(19));
     assert!(matches!(clear(&host, first), ClearPhase::Completed { .. }) && is_empty(&root));
-    save(second, mono("Menlo"));
+    save(second, opens_with("com.microsoft.VSCode"));
     assert!(matches!(clear(&host, second), ClearPhase::Completed { .. }) && is_empty(&root));
 
     save(first, SettingsAction::SetFontSize(19));
     let size = || host.settings_snapshot().ui.unwrap().value.appearance.font_size;
     assert_eq!(size(), 19);
     assert!(matches!(clear(&host, first), ClearPhase::Completed { .. }) && is_empty(&root));
-    save(second, mono("Monaco"));
-    let saved = host.settings_snapshot().ui.unwrap().value.appearance;
-    assert_eq!((saved.font_size, saved.mono.as_str()), (14, "Monaco"));
+    save(second, opens_with("com.apple.dt.Xcode"));
+    let saved = host.settings_snapshot().ui.unwrap().value;
+    assert_eq!((saved.appearance.font_size, saved.general.open_files_with.as_str()), (14, "com.apple.dt.Xcode"));
     drop((rt, host));
     let (reopened, _, _rt) = start(&outside, &root, &Arc::default());
-    assert_eq!(reopened.settings_snapshot().ui.unwrap().value.appearance, saved);
+    assert_eq!(reopened.settings_snapshot().ui.unwrap().value, saved);
 }
 
 /// Everything had ended, and something runs again as the clear begins to remove: nothing goes while that

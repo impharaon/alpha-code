@@ -77,6 +77,12 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
     }
 }
 
+/// The pixels of `source`, a PNG that came from no document of the user but from an application of this computer.
+/// `None` when it is none.
+pub fn decode_icon(source: &[u8]) -> Option<Picture> {
+    png::decode(source, &CancellationToken::default())
+}
+
 /// The bytes of a buffer of these factors; `None` when it would take more than [`MAX_HELD_BYTES`].
 fn held<const N: usize>(factors: [usize; N]) -> Option<usize> {
     let bytes = factors.into_iter().try_fold(1_usize, usize::checked_mul)?;

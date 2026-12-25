@@ -57,7 +57,7 @@ use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction, TimelineScroll};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction, SearchEdit, SendNotice};
-use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab, SettingsTextField};
+use feature_settings::{FeatureAction as SettingsAction, ProblemView, SettingsSectionTab, SettingsTextField};
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use crate::bindings::account::{self as account_binding, AccountGateway, GatewayError, NONCE_BYTES, VERIFIER_BYTES};
@@ -114,6 +114,7 @@ use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::startup::StagedStart;
+use self::system::{SystemEffect, SystemScope, SystemWindow};
 use self::use_cases::{Own, WindowPart, put_back};
 use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -142,6 +143,7 @@ mod models;
 pub mod notices;
 pub(crate) mod pages;
 mod palette;
+mod problems;
 mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
@@ -149,6 +151,7 @@ mod shell;
 mod sidebar;
 mod sidecar_answers;
 pub mod startup;
+pub mod system;
 mod use_cases;
 mod web_views;
 mod window;
@@ -162,6 +165,7 @@ pub(crate) use models::ServiceTest;
 pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume, Woken};
+pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;
 pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
@@ -309,6 +313,7 @@ struct HostCore {
     shell: ShellScope,
     palette: PaletteScope,
     data_clear: ClearScope,
+    system: SystemScope,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -369,6 +374,7 @@ impl DesktopHost {
             workspace_fs,
             workspace_disk,
             user_files,
+            system,
             pty,
             account_link,
             diagnostics,
@@ -379,7 +385,8 @@ impl DesktopHost {
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
-        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale } = config;
+        let HostConfig { workspace: default_directory, account: mut facts, catalog, locale: system_language } = config;
+        let locale = settings::picked_language(&app_state, system_language);
         let is_staged = order == StartOrder::AfterFirstFrame;
         if is_staged {
             // Whether someone is signed in is not known until the credential files are read.
@@ -408,7 +415,8 @@ impl DesktopHost {
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let writes = Arc::<WriteGate>::default();
-        let settings = SettingsScope::start(settings, app_state.clone(), memory, &diagnostics, &writes);
+        let settings =
+            SettingsScope::start(settings, app_state.clone(), memory, system_language, &diagnostics, &writes);
         let models = ModelsScope::start(
             ModelsStart {
                 registration,
@@ -450,6 +458,7 @@ impl DesktopHost {
             cloud.read_here(account.epoch());
         }
         let shell = ShellScope::start(app_state.clone());
+        let system = SystemScope::start(system, user_files.system.clone(), app_state.clone());
         let workspace = WorkspaceStart {
             folders: workspace_fs,
             pty,
@@ -463,10 +472,10 @@ impl DesktopHost {
             views: preview_views,
         };
         let mut core = HostCore {
+            windows: WindowManager::new(Arc::clone(&diagnostics)),
             kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
-            windows: WindowManager::default(),
             settings,
             account,
             server: ServerScope::start(engine_generation, prompts, engine_control, engine),
@@ -480,6 +489,7 @@ impl DesktopHost {
             shell,
             palette: PaletteScope::default(),
             data_clear: ClearScope::start(wiper, engine_database),
+            system,
         };
         if !is_staged {
             core.load_custom_providers();

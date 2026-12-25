@@ -154,6 +154,16 @@ impl HostCore {
         }
     }
 
+    /// The user wants both lists now.
+    pub(in crate::application) fn ask_for_lists(&mut self) {
+        let now = self.kernel.clock.monotonic();
+        self.models.lists.platform.ask(now);
+        if self.models.catalog_feed.is_some() {
+            self.models.lists.providers.ask(now);
+        }
+        self.follow_lists();
+    }
+
     /// Asks for each list that is due.
     pub(in crate::application) fn follow_lists(&mut self) {
         let now = self.kernel.clock.monotonic();
@@ -163,6 +173,17 @@ impl HostCore {
         }
         if self.models.lists.providers.is_due(now) {
             self.fetch_provider_list();
+        }
+    }
+
+    /// The network gave no answer just before the list of the platform would have been asked for: that is as good
+    /// as a question, and the next one follows by itself.
+    pub(super) fn platform_list_unreached(&mut self) {
+        self.turn_to_account();
+        let now = self.kernel.clock.monotonic();
+        self.models.lists.platform.begin(now);
+        if self.models.lists.platform.is_due(now) {
+            self.platform_list_missed(CatalogFetchError::Unreachable);
         }
     }
 
@@ -183,6 +204,13 @@ impl HostCore {
             self.models.lists.platform.failed(now, ListFailure::NeedsUpdate, false);
         }
         self.kernel.redraw();
+    }
+
+    /// Why the platform's list never came, once nothing tries by itself any more
+    /// (`catalog-problem-watcher.tsx`). With one that is kept there is nothing the user has to do.
+    pub(in crate::application) fn without_catalog(&self) -> Option<ListFailure> {
+        let trouble = self.models.lists.platform.trouble().filter(|_| self.models.catalog.platform_list.is_none());
+        trouble.map(|(why, _)| why)
     }
 
     /// Nobody is signed in whom the platform offers something.
@@ -434,14 +462,7 @@ impl DesktopHost {
             }
             ProvidersAction::Test(provider) => core.test_stored(window, provider)?,
             ProvidersAction::Repair => core.repair_endpoints(window)?,
-            ProvidersAction::ReadLists => {
-                let now = core.kernel.clock.monotonic();
-                core.models.lists.platform.ask(now);
-                if core.models.catalog_feed.is_some() {
-                    core.models.lists.providers.ask(now);
-                }
-                core.follow_lists();
-            }
+            ProvidersAction::ReadLists => core.ask_for_lists(),
             ProvidersAction::ClearSearch => part.providers.query.clear(),
             ProvidersAction::Choose(provider) => part.change_form(|form| form.choose(provider)),
             ProvidersAction::SetProtocol(protocol) => part.change_form(|form| form.set_protocol(protocol)),

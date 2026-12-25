@@ -237,6 +237,7 @@ impl HostCore {
         } else {
             self.workspaces_cleared();
             self.arrangement_cleared();
+            self.language_cleared();
             let ids = self.windows.ids();
             let windows = self.windows.values_mut().map(WindowState::reset_for_data_clear);
             Some(Left { chats, windows: ids.into_iter().zip(windows).collect() })
@@ -249,6 +250,7 @@ impl HostCore {
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
         self.workspaces_returned();
         self.arrangement_returned();
+        self.language_returned();
         for (window, left) in windows {
             let writes = self.draft_key(window).is_some_and(|key| !self.message_written(&key).is_empty());
             if let Some(state) = self.windows.get_mut(&window) {

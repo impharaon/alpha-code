@@ -275,7 +275,7 @@ impl ClearedRoot {
         // registers it for what is still there.
         let wakes_gone = self.wakes.as_ref().is_none_or(ScheduledWakes::clear);
         let wallets_gone = self.forget_wallets();
-        let removed = match self.wiper.wipe(authorization) {
+        let removed = match self.diagnostics.while_nothing_is_written(|| self.wiper.wipe(authorization)) {
             Ok(_) if !wakes_gone => Err(ClearAbortReason::WakesLeft),
             Ok(_) if wallets_gone => Ok(()),
             _ => Err(ClearAbortReason::WipeFailed),

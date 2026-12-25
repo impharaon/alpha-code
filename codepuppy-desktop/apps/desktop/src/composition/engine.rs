@@ -1109,6 +1109,18 @@ impl LazyEngine {
         }
     }
 
+    /// Ends the engine that runs for `demand` whatever it works on, as the user asked for. The next request gets
+    /// another one, once this one is gone.
+    pub fn end_running(&self, demand: EngineDemand) {
+        self.settle_losses();
+        let running = self.key(demand.purpose).ok().and_then(|key| Some((self.generations.of_key(&key)?, key)));
+        if let Some(((engine, generation, _), key)) = running
+            && self.registry.retire(&key, generation)
+        {
+            self.turns_ended_with(engine);
+        }
+    }
+
     /// Starts the engine without holding it: it is reclaimed when nobody asks for it in time.
     pub fn prewarm(&self, demand: EngineDemand) -> Result<(), AcquireError> {
         self.enter_on_demand();

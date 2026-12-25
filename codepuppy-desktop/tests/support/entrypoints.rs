@@ -25,6 +25,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
@@ -238,7 +239,8 @@ pub struct PlatformState {
     pub summary: Value,
     /// The page of the ledger.
     pub ledger: Value,
-    /// The status the account service refuses a question with, by the line of it; 0 ends its connection.
+    /// The status the account service refuses a question with, or the platform that for its models, by the line of
+    /// it; 0 ends the connection of the account service.
     pub account_errors: BTreeMap<String, u16>,
     /// While set, a question about the account waits here before it is answered.
     pub account_reads: Option<Arc<StepGate>>,
@@ -1560,6 +1562,7 @@ impl World {
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock,
             ids,
             secrets: Arc::new(CountingSecrets::default()),
@@ -1680,6 +1683,7 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
         Some(Node::Component(Component::TextArea(area))) => area.value,
         Some(Node::Component(Component::TextField(field))) => field.value,
+        Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
         other => panic!("{key}: {other:?}"),
     }
 }
@@ -1909,6 +1913,16 @@ pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String 
     press(rt, "conversation/send");
     until(rt, "the turn", |rt| world.engine.prompts_of(text) > 0 && node(rt, "conversation/stop").is_some());
     world.engine.session_of(text)
+}
+
+/// The platform's list of models does not come: the host tries three times more by itself before it tells anybody.
+pub fn gives_up_on_the_models(world: &World, rt: &mut Runtime<WindowShell>) {
+    for (asked, wait) in [(1, 3_000), (2, 10_000), (3, 30_000)] {
+        until(rt, "the question", |rt| {
+            world.platform.count("GET /v1/models") >= asked && host_of(rt).pending_background_jobs() == 0
+        });
+        world.clock.advance_millis(wait);
+    }
 }
 
 /// Waits until the host has taken in that the stream [`Engine::cut_streams`] broke is back. From then on

@@ -61,8 +61,13 @@ pub struct WriteDone {
     pub window: WindowId,
     /// The edit's place among every edit handed to the writer.
     pub seq: u64,
+    /// The row of the page that says how it went; the page itself does for `None`.
+    pub row: Option<&'static str>,
     pub effect: SettingsEffect,
 }
+
+/// The window an accepted edit is of, its number and its row ([`WriteDone`]).
+type Edit = (WindowId, u64, Option<&'static str>);
 
 /// The writer's own state: the queue it writes through and the per-window chain of commits.
 struct WriterState {
@@ -77,8 +82,8 @@ impl WriteDone {
     /// An edit that did not reach the disk as far as anyone knows, for `reason`: it was not accepted, or the
     /// writer ended before it. The next edit names the revision the window shows, so one that did
     /// commit is never overwritten blind.
-    const fn refused((window, seq): (WindowId, u64), reason: HostError) -> WriteDone {
-        WriteDone { window, seq, effect: SettingsEffect::Refused(reason) }
+    const fn refused((window, seq, row): Edit, reason: HostError) -> WriteDone {
+        WriteDone { window, seq, row, effect: SettingsEffect::Refused(reason) }
     }
 }
 
@@ -207,8 +212,7 @@ impl CapabilityDesk {
 
 /// The host's handle on the background writer.
 pub struct SettingsWriter {
-    /// Each accepted edit is known by its window and number.
-    lane: SerialLane<SettingsEffect, (WindowId, u64)>,
+    lane: SerialLane<SettingsEffect, Edit>,
     /// The writer's chain of commits; only the lane's worker uses it, one job at a time.
     state: Arc<Mutex<WriterState>>,
     /// Refusals of jobs the lane did not accept.
@@ -245,7 +249,11 @@ impl SettingsWriter {
     /// Queues `job` and returns its number. Never waits for a commit; a full or stopped writer refuses the
     /// job.
     pub fn submit(&mut self, job: WriteJob) -> u64 {
-        let edit = (job.window, self.number_edit());
+        let row = match &job.edit {
+            SettingsEdit::Page(action) => action.saving_row(),
+            SettingsEdit::NewChatModel(_) => None,
+        };
+        let edit = (job.window, self.number_edit(), row);
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
         if let Err(refused) = self.lane.submit(edit, run) {
@@ -255,10 +263,12 @@ impl SettingsWriter {
     }
 
     /// What `ended` and the refusals since the last drain did, in the order the edits were made.
-    fn settled(&mut self, ended: Vec<LaneOutcome<SettingsEffect, (WindowId, u64)>>) -> Vec<WriteDone> {
+    fn settled(&mut self, ended: Vec<LaneOutcome<SettingsEffect, Edit>>) -> Vec<WriteDone> {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().map(|outcome| match outcome {
-            LaneOutcome::Completed { meta: (window, seq), result: effect } => WriteDone { window, seq, effect },
+            LaneOutcome::Completed { meta: (window, seq, row), result: effect } => {
+                WriteDone { window, seq, row, effect }
+            }
             LaneOutcome::Aborted { meta } => WriteDone::refused(meta, HostError::Interrupted),
             LaneOutcome::NotBegun { meta } => WriteDone::refused(meta, TaskSubmitError::WorkerStopped.into()),
         }));

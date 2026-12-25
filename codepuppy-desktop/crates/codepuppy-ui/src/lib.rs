@@ -43,8 +43,8 @@ pub mod widgets;
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{
-        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, Runtime, Tx,
-        WheelEvent,
+        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode,
+        Runtime, Tx, WheelEvent,
     };
     // Windows, links, later launches and menus of the operating system.
     /// The first statement of a `main` that may run a window: the helper of an update that opened this
@@ -52,7 +52,7 @@ pub mod host {
     pub use rune::handoff::init as announce_start;
     pub use rune::{
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
-        WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
+        WindowHandle, WindowSpec, open_window, run_windows, single_instance, system_languages, url_schemes,
     };
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
@@ -67,8 +67,8 @@ pub mod host {
 
 pub use columns::{Column, Columns};
 pub use commands::{
-    Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
-    name_menus,
+    Command, CommandRegistry, DesktopMenu, EditChord, ShortcutReport, ShortcutRow, held_modifiers, key_in_place,
+    name_menus, recorded_chord, same_chord,
 };
 pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
 pub use frame::{

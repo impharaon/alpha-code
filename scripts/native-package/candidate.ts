@@ -46,6 +46,8 @@ export const ENGINE_FILES = {
   officePageScript: "office-page/app.js",
   officePageSlides: "office-page/pptx.worker.js",
   officePageSheets: "office-page/sheet.worker.js",
+  /** Which migrations it runs on the chats: the host copies them before, and tells those of a newer application. */
+  migrations: "migrations.json",
 } as const
 
 /** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */

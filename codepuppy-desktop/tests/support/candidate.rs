@@ -20,6 +20,7 @@ use codepuppy_account::ProcessEndpointOverrides;
 use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
@@ -576,6 +577,7 @@ impl Machine {
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock: Arc::clone(&self.clock),
             // The engine takes the ids as they are.
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),

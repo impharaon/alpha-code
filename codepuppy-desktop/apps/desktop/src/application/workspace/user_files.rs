@@ -80,6 +80,11 @@ impl UserFolders {
         Self { files, default_folder, recent: None }
     }
 
+    /// What opens and shows their files.
+    pub(super) fn system(&self) -> Option<Arc<dyn SystemFilesPort>> {
+        self.files.system.clone()
+    }
+
     /// The folder of whoever is in no project.
     pub(super) const fn default_folder(&self) -> Option<&CanonicalDirectory> {
         self.default_folder.as_ref()

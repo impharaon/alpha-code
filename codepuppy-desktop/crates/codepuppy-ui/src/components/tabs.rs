@@ -93,8 +93,8 @@ impl Part for Tabs {
                 draw.label(name.clone(), TextSize::Label, weight, ink)
             };
             let count = item.count.map(|count| {
-                super::badge::drawn_badge(draw, &count.to_string(), super::BadgeLook::Tone(Tone::Neutral), true, false)
-                    .a11y_hidden()
+                let look = super::BadgeLook::Tone(Tone::Neutral);
+                super::badge::drawn_badge(draw, &count.to_string(), None, look, true, false).a11y_hidden()
             });
             // Under the whole tab, and with the button that closes it under that as well.
             let line = el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(2.0).radius(1.0);

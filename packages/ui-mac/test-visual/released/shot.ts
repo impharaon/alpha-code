@@ -65,6 +65,12 @@ const taskTab = (name: string) => async (view: Page) => {
   await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
 }
 
+/** 有未恢复问题时的「诊断与恢复」,顶栏的「问题 N」展开着。 */
+const problems = async (view: Page) => {
+  await section("诊断与恢复")(view)
+  await view.getByRole("button", { name: "1 个未恢复问题" }).click()
+}
+
 /** 设置里的一节,滚到最下面。 */
 const toTheEnd = (name: string) => async (view: Page) => {
   await section(name)(view)
@@ -116,6 +122,12 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "model-picker": { go: (view) => view.getByRole("button", { name: "DeepSeek V4 Flash" }).first().click(), sees: ["DeepSeek V4 Pro"] },
   approval: { go: openChat, sees: ["ls -la", "始终允许"] },
   settings: { go: button("设置"), sees: ["语言"] },
+  "settings-appearance": { go: section("外观"), sees: ["浅色与深色"] },
+  "settings-notifications": { go: section("通知"), sees: ["系统通知"] },
+  "settings-keybinds": { go: section("快捷键"), sees: ["全部恢复默认"] },
+  "settings-runtimes": { go: section("运行环境"), sees: ["WSL", "内核"] },
+  "settings-diagnostics": { go: section("诊断与恢复"), sees: ["未恢复问题"] },
+  "settings-problems": { go: problems, sees: ["平台模型清单暂时取不到", "问题 1"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   "account-signed-out": { go: section("账户与用量"), sees: ["登录后可以查看账户与用量"] },
   "account-used-up": { go: section("账户与用量"), sees: ["账单", "17:00"] },

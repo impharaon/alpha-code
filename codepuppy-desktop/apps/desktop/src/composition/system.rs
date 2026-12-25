@@ -1,0 +1,199 @@
+//! What the application does for itself on this computer: it is replaced by the releases of its channel, from
+//! where the released client gets them and under the same key. It writes down what happens in it, for the user to
+//! hand on.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::ReleaseChannel;
+use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStoragePaths, LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::release_manifest::ReleaseVersion;
+use codepuppy_platform::system::app_update::{
+    AppUpdatePort, AppUpdates, FailedInstallation, OfferedRelease, ReleaseSource, UpdateFailure,
+};
+use codepuppy_platform::system::log_files::{LogFiles, LogPort};
+use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
+use codepuppy_platform::{Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, updates_dir, user_home};
+use codepuppy_storage::resolve_data_layout;
+
+use super::production::Watched;
+use crate::application::system::SystemPorts;
+use crate::application::system::diagnosis::Logs;
+use crate::runtime::diagnostics::{APPLICATION_LOG, RuntimeDiagnostics};
+
+/// The servers that have the releases, in the order they are asked in: the relay in Hong Kong first
+/// (`packages/ext/host/main/codepuppy-environment.ts`).
+const ORIGINS: [&str; 2] = ["https://github-hk.codepuppy.cn", "https://github.com"];
+const REPOSITORY: &str = "impharaon/alpha-code";
+
+/// The keys a release is signed with.
+const TRUST: &str = include_str!("../../../../../docs/contracts/desktop-release-manifest.trust.json");
+
+impl SystemPorts {
+    /// Those of this computer, for the program that runs on the data root of `layout`.
+    pub(super) fn of_this_computer(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Self {
+        let changelog = include_str!("../../../../../CHANGELOG.md");
+        let (updates, logs) = (updates(layout.layout().channel, clock), logs(layout, clock));
+        Self { updates, changelog, logs, ..Self::default() }
+    }
+
+    /// The same with the logs of the engines that work on `storage`, and with everything `diagnostics` hear of in
+    /// the log of this run.
+    pub(super) fn kept_by(mut self, diagnostics: &RuntimeDiagnostics, storage: &EngineStoragePaths) -> Self {
+        if let Some(logs) = &mut self.logs {
+            diagnostics.write_to(Arc::clone(&logs.log));
+            logs.folders.push(("server-1", engine_logs(storage)));
+        }
+        diagnostics
+            .note(|| format!("{} starts", crate::bindings::build_identity::build_line(codepuppy_ui::Locale::EnUs)));
+        self
+    }
+
+    /// The same, with every use on the thread that draws counted.
+    pub(super) fn watched(self, diagnostics: &Arc<RuntimeDiagnostics>) -> Self {
+        let watch = |seam| Arc::new(Watched { seam, diagnostics: Arc::clone(diagnostics) }) as Arc<dyn AppUpdatePort>;
+        let watch_archive = |logs: Logs| {
+            let archive = Watched { seam: logs.archive, diagnostics: Arc::clone(diagnostics) };
+            Logs { archive: Arc::new(archive), ..logs }
+        };
+        Self { updates: self.updates.map(watch), logs: self.logs.map(watch_archive), ..self }
+    }
+}
+
+/// The logs of a run on `layout`, which begin now. Without a thread to write them there are none.
+fn logs(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Option<Logs> {
+    let folder = layout.path(LayoutKey::Logs).to_path_buf();
+    let log = LogFiles::start(&folder, Arc::clone(clock)).ok()?;
+    let scratch = layout.path(LayoutKey::Cache).join("log-export");
+    Some(Logs {
+        log: Arc::new(log),
+        archive: Arc::new(SystemLogArchive::new(scratch, Arc::clone(clock))),
+        downloads: user_home().map_or_else(|_| folder.clone(), |home| home.join("Downloads")),
+        folders: vec![("desktop", folder)],
+    })
+}
+
+/// Where the engines that work on `storage` write their logs (`packages/util/src/global.ts`).
+pub(super) fn engine_logs(storage: &EngineStoragePaths) -> PathBuf {
+    storage.data.join("log")
+}
+
+/// Writes into the logs of `layout` why the application did not open. No other run has them then: nothing composed
+/// one, or what did is gone.
+pub(crate) fn log_failed_start(layout: &DataRootLayout, why: &str) {
+    let Ok(layout) = resolve_data_layout(layout) else { return };
+    if let Ok(log) = LogFiles::start(layout.path(LayoutKey::Logs), Arc::new(SystemClock::new())) {
+        log.write(APPLICATION_LOG, why);
+    }
+}
+
+/// Has every panic of this process written into the log of `diagnostics`, for as long as that is there: where it was,
+/// and what it said without what it quotes, which may be anything.
+pub(crate) fn log_panics(diagnostics: &Arc<RuntimeDiagnostics>) {
+    let (kept, earlier) = (Arc::downgrade(diagnostics), std::panic::take_hook());
+    std::panic::set_hook(Box::new(move |panic| {
+        if let Some(diagnostics) = kept.upgrade() {
+            diagnostics.note(|| {
+                let place = panic.location().map(ToString::to_string).unwrap_or_default();
+                let said = panic.payload_as_str().unwrap_or_default().split(['`', '"']).next().unwrap_or_default();
+                format!("panic at {place}: {said}")
+            });
+        }
+        earlier(panic);
+    }));
+}
+
+impl LogArchivePort for Watched<dyn LogArchivePort> {
+    fn export(
+        &self,
+        folders: &[(&str, &Path)],
+        about: &BTreeMap<&str, String>,
+        to: &Path,
+    ) -> Result<ExportedLogs, SystemFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.export(folders, about, to)
+    }
+}
+
+/// Where a build of `channel` finds newer ones of itself. A development build has none.
+fn source(channel: BuildChannel) -> Option<ReleaseSource> {
+    let channel = match channel {
+        BuildChannel::Prod => ReleaseChannel::Stable,
+        BuildChannel::Beta => ReleaseChannel::Preview,
+        BuildChannel::Dev => return None,
+    };
+    Some(ReleaseSource {
+        origins: ORIGINS.iter().filter_map(|origin| HttpUrl::parse(origin).ok()).collect(),
+        repository: REPOSITORY.to_owned(),
+        channel,
+        trust: ReleaseTrustRootV1::parse(TRUST.as_bytes()).ok()?,
+    })
+}
+
+fn updates(channel: BuildChannel, clock: &Arc<dyn ClockPort>) -> Option<Arc<dyn AppUpdatePort>> {
+    let (source, folder) = (source(channel)?, updates_dir(channel).ok()?);
+    let program = std::env::current_exe().ok()?;
+    Some(Arc::new(AppUpdates::new(program, folder, source, Arc::new(Ed25519Verifier), Arc::clone(clock))))
+}
+
+impl AppUpdatePort for Watched<dyn AppUpdatePort> {
+    fn check(&self) -> Result<Option<OfferedRelease>, UpdateFailure> {
+        self.diagnostics.frame().note_network();
+        self.seam.check()
+    }
+
+    fn prepare(&self, release: &OfferedRelease, going: &mut dyn FnMut(u64) -> bool) -> Result<(), UpdateFailure> {
+        self.diagnostics.frame().note_network();
+        self.seam.prepare(release, going)
+    }
+
+    fn prepared(&self) -> Option<ReleaseVersion> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.prepared()
+    }
+
+    fn install_after_quit(&self) -> Result<(), UpdateFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.install_after_quit()
+    }
+
+    fn take_failed_installation(&self) -> Option<FailedInstallation> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.take_failed_installation()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// A development build looks for nothing; the others ask the servers of the released client for the
+    /// releases of their own channel.
+    #[test]
+    fn a_build_looks_for_its_own_releases_where_the_released_client_does() {
+        assert!(source(BuildChannel::Dev).is_none());
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::default());
+        assert!(updates(BuildChannel::Dev, &clock).is_none());
+        assert!(include_str!("../../../../../CHANGELOG.md").contains("\n## [0.3.4]"));
+        let registry = include_str!(
+            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/config/environments.v1.json"
+        );
+        let registry: serde_json::Value = serde_json::from_str(registry).unwrap();
+        let relay = registry["githubContentRelayHost"].as_str().unwrap();
+        for (build, release) in
+            [(BuildChannel::Prod, ReleaseChannel::Stable), (BuildChannel::Beta, ReleaseChannel::Preview)]
+        {
+            let source = source(build).unwrap();
+            let origins: Vec<_> = source.origins.iter().map(HttpUrl::as_str).collect();
+            assert_eq!(origins, [format!("https://{relay}").as_str(), "https://github.com"]);
+            assert_eq!(source.channel, release);
+        }
+        let hosts = include_str!("../../../../../packages/ext/host/main/codepuppy-environment.ts");
+        let [owner, name] = REPOSITORY.split('/').collect::<Vec<_>>()[..] else { panic!("{REPOSITORY}") };
+        assert!(hosts.contains(&format!("\"{owner}\"")) && hosts.contains(&format!("\"{name}\"")));
+    }
+}

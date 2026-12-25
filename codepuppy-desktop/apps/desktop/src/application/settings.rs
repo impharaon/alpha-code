@@ -4,15 +4,28 @@
 use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_platform::system::sounds::SoundPort;
 use codepuppy_settings::{CapabilityDocument, CapabilityEditError};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
+use feature_settings::EditorChoice;
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
+use crate::bindings::build_identity::version_view;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
 use crate::runtime::LastRefusal;
+
+mod editors;
+mod language;
+mod rows;
+mod shortcuts;
+mod sounds;
+
+pub(super) use self::language::picked_language;
+use self::rows::RowEdits;
+use self::shortcuts::Recorder;
 
 /// The settings of the data root, the memory and the app-shell state.
 pub(super) struct SettingsScope {
@@ -23,6 +36,14 @@ pub(super) struct SettingsScope {
     /// Memory reads and writes run on this lane, off the frame and input path.
     memory: MemoryWorker,
     memory_scope: MemoryScope,
+    /// The language of the windows while none is picked: that of the system.
+    system_language: Locale,
+    /// The one a clear took, while it is not certain that it removes anything.
+    left_language: Option<Locale>,
+    /// The editors of this computer, as they were found last.
+    editors: Vec<EditorChoice>,
+    /// What plays a sound; without it none can be tried.
+    sounds: Option<Arc<dyn SoundPort>>,
     /// What a test has happen right behind each read of the settings.
     #[cfg(test)]
     after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
@@ -43,8 +64,11 @@ pub(crate) struct SettingsWindow {
     text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition in a text field.
     composing: Option<(SettingsTextField, String)>,
-    /// Why the window's last edit was refused, until a later edit commits.
+    /// Why the window's last edit was refused, until a later edit commits. A row that says so itself is none of
+    /// it.
     refused: LastRefusal<HostError>,
+    rows: RowEdits,
+    recorder: Option<Recorder>,
 }
 
 impl WindowPart for SettingsWindow {
@@ -64,6 +88,9 @@ impl WindowPart for SettingsWindow {
         }
         if self.refused.error().is_none() {
             self.refused = left.refused;
+        }
+        if self.rows.is_empty() {
+            self.rows = left.rows;
         }
     }
 }
@@ -175,6 +202,7 @@ impl SettingsScope {
         store: Arc<DesktopSettings>,
         app_state: AppStateFileStore,
         memory: Arc<DesktopMemory>,
+        system_language: Locale,
         diagnostics: &RuntimeDiagnostics,
         writes: &Arc<WriteGate>,
     ) -> Self {
@@ -188,6 +216,10 @@ impl SettingsScope {
             app_state,
             memory,
             memory_scope: MemoryScope::UserPrivate,
+            system_language,
+            left_language: None,
+            editors: Vec::new(),
+            sounds: None,
             #[cfg(test)]
             after_read: std::cell::RefCell::default(),
         }
@@ -282,16 +314,27 @@ impl HostCore {
         settings: &SettingsSnapshot,
     ) -> feature_settings::ViewProps {
         let part = state.parts.settings();
+        let (diagnosis, catalog) = (self.system.diagnosis(), codepuppy_ui::I18nCatalog::new(state.summary.locale));
         let window = WindowSettings {
             section: part.section,
             refused: part.refused.error().cloned(),
+            unstored: part.rows.unstored(),
+            saves: part.rows.saves(settings_binding::health(settings.state)),
             unsaved_scheme: part.unsaved_scheme,
+            language: state.summary.locale,
+            editors: self.settings.editors.clone(),
+            can_try_sounds: self.settings.sounds.is_some(),
+            recording: part.recorder.as_ref().map(|recorder| recorder.shown.clone()),
             memory: settings_binding::memory_view(&part.memory),
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
+            export: settings_binding::export_view(diagnosis.export(), diagnosis.downloads(), &catalog),
+            restart: settings_binding::restart_view(diagnosis.restart()),
+            problems: self.problem_views(state),
             clearing: self.data_clear.is_running(),
+            version: version_view(&catalog, state.parts.account().has_copied()),
             text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
         };
@@ -363,7 +406,16 @@ impl HostCore {
                 self.observe_capability();
                 self.observe_saved_rules(window);
             }
+            SettingsSectionTab::General => self.look_for_editors(),
             _ => {}
+        }
+    }
+
+    /// `window` went to the settings page: it shows what is there now of what is looked up for its section.
+    pub(super) fn settings_page_opened(&mut self, window: WindowId) {
+        let section = self.windows.get(&window).map(|state| state.parts.settings().section);
+        if section == Some(SettingsSectionTab::General) {
+            self.look_for_editors();
         }
     }
 
@@ -452,9 +504,21 @@ impl HostCore {
             return false;
         }
         let published = self.settings.shared_snapshot();
-        for WriteDone { window, seq, effect } in ready {
+        let now = self.kernel.clock.monotonic();
+        for WriteDone { window, seq, row, effect } in ready {
             let mut own = self.own::<SettingsScope>();
             let Some(part) = own.window(window) else { continue };
+            if let Some(row) = row {
+                let refused = match &effect {
+                    WriteEffect::Refused(reason) => Some(reason.clone()),
+                    WriteEffect::Committed { .. } | WriteEffect::Read => None,
+                };
+                let is_refused = refused.is_some();
+                part.rows.settle(row, seq, refused, now);
+                if is_refused {
+                    continue;
+                }
+            }
             // The edit that picked the scheme, if this was it.
             let picked = part.scheme_edit.take_if(|(edit, _)| *edit == seq).map(|(_, picked)| picked);
             let mut is_saved = false;
@@ -463,15 +527,16 @@ impl HostCore {
                     // An older edit landing after a newer one was refused does not answer for it.
                     part.refused.committed(seq);
                     // A typed value that is now the committed one is no longer a draft.
-                    let ui = published.ui.as_ref().map(|authority| &authority.value);
                     let endpoints = published.endpoints.as_ref();
                     part.text_drafts.retain(|field, draft| {
-                        field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
+                        field.committed(endpoints).is_none_or(|committed| !field.settled(draft, &committed))
                     });
                     is_saved = picked.is_some();
                     // The window now shows its own commit; its next edit is based on it.
                     self.windows.settings_shown(window, &published.ui);
                 }
+                // What is published says how that went.
+                WriteEffect::Read => {}
                 // The page says it beside the control, once: the scheme holds for this window, unsaved.
                 WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
                     part.unsaved_scheme = picked;
@@ -519,9 +584,20 @@ impl HostCore {
     pub(super) fn absorb_settings(&mut self) -> bool {
         let writes = self.settings.writer.drain();
         let written = self.absorb(writes);
+        self.settle_rows();
         self.follow_memory();
         let jobs = self.settings.memory.drain();
         self.absorb_memory(jobs) | written
+    }
+
+    /// The rows that said long enough that their change is stored are quiet again.
+    fn settle_rows(&mut self) {
+        let now = self.kernel.clock.monotonic();
+        for window in self.windows.ids() {
+            if self.own::<SettingsScope>().window(window).is_some_and(|part| part.rows.expire(now)) {
+                self.windows.redraw(window);
+            }
+        }
     }
 
     /// [`Self::absorb_settings`], waiting for all of them. Off the frame only.
@@ -763,6 +839,7 @@ impl DesktopHost {
                 // The press was made on the lists as they were drawn.
                 props.saved_rules.clone_from(&drawn.props.saved_rules);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
+                props.problems.clone_from(&drawn.props.problems);
             }
             let action = feature_settings::intent_action(&props, intent);
             let action = action.filter(|action| match action {
@@ -818,6 +895,17 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
+            SettingsAction::ExportLogs => return self.core.borrow_mut().export_logs(window),
+            SettingsAction::RestartEngine => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().restart_engine(window);
+            }
+            SettingsAction::SolveProblem(problem) => return self.solve_problem(window, &problem),
+            SettingsAction::CheckForUpdates => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().ask_for_updates(window);
+            }
+            SettingsAction::CopyVersion => return self.copy_version(window),
             SettingsAction::ClearCredentials => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);
@@ -845,10 +933,19 @@ impl DesktopHost {
                 core.kernel.redraw();
                 return Ok(());
             }
-            // The size field shows the size at once and until it lands, so the next step goes on
-            // from it.
-            SettingsAction::SetFontSize(size) => {
-                core.type_setting(window, SettingsTextField::FontSize, size.to_string());
+            SettingsAction::RecordShortcut(command) => {
+                core.record_shortcut(window, command);
+                return Ok(());
+            }
+            SettingsAction::SetLanguage(locale) => {
+                core.pick_language(window, locale);
+                return Ok(());
+            }
+            SettingsAction::TrySound(kind) => return core.try_sound(window, kind),
+            SettingsAction::Retry(row) => {
+                let again = core.own::<SettingsScope>().window(window).and_then(|part| part.rows.refused(row));
+                drop(guard);
+                return again.map_or(Ok(()), |action| self.settings_action(window, action));
             }
             _ => {}
         }
@@ -856,10 +953,18 @@ impl DesktopHost {
             SettingsAction::SetTheme(scheme) => Some(scheme),
             _ => None,
         };
-        let edit = core.write_setting(window, SettingsEdit::Page(action))?;
-        if let (Some(scheme), Some(part)) = (scheme, core.own::<SettingsScope>().window(window)) {
-            part.scheme_edit = Some((edit, scheme));
+        let row = action.saving_row();
+        let edit = core.write_setting(window, SettingsEdit::Page(action.clone()))?;
+        if let Some(part) = core.own::<SettingsScope>().window(window) {
+            if let Some(scheme) = scheme {
+                part.scheme_edit = Some((edit, scheme));
+            }
+            if let Some(row) = row {
+                // The row shows the change at once.
+                part.rows.begin(row, edit, action);
+            }
         }
+        core.windows.redraw(window);
         let ready = core.settings.writer.drain();
         core.absorb(ready);
         Ok(())
@@ -1667,7 +1772,7 @@ mod tests {
             core.own::<SettingsScope>().window(window).unwrap().scheme_edit = Some((edit, scheme));
         };
         let saved = |core: &mut HostCore, seq| {
-            core.absorb(vec![WriteDone { window, seq, effect: WriteEffect::Committed { changed: true } }]);
+            core.absorb(vec![WriteDone { window, seq, row: None, effect: WriteEffect::Committed { changed: true } }]);
         };
         core.windows.get_mut(&window).unwrap().switch_scheme(Some(ThemeChoice::Dark));
         assert_eq!(switched(&core), Some(ThemeChoice::Light));

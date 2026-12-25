@@ -1457,11 +1457,13 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
   expect(collectG5Violations(asked, rules, moduleStandards)).toEqual([])
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: a switch of the settings the real conversation page would show by has to be the committed one", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "approval, preedit, show_reasoning)", "approval, preedit, false)")(tree)
-  expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
+  const shown = edit("features/conversation/src/lib.rs", "    pub total_rows: usize,\n", "    pub total_rows: usize,\n    pub show_custom_agents: bool,\n")(tree)
+  const fixed = edit("apps/desktop/src/bindings/conversation.rs", "    props.preedit = preedit;\n", "    props.preedit = preedit;\n    props.show_custom_agents = false;\n")(shown)
+  for (const bypassed of [shown, fixed])
+    expect(collectG5Violations(bypassed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
@@ -1866,7 +1868,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n    ${shown}`)],
     ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
     ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
-    ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
+    ["opened and never run", edit(BOOTSTRAP, "Ok(app) => app.run(),", "Ok(app) => drop(app),")],
     ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    let mut window = ${other}.open_window(Surface::Models);`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
     ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],
@@ -1879,7 +1881,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
   }
   const renamed = chain(
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    Ok(first_window(&host, ownership))", "hand_over_links(&kept, &options.deep_links);\n    Ok(first_window(&kept, ownership))"),
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    Ok(window_of(&host, ownership))", "hand_over_links(&kept, &options.deep_links);\n    Ok(window_of(&kept, ownership))"),
     edit(BOOTSTRAP, shown, "let same = host;\n    let mut window = same.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)

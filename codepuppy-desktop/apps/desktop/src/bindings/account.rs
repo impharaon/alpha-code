@@ -12,11 +12,9 @@ use codepuppy_account::{
     ProcessEndpointOverrides, Snapshot as AccountSnapshot,
 };
 use codepuppy_cloud::{LedgerAmount, LedgerKind, LedgerTransaction, SpendSource, daily_spend, spend_sources};
-use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
-use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_ui::{ChoiceLabel, Locale, Message, format_change, format_money, grouped, yuan};
 use feature_account::menu::{MenuSummary, TrendView};
 use feature_account::{
@@ -258,24 +256,6 @@ pub fn version_label(locale: Locale) -> String {
         Locale::ZhCn => format!("版本 {version}"),
         Locale::EnUs => format!("Version {version}"),
     }
-}
-
-/// What copying the version puts on the clipboard: which build this is and what it runs on, for whoever helps.
-pub fn build_line(locale: Locale) -> String {
-    let channel = match (crate::bootstrap::BUILD_CHANNEL, locale) {
-        (BuildChannel::Prod, Locale::ZhCn) => "正式",
-        (BuildChannel::Prod, Locale::EnUs) => "release",
-        (BuildChannel::Dev, Locale::ZhCn) => "开发",
-        (BuildChannel::Dev, Locale::EnUs) => "dev",
-        (BuildChannel::Beta, _) => "beta",
-    };
-    let system = match host_target() {
-        HostTarget::MacOs => "macOS",
-        HostTarget::Windows => "Windows",
-        HostTarget::Linux => "Linux",
-        HostTarget::Other => std::env::consts::OS,
-    };
-    format!("Code Puppy {} · {channel} · {system} {}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH)
 }
 
 /// The facts the models domain decides availability with. Like the desktop baseline, a

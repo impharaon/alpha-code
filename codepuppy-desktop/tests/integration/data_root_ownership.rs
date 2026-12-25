@@ -40,6 +40,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_desktop::bootstrap::FirstWindow;
 use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineStart};
 use codepuppy_desktop::composition::managed_engine::{ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
@@ -59,7 +60,7 @@ use codepuppy_platform::{
 use codepuppy_ui::host::{App, Env};
 use codepuppy_workspace::AppStateCommand;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
-use processes::{ENDS_WITHIN, Started, open_application};
+use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
 use serde_json::{Value, json};
 use support::*;
@@ -256,7 +257,7 @@ impl Played {
             }
             InstanceClaim::HandedOver => return self.say(json!({ "ended": "handed over" })),
             InstanceClaim::Unanswered(pending) => {
-                let opens = Box::new(|instance, launch, later| Ok(opens(instance, launch, later)));
+                let opens = Box::new(|instance, launch, later| Ok(FirstWindow::Ok(opens(instance, launch, later))));
                 let waiting = WaitingWindow::new(self.root.path.clone(), self.launch(), pending, opens);
                 let waiting = waiting.app("Code Puppy (test)");
                 let arrives = waiting.on_open_url.unwrap();
@@ -952,6 +953,19 @@ fn the_engine_of_a_process_that_died_ends_before_its_data_is_cleared() {
     next.quits();
 }
 
+/// Opens the program on `root`, which it refuses, and returns what it says of it at once. It goes on running,
+/// for its window tells whoever opened it, too, and is left by them.
+fn refused_with_a_window(root: &Path) -> String {
+    let mut confined = Command::new("/usr/bin/sandbox-exec");
+    confined.args(["-p", NO_SCREEN, PROGRAM, "--data-root"]).arg(root);
+    confined.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut program = Started(confined.spawn().unwrap());
+    let mut said = BufReader::new(program.0.stderr.take().unwrap()).lines();
+    let line = said.next().expect("it ended without a word").unwrap();
+    assert_eq!(program.ended(Duration::ZERO, || {}), None, "nobody saw the window: {line}");
+    line
+}
+
 /// The data of the released client is not this application's. It is refused with a window and without one, by
 /// its name and through a link, before anything there is taken over, and stays as it is.
 #[test]
@@ -979,9 +993,8 @@ fn the_data_root_of_the_released_client_is_never_taken_over() {
             assert_eq!(run.status.code(), Some(1), "{mode} on {}: {error}", root.display());
             assert!(error.contains("the data root lies inside the live Electron client's root"), "{mode}: {error}");
         }
-        let mut window = open_application(Path::new(PROGRAM), root.to_str().unwrap(), &[]);
-        let ended = window.ended(ENDS_WITHIN, || {}).expect("it opened on the data of the released client");
-        assert_eq!(ended.code(), Some(1), "{}", root.display());
+        let said = refused_with_a_window(root);
+        assert!(said.contains("the data root lies inside the live Electron client's root"), "{said}");
         assert_eq!(seen(), before, "{} was changed", root.display());
     }
 }
@@ -993,9 +1006,8 @@ fn a_data_root_that_cannot_be_told_from_another_does_not_open() {
     std::fs::create_dir_all(&folder.path).unwrap();
     std::fs::write(folder.path.join("file"), "not a folder").unwrap();
     let below = folder.path.join("file/data");
-    let mut window = open_application(Path::new(PROGRAM), below.to_str().unwrap(), &[]);
-    let ended = window.ended(ENDS_WITHIN, || {}).expect("it opened an application that nobody can find");
-    assert_eq!(ended.code(), Some(1));
+    let said = refused_with_a_window(&below);
+    assert!(said.contains("the data root cannot be used: "), "{said}");
     for mode in ["--headless-smoke", "--engine-smoke"] {
         let run = without_a_window(&below, mode);
         let error = String::from_utf8_lossy(&run.stderr);

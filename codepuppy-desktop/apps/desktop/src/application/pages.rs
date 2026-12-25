@@ -2,11 +2,14 @@
 //! what a place shows now and [`DesktopHost::take`] where a press on it goes; the window frame draws every
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
+use codepuppy_ui::components::Stack;
 use feature_conversation::SubmissionState;
 
 use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
-use crate::bindings::gone;
+use crate::bindings::problems as problems_binding;
+use crate::bindings::updates::{self as updates_binding, UpdatePress};
+use crate::bindings::{broken, gone};
 use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
@@ -58,14 +61,16 @@ pub(super) struct Drawing<'a> {
     pub(super) page: Option<&'a PresentedPage>,
     /// Where the sidebar leads.
     pub(super) sidebar: &'a Sidebar,
+    /// What does not work.
+    pub(super) problems: &'a [ProblemView],
 }
 
 impl HostCore {
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
+            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
+            Place::Rail => self.draw_page(Surface::Workspace, drawing),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Account => Some(feature_account::menu::view(&self.account_menu(drawing.state, settings))),
             Place::Notices => {
@@ -81,20 +86,36 @@ impl HostCore {
                 let keychain = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
                 let clear =
                     || parts.data_clear().question().map(|asked| dialog_binding::clear_view(asked, keychain, &catalog));
-                parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog)).or_else(clear)
+                let news = || {
+                    let text = self.system.news().text(drawing.state.summary.locale);
+                    text.filter(|_| parts.system().reads_news()).map(updates_binding::news_dialog)
+                };
+                let chat = parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog));
+                chat.or_else(clear).or_else(news)
             }
             Place::Palette => drawing.state.parts.palette().view(),
-            Place::Tools => None,
+            Place::Tools => {
+                let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
+                let (updates, listens) = (self.system.updates().state(), drawing.state.parts.system().listens());
+                let news = || Some(updates_binding::news(self.system.news().offered()?, &catalog));
+                let update = updates_binding::update(updates, listens, &catalog).or_else(news);
+                let problems = problems_binding::title_bar(drawing.problems, &catalog);
+                // The problems keep a little away from what comes after them, and so does the list that hangs there.
+                let end = if problems.is_some() { 4 } else { 0 };
+                let tools: Vec<Node> = update.into_iter().chain(problems).collect();
+                let row = Stack::row("app/tools").gap(8).one_line().padding([0, end, 0, 0]);
+                (!tools.is_empty()).then(|| row.children(tools).into())
+            }
         }
     }
 
     /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
+    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
         let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => {
-                let props = self.conversation_props(window, state, settings);
+                let props = self.conversation_props(window, state);
                 let is_home = props.session.is_none()
                     && props.total_rows == 0
                     && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
@@ -141,6 +162,7 @@ impl Unsent {
             SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
             SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
             SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+            SendNotice::ChatsNotCopied => Some(HostError::OperationRefused(Message::ConversationChatsNotCopied)),
             SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
             SendNotice::Held | SendNotice::Follows | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
         }
@@ -166,10 +188,16 @@ impl DesktopHost {
             _ => {}
         }
         let taken = match place {
+            Place::Page | Place::Rail if broken::is_of(&intent) => self.broken_intent(window, place, intent),
             Place::Page => self.take_on_page(window, surface, intent),
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Account => self.account_menu_intent(window, intent),
+            Place::Tools => match problems_binding::press(intent) {
+                Some(index) => self.solve_listed(window, index),
+                None => self.update_intent(window, intent),
+            },
+            Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
@@ -178,9 +206,23 @@ impl DesktopHost {
                 None => Ok(()),
             },
             Place::Palette => self.palette_intent(window, intent),
-            Place::Tools | Place::Notices | Place::Toasts => Ok(()),
+            Place::Notices | Place::Toasts => Ok(()),
         };
         self.record_intent_result(window, taken);
+    }
+
+    /// Takes a press on what the window says of an update.
+    fn update_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        match updates_binding::press(intent) {
+            Some(UpdatePress::Install) => return core.install_update(window),
+            Some(UpdatePress::Check) => return core.ask_for_updates(window),
+            Some(UpdatePress::Dismiss) => core.dismiss_update(window),
+            Some(UpdatePress::ShowNews) => core.show_news(window),
+            Some(UpdatePress::LeaveNews) => core.leave_news(window),
+            None => {}
+        }
+        Ok(())
     }
 
     /// Takes a press on the page `surface`.

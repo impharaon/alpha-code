@@ -41,6 +41,7 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
@@ -60,13 +61,19 @@ use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 66] = [
+const PAGES: [&str; 72] = [
     "home",
     "chat",
     "composer",
     "model-picker",
     "approval",
     "settings",
+    "settings-appearance",
+    "settings-notifications",
+    "settings-keybinds",
+    "settings-runtimes",
+    "settings-diagnostics",
+    "settings-problems",
     "account",
     "account-signed-out",
     "account-used-up",
@@ -342,9 +349,12 @@ fn has_the_account_of_the_released_side(world: &World, page: &str) {
 /// The endpoints on the disk of `world`, still without a key, and what the model services take.
 fn has_the_providers_of_the_released_side(world: &World, page: &str) {
     let mut state = world.platform.state();
-    if page == "models-failed" {
-        state.account_errors.insert("GET /v1/models".to_owned(), 0);
-    }
+    let fails = match page {
+        "models-failed" => Some(0),
+        "settings-problems" => Some(503),
+        _ => None,
+    };
+    state.account_errors.extend(fails.map(|status| ("GET /v1/models".to_owned(), status)));
     if !KEYED.contains(&page) {
         return;
     }
@@ -430,7 +440,7 @@ impl App<'_> {
         self.press("settings/tab-general");
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
-        if page == "models-failed" {
+        if ["models-failed", "settings-problems"].contains(&page) {
             // There is none to choose.
             return;
         }
@@ -463,6 +473,20 @@ impl App<'_> {
                 self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
+            "settings-appearance"
+            | "settings-notifications"
+            | "settings-keybinds"
+            | "settings-runtimes"
+            | "settings-diagnostics" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press(&page.replace("settings-", "settings/tab-"));
+            }
+            "settings-problems" => {
+                gives_up_on_the_models(&self.machine.world, &mut self.rt);
+                go(&mut self.rt, Surface::Settings);
+                self.press("settings/tab-diagnostics");
+                press(&mut self.rt, PROBLEMS_KEY);
+            }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);
@@ -713,13 +737,7 @@ impl App<'_> {
                 self.is_answered("models/provider-test");
             }
             "models-failed" => {
-                let world = &self.machine.world;
-                for (asked, wait) in [(1, 3_000), (2, 10_000), (3, 30_000)] {
-                    until(&mut self.rt, "the question", |rt| {
-                        world.platform.count("GET /v1/models") >= asked && host_of(rt).pending_background_jobs() == 0
-                    });
-                    world.clock.advance_millis(wait);
-                }
+                gives_up_on_the_models(&self.machine.world, &mut self.rt);
                 self.until("the failure", |rt| element(rt, "models/platform-retry").is_some());
             }
             _ => {}

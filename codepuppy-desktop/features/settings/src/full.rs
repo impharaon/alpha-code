@@ -10,21 +10,25 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1};
-use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Skeleton, Stack};
-use codepuppy_ui::{Command, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
+use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
+use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
-use crate::sections::{AlertKind, EndpointKind, FOLDER_RULE, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, TABS_KEY};
-use crate::{DocumentHealth, FONT_SIZES, SettingsSectionTab};
+use crate::sections::{
+    AlertKind, EndpointKind, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
+    OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
+    saving_rows, shortcut_field_key,
+};
+use crate::{DocumentHealth, SettingsSectionTab};
+
+/// Names 「重试」 of a row that was not saved, by the place of the row in [`saving_rows`].
+const RETRY_KEY: &str = "settings/retry";
+const RELOAD: &str = "settings.reload";
 
 /// A field of the page the user types into. Keystrokes and input method events reach the field
 /// that has focus; what is typed stays the window's own draft until it is applied (single-line
 /// fields: Return or the section's apply button) or saved (the memory text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SettingsTextField {
-    OpenFilesWith,
-    /// The font size as typed; a size outside [`FONT_SIZES`] is not applied.
-    FontSize,
-    Font(FontSlot),
     Endpoint(EndpointKind),
     /// The memory projection; its draft belongs to the memory editor, not to this page.
     Memory,
@@ -33,12 +37,7 @@ pub enum SettingsTextField {
 }
 
 impl SettingsTextField {
-    pub const ALL: [SettingsTextField; 12] = [
-        SettingsTextField::OpenFilesWith,
-        SettingsTextField::FontSize,
-        SettingsTextField::Font(FontSlot::Sans),
-        SettingsTextField::Font(FontSlot::Mono),
-        SettingsTextField::Font(FontSlot::Terminal),
+    pub const ALL: [SettingsTextField; 7] = [
         SettingsTextField::Endpoint(EndpointKind::Web),
         SettingsTextField::Endpoint(EndpointKind::Platform),
         SettingsTextField::Endpoint(EndpointKind::Account),
@@ -51,9 +50,6 @@ impl SettingsTextField {
     /// Key of the field's text box.
     pub const fn key(self) -> &'static str {
         match self {
-            Self::OpenFilesWith => "settings/open-files-with",
-            Self::FontSize => "settings/font-size",
-            Self::Font(slot) => slot.key(),
             Self::Endpoint(kind) => kind.key(),
             Self::Memory => "settings/memory-text",
             Self::Capability => "settings/capability-text",
@@ -71,11 +67,8 @@ impl SettingsTextField {
     }
 
     /// The value committed for this field, as the field shows it; `None` while it cannot be read.
-    pub fn committed(self, ui: Option<&CodePuppySettings>, endpoints: Option<&EndpointOverridesV1>) -> Option<String> {
+    pub fn committed(self, endpoints: Option<&EndpointOverridesV1>) -> Option<String> {
         match self {
-            Self::OpenFilesWith => ui.map(|ui| ui.general.open_files_with.clone()),
-            Self::FontSize => ui.map(|ui| ui.appearance.font_size.to_string()),
-            Self::Font(slot) => ui.map(|ui| slot.value(ui).to_owned()),
             Self::Endpoint(kind) => endpoints.map(|endpoints| kind.get(endpoints).cloned().unwrap_or_default()),
             Self::Memory | Self::Capability => None,
         }
@@ -85,7 +78,6 @@ impl SettingsTextField {
     pub fn settled(self, text: &str, committed: &str) -> bool {
         match self {
             Self::Endpoint(_) => text.trim() == committed,
-            Self::FontSize => typed_font_size(text).is_some_and(|size| size.to_string() == committed),
             _ => text == committed,
         }
     }
@@ -94,11 +86,6 @@ impl SettingsTextField {
     pub fn apply(self, text: String) -> Option<FeatureAction> {
         (!self.multiline()).then(|| FeatureAction::ApplyText(vec![(self, text)]))
     }
-}
-
-/// The font size `text` names, when it is one the desktop takes.
-fn typed_font_size(text: &str) -> Option<u32> {
-    text.trim().parse().ok().filter(|size| FONT_SIZES.contains(size))
 }
 
 /// Whether the memory projection shown matches what conversations receive.
@@ -212,13 +199,36 @@ impl SavedRuleView {
     }
 }
 
+/// How the last change of a row went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowSave {
+    pub status: SaveStatus,
+    /// Why it was not saved.
+    pub error: Option<Message>,
+}
+
+/// An editor files can be opened with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorChoice {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<Picture>,
+}
+
 /// Everything the full page shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub section: SettingsSectionTab,
     pub health: DocumentHealth,
-    /// The committed preferences; `None` while no valid UI authority is readable.
+    /// The preferences as the rows show them: what is committed, or the defaults while that is damaged, with what
+    /// this window changed and is not stored yet. `None` while they cannot be read.
     pub settings: Option<CodePuppySettings>,
+    /// How the last change of each row went that was changed in this window, by the key of its control.
+    pub saves: BTreeMap<&'static str, RowSave>,
+    /// The language this application speaks.
+    pub language: Locale,
+    /// The editors of this computer, and after them the one that is chosen when it is not there any more.
+    pub editors: Vec<EditorChoice>,
     /// The manual endpoints; `None` while the document cannot be read.
     pub endpoints: Option<EndpointOverridesV1>,
     pub memory: MemoryProjectionView,
@@ -230,15 +240,27 @@ pub struct ViewProps {
     pub os_sandbox: bool,
     /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
     pub keychain: bool,
+    /// The export of the logs, and the new start of the engine.
+    pub export: StartedView,
+    pub restart: StartedView,
+    /// What does not work where the window is.
+    pub problems: Vec<ProblemView>,
     /// A clear of stored data runs; no other can start.
     pub clearing: bool,
+    pub version: VersionView,
+    /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
+    pub has_wsl: bool,
     pub last_error: Option<Message>,
     /// The scheme picked in this window while the document could not be read. It holds here only.
     pub unsaved_scheme: Option<ThemeChoice>,
     /// Sound ids the page offers; a committed sound outside the list is shown too.
     pub sound_options: Vec<String>,
+    /// Whether this application can play one.
+    pub can_try_sounds: bool,
     /// The shortcut list of the platform the window runs on, built from `settings.keybinds`.
     pub shortcuts: ShortcutReport,
+    /// The shortcut this window records, or recorded last.
+    pub recording: Option<ShortcutRecording>,
     /// What the window typed into single-line fields and has not applied yet.
     pub text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition and the field it is in; shown after the field's
@@ -254,10 +276,7 @@ impl ViewProps {
             SettingsTextField::Capability => return self.capability.as_ref().map(|document| document.text.clone()),
             _ => {}
         }
-        self.text_drafts
-            .get(&field)
-            .cloned()
-            .or_else(|| field.committed(self.settings.as_ref(), self.endpoints.as_ref()))
+        self.text_drafts.get(&field).cloned().or_else(|| field.committed(self.endpoints.as_ref()))
     }
 
     /// Drafts of `fields` that differ from what is committed, in field order.
@@ -269,7 +288,7 @@ impl ViewProps {
             .into_iter()
             .filter_map(|field| {
                 let draft = self.text_drafts.get(&field)?;
-                let committed = field.committed(self.settings.as_ref(), self.endpoints.as_ref())?;
+                let committed = field.committed(self.endpoints.as_ref())?;
                 (!field.settled(draft, &committed)).then(|| (field, draft.clone()))
             })
             .collect()
@@ -284,18 +303,17 @@ impl ViewProps {
                 matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
             }),
             SettingsTextField::Endpoint(_) => self.endpoints.is_some(),
-            SettingsTextField::OpenFilesWith | SettingsTextField::FontSize | SettingsTextField::Font(_) => {
-                self.settings.is_some()
-            }
         }
     }
 
-    /// The font size `by` away from the one shown; `None` past either end of the range. A typed
-    /// text that names no size is stepped over from the committed one.
-    pub(crate) fn stepped_font_size(&self, by: i32) -> Option<u32> {
-        let committed = self.settings.as_ref()?.appearance.font_size;
-        let typed = self.text_drafts.get(&SettingsTextField::FontSize).and_then(|text| typed_font_size(text));
-        typed.unwrap_or(committed).checked_add_signed(by).filter(|size| FONT_SIZES.contains(size))
+    /// `row`, whose control has the key `key`, with how its last change went.
+    pub(crate) fn saving(&self, key: &'static str, row: SettingRow) -> SettingRow {
+        let Some(save) = self.saves.get(key) else { return row };
+        let row = row.status(save.status).error(save.error);
+        match saving_rows().position(|row| row == key) {
+            Some(index) => row.retry(UiIntent::Choose { listbox: RETRY_KEY, index }),
+            None => row,
+        }
     }
 }
 
@@ -308,13 +326,15 @@ pub enum FeatureAction {
     /// Editor bundle id; empty means the system default.
     SetOpenFilesWith(String),
     SetFontSize(u32),
-    /// Font family; empty means the default.
-    SetFont(FontSlot, String),
-    /// Every font family back to the default.
-    ResetFonts,
+    /// The language of every window, from now on.
+    SetLanguage(Locale),
     /// Light or dark for every window that is not switched for now.
     SetTheme(ThemeChoice),
-    /// Drops the overrides of every listed command; overrides of other surfaces are kept.
+    /// Listens for the shortcut of this command.
+    RecordShortcut(Command),
+    /// The shortcut of a command as it is written to the settings; `None` for the one it has by default.
+    SetShortcut(Command, Option<String>),
+    /// Every shortcut of the page back to its default; those of other commands are kept.
     ResetKeybinds,
     SetMemoryInject(bool),
     SetMemoryMaxItems(u32),
@@ -331,6 +351,8 @@ pub enum FeatureAction {
     SetNotification(AlertKind, bool),
     SetSoundEnabled(AlertKind, bool),
     SetSound(AlertKind, String),
+    /// Plays the sound that is chosen for this event once.
+    TrySound(AlertKind),
     /// `None` returns the endpoint to its default.
     SetEndpoint(EndpointKind, Option<String>),
     ResetEndpoints,
@@ -340,18 +362,47 @@ pub enum FeatureAction {
     OpenCapabilityFile,
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
+    /// The logs of the application as one file.
+    ExportLogs,
+    /// Ends the engine and starts another.
+    RestartEngine,
+    /// Does what the button of the problem with this key says.
+    SolveProblem(String),
+    CheckForUpdates,
+    /// Puts what the build says of itself on the clipboard.
+    CopyVersion,
     /// Sign out and forget every stored credential.
     ClearCredentials,
     /// Remove everything the desktop stored on this computer.
     ClearData,
     /// Explicit repair: back up the unusable document, then rebuild it.
     Repair,
+    /// Reads the settings again.
+    Reload,
+    /// The change of the row with this control again, which was not saved.
+    Retry(&'static str),
 }
 
 impl FeatureAction {
     /// Applies what is typed into `fields`, if anything is.
     pub(crate) fn applying(fields: Vec<(SettingsTextField, String)>) -> Option<FeatureAction> {
         (!fields.is_empty()).then_some(FeatureAction::ApplyText(fields))
+    }
+
+    /// The key of the control whose row says how this change went; `None` when the page says it.
+    pub fn saving_row(&self) -> Option<&'static str> {
+        match self {
+            Self::SetGeneral(toggle, _) => Some(toggle.key()),
+            Self::SetFollowup(_) => Some(FOLLOWUP_KEY),
+            Self::SetOpenFilesWith(_) => Some(OPEN_FILES_WITH_KEY),
+            Self::SetFontSize(_) => Some(FONT_SIZE_KEY),
+            Self::SetLanguage(_) => Some(LANGUAGE_KEY),
+            Self::SetNotification(kind, _) => Some(kind.notify_key()),
+            Self::SetSoundEnabled(kind, _) => Some(kind.sound_switch_key()),
+            Self::SetSound(kind, _) => Some(kind.sound_list_key()),
+            Self::SetShortcut(command, _) => shortcut_field_key(*command),
+            _ => None,
+        }
     }
 
     /// Applies this action to the `ui` candidate, touching only the field it names. Returns false
@@ -364,31 +415,17 @@ impl FeatureAction {
             Self::SetOpenFilesWith(bundle) => ui.general.open_files_with.clone_from(bundle),
             Self::SetTheme(scheme) => ui.appearance.color_scheme = *scheme,
             Self::SetFontSize(size) => ui.appearance.font_size = *size,
-            Self::SetFont(slot, family) => slot.slot(ui).clone_from(family),
-            Self::ResetFonts => FontSlot::ALL.into_iter().for_each(|slot| slot.slot(ui).clear()),
-            Self::ResetKeybinds => ui.keybinds.retain(|id, _| Command::from_id_str(id).is_none()),
+            Self::SetShortcut(command, Some(combo)) => {
+                ui.keybinds.insert(command.id_str().to_owned(), combo.clone());
+            }
+            Self::SetShortcut(command, None) => {
+                ui.keybinds.remove(command.id_str());
+            }
+            Self::ResetKeybinds => listed_commands().for_each(|command| {
+                ui.keybinds.remove(command.id_str());
+            }),
             Self::SetMemoryInject(on) => ui.memory.inject = *on,
             Self::SetMemoryMaxItems(limit) if MEMORY_MAX_ITEMS.contains(limit) => ui.memory.max_items = *limit,
-            Self::ApplyText(fields) => {
-                let mut next = ui.clone();
-                for (field, text) in fields {
-                    match field {
-                        SettingsTextField::OpenFilesWith => next.general.open_files_with.clone_from(text),
-                        SettingsTextField::FontSize => match typed_font_size(text) {
-                            Some(size) => next.appearance.font_size = size,
-                            None => return false,
-                        },
-                        SettingsTextField::Font(slot) => slot.slot(&mut next).clone_from(text),
-                        SettingsTextField::Endpoint(_) | SettingsTextField::Memory | SettingsTextField::Capability => {
-                            return false;
-                        }
-                    }
-                }
-                if fields.is_empty() {
-                    return false;
-                }
-                *ui = next;
-            }
             Self::SetNotification(kind, on) => match kind {
                 AlertKind::Agent => ui.notifications.agent = *on,
                 AlertKind::Permissions => ui.notifications.permissions = *on,
@@ -405,6 +442,10 @@ impl FeatureAction {
                 AlertKind::Errors => ui.sounds.errors.clone_from(sound),
             },
             Self::SelectSection(_)
+            | Self::SetLanguage(_)
+            | Self::RecordShortcut(_)
+            | Self::TrySound(_)
+            | Self::ApplyText(_)
             | Self::SetMemoryMaxItems(_)
             | Self::SaveMemory(_)
             | Self::ReloadMemory
@@ -415,9 +456,16 @@ impl FeatureAction {
             | Self::SaveCapability(_)
             | Self::OpenCapabilityFile
             | Self::RevokeRule(_)
+            | Self::ExportLogs
+            | Self::RestartEngine
+            | Self::SolveProblem(_)
+            | Self::CheckForUpdates
+            | Self::CopyVersion
             | Self::ClearCredentials
             | Self::ClearData
-            | Self::Repair => return false,
+            | Self::Repair
+            | Self::Reload
+            | Self::Retry(_) => return false,
         }
         true
     }
@@ -474,13 +522,19 @@ pub(crate) const fn repairable(health: DocumentHealth) -> bool {
 
 /// Why the document cannot be used, with the way out.
 fn health_notice(health: DocumentHealth) -> Option<Node> {
-    let words = match health {
-        DocumentHealth::Loading | DocumentHealth::Healthy => return None,
-        DocumentHealth::UiInvalid => Message::SettingsHealthUiInvalid,
-        DocumentHealth::Corrupt => Message::SettingsHealthCorrupt,
+    let button = |key, words: Message| Button::new(key, words).sm();
+    let (tone, words, way_out) = match health {
+        DocumentHealth::Healthy => return None,
+        DocumentHealth::Unread => {
+            let again = button("settings/reload", Message::CommonRetry).icon(IconName::Refresh).press(RELOAD);
+            (Tone::Danger, Message::SettingsHealthUnread, again)
+        }
+        DocumentHealth::UiInvalid | DocumentHealth::Corrupt => {
+            let repair = button("settings/repair", Message::SettingsRepair).press(Command::SettingsRepair);
+            (Tone::Warning, Message::SettingsHealthCorrupt, repair)
+        }
     };
-    let repair = Button::new("settings/repair", Message::SettingsRepair).sm().press(Command::SettingsRepair);
-    Some(Banner::new("settings/health", Tone::Warning, words).actions(nodes![repair]).into())
+    Some(Banner::new("settings/health", tone, words).actions(nodes![way_out]).into())
 }
 
 /// The page of one section: its title with the buttons that are about all of it, and its cards.
@@ -488,11 +542,7 @@ pub fn view(props: &ViewProps) -> Node {
     let section = props.section;
     let mut parts: Vec<Node> = health_notice(props.health).into_iter().collect();
     parts.extend(props.last_error.map(|why| InlineNotice::new("settings/error", Tone::Danger, why).into()));
-    let cards = section.cards(props);
-    if cards.is_empty() && props.health == DocumentHealth::Loading {
-        parts.push(Skeleton::new("settings/reading").into());
-    }
-    parts.extend(cards);
+    parts.extend(section.cards(props));
     PageScaffold::new(section.section_key(), section.message())
         .centered()
         .actions(section.head(props))
@@ -508,9 +558,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) if Command::from_id_str(id) == Some(Command::SettingsRepair) => {
             repairable(props.health).then_some(FeatureAction::Repair)
         }
+        UiIntent::Command(RELOAD) => (props.health == DocumentHealth::Unread).then_some(FeatureAction::Reload),
         UiIntent::Command(id) => sections.find_map(|section| section.command(props, id)),
         UiIntent::Choose { listbox: TABS_KEY, index } => {
             SettingsSectionTab::ALL.get(index).copied().map(FeatureAction::SelectSection)
+        }
+        UiIntent::Choose { listbox: RETRY_KEY, index } => {
+            let row = saving_rows().nth(index)?;
+            let is_refused = props.saves.get(row).is_some_and(|save| save.status == SaveStatus::Error);
+            is_refused.then_some(FeatureAction::Retry(row))
         }
         UiIntent::Choose { listbox, index } => sections.find_map(|section| section.choose(props, listbox, index)),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,

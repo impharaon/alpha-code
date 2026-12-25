@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_preview::{CancellationToken, PictureJob, PreviewRequestId};
 use codepuppy_ui::components::{Markdown, Picture, PreviewPicture, open_key};
@@ -75,6 +76,10 @@ impl Applications {
 }
 
 impl SystemFilesPort for Applications {
+    fn editors(&self) -> Vec<InstalledEditor> {
+        vec![InstalledEditor { id: EDITOR, name: "Visual Studio Code", icon: None }]
+    }
+
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
         self.take(handed, with.unwrap_or("the default one"))
     }
@@ -311,8 +316,9 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
 
     // Text goes to the editor of the settings, or to the default application when that one is gone.
     go(&mut rt, Surface::Settings);
-    fill(&mut rt, "settings/open-files-with", EDITOR);
-    press(&mut rt, "settings/open-files-with-apply");
+    press(&mut rt, "settings/open-files-with");
+    until(&mut rt, "the editors", |rt| element(rt, "settings/open-files-with#1").is_some());
+    press(&mut rt, "settings/open-files-with#1");
     go(&mut rt, Surface::Workspace);
     assert_eq!(taken(&mut rt, Message::WorkspaceFileOpenWith), [by("main.rs", EDITOR)]);
     applications.refuses.lock().unwrap().push(SystemFailure::Gone);

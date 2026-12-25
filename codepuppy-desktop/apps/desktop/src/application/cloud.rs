@@ -1119,10 +1119,8 @@ impl HostCore {
             effects.settle(AccountEffect::StatusFound { epoch, found });
             // The runs were read before this on the same lane.
             effects.look_again(CloudEffect::FollowAccount);
-            if reached {
-                // A network that just gave no answer is not asked for more; the next status asks again.
-                effects.look_again(ModelsEffect::FetchCatalog);
-            }
+            // A network that just gave no answer is not asked for more now, but in a moment.
+            effects.look_again(if reached { ModelsEffect::FetchCatalog } else { ModelsEffect::Unreached });
             None
         })
     }

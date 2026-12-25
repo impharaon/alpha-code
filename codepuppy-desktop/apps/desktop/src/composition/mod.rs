@@ -47,10 +47,12 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
+use crate::application::system::SystemPorts;
 use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod chats;
 pub mod connectors;
 pub mod egress;
 pub mod engine;
@@ -60,6 +62,7 @@ pub mod managed_engine;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+pub(crate) mod system;
 mod terminals;
 pub mod uploads;
 
@@ -289,6 +292,7 @@ impl Composition {
             workspace_fs,
             workspace_disk,
             user_files,
+            system,
             pty,
             customization,
             preview_reader,
@@ -341,6 +345,7 @@ impl Composition {
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(system_disk),
             user_files,
+            system,
             pty,
             account_link,
             diagnostics,
@@ -500,6 +505,8 @@ pub struct HostEnvironment {
     pub workspace_disk: Option<FolderDisk>,
     /// What opens the user's files and where they work without a project; nothing unless given.
     pub user_files: UserFiles,
+    /// The release that runs, and what the application does for itself; nothing of it unless given.
+    pub system: SystemPorts,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -547,6 +554,7 @@ impl HostEnvironment {
             workspace_fs: None,
             workspace_disk: None,
             user_files: UserFiles::default(),
+            system: SystemPorts::default(),
             pty: None,
             customization: None,
             preview_reader: None,
@@ -619,6 +627,7 @@ pub(crate) struct HostParts {
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,
     pub user_files: UserFiles,
+    pub system: SystemPorts,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
@@ -707,6 +716,7 @@ pub struct HostConfig {
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,
+    /// The language while the user picked none.
     pub locale: Locale,
 }
 

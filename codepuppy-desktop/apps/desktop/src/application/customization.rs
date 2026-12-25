@@ -1692,6 +1692,7 @@ mod tests {
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
+    use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
@@ -3055,6 +3056,41 @@ mod tests {
         assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
         assert!(matches!(begin(&rt, &load), HostCodeBeginReply::Admitted(_)), "it loads again");
+    }
+
+    /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button
+    /// does it where it can, on the page of the package where that says how it goes.
+    #[test]
+    fn a_package_that_waits_for_a_sign_in_is_a_problem_whose_button_signs_in() {
+        let desk = Desk::new("problem");
+        let offer = Offer::connector(false);
+        let key = offer.key();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let listed = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let state = core.windows.get(&rt.state.window()).unwrap();
+            let words = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+            let problems = core.problem_views(state).into_iter();
+            let title = words.filled(Message::ProblemNeedsSignIn, "音视频理解");
+            problems.map(|problem| (problem.title == title, problem.action)).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&rt), []);
+        install_connector(&mut rt);
+        assert_eq!(listed(&rt), [(true, Message::ProblemSignIn)]);
+        choose(&mut rt, Message::CustomizationTurnOn);
+        assert_eq!((state(&rt, &key), listed(&rt)), (Some(PackageRuntimeState::Disabled), Vec::new()), "it is off");
+        choose(&mut rt, Message::CustomizationTurnOn);
+
+        host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+        settle(&mut rt);
+        press(&mut rt, PROBLEMS_KEY);
+        press(&mut rt, "app/problems-list/app/package/all/package:video-solve");
+        assert_eq!((error(&rt), desk.user.asked.load(Ordering::SeqCst)), (None, 1));
+        assert_eq!(status(&rt), says(Message::CustomizationWordReady), "on its own page");
+        assert_eq!(listed(&rt), []);
+        assert!(rt.find(PROBLEMS_KEY).is_none());
     }
 
     #[test]

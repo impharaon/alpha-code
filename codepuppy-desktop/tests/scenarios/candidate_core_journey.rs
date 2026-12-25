@@ -450,8 +450,7 @@ fn the_first_frame_needs_nothing(machine: &Machine, host: &DesktopHost, activato
 
 fn a_larger_font(run: &mut Run) {
     let size = |run: &Run| run.host.presented(id_of(&run.rt)).unwrap().font_size;
-    let height = |run: &Run| element(&run.rt, "settings/fonts-apply").unwrap().rect[3];
-    press(&mut run.rt, "settings/tab-appearance");
+    let height = |run: &Run| element(&run.rt, "settings/show-custom-agents:row").unwrap().rect[3];
     let (before, drawn) = (size(run), height(run));
     type_font_size(&mut run.rt, FONT_SIZE);
     run.wait("the new size", |rt| host_of(rt).presented(id_of(rt)).unwrap().font_size == FONT_SIZE);

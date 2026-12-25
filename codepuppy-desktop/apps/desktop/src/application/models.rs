@@ -186,6 +186,8 @@ pub(super) enum ModelsEffect {
     WantProviders,
     /// The platform answered with that list, or did not.
     ProvidersFetched(Result<Vec<u8>, CatalogFetchError>),
+    /// The network gave no answer just before it would have been asked for its catalog.
+    Unreached,
     /// The models on disk are others than those an engine that runs now has read.
     Outdated,
     /// Save `seq` of the endpoint document ended.
@@ -464,12 +466,15 @@ impl HostCore {
     pub(super) fn models_effect(&mut self, effect: ModelsEffect) -> Result<(), HostError> {
         match effect {
             ModelsEffect::FetchCatalog => self.begin_platform_list(),
-            // One this build does not read changes nothing.
-            ModelsEffect::CatalogFetched(Ok(bytes)) => {
-                let taken = self.platform_catalog_arrived(&bytes);
-                self.platform_list_came(taken.is_ok());
-            }
+            ModelsEffect::CatalogFetched(Ok(bytes)) => match self.platform_catalog_arrived(&bytes) {
+                Ok(()) => self.platform_list_came(true),
+                // One this build does not read leaves the one that is kept.
+                Err(HostError::Models(_)) => self.platform_list_came(false),
+                // Nobody had the time to keep it.
+                Err(_) => self.platform_list_missed(CatalogFetchError::Unavailable),
+            },
             ModelsEffect::CatalogFetched(Err(error)) => self.platform_list_missed(error),
+            ModelsEffect::Unreached => self.platform_list_unreached(),
             ModelsEffect::WantProviders => self.begin_provider_list(),
             ModelsEffect::ProvidersFetched(found) => self.provider_list_came(found),
             ModelsEffect::Outdated => self.outdate_engine(),
@@ -1573,8 +1578,8 @@ mod tests {
     };
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::PromptAdmission;
-    use codepuppy_models::EngineModelsSnapshot;
     use codepuppy_models::resolve::ModelCatalog;
+    use codepuppy_models::{EngineModelsSnapshot, ListFailure};
     use codepuppy_platform::{InMemoryMasterKeyStore, SystemBrowserOpener, SystemHttpClient};
     use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -2553,6 +2558,7 @@ mod tests {
                 process_endpoints: system.process_endpoints,
                 environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             codepuppy_platform::prepare_channel_root(&root.layout()).unwrap();
@@ -2871,6 +2877,26 @@ mod tests {
             assert!(page.shows("models/picker"));
         }
         assert_eq!(read(&root.catalog_path()).unwrap(), v3, "the file is left as it is");
+    }
+
+    /// `catalog-problem-watcher.tsx`: it is a problem only as long as there is none at all.
+    #[test]
+    fn only_a_platform_without_any_catalog_is_a_problem_and_the_first_that_comes_solves_it() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let happens = |effect: ModelsEffect| {
+            let mut core = host.core.borrow_mut();
+            core.models_effect(effect).unwrap();
+            core.without_catalog()
+        };
+        let fails = |error| ModelsEffect::CatalogFetched(Err(error));
+        let unread = || ModelsEffect::CatalogFetched(Ok(b"{}".to_vec()));
+        assert_eq!(happens(fails(CatalogFetchError::Unreachable)), Some(ListFailure::Network));
+        assert_eq!(happens(unread()), Some(ListFailure::NeedsUpdate));
+        assert_eq!(happens(ModelsEffect::CatalogFetched(Ok(catalog_bytes(&["glm-5.3"])))), None);
+        assert_eq!(happens(fails(CatalogFetchError::Unavailable)), None, "the kept one is used");
+        assert_eq!(happens(unread()), None);
     }
 
     #[test]

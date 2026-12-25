@@ -64,7 +64,7 @@ const actualKill=process.kill.bind(process);let deniedGroupQueries=0
 process.kill=(pid,signal)=>{if(deniedGroupQueries>0 && pid<0 && signal===0){deniedGroupQueries--;const error=Error("kernel process group is temporarily unavailable during exec");error.code="EPERM";throw error}return actualKill(pid,signal)}
 // Binding to this actual test host permits sibling signed helpers; production H2 binds the actual Shell.
 const lease=await authorize("brew install stream");await generation.control({op:"bind",executionID:lease.executionID,pid:process.pid})
-const sibling=async (proof,groupQueryFaults=0)=>{const c=spawn(helper,["--service",lease.helperService,"--execution",lease.executionID,"--node",lease.nodes[0].nodeID,"--proof-fd","3","--","brew","ignored"],{stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);c.stdio[3].end(proof);deniedGroupQueries=groupQueryFaults;if(groupQueryFaults){c.stdin.write("binary input\n");await new Promise(r=>setTimeout(r,60));c.stdin.end()}else c.stdin.end("binary input\n");const result=await done;assert.equal(deniedGroupQueries,0,"every injected group-query fault was reached");return result}
+const sibling=async (proof,groupQueryFaults=0)=>{const c=spawn(helper,["--service",lease.helperService,"--execution",lease.executionID,"--node",lease.nodes[0].nodeID,"--proof-fd","3","--","brew","ignored"],{stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);c.stdio[3].on("error",()=>{}).end(proof);deniedGroupQueries=groupQueryFaults;if(groupQueryFaults){c.stdin.write("binary input\n");await new Promise(r=>setTimeout(r,60));c.stdin.on("error",()=>{}).end()}else c.stdin.on("error",()=>{}).end("binary input\n");const result=await done;assert.equal(deniedGroupQueries,0,"every injected group-query fault was reached");return result}
 // The uppercase real proof decodes to the same bytes: only the lowercase-hex format check refuses it.
 for(const proof of ["G".repeat(64)+"\n","1".repeat(64)+"\n",Buffer.from(lease.shellPrivateInput.data).toString().toUpperCase()]){const result=await sibling(proof);assert.equal(result.exit,126);assert.match(result.stderr,/unauthorized/);assert.equal(spawns().length,0)}
 const streamed=await sibling(Buffer.from(lease.shellPrivateInput.data),2);assert.equal(streamed.exit,17);assert.equal(streamed.stdout,"binary input\n");assert.equal(streamed.stderr,"stderr");assert.equal(spawns().length,1);assert.equal(spawns()[0].bash_env,"");assert.equal(spawns()[0].proxy,"http://user.example:1234")
@@ -76,7 +76,7 @@ const execRoot=spawn("/bin/bash",["-c",'printf exec-ready; IFS= read -r go; exec
 const execDone=collect(execRoot)
 await once(execRoot.stdout,"data")
 await generation.control({op:"bind",executionID:execLease.executionID,pid:execRoot.pid})
-execRoot.stdio[3].end(Buffer.from(execLease.shellPrivateInput.data));execRoot.stdin.end("go\n")
+execRoot.stdio[3].on("error",()=>{}).end(Buffer.from(execLease.shellPrivateInput.data));execRoot.stdin.on("error",()=>{}).end("go\n")
 const execResult=await execDone;assert.equal(execResult.exit,17,execResult.stderr);assert.equal(execResult.stdout,"exec-ready");assert.equal(execResult.stderr,"stderr")
 await generation.control({op:"finish",executionID:execLease.executionID});rows.push("root-exec")
 // C-2: planned unset names leave brew's real environment; PWD is the physical start directory, as the shell sets it.
@@ -85,13 +85,13 @@ const unsetLease=(await generation.control({op:"authorize",input:{shellID:"shell
 const unsetRoot=spawn("/bin/bash",["-c",unsetLease.executionSource],{cwd:link,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin",HTTP_PROXY:"http://user.example:1234"},stdio:["pipe","pipe","pipe","pipe"]})
 const unsetDone=collect(unsetRoot)
 await generation.control({op:"bind",executionID:unsetLease.executionID,pid:unsetRoot.pid})
-unsetRoot.stdio[3].end(Buffer.from(unsetLease.shellPrivateInput.data));unsetRoot.stdin.end()
+unsetRoot.stdio[3].on("error",()=>{}).end(Buffer.from(unsetLease.shellPrivateInput.data));unsetRoot.stdin.on("error",()=>{}).end()
 const unsetResult=await unsetDone;assert.equal(unsetResult.exit,17,unsetResult.stderr)
 assert.deepEqual({proxy:spawns().at(-1).proxy,cwd:spawns().at(-1).cwd},{proxy:"",cwd:realpathSync(cwd)})
 await generation.control({op:"finish",executionID:unsetLease.executionID});rows.push("unset-physical")
 for(const kind of ["early","late"]){
  mode=kind;const l=await authorize(kind==="early"?"brew install stream":"brew install wait"),before=spawns().length
- const c=spawn("/bin/bash",["-c",l.executionSource],{cwd,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);await generation.control({op:"bind",executionID:l.executionID,pid:c.pid});c.stdio[3].end(Buffer.from(l.shellPrivateInput.data));c.stdin.end();const result=await done
+ const c=spawn("/bin/bash",["-c",l.executionSource],{cwd,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);await generation.control({op:"bind",executionID:l.executionID,pid:c.pid});c.stdio[3].on("error",()=>{}).end(Buffer.from(l.shellPrivateInput.data));c.stdin.on("error",()=>{}).end();const result=await done
  assert.notEqual(result.exit,0);assert.match(result.stderr,/invalid-request/);await generation.control({op:"finish",executionID:l.executionID})
  if(kind==="early"){assert.equal(status,400);assert.equal(spawns().length,before)}
  else {assert.equal(status,200);await generation.close();for(const pid of readFileSync(pids,"utf8").split(" "))assert.throws(()=>process.kill(Number(pid),0),/ESRCH/)}
@@ -100,7 +100,7 @@ for(const kind of ["early","late"]){
 await generation.close();mode="normal";unlinkSync(pids);unlinkSync(pids+"-ready")
 const quitting=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},installations,port:actual.address().port,addon,addons:()=>[],runners:()=>Promise.reject(new Error("no runners"))})
 const q=(await quitting.control({op:"authorize",input:{shellID:"quit",sessionID:"session",messageID:"message",callID:"call",command:"brew install wait",cwd,shell:"/bin/bash",approvedCommands:[["brew","install","wait"]]}})).lease
-const c=spawn("/bin/bash",["-c",q.executionSource],{cwd,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);await quitting.control({op:"bind",executionID:q.executionID,pid:c.pid});c.stdio[3].end(Buffer.from(q.shellPrivateInput.data));c.stdin.end()
+const c=spawn("/bin/bash",["-c",q.executionSource],{cwd,env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin"},stdio:["pipe","pipe","pipe","pipe"]});const done=collect(c);await quitting.control({op:"bind",executionID:q.executionID,pid:c.pid});c.stdio[3].on("error",()=>{}).end(Buffer.from(q.shellPrivateInput.data));c.stdin.on("error",()=>{}).end()
 while(!existsSync(pids))await new Promise(r=>setTimeout(r,10))
 await stopPackageManagerExecutions();const result=await done;assert.notEqual(result.exit,0);for(const pid of readFileSync(pids,"utf8").split(" "))assert.throws(()=>process.kill(Number(pid),0),/ESRCH/);rows.push("normal-app-exit-group")
 front.closeAllConnections();actual.closeAllConnections();front.close();actual.close();console.log(JSON.stringify({rows,spawns:spawns().length}))
@@ -141,7 +141,7 @@ const [addon,profile,sourceFile,dataHex,cwd,pathEnv,home]=process.argv.slice(2)
 await once(process.stdin,"data")
 const m={exports:{}};process.dlopen(m,addon);const applied=m.exports.apply(fs.readFileSync(profile,"utf8"));if(applied.rc!==0){console.log(JSON.stringify({fatal:applied.error}));process.exit(2)}
 const shell=spawn("/bin/bash",["-c",fs.readFileSync(sourceFile,"utf8")],{cwd,env:{HOME:home,PATH:pathEnv},stdio:["ignore","pipe","pipe","pipe"]})
-const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data",x=>err.push(x));shell.stdio[3].end(Buffer.from(dataHex,"hex"))
+const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data",x=>err.push(x));shell.stdio[3].on("error",()=>{}).end(Buffer.from(dataHex,"hex"))
 const [exit]=await once(shell,"close");console.log(JSON.stringify({exit,stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString()}))
 `)
     const driver = join(scratch, "driver.ts")
@@ -172,7 +172,7 @@ const run=async (command,approvedCommands=[])=>{
  const source=join(root,"source-"+lease.executionID);writeFileSync(source,lease.executionSource)
  const child=spawn(process.execPath,[fencedScript,addon,profile,source,Buffer.from(lease.shellPrivateInput.data).toString("hex"),cwd,pathEnv,home],{env:{ELECTRON_RUN_AS_NODE:"1"},stdio:["pipe","pipe","pipe"]})
  const out=[];child.stdout.on("data",x=>out.push(x));const err=[];child.stderr.on("data",x=>err.push(x))
- await generation.control({op:"bind",executionID:lease.executionID,pid:child.pid});child.stdin.end("go\n")
+ await generation.control({op:"bind",executionID:lease.executionID,pid:child.pid});child.stdin.on("error",()=>{}).end("go\n")
  await once(child,"close");await generation.control({op:"finish",executionID:lease.executionID})
  const result=JSON.parse(Buffer.concat(out).toString().trim()||JSON.stringify({fatal:Buffer.concat(err).toString()}));assert.equal(result.fatal,undefined,result.fatal)
  return {nodes:lease.nodes.length,...result}
@@ -233,7 +233,7 @@ const [addon,profile,sourceFile,dataHex,cwd,pathEnv,home]=process.argv.slice(2)
 await once(process.stdin,"data")
 const m={exports:{}};process.dlopen(m,addon);const applied=m.exports.apply(fs.readFileSync(profile,"utf8"));if(applied.rc!==0){console.log(JSON.stringify({fatal:applied.error}));process.exit(2)}
 const shell=spawn("/bin/bash",["-c",fs.readFileSync(sourceFile,"utf8")],{cwd,env:{HOME:home,PATH:pathEnv,NAME:"cowsay"},stdio:["ignore","pipe","pipe","pipe"]})
-const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data",x=>err.push(x));shell.stdio[3].end(Buffer.from(dataHex,"hex"))
+const out=[],err=[];shell.stdout.on("data",x=>out.push(x));shell.stderr.on("data",x=>err.push(x));shell.stdio[3].on("error",()=>{}).end(Buffer.from(dataHex,"hex"))
 const [exit]=await once(shell,"close");console.log(JSON.stringify({exit,stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString()}))
 `)
     const driver = join(scratch, "driver.ts")
@@ -282,7 +282,7 @@ const run=async (command,approvedCommands=[])=>{
  const source=join(root,"source-"+lease.executionID);writeFileSync(source,lease.executionSource)
  const child=spawn(process.execPath,[fencedScript,addon,profile,source,Buffer.from(lease.shellPrivateInput.data).toString("hex"),cwd,pathEnv,home],{env:{ELECTRON_RUN_AS_NODE:"1"},stdio:["pipe","pipe","pipe"]})
  const out=[];child.stdout.on("data",x=>out.push(x));const err=[];child.stderr.on("data",x=>err.push(x))
- await generation.control({op:"bind",executionID:lease.executionID,pid:child.pid});child.stdin.end("go\n")
+ await generation.control({op:"bind",executionID:lease.executionID,pid:child.pid});child.stdin.on("error",()=>{}).end("go\n")
  await once(child,"close");await generation.control({op:"finish",executionID:lease.executionID})
  const result=JSON.parse(Buffer.concat(out).toString().trim()||JSON.stringify({fatal:Buffer.concat(err).toString()}));assert.equal(result.fatal,undefined,result.fatal)
  return {nodes:lease.nodes.length,...result}

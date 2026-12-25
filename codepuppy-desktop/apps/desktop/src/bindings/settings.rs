@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
+use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
 use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_settings::{
@@ -18,9 +18,9 @@ use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::new_chat::{ModelOption, NewChatModel};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EditorChoice,
-    EndpointKind, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
-    ProblemView, RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView,
-    VersionView, ViewProps as SettingsProps,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
+    RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
+    ViewProps as SettingsProps,
 };
 
 use super::status;
@@ -137,15 +137,10 @@ pub struct WindowSettings {
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
-    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
-    pub keychain: bool,
     pub export: StartedView,
     pub restart: StartedView,
     pub problems: Vec<ProblemView>,
-    pub clearing: bool,
     pub version: VersionView,
-    /// What the window typed into text fields and has not applied.
-    pub text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition and the field it is in.
     pub composing: Option<(SettingsTextField, String)>,
 }
@@ -260,16 +255,13 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         saves: window.saves,
         language: window.language,
         editors,
-        endpoints: settings.endpoints.clone(),
         memory: window.memory,
         capability: window.capability,
         saved_rules: window.saved_rules,
         os_sandbox: window.os_sandbox,
-        keychain: window.keychain,
         export: window.export,
         restart: window.restart,
         problems: window.problems,
-        clearing: window.clearing,
         version: window.version,
         has_wsl: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::Windows,
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health)),
@@ -278,33 +270,8 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         can_try_sounds: window.can_try_sounds,
         shortcuts,
         recording: window.recording,
-        text_drafts: window.text_drafts,
         composing: window.composing,
     }
-}
-
-/// The endpoint patch that turns `current` into the result of `action`: changed endpoints only,
-/// a cleared pin as a blank value. `None` when the action does not edit endpoints.
-fn endpoint_patch(current: &EndpointOverridesV1, action: &SettingsAction) -> Option<EndpointOverridesV1> {
-    let mut next = current.clone();
-    if !action.edit_endpoints(&mut next) {
-        return None;
-    }
-    let mut patch = EndpointOverridesV1::default();
-    for kind in EndpointKind::ALL {
-        let (before, after) = (kind.get(current), kind.get(&next));
-        if before != after {
-            let value = Some(after.cloned().unwrap_or_default());
-            match kind {
-                EndpointKind::Web => patch.web = value,
-                EndpointKind::Platform => patch.platform = value,
-                EndpointKind::Account => patch.account = value,
-                EndpointKind::Cloud => patch.cloud = value,
-                EndpointKind::Mcp => patch.mcp = value,
-            }
-        }
-    }
-    Some(patch)
 }
 
 /// Whether there is a document that nothing can be read from.
@@ -341,13 +308,7 @@ pub fn apply(
             }
             // A window that showed the defaults of a document that is whole by now changes what is stored.
             let base = base.or(published.ui.as_ref());
-            let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) else {
-                return committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)));
-            };
-            match service.patch_endpoints(&patch) {
-                Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-                Err(error) => (SettingsEffect::Refused(error.into()), None),
-            }
+            committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)))
         }
     }
 }
@@ -401,19 +362,6 @@ pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_endpoint_patch_names_only_what_changed_and_clears_with_a_blank() {
-        let current = EndpointOverridesV1 { platform: Some(String::from("https://p.test")), ..Default::default() };
-        let set = SettingsAction::SetEndpoint(EndpointKind::Account, Some(String::from("https://a.test")));
-        assert_eq!(
-            endpoint_patch(&current, &set),
-            Some(EndpointOverridesV1 { account: Some(String::from("https://a.test")), ..Default::default() })
-        );
-        let reset = endpoint_patch(&current, &SettingsAction::ResetEndpoints).unwrap();
-        assert_eq!(reset, EndpointOverridesV1 { platform: Some(String::new()), ..Default::default() });
-        assert_eq!(endpoint_patch(&current, &SettingsAction::SetFontSize(14)), None);
-    }
 
     /// Trying again never helps a damaged document, and it is no matter of this window alone who repairs it.
     #[test]

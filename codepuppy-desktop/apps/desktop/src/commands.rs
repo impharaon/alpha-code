@@ -50,6 +50,8 @@ pub enum CommandRoute {
     /// Look for a newer release of the application.
     CheckForUpdates,
     ExportLogs,
+    /// Ask how much of what this computer keeps is to be cleared.
+    ClearData,
 }
 
 /// The route of `command`.
@@ -96,6 +98,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::FullScreen => CommandRoute::FullScreen,
         Command::CheckForUpdates => CommandRoute::CheckForUpdates,
         Command::ExportLogs => CommandRoute::ExportLogs,
+        Command::ClearData => CommandRoute::ClearData,
     }
 }
 

@@ -47,7 +47,7 @@ use codepuppy_ui::frame::{
 };
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::COMPOSER;
@@ -1364,33 +1364,34 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
     assert_eq!(label_of(&rt, mode).as_deref(), Some("Automations"), "one that is paused asks for nothing");
 }
 
-/// Nothing goes before the user said yes to what goes: Escape and 「取消」 leave everything as it is.
+/// 「清除数据…」 of the menu asks what is to go, on whatever page the window is. Nothing goes before the user said yes
+/// to that: Escape and 「取消」 leave everything as it is.
 #[test]
 fn a_clear_is_asked_about_before_anything_goes() {
     let world = World::new("shell-clear");
     let host = world.start();
-    let mut rt = window(&host, Surface::Settings, WINDOW_SIZE.0);
-    press(&mut rt, SettingsSectionTab::Diagnostics.tab_key());
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
     let is_idle = || matches!(host.clear_phase(), ClearPhase::Idle);
     let (cancel, confirm) = ("app/clear-dialog:cancel", "app/clear-dialog:confirm");
-    for (button, yes) in
-        [("settings/clear-credentials", "Clear and sign out"), ("settings/clear-data", "Delete permanently")]
-    {
-        scroll_to(&mut rt, button);
-        press_only(&mut rt, button);
-        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+    for (level, yes) in [(ClearLevel::Credentials, "Clear and sign out"), (ClearLevel::Data, "Delete permanently")] {
+        ask_to_clear(&mut rt, level);
         assert_eq!(label_of(&rt, confirm).as_deref(), Some(yes));
         press(&mut rt, cancel);
-        assert!(element(&rt, confirm).is_none() && is_idle(), "{button}");
-        press_only(&mut rt, button);
-        until(&mut rt, "the question", |rt| element(rt, confirm).is_some());
+        assert!(element(&rt, confirm).is_none() && is_idle(), "{level:?}");
+        ask_to_clear(&mut rt, level);
         key(&mut rt, Key::Escape, Mods::NONE);
         until(&mut rt, "its end", |rt| element(rt, confirm).is_none());
-        assert!(is_idle(), "{button}");
+        assert!(is_idle(), "{level:?}");
     }
+    // The question what is to go can be left the same way.
+    host.run_command(id_of(&rt), Command::ClearData).unwrap();
+    until(&mut rt, "what is to go", |rt| element(rt, "app/clear-dialog:data").is_some());
+    assert_eq!(label_of(&rt, "app/clear-dialog:credentials").as_deref(), Some("Credentials only"));
+    press(&mut rt, cancel);
+    assert!(element(&rt, "app/clear-dialog:data").is_none() && is_idle());
 
     // What would go is counted meanwhile, and what stays is said with it.
-    press_only(&mut rt, "settings/clear-data");
+    ask_to_clear(&mut rt, ClearLevel::Data);
     until(&mut rt, "how much it is", |rt| says_somewhere(rt, &["This deletes about ", "your project files"]));
     press_only(&mut rt, confirm);
     until(&mut rt, "the clear", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));

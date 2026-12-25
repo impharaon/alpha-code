@@ -27,6 +27,7 @@ use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
@@ -52,6 +53,7 @@ use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
+use codepuppy_workspace::ClearLevel;
 use feature_conversation::COMPOSER;
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
@@ -1505,6 +1507,20 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
         Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
         other => panic!("{key}: {other:?}"),
     }
+}
+
+/// Asks for a clear of `level` as the user does: 「清除数据…」 of the menu, and what is to go. The question whether it
+/// is to go waits for its answer.
+#[track_caller]
+pub fn ask_to_clear(rt: &mut Runtime<WindowShell>, level: ClearLevel) {
+    host_of(rt).run_command(id_of(rt), codepuppy_ui::Command::ClearData).unwrap();
+    let key = match level {
+        ClearLevel::Credentials => CLEAR_CREDENTIALS_KEY,
+        ClearLevel::Data => CLEAR_DATA_KEY,
+    };
+    until(rt, "what is to go", |rt| element(rt, key).is_some());
+    press_only(rt, key);
+    until(rt, "the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
 }
 
 /// Shows `surface` in the window by its tab.

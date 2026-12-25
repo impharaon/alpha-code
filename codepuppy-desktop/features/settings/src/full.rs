@@ -2,19 +2,18 @@
 //! ([`ViewProps`]) and everything a press on them asks for ([`FeatureAction`]). The sections themselves are
 //! in [`crate::sections`], one file each.
 //!
-//! It shows committed values and emits typed field actions; [`FeatureAction::edit_ui`] and
-//! [`FeatureAction::edit_endpoints`] build the candidate the settings domain validates and commits, each
-//! touching only the field it names.
+//! It shows committed values and emits typed field actions; [`FeatureAction::edit_ui`] builds the candidate the
+//! settings domain validates and commits, touching only the field it names.
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1};
+use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
 use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
 use crate::sections::{
-    AlertKind, EndpointKind, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
+    AlertKind, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
     OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
     saving_rows, shortcut_field_key,
 };
@@ -24,12 +23,10 @@ use crate::{DocumentHealth, SettingsSectionTab};
 const RETRY_KEY: &str = "settings/retry";
 const RELOAD: &str = "settings.reload";
 
-/// A field of the page the user types into. Keystrokes and input method events reach the field
-/// that has focus; what is typed stays the window's own draft until it is applied (single-line
-/// fields: Return or the section's apply button) or saved (the memory text).
+/// A text of the page the user types into. Keystrokes and input method events reach the one that has
+/// focus; what is typed stays the window's own draft until it is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SettingsTextField {
-    Endpoint(EndpointKind),
     /// The memory projection; its draft belongs to the memory editor, not to this page.
     Memory,
     /// The user capability document (`config.jsonc`), edited as the text it is.
@@ -37,20 +34,11 @@ pub enum SettingsTextField {
 }
 
 impl SettingsTextField {
-    pub const ALL: [SettingsTextField; 7] = [
-        SettingsTextField::Endpoint(EndpointKind::Web),
-        SettingsTextField::Endpoint(EndpointKind::Platform),
-        SettingsTextField::Endpoint(EndpointKind::Account),
-        SettingsTextField::Endpoint(EndpointKind::Cloud),
-        SettingsTextField::Endpoint(EndpointKind::Mcp),
-        SettingsTextField::Memory,
-        SettingsTextField::Capability,
-    ];
+    pub const ALL: [SettingsTextField; 2] = [SettingsTextField::Memory, SettingsTextField::Capability];
 
     /// Key of the field's text box.
     pub const fn key(self) -> &'static str {
         match self {
-            Self::Endpoint(kind) => kind.key(),
             Self::Memory => "settings/memory-text",
             Self::Capability => "settings/capability-text",
         }
@@ -59,32 +47,6 @@ impl SettingsTextField {
     /// The field whose text box is keyed `key`.
     pub fn from_key(key: &str) -> Option<SettingsTextField> {
         Self::ALL.into_iter().find(|field| field.key() == key)
-    }
-
-    /// Return starts a new line instead of applying the field.
-    pub const fn multiline(self) -> bool {
-        matches!(self, Self::Memory | Self::Capability)
-    }
-
-    /// The value committed for this field, as the field shows it; `None` while it cannot be read.
-    pub fn committed(self, endpoints: Option<&EndpointOverridesV1>) -> Option<String> {
-        match self {
-            Self::Endpoint(kind) => endpoints.map(|endpoints| kind.get(endpoints).cloned().unwrap_or_default()),
-            Self::Memory | Self::Capability => None,
-        }
-    }
-
-    /// Whether a draft of `text` would commit exactly `committed`, so nothing is left to apply.
-    pub fn settled(self, text: &str, committed: &str) -> bool {
-        match self {
-            Self::Endpoint(_) => text.trim() == committed,
-            _ => text == committed,
-        }
-    }
-
-    /// The action applying `text` to this single-line field; `None` for a multiline text.
-    pub fn apply(self, text: String) -> Option<FeatureAction> {
-        (!self.multiline()).then(|| FeatureAction::ApplyText(vec![(self, text)]))
     }
 }
 
@@ -229,8 +191,6 @@ pub struct ViewProps {
     pub language: Locale,
     /// The editors of this computer, and after them the one that is chosen when it is not there any more.
     pub editors: Vec<EditorChoice>,
-    /// The manual endpoints; `None` while the document cannot be read.
-    pub endpoints: Option<EndpointOverridesV1>,
     pub memory: MemoryProjectionView,
     /// The capability document; `None` until it was read, or where no editor of it is connected.
     pub capability: Option<CapabilityDocumentView>,
@@ -238,15 +198,11 @@ pub struct ViewProps {
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
-    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
-    pub keychain: bool,
     /// The export of the logs, and the new start of the engine.
     pub export: StartedView,
     pub restart: StartedView,
     /// What does not work where the window is.
     pub problems: Vec<ProblemView>,
-    /// A clear of stored data runs; no other can start.
-    pub clearing: bool,
     pub version: VersionView,
     /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
     pub has_wsl: bool,
@@ -261,37 +217,18 @@ pub struct ViewProps {
     pub shortcuts: ShortcutReport,
     /// The shortcut this window records, or recorded last.
     pub recording: Option<ShortcutRecording>,
-    /// What the window typed into single-line fields and has not applied yet.
-    pub text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition and the field it is in; shown after the field's
     /// text and not part of it.
     pub composing: Option<(SettingsTextField, String)>,
 }
 
 impl ViewProps {
-    /// The text a single-line field shows: the window's draft, else the committed value.
+    /// The text `field` shows: the window's draft, else what is stored.
     pub fn field_text(&self, field: SettingsTextField) -> Option<String> {
         match field {
-            SettingsTextField::Memory => return Some(self.memory.text.clone()),
-            SettingsTextField::Capability => return self.capability.as_ref().map(|document| document.text.clone()),
-            _ => {}
+            SettingsTextField::Memory => Some(self.memory.text.clone()),
+            SettingsTextField::Capability => self.capability.as_ref().map(|document| document.text.clone()),
         }
-        self.text_drafts.get(&field).cloned().or_else(|| field.committed(self.endpoints.as_ref()))
-    }
-
-    /// Drafts of `fields` that differ from what is committed, in field order.
-    pub(crate) fn pending(
-        &self,
-        fields: impl IntoIterator<Item = SettingsTextField>,
-    ) -> Vec<(SettingsTextField, String)> {
-        fields
-            .into_iter()
-            .filter_map(|field| {
-                let draft = self.text_drafts.get(&field)?;
-                let committed = field.committed(self.endpoints.as_ref())?;
-                (!field.settled(draft, &committed)).then(|| (field, draft.clone()))
-            })
-            .collect()
     }
 
     /// Whether `field` takes typing now.
@@ -302,7 +239,6 @@ impl ViewProps {
             SettingsTextField::Capability => self.capability.as_ref().is_some_and(|document| {
                 matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
             }),
-            SettingsTextField::Endpoint(_) => self.endpoints.is_some(),
         }
     }
 
@@ -346,8 +282,6 @@ pub enum FeatureAction {
     ConfirmMemoryCandidate(String),
     /// The user dismisses the candidate with this identity: it is deleted (ADR-025#workspace).
     DismissMemoryCandidate(String),
-    /// The window's typed text of these single-line fields, applied together.
-    ApplyText(Vec<(SettingsTextField, String)>),
     /// `provider/model`, or empty for automatic.
     SetNewChatModel(String),
     SetNotification(AlertKind, bool),
@@ -355,9 +289,6 @@ pub enum FeatureAction {
     SetSound(AlertKind, String),
     /// Plays the sound that is chosen for this event once.
     TrySound(AlertKind),
-    /// `None` returns the endpoint to its default.
-    SetEndpoint(EndpointKind, Option<String>),
-    ResetEndpoints,
     /// Store this text as the capability document.
     SaveCapability(String),
     /// Take back a call the user allowed for good: it is asked about again from now on.
@@ -371,10 +302,6 @@ pub enum FeatureAction {
     CheckForUpdates,
     /// Puts what the build says of itself on the clipboard.
     CopyVersion,
-    /// Sign out and forget every stored credential.
-    ClearCredentials,
-    /// Remove everything the desktop stored on this computer.
-    ClearData,
     /// Explicit repair: back up the unusable document, then rebuild it.
     Repair,
     /// Reads the settings again.
@@ -384,11 +311,6 @@ pub enum FeatureAction {
 }
 
 impl FeatureAction {
-    /// Applies what is typed into `fields`, if anything is.
-    pub(crate) fn applying(fields: Vec<(SettingsTextField, String)>) -> Option<FeatureAction> {
-        (!fields.is_empty()).then_some(FeatureAction::ApplyText(fields))
-    }
-
     /// The key of the control whose row says how this change went; `None` when the page says it.
     pub fn saving_row(&self) -> Option<&'static str> {
         match self {
@@ -446,14 +368,11 @@ impl FeatureAction {
             | Self::SetLanguage(_)
             | Self::RecordShortcut(_)
             | Self::TrySound(_)
-            | Self::ApplyText(_)
             | Self::SetMemoryMaxItems(_)
             | Self::SaveMemory(_)
             | Self::ReloadMemory
             | Self::ConfirmMemoryCandidate(_)
             | Self::DismissMemoryCandidate(_)
-            | Self::SetEndpoint(..)
-            | Self::ResetEndpoints
             | Self::SaveCapability(_)
             | Self::RevokeRule(_)
             | Self::ExportLogs
@@ -461,43 +380,15 @@ impl FeatureAction {
             | Self::SolveProblem(_)
             | Self::CheckForUpdates
             | Self::CopyVersion
-            | Self::ClearCredentials
-            | Self::ClearData
             | Self::Repair
             | Self::Reload
             | Self::Retry(_) => return false,
         }
         true
     }
-
-    /// Applies this action to the manual endpoints, touching only the endpoint it names. Returns
-    /// false when the action does not edit endpoints. A blank override means the default.
-    pub fn edit_endpoints(&self, endpoints: &mut EndpointOverridesV1) -> bool {
-        match self {
-            Self::SetEndpoint(kind, url) => {
-                *kind.slot(endpoints) = url.as_deref().map(str::trim).filter(|url| !url.is_empty()).map(str::to_owned);
-            }
-            Self::ResetEndpoints => EndpointKind::ALL.into_iter().for_each(|kind| *kind.slot(endpoints) = None),
-            Self::ApplyText(fields) => {
-                let kinds: Option<Vec<(EndpointKind, &String)>> = fields
-                    .iter()
-                    .map(|(field, text)| match field {
-                        SettingsTextField::Endpoint(kind) => Some((*kind, text)),
-                        _ => None,
-                    })
-                    .collect();
-                let Some(kinds) = kinds.filter(|kinds| !kinds.is_empty()) else { return false };
-                for (kind, url) in kinds {
-                    *kind.slot(endpoints) = Some(url.trim()).filter(|url| !url.is_empty()).map(str::to_owned);
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
 }
 
-/// The field's text box: a text input showing the window's draft (or the committed value), or,
+/// The field's text box: a text input showing the window's draft (or what is stored), or,
 /// while the input method composes in it, a text box showing the composition after the text.
 pub(crate) fn text_field(props: &ViewProps, field: SettingsTextField, label: Message, placeholder: Message) -> Node {
     let value = props.field_text(field).unwrap_or_default();

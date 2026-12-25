@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1};
+use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_ui::components::{
     Banner, Button, Component, IconButton, InlineNotice, Mark, NumberStepper, Segmented, Select, SettingRow,
     ShortcutField, Status, StatusMark, Switch,
@@ -77,10 +77,6 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         saves: BTreeMap::new(),
         language: Locale::ZhCn,
         editors: vec![editor("com.microsoft.VSCode", "Visual Studio Code"), editor("com.example.editor", "Example")],
-        endpoints: Some(EndpointOverridesV1 {
-            platform: Some(String::from("https://relay.example.test")),
-            ..Default::default()
-        }),
         memory: MemoryProjectionView {
             status: MemoryProjectionStatus::Synced,
             text: String::from("偏好简洁的中文回答"),
@@ -93,11 +89,9 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         }),
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
-        keychain: false,
         export: StartedView::default(),
         restart: StartedView::default(),
         problems: Vec::new(),
-        clearing: false,
         version: VersionView::default(),
         has_wsl: false,
         last_error: None,
@@ -106,7 +100,6 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         can_try_sounds: true,
         shortcuts,
         recording: None,
-        text_drafts: BTreeMap::new(),
         composing: None,
     }
 }
@@ -175,13 +168,10 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::SetLanguage(_)
         | A::RecordShortcut(_)
         | A::TrySound(_)
-        | A::ApplyText(_)
         | A::SaveMemory(_)
         | A::ReloadMemory
         | A::ConfirmMemoryCandidate(_)
         | A::DismissMemoryCandidate(_)
-        | A::SetEndpoint(..)
-        | A::ResetEndpoints
         | A::SaveCapability(_)
         | A::RevokeRule(_)
         | A::ExportLogs
@@ -189,8 +179,6 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::SolveProblem(_)
         | A::CheckForUpdates
         | A::CopyVersion
-        | A::ClearCredentials
-        | A::ClearData
         | A::Repair
         | A::Reload
         | A::Retry(_) => return None,
@@ -421,7 +409,6 @@ fn a_silenced_sound_cannot_be_rechosen_until_its_switch_is_on() {
 fn landed(props: &ViewProps, action: &FeatureAction) -> ViewProps {
     let mut next = props.clone();
     assert!(action.edit_ui(next.settings.as_mut().unwrap()), "{action:?}");
-    next.text_drafts.clear();
     next
 }
 
@@ -653,52 +640,12 @@ fn a_shortcut_says_what_it_hears_and_what_is_in_its_way() {
     assert_eq!(taken(Command::ChatSearch, "mod+n"), None, "the second one of a new chat");
 }
 
-#[test]
-fn endpoints_show_manual_overrides_and_edit_only_the_named_one() {
-    let mut props = props(SettingsSectionTab::Diagnostics);
-    let tree = view(&props);
-    assert!(matches!(
-        tree.find("settings/endpoints-status"),
-        Some(Node::Alert { message: "settings.endpoints.manual", .. })
-    ));
-    assert!(matches!(
-        tree.find("settings/endpoint-platform"),
-        Some(Node::TextInput { value, .. }) if value == "https://relay.example.test"
-    ));
-    assert!(matches!(tree.find("settings/endpoint-web"), Some(Node::TextInput { value, .. }) if value.is_empty()));
-    assert_eq!(
-        intent_action(&props, UiIntent::Command("settings.endpoints.reset")),
-        Some(FeatureAction::ResetEndpoints)
-    );
-    let base = props.endpoints.clone().unwrap();
-    let mut edited = base.clone();
-    assert!(
-        FeatureAction::SetEndpoint(EndpointKind::Cloud, Some(String::from(" https://cloud.example.test ")))
-            .edit_endpoints(&mut edited)
-    );
-    assert_eq!(edited, EndpointOverridesV1 { cloud: Some(String::from("https://cloud.example.test")), ..base.clone() });
-    assert!(FeatureAction::SetEndpoint(EndpointKind::Platform, Some(String::from("   "))).edit_endpoints(&mut edited));
-    assert_eq!(edited.platform, None, "a blank override means the default");
-    assert!(FeatureAction::ResetEndpoints.edit_endpoints(&mut edited));
-    assert_eq!(edited, EndpointOverridesV1::default());
-    assert!(!FeatureAction::SetMemoryInject(true).edit_endpoints(&mut edited));
-    assert!(!FeatureAction::ResetEndpoints.edit_ui(&mut CodePuppySettings::default()));
-    props.endpoints = Some(EndpointOverridesV1::default());
-    let tree = view(&props);
-    assert!(matches!(
-        tree.find("settings/endpoints-status"),
-        Some(Node::Notice { message: "settings.endpoints.default", .. })
-    ));
-    assert_eq!(intent_action(&props, UiIntent::Command("settings.endpoints.reset")), None);
-}
-
 /// While the document is damaged the rows show the defaults, and a change of them is what it is built anew from.
 #[test]
 fn a_damaged_document_shows_the_defaults_and_each_row_can_be_changed() {
     let mut props = props(SettingsSectionTab::General);
     props.health = DocumentHealth::Corrupt;
     props.settings = Some(CodePuppySettings::default());
-    props.endpoints = None;
     let tree = view(&props);
     let banner = tree.component::<Banner>("settings/health").unwrap();
     assert_eq!(banner.words, ChoiceLabel::from(Message::SettingsHealthCorrupt));
@@ -718,7 +665,6 @@ fn what_cannot_be_used_says_so_and_offers_the_way_out() {
         let mut props = props(SettingsSectionTab::General);
         props.health = health;
         props.settings = None;
-        props.endpoints = None;
         props.last_error = Some(Message::SettingsErrorWriteFailed);
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
@@ -730,15 +676,14 @@ fn what_cannot_be_used_says_so_and_offers_the_way_out() {
         assert_eq!(intent_action(&props, press), Some(action));
         let error = tree.component::<InlineNotice>("settings/error").unwrap();
         assert_eq!(error.words, ChoiceLabel::from(Message::SettingsErrorWriteFailed));
-        for id in
-            ["settings.release-notes", "settings.memory.inject", "settings.keybinds.reset", "settings.endpoints.reset"]
-        {
+        for id in ["settings.release-notes", "settings.memory.inject", "settings.keybinds.reset"] {
             assert_eq!(intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
         }
-        // The clears and the capability document do not depend on the preferences.
+        // The logs and the engine do not depend on the preferences.
         props.section = SettingsSectionTab::Diagnostics;
-        assert!(can_press(&view(&props), "settings/clear-data"));
-        assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
+        assert!(
+            can_press(&view(&props), "settings/logs-export") && can_press(&view(&props), "settings/engine-restart")
+        );
         // The scheme can be picked, and says beside itself that it is not saved.
         props.section = SettingsSectionTab::Appearance;
         let unsaved = |props: &ViewProps| {
@@ -801,49 +746,32 @@ fn each_memory_candidate_can_be_confirmed_or_dismissed_by_its_own_buttons() {
     assert!(view(&props).find("settings/memory-candidates").is_none());
 }
 
+/// The input method's open composition shows in the text it is in, after what is typed there, and is not part of it.
 #[test]
-fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
-    let mut props = props(SettingsSectionTab::Diagnostics);
-    assert!(!can_press(&view(&props), "settings/endpoints-apply"));
-    assert_eq!(intent_action(&props, UiIntent::Command("settings.endpoints.apply")), None);
-    let cloud = SettingsTextField::Endpoint(EndpointKind::Cloud);
-    props.text_drafts.insert(cloud, String::from(" https://c.test "));
-    // A draft equal to the committed value is nothing to apply.
-    props
-        .text_drafts
-        .insert(SettingsTextField::Endpoint(EndpointKind::Platform), String::from("https://relay.example.test "));
-    let tree = view(&props);
-    assert!(
-        matches!(tree.find(cloud.key()), Some(Node::TextInput { value, editable: true, .. }) if value == " https://c.test ")
-    );
-    assert!(can_press(&tree, "settings/endpoints-apply"));
-    // The input method's open composition shows in the focused field and is not part of it.
-    props.composing = Some((cloud, String::from("zi ti")));
-    let tree = view(&props);
+fn what_is_composed_shows_after_the_text_it_is_in() {
+    let mut props = props(SettingsSectionTab::Tools);
+    let (field, typed) = (SettingsTextField::Capability, props.capability.clone().unwrap().text);
+    let shown = |props: &ViewProps| view(props).find(field.key()).cloned();
+    assert!(matches!(shown(&props), Some(Node::TextInput { value, editable: true, .. }) if value == typed));
+    props.composing = Some((field, String::from("zi ti")));
     assert!(matches!(
-        tree.find(cloud.key()),
-        Some(Node::Textbox { value, preedit: Some(preedit), .. }) if value == " https://c.test " && preedit == "zi ti"
+        shown(&props),
+        Some(Node::Textbox { value, preedit: Some(preedit), .. }) if value == typed && preedit == "zi ti"
     ));
-    let apply = intent_action(&props, UiIntent::Command("settings.endpoints.apply")).unwrap();
-    assert_eq!(
-        apply,
-        FeatureAction::ApplyText(vec![(
-            SettingsTextField::Endpoint(EndpointKind::Cloud),
-            String::from(" https://c.test ")
-        )]),
-        "a draft that trims to the committed endpoint is nothing to apply"
-    );
-    let mut endpoints = props.endpoints.clone().unwrap();
-    assert!(apply.edit_endpoints(&mut endpoints));
-    assert_eq!(endpoints.cloud.as_deref(), Some("https://c.test"));
-    assert_eq!(endpoints.platform.as_deref(), Some("https://relay.example.test"));
-    assert!(!apply.edit_ui(&mut CodePuppySettings::default()));
-    assert_eq!(
-        SettingsTextField::from_key("settings/endpoint-cloud"),
-        Some(SettingsTextField::Endpoint(EndpointKind::Cloud))
-    );
+    for field in SettingsTextField::ALL {
+        assert_eq!(SettingsTextField::from_key(field.key()), Some(field));
+    }
     assert_eq!(SettingsTextField::from_key("settings/font-size"), None, "a number field has its text itself");
-    assert_eq!(SettingsTextField::Memory.apply(String::from("x")), None, "the memory text is saved, not applied");
+}
+
+/// 诊断 and 未恢复问题, and nothing after them (`sections-system.tsx`, `DiagnosticsSection`).
+#[test]
+fn the_page_of_the_diagnosis_has_the_two_cards_of_the_released_one() {
+    let page = view(&props(SettingsSectionTab::Diagnostics));
+    let rt = runtime(page, Locale::ZhCn);
+    let headings: Vec<String> =
+        rt.elements().into_iter().filter(|info| info.role == "heading").filter_map(|info| info.text).collect();
+    assert_eq!(headings, ["诊断与恢复", "诊断", "未恢复问题"]);
 }
 
 /// 导出 and 重启, each with how it went in the words under its name (`sections-system.tsx`, `DiagnosticsSection`).
@@ -943,41 +871,6 @@ fn the_page_of_the_runtimes_says_which_build_this_is_and_looks_for_a_newer_one()
     assert_eq!(button(&props, "settings/version-copy").label, Message::AccountMenuCopied.into());
     props.has_wsl = true;
     assert!(view(&props).find("settings/wsl").is_none(), "nothing is known of one that is there");
-}
-
-#[test]
-fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
-    let mut props = props(SettingsSectionTab::Diagnostics);
-    for (key, command, action) in [
-        ("settings/clear-credentials", "settings.clear.credentials", FeatureAction::ClearCredentials),
-        ("settings/clear-data", "settings.clear.data", FeatureAction::ClearData),
-    ] {
-        props.clearing = false;
-        let page = view(&props);
-        let button = page.component::<Button>(key).unwrap();
-        assert_eq!((button.press, button.is_usable()), (Some(UiIntent::Command(command)), true));
-        assert_eq!(intent_action(&props, UiIntent::Command(command)), Some(action));
-        props.clearing = true;
-        assert!(!can_press(&view(&props), key), "{key}");
-        assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{key}");
-    }
-    assert!(view(&props).find("settings/clear-keeps-key").is_none(), "there is no such entry on this system");
-    let page = view(&ViewProps { clearing: false, keychain: true, ..props });
-    assert!(matches!(
-        page.find("settings/clear-keeps-key"),
-        Some(Node::Notice { message, .. }) if *message == Message::SettingsClearKeepsKey.key()
-    ));
-    let mut rt = runtime(page, Locale::ZhCn);
-    let named = |key| element(&rt, key).label;
-    assert_eq!(named("settings/clear-credentials").as_deref(), Some("清除登录凭据"));
-    assert_eq!(named("settings/clear-data").as_deref(), Some("重置本地应用数据"));
-    let (x, y) = rt.find("settings/clear-data").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    assert_eq!(rt.state.intents, [UiIntent::Command("settings.clear.data")]);
 }
 
 #[test]

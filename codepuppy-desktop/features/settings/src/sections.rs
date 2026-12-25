@@ -18,7 +18,7 @@ mod runtimes;
 mod shortcuts;
 mod tools;
 
-pub use diagnostics::{EndpointKind, ProblemView, StartedView};
+pub use diagnostics::{ProblemView, StartedView};
 pub use general::GeneralToggle;
 pub(crate) use general::{FOLLOWUP_KEY, FONT_SIZE_KEY, LANGUAGE_KEY, OPEN_FILES_WITH_KEY};
 pub use memory::MEMORY_MAX_ITEMS;

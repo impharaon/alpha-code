@@ -2668,7 +2668,7 @@ mod tests {
         let answers = silence(&host, &[&gone]);
         ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_1", &gone);
         until(&host, "nobody looks", || looks(&host) == 1);
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, crate::application::ClearLevel::Data).unwrap();
         let is_running = || matches!(host.clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. });
         until(&host, "it waits for the folder", || !is_running());
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());

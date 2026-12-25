@@ -69,7 +69,7 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key, list_item_key};
-use codepuppy_workspace::{ClearAbortReason, ClearPhase};
+use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_customization::{OPTIONS_SAVE, option_input};
@@ -766,12 +766,8 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     let is_noted = || !world.agreed().ends_with(" []");
     assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
 
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-diagnostics");
     let clear = |rt: &mut Runtime<WindowShell>| {
-        scroll_to(rt, "settings/clear-credentials");
-        press_only(rt, "settings/clear-credentials");
-        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(rt, ClearLevel::Credentials);
         press_only(rt, "app/clear-dialog:confirm");
         until(rt, "the end of the clear", |rt| {
             let phase = host_of(rt).clear_phase();
@@ -1118,10 +1114,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     go(&mut rt, Surface::Workspace);
     let first = terminal(&mut rt);
     assert!(runs(first) && runs(second));
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-diagnostics");
-    press_only(&mut rt, "settings/clear-data");
-    until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+    ask_to_clear(&mut rt, ClearLevel::Data);
     press_only(&mut rt, "app/clear-dialog:confirm");
     until(&mut rt, "the reset", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
     assert!(!runs(first) && !runs(second), "no terminal is left");

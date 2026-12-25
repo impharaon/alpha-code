@@ -1487,7 +1487,7 @@ mod with_the_engine_of_this_repository {
     use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
     use codepuppy_engine::{ConnectorState, ManagedNodeRuntime};
     use codepuppy_ui::host::{Env, Runtime};
-    use codepuppy_workspace::ClearPhase;
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
     use feature_conversation::COMPOSER;
     use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input};
     use serde_json::json;
@@ -1697,12 +1697,8 @@ mod with_the_engine_of_this_repository {
         }
 
         let (host, mut rt) = start();
-        go(&mut rt, Surface::Settings);
-        press(&mut rt, "settings/tab-diagnostics");
         assert_eq!(sign_ins(), "2");
-        scroll_to(&mut rt, "settings/clear-credentials");
-        press_only(&mut rt, "settings/clear-credentials");
-        until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(&mut rt, ClearLevel::Credentials);
         press_only(&mut rt, "app/clear-dialog:confirm");
         until_within(&mut rt, ENGINE_PATIENCE, "the end of the clear", |rt| {
             matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })

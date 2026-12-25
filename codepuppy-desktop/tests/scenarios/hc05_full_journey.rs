@@ -35,7 +35,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallTool};
 use codepuppy_ui::host::{A11yRole, Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key, list_item_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{ATTACH, ATTACHMENT_INPUT, COMPOSER};
 use packages::{pid, repo};
@@ -359,10 +359,7 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         let review = r#"{"kind":"code-review"}"#;
         let late = scope.spawn(move || cloud_tool(&answers, epoch, session, CloudCallTool::CloudDispatch, review));
         held.wait_entered(1);
-        go(rt, Surface::Settings);
-        press(rt, "settings/tab-diagnostics");
-        press_only(rt, "settings/clear-data");
-        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(rt, ClearLevel::Data);
         press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());

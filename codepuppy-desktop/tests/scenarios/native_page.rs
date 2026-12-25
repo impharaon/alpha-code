@@ -425,9 +425,9 @@ impl App<'_> {
             "gone" => self.goes_back_to_a_deleted_chat(),
             "clear-credentials" | "clear-data" => {
                 go(&mut self.rt, Surface::Settings);
-                self.press(&format!("settings/{page}"));
-                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
-                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+                let is_all = page == "clear-data";
+                ask_to_clear(&mut self.rt, if is_all { ClearLevel::Data } else { ClearLevel::Credentials });
+                self.until("how much it is", |rt| !is_all || says(rt, "将删除约"));
             }
             "tooltip" => {
                 let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();

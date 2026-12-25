@@ -3145,7 +3145,7 @@ mod tests {
         press_only(&mut rt, &action_list_key("customization/catalog", 0, "install"));
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
 
-        host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         let pressed = std::time::Instant::now();
         until(&mut rt, "the clear goes on", |rt| {
             let phase = host(rt).clear_phase();

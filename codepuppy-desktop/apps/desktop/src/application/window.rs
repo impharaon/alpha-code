@@ -303,6 +303,7 @@ impl DesktopHost {
             CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
             CommandRoute::CheckForUpdates => return self.core.borrow_mut().ask_for_updates(window),
             CommandRoute::ExportLogs => return self.core.borrow_mut().export_logs(window),
+            CommandRoute::ClearData => return self.core.borrow_mut().ask_what_to_clear(window),
         }
         Ok(())
     }

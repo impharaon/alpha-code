@@ -50,11 +50,12 @@ pub enum Command {
     FullScreen,
     CheckForUpdates,
     ExportLogs,
+    ClearData,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 37] = [
+    pub const ALL: [Command; 38] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -92,6 +93,7 @@ impl Command {
         Command::FullScreen,
         Command::CheckForUpdates,
         Command::ExportLogs,
+        Command::ClearData,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -134,6 +136,7 @@ impl Command {
             Self::FullScreen => "view.toggleFullscreen",
             Self::CheckForUpdates => "app.checkForUpdates",
             Self::ExportLogs => "logs.export",
+            Self::ClearData => "data.clear",
         }
     }
 
@@ -192,7 +195,8 @@ impl Command {
             | Self::GoBack
             | Self::GoForward
             | Self::CheckForUpdates
-            | Self::ExportLogs => "",
+            | Self::ExportLogs
+            | Self::ClearData => "",
         }
     }
 
@@ -236,6 +240,7 @@ impl Command {
             Self::FullScreen => Message::CommandFullScreen,
             Self::CheckForUpdates => Message::CommandCheckForUpdates,
             Self::ExportLogs => Message::CommandExportLogs,
+            Self::ClearData => Message::CommandDataClear,
         }
     }
 }
@@ -451,12 +456,14 @@ pub enum DesktopMenu {
     Application,
     File,
     View,
+    /// What this computer keeps.
+    Data,
     /// macOS has what is in it in the menu of the application.
     Help,
 }
 
 impl DesktopMenu {
-    pub const ALL: [DesktopMenu; 4] = [Self::Application, Self::File, Self::View, Self::Help];
+    pub const ALL: [DesktopMenu; 5] = [Self::Application, Self::File, Self::View, Self::Data, Self::Help];
 
     /// What the menu offers on `platform`, in order. macOS keeps the settings in the application
     /// menu, the others list them with the pages.
@@ -467,6 +474,7 @@ impl DesktopMenu {
             }
             (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
             (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],
+            (Self::Data, _) => &[Command::ClearData],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
@@ -507,6 +515,7 @@ impl DesktopMenu {
             Self::Application => None,
             Self::File => Some("File"),
             Self::View => Some("View"),
+            Self::Data => Some("Data"),
             Self::Help => Some("Help"),
         }
     }
@@ -578,6 +587,7 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
             b"Edit" => Some(Message::MenuEdit),
             b"View" => Some(Message::MenuView),
             b"Window" => Some(Message::MenuWindow),
+            b"Data" => Some(Message::MenuData),
             b"Help" => Some(Message::MenuHelp),
             _ => None,
         },
@@ -851,6 +861,7 @@ mod tests {
                 Command::ZoomIn,
                 Command::ZoomOut,
                 Command::FullScreen,
+                Command::ClearData,
             ] {
                 assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
             }
@@ -897,8 +908,8 @@ mod tests {
     fn the_menus_and_their_standard_entries_are_named_in_chinese() {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let named = |label| menu_label(label).map(|message| zh.text(message));
-        let menus = ["File", "Edit", "View", "Window", "Help"].map(|name| named(Label::Menu(name)));
-        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口"), Some("帮助")]);
+        let menus = ["File", "Edit", "View", "Data", "Window", "Help"].map(|name| named(Label::Menu(name)));
+        assert_eq!(menus, ["文件", "编辑", "视图", "数据", "窗口", "帮助"].map(Some));
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
         assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);

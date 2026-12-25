@@ -36,7 +36,7 @@ use codepuppy_settings::DocumentState;
 use codepuppy_ui::components::{Component, SaveStatus, SettingRow, palette_row_key};
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, ThemeChoice};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use support::*;
@@ -302,7 +302,7 @@ fn a_clear_of_all_data_sets_the_language_back() {
     let mut rt = window(&host);
     choose(&mut rt, "settings/language", 0);
     assert_eq!(host.window(id_of(&rt)).unwrap().locale, Locale::ZhCn);
-    host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
     until(&mut rt, "the clear", |_| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     assert_eq!(host.window(id_of(&rt)).unwrap().locale, Locale::EnUs);
     assert_eq!(host.app_state().unwrap().state().language, None);

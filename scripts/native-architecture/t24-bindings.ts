@@ -222,7 +222,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));',
       ],
     },
-    seen: ["settings/clear-data", "ClearData", "allow-once"],
+    seen: ["ask_to_clear", "ClearLevel::Data", "allow-once"],
     says: { gap: "对话框" },
   },
   "boot.recovery": {
@@ -727,12 +727,12 @@ export const IPC: Record<string, Binding> = {
     unserved: 1,
     proof: {
       says: [
-        'press_only(&mut rt, "settings/clear-data");',
+        'ask_to_clear(&mut rt, ClearLevel::Data);',
         '"no terminal is left"',
         "assert!(!composition.layout.path(LayoutKey::Settings).exists());",
       ],
     },
-    seen: ["ClearLevel", "ClearData", "settings/clear-data", "settings/clear-credentials"],
+    seen: ["ClearLevel"],
     absent: ["storage_usage"],
     says: { gap: "清空数据根" },
     published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
@@ -969,12 +969,12 @@ export const COMMANDS: Record<string, Binding> = {
     action: "press_clear",
     proof: {
       says: [
-        'press_only(&mut rt, "settings/clear-data");',
+        'ask_to_clear(&mut rt, ClearLevel::Data);',
         "ClearPhase::Completed { .. }",
         "assert_eq!(host.presented(id_of(&other)).unwrap().font_size, 14);",
       ],
     },
-    seen: ["ClearData", "begin_clear", "settings/clear-data"],
+    seen: ["ClearLevel::Data", "begin_clear"],
     says: { gap: "清完应用不退出" },
     published: /^label:清除数据/,
   },
@@ -1080,8 +1080,8 @@ export const CALLBACKS: Record<string, Binding> = {
   },
   "data-wipe": {
     action: "DataRootWiper",
-    proof: { says: ["host.settings_action(window, SettingsAction::ClearData).unwrap();", "assert_eq!(entries(), 0);"] },
-    seen: ["ClearLevel", "ClearData"],
+    proof: { says: ["host.clear_as_asked(window, ClearLevel::Data).unwrap();", "assert_eq!(entries(), 0);"] },
+    seen: ["ClearLevel"],
     says: { gap: "停不下来" },
     published: /(?!)/,
   },

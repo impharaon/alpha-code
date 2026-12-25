@@ -34,7 +34,7 @@ use codepuppy_workspace::{
 };
 use feature_conversation::COMPOSER;
 use feature_models::DRAFT_KEY;
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction, SettingsSectionTab};
+use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use fixtures::*;
 use serde_json::json;
 use support::*;
@@ -93,11 +93,6 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         press(&mut rt2, edit2);
     }
     press_only(&mut rt1, "settings/tab-diagnostics");
-    host.settings_action(
-        id1,
-        SettingsAction::SetEndpoint(EndpointKind::Cloud, Some("https://manual-cloud.test".into())),
-    )
-    .unwrap();
     press(&mut rt2, "settings/sound-agent-enabled");
     host.flush_settings();
 
@@ -116,7 +111,6 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     assert_eq!(ui.notifications.agent, !before.notifications.agent);
     assert_eq!(ui.notifications.errors, !before.notifications.errors);
     assert_eq!(ui.sounds.agent_enabled, !before.sounds.agent_enabled);
-    assert_eq!(after.endpoints.clone().unwrap().cloud.as_deref(), Some("https://manual-cloud.test"));
     // The section a window shows is that window's own.
     assert_eq!(
         (host.settings_section(id1), host.settings_section(id2)),
@@ -133,7 +127,6 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     let restarted = start(&composition, &gateway, Extras::none());
     let reread = restarted.settings_snapshot();
     assert_eq!(reread.ui, after.ui);
-    assert_eq!(reread.endpoints, after.endpoints);
 }
 
 #[test]
@@ -417,7 +410,7 @@ fn every_built_in_sound_is_offered_and_choosing_one_saves_it() {
 }
 
 #[test]
-fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_windows_until_applied() {
+fn text_typed_into_the_settings_with_keys_and_the_input_method_stays_the_windows_until_it_is_saved() {
     let root = TempRoot::new("w1-typing", BuildChannel::Dev);
     let composition = sealed_composition(&root);
     let gateway = Arc::new(ScriptedGateway::default());
@@ -426,57 +419,40 @@ fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_wind
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
-    const ADDRESS: &str = "settings/endpoint-web";
-    press(&mut rt1, "settings/tab-diagnostics");
-    press(&mut rt2, "settings/tab-diagnostics");
-    let stored = || host.settings_snapshot().endpoints.unwrap().web;
-    let committed = field(&host, id1, ADDRESS).0;
+    const TEXT: &str = "settings/capability-text";
+    const SAVE: &str = "settings/capability-save";
+    press(&mut rt1, "settings/tab-tools");
+    press(&mut rt2, "settings/tab-tools");
+    let stored = || fs::read_to_string(composition.layout.path(LayoutKey::Config)).ok();
+    let (at_first, committed) = (stored(), field(&host, id1, TEXT).0);
 
-    // Window 1 clears the field with Backspace and types an address, part of it through the input method.
-    press(&mut rt1, ADDRESS);
-    assert_eq!(focused(&rt1).as_deref(), Some(ADDRESS), "a press focuses the field");
+    // Window 1 clears the text with Backspace and types another, part of it through the input method.
+    press(&mut rt1, TEXT);
+    assert_eq!(focused(&rt1).as_deref(), Some(TEXT), "a press focuses the field");
     for _ in committed.chars() {
         key(&mut rt1, Key::Backspace, Mods::NONE);
     }
-    type_text(&mut rt1, "https://a.test/");
+    type_text(&mut rt1, "{} // ");
     ime(&mut rt1, Ime::Preedit(String::from("song ti"), Some((7, 7)), Vec::new()));
-    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/"), Some(String::from("song ti"))));
-    assert_eq!(focused(&rt1).as_deref(), Some(ADDRESS), "the composition keeps the focus");
+    assert_eq!(field(&host, id1, TEXT), (String::from("{} // "), Some(String::from("song ti"))));
+    assert_eq!(focused(&rt1).as_deref(), Some(TEXT), "the composition keeps the focus");
     ime(&mut rt1, Ime::Commit(String::from("宋体")));
-    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/宋体"), None));
-    // Typing is the window's own: nothing is written and window 2 shows the committed value.
-    assert_eq!(stored(), None);
+    assert_eq!(field(&host, id1, TEXT), (String::from("{} // 宋体"), None));
+    // Typing is the window's own: nothing is written and window 2 shows what is stored.
+    assert_eq!(stored(), at_first);
     refresh(&mut rt2);
-    assert_eq!(field(&host, id2, ADDRESS), (committed.clone(), None));
-    assert!(!element(&rt1, "settings/endpoints-apply").unwrap().disabled);
-    assert!(element(&rt2, "settings/endpoints-apply").unwrap().disabled);
+    assert_eq!(field(&host, id2, TEXT), (committed, None));
+    assert!(!element(&rt1, SAVE).unwrap().disabled && element(&rt2, SAVE).unwrap().disabled);
 
-    // Return applies the field; every window then shows the committed value.
+    // Return starts a new line, and Save writes the text; every window then shows it.
     key(&mut rt1, Key::Enter, Mods::NONE);
-    assert_eq!(stored().as_deref(), Some("https://a.test/宋体"));
+    press(&mut rt1, SAVE);
+    assert_eq!(stored().as_deref(), Some("{} // 宋体\n"));
     refresh(&mut rt2);
-    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/宋体"), None));
-    assert_eq!(field(&host, id2, ADDRESS), (String::from("https://a.test/宋体"), None));
-    assert!(element(&rt1, "settings/endpoints-apply").unwrap().disabled);
-
-    // Another field takes its text the same way and the Apply button submits it. A value the
-    // settings domain refuses is shown as refused and stays typed, so it can be corrected.
-    const PLATFORM: &str = "settings/endpoint-platform";
-    let platform = || host.settings_snapshot().endpoints.unwrap().platform;
-    press(&mut rt2, PLATFORM);
-    type_text(&mut rt2, "zed");
-    press(&mut rt2, "settings/endpoints-apply");
-    assert!(matches!(node(&host, id2, "settings/error"), Node::Component(Component::InlineNotice(_))));
-    assert_eq!(field(&host, id2, PLATFORM), (String::from("zed"), None));
-    assert_eq!(platform(), None);
-    press(&mut rt2, PLATFORM);
-    for _ in "zed".chars() {
-        key(&mut rt2, Key::Backspace, Mods::NONE);
+    for id in [id1, id2] {
+        assert_eq!(field(&host, id, TEXT), (String::from("{} // 宋体\n"), None));
     }
-    type_text(&mut rt2, "https://b.test");
-    press(&mut rt2, "settings/endpoints-apply");
-    assert_eq!(platform().as_deref(), Some("https://b.test"));
-    assert!(host.page(id2).unwrap().find("settings/error").is_none());
+    assert!(element(&rt1, SAVE).unwrap().disabled);
 
     // In the memory editor Return starts a new line, and Save writes the text.
     press(&mut rt1, "settings/tab-memory");

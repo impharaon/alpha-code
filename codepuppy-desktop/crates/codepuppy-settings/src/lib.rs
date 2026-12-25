@@ -7,7 +7,6 @@
 
 mod capability;
 mod document;
-mod endpoints;
 mod jsonc;
 mod merge;
 mod service;
@@ -22,7 +21,6 @@ pub use capability::{
 pub use document::{
     RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
-pub use endpoints::{InvalidEndpoint, MAX_ENDPOINT_BYTES, apply_endpoint_patch, normalize_endpoint};
 pub use merge::rebase;
 pub use service::{SettingsReadError, SettingsService};
 pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, validate_ui};
@@ -88,9 +86,6 @@ pub enum Command {
     /// Exactly one `desktop` field.
     PatchDesktopField(DesktopFieldPatch),
     PatchUpdater(UpdaterPersistentStateV1),
-    /// An explicit user edit of the pinned endpoints: absent fields are kept, blank fields clear
-    /// their pin, present fields must be `http`/`https` origins.
-    PatchEndpoints(EndpointOverridesV1),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

@@ -203,7 +203,8 @@ impl DesktopHost {
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
-                Some(DialogPress::Clear(level)) => self.core.borrow_mut().clear_as_asked(window, level),
+                Some(DialogPress::AskToClear(level)) => self.core.borrow_mut().ask_to_clear(window, level),
+                Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
                 Some(DialogPress::ClearNothing) => self.core.borrow_mut().clear_nothing(window),
                 None => Ok(()),
             },

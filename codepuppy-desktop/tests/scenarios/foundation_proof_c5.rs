@@ -88,7 +88,7 @@ use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
 use sockets::*;
@@ -1187,8 +1187,12 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
     let window = desk.open(Surface::Models);
     desk.settle();
     let platform_at = |desk: &mut Desk, model: &Model| {
-        let action = SettingsAction::SetEndpoint(EndpointKind::Platform, Some(model.origin()));
-        desk.host.settings_action(desk.id(window), action).unwrap();
+        let settings = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+        let stored = std::fs::read(&settings).ok().map(|stored| serde_json::from_slice(&stored).unwrap());
+        let mut document: serde_json::Value = stored.unwrap_or_else(|| json!({ "v": 1, "ui": {} }));
+        document["endpoints"] = json!({ "platform": model.origin() });
+        write(&settings, document.to_string().as_bytes());
+        desk.host.settings_action(desk.id(window), SettingsAction::Reload).unwrap();
         desk.until("the endpoint", |desk| desk.host.pending_settings_writes() == 0);
         assert_eq!(desk.host.resolve_endpoints().unwrap().preferred.platform.as_str(), model.origin());
     };

@@ -308,8 +308,6 @@ messages! {
     SettingsGroupInterface = "settings.group.interface" { zh: "界面", en: "Interface" }
     SettingsGroupNotifications = "settings.group.notifications" { zh: "系统通知", en: "System notifications" }
     SettingsGroupSounds = "settings.group.sounds" { zh: "提示音", en: "Sounds" }
-    SettingsGroupLocalData = "settings.group.local-data" { zh: "本机数据", en: "Data on this computer" }
-    SettingsGroupEndpoints = "settings.group.endpoints" { zh: "服务地址", en: "Service endpoints" }
     SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示版本说明", en: "Show release notes after updates" }
     SettingsShowCustomAgents = "settings.show-custom-agents" { zh: "显示自定义助手", en: "Show custom agents" }
     SettingsShowCustomAgentsHint = "settings.show-custom-agents.hint" {
@@ -375,22 +373,16 @@ messages! {
         zh: "收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响",
         en: "A folder you take back is closed from the next turn and in new terminals. What is running keeps it."
     }
-    SettingsEndpointsIntro = "settings.endpoints.intro" {
-        zh: "手动服务地址仅用于排查问题；留空即使用默认地址",
-        en: "Manual endpoints are for troubleshooting only. Leave one blank to use its default."
+    SettingsClearTitle = "settings.clear.title" { zh: "清除数据", en: "Clear data" }
+    SettingsClearDetail = "settings.clear.detail" {
+        zh: "选择清除级别\n\n仅凭证:删除登录 token 与全部密钥并登出,会话数据保留。\n全部数据:删除本应用产生的全部数据(为卸载做准备)。",
+        en: "Choose what to clear\n\nCredentials only: deletes your sign-in and every key and signs you out. Your chats are kept.\nAll data: deletes everything this app has stored, before you uninstall it."
     }
-    SettingsEndpointWeb = "settings.endpoint.web" { zh: "官网地址", en: "Website endpoint" }
-    SettingsEndpointPlatform = "settings.endpoint.platform" { zh: "平台地址", en: "Platform endpoint" }
-    SettingsEndpointAccount = "settings.endpoint.account" { zh: "账户服务地址", en: "Account endpoint" }
-    SettingsEndpointCloud = "settings.endpoint.cloud" { zh: "云服务地址", en: "Cloud endpoint" }
-    SettingsEndpointMcp = "settings.endpoint.mcp" { zh: "工具服务地址", en: "Tool service endpoint" }
-    SettingsEndpointDefault = "settings.endpoint.default" { zh: "默认地址", en: "Default" }
-    SettingsEndpointsManual = "settings.endpoints.manual" { zh: "正在使用手动服务地址", en: "Manual endpoints are in use" }
-    SettingsEndpointsDefault = "settings.endpoints.default" { zh: "正在使用默认服务地址", en: "Default endpoints are in use" }
-    SettingsEndpointsReset = "settings.endpoints.reset" { zh: "恢复默认地址", en: "Restore default endpoints" }
-    SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
-    SettingsClearCredentials = "settings.clear.credentials" { zh: "清除登录凭据", en: "Clear sign-in credentials" }
-    SettingsClearData = "settings.clear.data" { zh: "重置本地应用数据", en: "Reset local app data" }
+    SettingsClearCredentialsOnly = "settings.clear.credentials.only" {
+        zh: "仅凭证(登出并删除密钥)",
+        en: "Credentials only"
+    }
+    SettingsClearAllData = "settings.clear.data.everything" { zh: "全部数据(为卸载做准备)…", en: "All data…" }
     SettingsClearNotStarted = "settings.clear.not-started" {
         zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
         en: "Something is still running, so nothing was cleared. Try again shortly."
@@ -1479,6 +1471,7 @@ messages! {
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
     CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
     CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
+    CommandDataClear = "command.data.clear" { zh: "清除数据…", en: "Clear Data…" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1489,6 +1482,7 @@ messages! {
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
+    MenuData = "menu.data" { zh: "数据", en: "Data" }
     MenuHelp = "menu.help" { zh: "帮助", en: "Help" }
     MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
     MenuServices = "menu.app.services" { zh: "服务", en: "Services" }
@@ -2233,8 +2227,6 @@ mod tests {
             (Message::CustomizationConnectorHealthy, "连接正常", "Connection healthy"),
             (Message::CustomizationConnectorFailed, "连接失败", "Connection failed"),
             (Message::AutomationCloudProgress, "云端执行进度", "Cloud task progress"),
-            (Message::SettingsClearCredentials, "清除登录凭据", "Clear sign-in credentials"),
-            (Message::SettingsClearData, "重置本地应用数据", "Reset local app data"),
             (Message::SettingsCapabilityLabel, "引擎与扩展能力配置", "Engine and capability configuration"),
             (Message::SettingsCapabilityApply, "保存能力配置", "Save capability configuration"),
         ] {

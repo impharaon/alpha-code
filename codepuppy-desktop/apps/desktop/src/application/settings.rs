@@ -324,13 +324,10 @@ impl HostCore {
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
-            keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             export: settings_binding::export_view(diagnosis.export(), diagnosis.downloads(), &catalog),
             restart: settings_binding::restart_view(diagnosis.restart()),
             problems: self.problem_views(state),
-            clearing: self.data_clear.is_running(),
             version: version_view(&catalog, state.parts.account().has_copied()),
-            text_drafts: part.text_drafts.clone(),
             composing: part.composing.clone(),
         };
         settings_binding::props(settings, window)
@@ -512,11 +509,6 @@ impl HostCore {
                 WriteEffect::Committed { .. } => {
                     // An older edit landing after a newer one was refused does not answer for it.
                     part.refused.committed(seq);
-                    // A typed value that is now the committed one is no longer a draft.
-                    let endpoints = published.endpoints.as_ref();
-                    part.text_drafts.retain(|field, draft| {
-                        field.committed(endpoints).is_none_or(|committed| !field.settled(draft, &committed))
-                    });
                     is_saved = picked.is_some();
                     // The window now shows its own commit; its next edit is based on it.
                     self.windows.settings_shown(window, &published.ui);
@@ -817,10 +809,6 @@ impl DesktopHost {
         };
         match action {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
-            Some(SettingsAction::ClearCredentials) => {
-                self.core.borrow_mut().ask_to_clear(window, ClearLevel::Credentials)
-            }
-            Some(SettingsAction::ClearData) => self.core.borrow_mut().ask_to_clear(window, ClearLevel::Data),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }
@@ -833,7 +821,7 @@ impl DesktopHost {
 
     /// Forwards a settings page action: the section stays in the window, the memory
     /// text and the memory candidates go to the memory worker, the capability document to its own
-    /// editor, a clear to its own use case, everything else to the settings writer.
+    /// editor, everything else to the settings writer.
     pub fn settings_action(&self, window: WindowId, action: SettingsAction) -> Result<(), HostError> {
         let action = match action {
             SettingsAction::SaveMemory(text) => {
@@ -866,14 +854,6 @@ impl DesktopHost {
                 return self.core.borrow_mut().ask_for_updates(window);
             }
             SettingsAction::CopyVersion => return self.copy_version(window),
-            SettingsAction::ClearCredentials => {
-                self.is_open(window)?;
-                return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);
-            }
-            SettingsAction::ClearData => {
-                self.is_open(window)?;
-                return self.core.borrow_mut().press_clear(window, ClearLevel::Data);
-            }
             other => other,
         };
         let mut guard = self.core.borrow_mut();
@@ -960,7 +940,6 @@ mod tests {
     use codepuppy_session::{ControlFailure, EngineControl, HistorySnapshot, ReconcileOutcome};
     use codepuppy_settings::CapabilityConfigPorts;
     use codepuppy_ui::Node;
-    use codepuppy_ui::components::Button;
     use codepuppy_workspace::MemoryPorts;
 
     use super::*;
@@ -1208,12 +1187,6 @@ mod tests {
         host.page(window).unwrap().find(key).cloned()
     }
 
-    fn is_off(host: &DesktopHost, window: WindowId, key: &str) -> bool {
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Diagnostics)).unwrap();
-        let page = host.page(window).unwrap();
-        !page.component::<Button>(key).unwrap_or_else(|| panic!("{key} is no button")).is_usable()
-    }
-
     #[test]
     fn a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller() {
         let root = Root::new("data-clear");
@@ -1228,17 +1201,11 @@ mod tests {
         let used = lazy.request_blocking(LeaseOwner::Window { id: other }, EngineDemand::user("test")).unwrap();
         assert_eq!(engine.started(), 1);
 
-        // The terminals have not ended yet: the press has returned, every window says that a clear runs,
-        // and nothing is removed.
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        // The terminals have not ended yet: the press has returned and nothing is removed.
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         assert!(matches!(host.clear_phase(), ClearPhase::Quiescing { level: ClearLevel::Data, .. }));
         host.poll_background();
-        for window in [window, other] {
-            assert!(
-                is_off(&host, window, "settings/clear-data") && is_off(&host, window, "settings/clear-credentials")
-            );
-        }
-        assert!(host.settings_action(other, SettingsAction::ClearData).is_err(), "one clear at a time");
+        assert!(host.clear_as_asked(other, ClearLevel::Data).is_err(), "one clear at a time");
         assert_eq!(root.is_filled(), Some(true));
 
         tell.send(()).unwrap();
@@ -1251,8 +1218,7 @@ mod tests {
         assert!(!waited.is_empty() && !waited.contains(&std::thread::current().id()), "not waited for in a frame");
         assert_eq!(root.is_filled(), Some(false), "nothing is left of the user");
         assert_eq!((host.job_error(window), host.job_error(other)), (None, None));
-        // The page is ready for the next one, and an engine starts again when it is needed.
-        assert!(!is_off(&host, window, "settings/clear-data"));
+        // An engine starts again when it is needed.
         drop(used);
         lazy.give_back(lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test")).unwrap());
         assert_eq!(engine.started(), 2);
@@ -1267,7 +1233,7 @@ mod tests {
         let (host, _) = clearing_host(&root, &terminals, &engine);
         let [window, other] = [(); 2].map(|()| host.open_window(Surface::Settings).window());
         let unsaved = host.settings_snapshot().ui.map(|ui| ui.value);
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         while !matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
             host.poll_background();
         }
@@ -1295,7 +1261,7 @@ mod tests {
         host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
         lazy.give_back(lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test")).unwrap());
 
-        host.settings_action(window, SettingsAction::ClearCredentials).unwrap();
+        host.clear_as_asked(window, ClearLevel::Credentials).unwrap();
         host.flush_background();
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { level: ClearLevel::Credentials, .. }));
         assert_eq!(engine.stopped(), 1, "an engine works for the account that was signed in");
@@ -1313,15 +1279,15 @@ mod tests {
             let terminals = Arc::new(Terminals { left: usize::from(stays), until_told, ..Terminals::default() });
             let (host, _) = clearing_host(&root, &terminals, &Idle::default());
             let window = host.open_window(Surface::Settings).window();
-            host.settings_action(window, SettingsAction::ClearData).unwrap();
+            host.clear_as_asked(window, ClearLevel::Data).unwrap();
             host.flush_background();
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
             let not_started = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
             assert_eq!(host.job_error(window), Some(if stays { not_started } else { HostError::Interrupted }));
             assert_eq!(root.is_filled(), Some(true), "nothing goes while something may still write");
-            assert!(!is_off(&host, window, "settings/clear-data"), "it can be tried again");
             if !stays {
-                host.settings_action(window, SettingsAction::ClearData).unwrap();
+                // It can be tried again.
+                host.clear_as_asked(window, ClearLevel::Data).unwrap();
                 host.flush_background();
                 assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
                 assert_eq!(root.is_filled(), Some(false), "without starting the application again");
@@ -1356,7 +1322,7 @@ mod tests {
                 host.poll_background();
             }
         };
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         // The clear may look at the terminals more than once before it wipes, and does as it begins to.
         for looks in 1.. {
             until(&|| terminals.shutdowns.lock().unwrap().len() == looks);

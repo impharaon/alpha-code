@@ -38,7 +38,9 @@ use codepuppy_session::AttachmentRef;
 use codepuppy_ui::Message;
 use codepuppy_ui::frame::{SIDEBAR_EDGE_KEY, SIDEBAR_KEY};
 use codepuppy_ui::host::{Ime, Key, Mods};
-use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
+use codepuppy_workspace::{
+    ClearAbortReason, ClearLevel, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope,
+};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
@@ -172,7 +174,7 @@ fn unheard_wipe(host: &DesktopHost) -> bool {
 
 /// Presses for a data clear in `window` and waits for its end, which it returns.
 fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(host, "the clear", is_over);
     host.clear_phase()
 }
@@ -183,7 +185,7 @@ fn hold_the_wipe(host: &DesktopHost, window: WindowId, terminals: &Terminals) ->
     let (mut tell, told) = channel();
     *terminals.told.lock().unwrap() = Some(told);
     let before = terminals.looks.load(Ordering::SeqCst);
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     // It may look at the terminals more than once before it removes anything, and does as it begins to.
     for looks in before + 1.. {
         poll_until(host, "the next step of the clear", |_| terminals.looks.load(Ordering::SeqCst) == looks);
@@ -316,7 +318,7 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
 /// An engine that did not come up runs nothing. Whoever clears because of that is not kept waiting for its end.
 #[test]
 fn an_engine_that_could_not_start_holds_up_no_clear() {
-    for level in [SettingsAction::ClearCredentials, SettingsAction::ClearData] {
+    for level in [ClearLevel::Credentials, ClearLevel::Data] {
         let root = TempRoot::new("clear-no-engine", BuildChannel::Dev);
         let outside = Outside::new(CountingEngine::managed());
         let (host, window, _rt) = start(&outside, &root, &Arc::default());
@@ -327,7 +329,7 @@ fn an_engine_that_could_not_start_holds_up_no_clear() {
         poll_until(&host, "the refusal", |host| host.pending_background_jobs() == 0);
         assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Degraded]);
 
-        host.settings_action(window, level).unwrap();
+        host.clear_as_asked(window, level).unwrap();
         poll_until(&host, "the clear", is_over);
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
         assert_eq!(account_of(&host), None);
@@ -383,8 +385,8 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
     host.flush_settings();
     let before = files(&root.path);
 
-    for level in [SettingsAction::ClearData, SettingsAction::ClearCredentials] {
-        host.settings_action(window, level).unwrap();
+    for level in [ClearLevel::Data, ClearLevel::Credentials] {
+        host.clear_as_asked(window, level).unwrap();
         // It is given the time every engine has to end.
         let deadline = Instant::now() + Duration::from_secs(60);
         while !is_over(&host) {
@@ -470,7 +472,7 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
     // The step that empties the data root ends; the host hears of it once it looks again, which it does
     // not before the account is signed in.
@@ -509,7 +511,7 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
         poll_until(&host, "the project", |host| host.chat(other).is_some());
         let type_in = |text: &str| host.conversation_action(other, ConversationAction::EditDraft(text.to_owned()));
         type_in("before the wipe").unwrap();
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !unheard_wipe(&host) {
@@ -547,7 +549,7 @@ fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goe
     assert!(host.on_system_wake(), "the run is due");
     poll_until(&host, "the hand-over", |_| handing_over.entered() == 1);
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     let pressed = Instant::now();
     poll_until(&host, "the clear goes on", |host| {
         let phase = host.clear_phase();
@@ -577,7 +579,7 @@ fn a_clear_that_could_not_finish_says_so_after_an_account_change_and_finishes_th
     host.flush_background();
 
     *terminals.told.lock().unwrap() = Some(told);
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     sign_out(&host, window);
     assert!(matches!(host.clear_phase(), ClearPhase::Quiescing { .. }), "{:?}", host.clear_phase());
     tell.send(()).unwrap();

@@ -193,8 +193,8 @@ impl DesktopHost {
             },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
-            Place::Dialog if let Some(decision) = project_trust_binding::press(intent) => {
-                self.core.borrow_mut().answer_project_question(window, decision)
+            Place::Dialog if let Some(answer) = project_trust_binding::press(intent) => {
+                self.core.borrow_mut().answer_project_question(window, answer)
             }
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),

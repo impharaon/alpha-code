@@ -1221,13 +1221,24 @@ messages! {
         zh: "已允许此项目的扩展，下一条消息起可用。",
         en: "Extensions for this project are allowed and available from your next message."
     }
+    ProjectPluginsTitle = "project-plugins.title" { zh: "启用「{}」？", en: "Turn on {}?" }
+    ProjectPluginsRun = "project-plugins.run" { zh: "允许并启用", en: "Allow and turn on" }
+    ProjectPluginsNotNow = "project-plugins.not-now" { zh: "暂不启用", en: "Not now" }
+    ProjectPluginsOn = "project-plugins.on" {
+        zh: "插件已启用，下一条消息起可用。",
+        en: "The plugin is on and available from your next message."
+    }
+    ProjectPluginsOff = "project-plugins.off" {
+        zh: "插件没有启用，可以在定制中心打开。",
+        en: "The plugin stays off. You can turn it on in Customize."
+    }
     ProjectTrustUnsaved = "project-trust.unsaved" {
         zh: "未能保存此项目的扩展选择，请重试。",
         en: "Your extension choice for this project could not be saved. Try again."
     }
     CustomizationQuarantined = "customization.quarantined" {
-        zh: "有扩展多次崩溃，已暂时停用",
-        en: "An extension crashed repeatedly and was turned off."
+        zh: "插件已因异常停用，只有点「重新启用」才会重试。",
+        en: "This plugin was turned off after an error. It is tried again only when you turn it back on."
     }
     CustomizationQuarantineReset = "customization.quarantine.reset" { zh: "重新启用", en: "Turn it back on" }
     CustomizationRefresh = "customization.refresh" { zh: "刷新", en: "Refresh" }
@@ -1404,8 +1415,13 @@ messages! {
     CustomizationFillKey = "customization.fill-key" { zh: "填写密钥", en: "Enter key" }
     CustomizationGoneShort = "customization.gone.short" { zh: "已下架", en: "No longer offered" }
     CustomizationRunsCode = "customization.runs-code" {
-        zh: "它会在这台电脑上运行自己的代码",
-        en: "It runs its own code on this computer"
+        zh: "此插件会在你的电脑上运行代码，不受沙盒保护，拥有与你相同的本机权限，可以读取和修改文件、访问网络。只安装你信任的插件。后台自动化不会加载此类插件。",
+        en: "This plugin runs code on your computer without a sandbox and with your own permissions: it can read and change files and use the network. Only install plugins you trust. Background automations never load it."
+    }
+    CustomizationRunsCodeShort = "customization.runs-code.short" { zh: "运行代码 · 无沙盒", en: "Runs code · no sandbox" }
+    CustomizationCodeNotAllowed = "customization.code-not-allowed" {
+        zh: "尚未允许此插件在本机运行代码。",
+        en: "You have not allowed this plugin to run code on this computer."
     }
     CustomizationBuiltin = "customization.builtin" { zh: "系统内置", en: "Built in" }
     CustomizationCommandKind = "customization.builtin.command" { zh: "命令", en: "Command" }

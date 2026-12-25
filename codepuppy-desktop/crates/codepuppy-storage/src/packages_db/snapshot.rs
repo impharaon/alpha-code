@@ -17,7 +17,7 @@ use super::{
 };
 use crate::runtime_snapshot::{
     EnabledSkillDir, ExtensionRuntimeSnapshotV1, HostCodeBinding, RuntimeEntry, RuntimePackage, RuntimeProjectTrust,
-    RuntimeScope, SkillDirScope, TargetPlatform,
+    RuntimeScope, SkillDirScope, TargetPlatform, engine_project_key,
 };
 
 /// One entry of one installed package.
@@ -179,17 +179,16 @@ impl PackagesDb {
         let revision: i64 =
             connection
                 .query_row("SELECT count(*) FROM tx_log WHERE state IN ('committed', 'done')", [], |row| row.get(0))?;
-        let mut trust = connection.prepare(
-            "SELECT scope_key, project_path, decision FROM project_trust WHERE prompt_version = ?1 ORDER BY scope_key",
-        )?;
+        let mut trust = connection
+            .prepare("SELECT project_path, decision FROM project_trust WHERE prompt_version = ?1 ORDER BY scope_key")?;
         let project_trust = trust
             .query_map(params![inputs.trust_prompt_version], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .map(|row| {
-                let (scope_key, project_path, decision) = row?;
+                let (project_path, decision) = row?;
                 let decision = TrustDecision::from_column(&decision).ok_or(PackagesDbError::Integrity)?;
-                Ok(RuntimeProjectTrust { scope_key, project_path, decision })
+                Ok(RuntimeProjectTrust { scope_key: engine_project_key(&project_path), project_path, decision })
             })
             .collect::<Result<Vec<_>, PackagesDbError>>()?;
         let enabled_skill_dirs = self.enabled_skill_dirs(&packages)?;
@@ -387,13 +386,13 @@ impl PackagesDb {
         let skill = LedgerComponentKind::Skill.column();
         let mut dirs = Vec::new();
         for package in packages {
-            let (scope, scope_key, dir_scope) = match &package.scope {
-                RuntimeScope::Global => ("global", "", SkillDirScope::Global),
-                RuntimeScope::Project { scope_key, .. } => {
-                    ("project", scope_key.as_str(), SkillDirScope::Project { scope_key: scope_key.clone() })
-                }
+            // The engine finds the folder by the key it is told for the project.
+            let key = package.scope.engine_key();
+            let (scope, dir_scope) = match &package.scope {
+                RuntimeScope::Global => ("global", SkillDirScope::Global),
+                RuntimeScope::Project { .. } => ("project", SkillDirScope::Project { scope_key: key.clone() }),
             };
-            let leaf_root = self.engine_skills.join(package_key(scope, scope_key, &package.package_id));
+            let leaf_root = self.engine_skills.join(package_key(scope, &key, &package.package_id));
             for entry in package.entries.iter().filter(|entry| entry.live()) {
                 if entry.entry.get("kind").and_then(Value::as_str) != Some(skill) {
                     continue;

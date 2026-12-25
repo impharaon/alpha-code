@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::admission::{PACKAGE_SCHEMA, archive_tree};
@@ -76,10 +76,10 @@ const EARLIER_BUNDLED_LOCATORS: [&str; 4] = ["core-skills", "dev-kit", "office-m
 /// Places of this app a package text can name; only this app's own packages may.
 const PRIVILEGED_BINDINGS: [&str; 4] = ["bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot"];
 
-/// Who a package comes from, the first half of its id.
-#[derive(Deserialize)]
+/// Who a package comes from, or whose format it is in, as a definition says it (`provider`).
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Provider {
+pub(crate) enum Provider {
     ClaudeCode,
     Codex,
     Opencode,

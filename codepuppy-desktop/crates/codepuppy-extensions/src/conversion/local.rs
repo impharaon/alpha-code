@@ -20,6 +20,7 @@ pub use self::arguments::{is_credential, is_issued};
 use super::ConvertedPlugin;
 use super::frontmatter::frontmatter;
 use crate::admission::{archive_tree, canonical_json};
+use crate::decoder::Provider;
 use crate::package_validator::package_content_digest;
 
 /// What the file the user named holds.
@@ -50,15 +51,6 @@ const SKILL: &str = "SKILL.md";
 /// The kernel a package needs that says nothing newer, and the one that knows an entry's own title.
 const BASE_KERNEL: u32 = 7;
 const TITLED_KERNEL: u32 = 8;
-
-/// Whose format a file is in, as a definition says it (`provider`).
-#[derive(Clone, Copy, serde::Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Provider {
-    ClaudeCode,
-    Opencode,
-    Skill,
-}
 
 /// Converts what is at `path`, the whole path of the file on this machine.
 pub fn convert(path: &str, file: LocalFile) -> Result<ConvertedPlugin, LocalFileRefusal> {

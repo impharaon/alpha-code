@@ -175,9 +175,11 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     let actions = options.into_iter().chain(card::update_button(props, package, KEY, at));
     let actions = actions.chain(card::way_on(package, KEY, at)).chain([card::package_menu(props, package, KEY, at)]);
     let logo = card::logo(KEY, package.item.id.as_str(), &about.name, LogoSize::Large);
+    let mut badge = nodes![StatusMark::new("customization/detail-status", status).label(word).pill()];
+    badge.extend(package.runs_code.then(|| card::runs_code(KEY)));
     let head = EntityDetailHeader::new(KEY, about.name.clone())
         .lead(nodes![logo])
-        .badge(nodes![StatusMark::new("customization/detail-status", status).label(word).pill()])
+        .badge(badge)
         .meta(summary(&about.description.clone().into(), facts))
         .actions(actions.collect());
     let mut children = nodes![crumbs, head];

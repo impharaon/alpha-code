@@ -126,6 +126,7 @@ use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionVal
 use serde_json::{Map, Value, json};
 
 mod connectors;
+mod project_plugins;
 mod project_trust;
 
 pub use self::connectors::{
@@ -232,6 +233,10 @@ pub enum CustomizationError {
     ConnectionRecord(#[from] ConnectionRefusal),
     #[error("the connector cannot be tested from here")]
     Untestable,
+    #[error("the user has not agreed to the code this plugin of a project runs")]
+    CodeNotAllowed,
+    #[error("the project has no such plugin any more")]
+    PluginGone,
 }
 
 /// What startup recovery found.
@@ -276,6 +281,8 @@ pub struct PackageView {
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
     pub awaits_project_trust: bool,
+    /// It is a plugin of the project whose code the user has not agreed to: it goes on once they do.
+    pub awaits_code_consent: bool,
     /// The options its definition declares, with what they are set to.
     pub options: Vec<OptionRow>,
     /// The version the catalog has of it that is newer than this one.
@@ -515,11 +522,17 @@ pub trait ConnectorLauncher: Send + Sync {
     fn prepare(&self, _folder: &CanonicalDirectory, _on: &[ConnectorLaunch]) {}
 
     /// The services of the connectors that are on. From now on nothing is let through to any other for the sake of
-    /// a connector.
+    /// a connector, and what is open to one ends. Not from a frame.
     fn serve(&self, _on: Vec<ConnectorService>) {}
 
-    /// The folders the user has open now.
-    fn show(&self, _folders: BTreeSet<CanonicalDirectory>) {}
+    /// The folders the user has open now. Returns whether a service was let through before that is not any more:
+    /// what is open to it ends with [`Self::end_unreached`].
+    fn show(&self, _folders: BTreeSet<CanonicalDirectory>) -> bool {
+        false
+    }
+
+    /// Ends every connection that is open to a service that is no longer let through. Not from a frame.
+    fn end_unreached(&self) {}
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -1672,11 +1685,16 @@ impl ExtensionsHost {
         services.collect()
     }
 
-    /// Lets the connectors of the projects in `folders`, which the user has open, reach their services.
-    pub(super) fn show(&self, folders: BTreeSet<CanonicalDirectory>) {
-        if let Some(launcher) = &self.services.launcher {
-            launcher.show(folders);
-        }
+    /// Lets the connectors of the projects in `folders`, which the user has open, reach their services. Returns
+    /// whether those of another project no longer do.
+    pub(super) fn show(&self, folders: BTreeSet<CanonicalDirectory>) -> bool {
+        self.services.launcher.as_ref().is_some_and(|launcher| launcher.show(folders))
+    }
+
+    /// Ends what is open to the services of connectors that no longer reach them, without the ledger.
+    pub(super) fn end_unreached(&self) -> impl FnOnce() + Send + use<> {
+        let launcher = self.services.launcher.clone();
+        move || launcher.iter().for_each(|launcher| launcher.end_unreached())
     }
 
     /// Notes which connectors are on now that were not before, and the other way round. Of one that turned more
@@ -1981,6 +1999,7 @@ impl ExtensionsHost {
                 failed_to_load: self.failed_to_load(&package.key),
                 quarantined: matches!(quarantine, QuarantineState::Tripped { .. }),
                 awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+                awaits_code_consent: self.awaits_code_consent(package),
                 options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
                 update: self.update_of(package),
                 is_withdrawn: self.is_withdrawn(package),
@@ -2135,6 +2154,10 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         self.observe(at);
         self.save_quarantines(at).ok();
+        let mut rows = self.committed.packages.iter();
+        if enabled && rows.any(|row| row.key == *key && self.awaits_code_consent(row)) {
+            return Err(CustomizationError::CodeNotAllowed);
+        }
         let db = self.db(at)?;
         apply_command(&mut db.extension_snapshot()?, command, db)?;
         for owed in db.recover_incomplete_transactions(at)?.pending {
@@ -2871,8 +2894,7 @@ impl ExtensionsHost {
     ) -> Result<HostCodeAttemptId, HostCodeError> {
         let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
         let named = |package: &&RuntimePackage| {
-            package.package_id == request.package_id.as_str()
-                && key_of(package).is_some_and(|key| scope_key(&key.scope) == request.scope_key)
+            package.package_id == request.package_id.as_str() && package.scope.engine_key() == request.scope_key
         };
         // Only code the user granted for the installed definition is in the snapshot at all.
         let package = packages.into_iter().find(named).ok_or(HostCodeError::ConsentRequired)?;

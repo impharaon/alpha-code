@@ -1,16 +1,17 @@
-// Which model a subagent works with, and the title and the summary of a chat. Nobody but the user changes who pays: a model the
-// user gave an agent counts whoever pays for the chat; one that somebody else names (the model that works, a project, an extension)
-// is a suggestion, and `codepuppy-models` (`payer.rs`) says whether it counts in this chat. Where it does not, the work goes on with
-// the model it would have had without the suggestion, and the answer of the call says so and its metadata keeps both.
+// Which model a subagent, a model-picking tool, and the title/summary of a chat work with. Nobody but the user changes
+// who pays: a model the user gave an agent or tool setting counts whoever pays for the step; one that somebody else
+// names (the model that works, a project, an extension) is a suggestion, and `codepuppy-models` (`payer.rs`) says
+// whether it counts for the step's payer. Where it does not, the work uses an allowed model or says why none was used,
+// never changing who pays or exchanging a named model silently.
 
 import type { Plugin } from "@opencode/plugin"
-import { isAgentModelOfTheUser, userImageModel } from "@opencode/plugin/codepuppy-agent-models"
+import { isAgentModelOfTheUser, userToolModel, type ToolModel } from "@opencode/plugin/codepuppy-agent-models"
 import { Model } from "@opencode/schema/model"
-import { renderWrapper, WORK_MODEL_ID } from "./context-injection"
+import { renderWrapper, TOOL_MODEL_ID, WORK_MODEL_ID } from "./context-injection"
 import { handedOn, type SuggestionCounts } from "./model-facts"
 
 type Ref = { readonly providerID: string; readonly id: string; readonly variant?: string }
-/** The model a call's subagent works with, and the one that was named for it and did not count. */
+/** The model a call works with, and the one that was named for it and did not count. */
 export type WorkModel = { readonly model: Ref; readonly insteadOf?: Ref }
 
 /** Where the metadata of a tool call keeps its {@link WorkModel}, for the card of the call. */
@@ -20,10 +21,18 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 const isSame = (one: Ref, other: Ref) => one.providerID === other.providerID && one.id === other.id
 const acceptsImages = (model: { readonly capabilities: { readonly input: readonly string[] } }) =>
   model.capabilities.input.some((item) => item.startsWith("image"))
+const configuredRef = (model: ToolModel) =>
+  `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
 const read = (value: unknown): Ref | undefined => {
   if (typeof value !== "string" || !value) return
   // The tool itself refuses what is no name of a model.
   try { return Model.Ref.parse(value) } catch { return }
+}
+const appendNote = <T extends { content?: unknown; output?: unknown }>(result: T, note: string): T => {
+  if (typeof result.content === "string") return { ...result, content: `${result.content}\n${note}` }
+  if (Array.isArray(result.content)) return { ...result, content: [...result.content, { type: "text" as const, text: note }] }
+  if (typeof result.output === "string") return { ...result, output: `${result.output}\n${note}` }
+  return { ...result, content: note }
 }
 
 type Input = {
@@ -32,18 +41,44 @@ type Input = {
   ownPackageModel(agent: string): Promise<string | undefined>
 }
 
+type ToolModelSpec = {
+  readonly name: "generate_image" | "generate_video" | "classify"
+  readonly kind: "image" | "video" | "decision"
+  readonly setting?: string
+  readonly configured: () => ToolModel | undefined
+  readonly accepts?: (model: { readonly capabilities: { readonly input: readonly string[] } }, input: Record<string, unknown>) => boolean
+  readonly missing: (input: Record<string, unknown>) => string
+  readonly keepFallbackNote?: boolean
+}
+
 export async function registerWorkModels(context: Plugin.Context, input: Input) {
   const directory = context.location.directory
-  const chatModel = async (sessionID: string): Promise<Ref | undefined> => {
-    const session = await context.session.get({ sessionID: sessionID as never })
-    return session.model ?? (await context.model.default()).data ?? undefined
+  /**
+   * The model the engine recorded for the step making a tool call (`messageID`), falling back to the session's latest
+   * recorded assistant step or explicit `session.model`. Never recomputes `SessionRunnerModel.select` or reads the
+   * global `model.default()`, which follows the newest chat across all projects.
+   */
+  const stepModel = async (sessionID: string, messageID?: string): Promise<Ref | undefined> => {
+    const messages = await context.session.context({ sessionID: sessionID as never }).catch(() => undefined)
+    if (messages) {
+      const exact = messageID
+        ? messages.find((message) => message.type === "assistant" && message.id === messageID)
+        : undefined
+      if (exact?.type === "assistant") return exact.model
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index]
+        if (message?.type === "assistant") return message.model
+      }
+    }
+    const session = await context.session.get({ sessionID: sessionID as never }).catch(() => undefined)
+    return session?.model ?? undefined
   }
   /** One and the same provider needs no question. */
   const counts = async (chat: Ref, named: Ref) =>
     chat.providerID === named.providerID || (await input.counts({ chat: chat.providerID, named: named.providerID }))
 
-  const workModel = async (sessionID: string, call: Record<string, unknown>): Promise<WorkModel | undefined> => {
-    const chat = await chatModel(sessionID)
+  const workModel = async (sessionID: string, messageID: string | undefined, call: Record<string, unknown>): Promise<WorkModel | undefined> => {
+    const chat = await stepModel(sessionID, messageID)
     if (!chat || typeof call.agent !== "string") return
     const agentID = call.agent
     const child = typeof call.sessionID === "string" && call.sessionID
@@ -62,85 +97,140 @@ export async function registerWorkModels(context: Plugin.Context, input: Input) 
     return { model: users ?? chat, insteadOf: named }
   }
 
+  // Every built-in tool that picks a model by itself (`generate_image`, `generate_video`, `classify`) shares ONE rule:
+  // honor the user's own setting if usable; otherwise pick only a model with the same payer as the step making the call;
+  // never silently exchange or drop a model named in the call.
+  const specs: readonly ToolModelSpec[] = [
+    {
+      name: "generate_image",
+      kind: "image",
+      setting: "experimental.image_generate.model",
+      configured: () => userToolModel(directory, "image_generate"),
+      accepts: (model, value) => !(Array.isArray(value.images) && value.images.length > 0) || acceptsImages(model),
+      missing: (value) =>
+        Array.isArray(value.images) && value.images.length > 0
+          ? "None of the available image models accept input images."
+          : "No image model is available.",
+      keepFallbackNote: true,
+    },
+    {
+      name: "generate_video",
+      kind: "video",
+      setting: "experimental.video_generate.model",
+      configured: () => userToolModel(directory, "video_generate"),
+      missing: () => "No video model is available.",
+    },
+    {
+      name: "classify",
+      kind: "decision",
+      configured: () => undefined,
+      missing: () => "No decision model is available.",
+    },
+  ]
+
   await context.tool.transform((editor) => {
     editor.update("subagent", (tool) => {
       const execute = tool.execute
       tool.execute = async (value, call) => {
-        const work = record(value) ? await workModel(call.sessionID, value) : undefined
+        const work = record(value) ? await workModel(call.sessionID, call.messageID, value) : undefined
         if (!work) return execute(value, call)
         const { model, insteadOf } = work
         const result = await execute(insteadOf ? { ...(value as Record<string, unknown>), model: handedOn(model) } : value, call)
         const metadata = { ...result.metadata, [WORK_MODEL_KEY]: work }
         if (!insteadOf) return { ...result, metadata }
         const said = renderWrapper(WORK_MODEL_ID, { label: handedOn(model), body: handedOn(insteadOf) })
-        const content = typeof result.content === "string" ? `${result.content}\n${said}` : [...(result.content ?? []), { type: "text" as const, text: said }]
-        return { ...result, content, metadata }
+        return appendNote({ ...result, metadata }, said)
       }
     })
 
-    // The picture tool falls back to the first image model it finds when none belongs to the chat's provider. Only the
-    // user's own pick (`experimental.image_generate.model`) or a model with the same payer as the chat may run;
-    // otherwise the tool says what is missing, as it does today without any image model.
-    editor.update("generate_image", (tool) => {
-      const execute = tool.execute
-      tool.execute = async (value, call) => {
-        if (!record(value)) return execute(value, call)
-        // Ensure ConfigAgentPlugin's transform ran for the latest config before reading `userImageModel`.
-        await context.agent.list().catch(() => undefined)
-        const session = await context.session.get({ sessionID: call.sessionID as never })
-        const chat: Ref | undefined = session.model ?? (await context.model.default()).data ?? undefined
-        const configured = userImageModel(directory)
-        const hasImages = Array.isArray(value.images) && value.images.length > 0
-        const available = (await context.model.list({ types: ["image"] })).data
-        const candidates = hasImages ? available.filter(acceptsImages) : available
-        const pickSamePayer = async (): Promise<Ref | undefined> => {
-          if (!chat) return undefined
-          const sameProvider = candidates.find((model) => model.providerID === chat.providerID)
-          if (sameProvider) return { providerID: sameProvider.providerID, id: sameProvider.id }
-          for (const candidate of candidates) {
-            if (await counts(chat, candidate)) return { providerID: candidate.providerID, id: candidate.id }
+    for (const spec of specs) {
+      editor.update(spec.name, (tool) => {
+        const execute = tool.execute
+        tool.execute = async (value, call) => {
+          if (!record(value)) return execute(value, call)
+          // Ensure ConfigAgentPlugin's transform ran for the latest config before reading `userToolModel`.
+          await context.agent.list().catch(() => undefined)
+          const chat = await stepModel(call.sessionID, call.messageID)
+          const session = await context.session.get({ sessionID: call.sessionID as never }).catch(() => undefined)
+          const configured = spec.configured()
+          const available = (await context.model.list({ types: [spec.kind] })).data
+          const candidates = spec.accepts ? available.filter((model) => spec.accepts!(model, value)) : available
+          const pickSamePayer = async (): Promise<Ref | undefined> => {
+            if (!chat) return undefined
+            const sameProvider = candidates.find((model) => model.providerID === chat.providerID)
+            if (sameProvider) return { providerID: sameProvider.providerID, id: sameProvider.id }
+            for (const candidate of candidates) {
+              if (await counts(chat, candidate)) return { providerID: candidate.providerID, id: candidate.id }
+            }
+            return undefined
           }
-          return undefined
-        }
-        const noImageModel = (): never => {
-          throw new Error(
-            hasImages
-              ? "None of the available image models accept input images."
-              : "No image model is available.",
-          )
-        }
-        const preferred = configured
-          ? available.find((model) => model.providerID === configured.providerID && model.id === configured.id)
-          : undefined
-        const configuredUsable =
-          configured !== undefined &&
-          preferred !== undefined &&
-          (configured.variant === undefined || preferred.variants.some((variant) => variant.id === configured.variant)) &&
-          (!hasImages || acceptsImages(preferred))
+          const preferred = configured
+            ? available.find((model) => model.providerID === configured.providerID && model.id === configured.id)
+            : undefined
+          const variantMissing =
+            configured?.variant !== undefined &&
+            preferred !== undefined &&
+            !preferred.variants.some((variant) => variant.id === configured.variant)
+          const configuredUsable =
+            configured !== undefined &&
+            preferred !== undefined &&
+            !variantMissing &&
+            (!spec.accepts || spec.accepts(preferred, value))
 
-        if (typeof value.model === "string" && value.model) {
-          const asked = read(value.model)
-          if (!asked) return execute(value, call)
-          const isUsersPick = configured !== undefined && isSame(asked, configured)
-          if (isUsersPick || (chat && (await counts(chat, asked)))) return execute(value, call)
-          if (configuredUsable) {
-            const { model: _dropped, ...rest } = value
-            return execute(rest, call)
+          if (typeof value.model === "string" && value.model) {
+            const asked = read(value.model)
+            if (!asked) return execute(value, call)
+            const isUsersPick = configured !== undefined && isSame(asked, configured)
+            if (isUsersPick || (chat && (await counts(chat, asked)))) return execute(value, call)
+            const used = configuredUsable ? configured : await pickSamePayer()
+            if (!used) {
+              const where = spec.setting
+                ? `To use it, set ${spec.setting}.`
+                : "Switch the chat's model to use a model from another payer."
+              throw new Error(
+                `Model "${handedOn(asked)}" was not used because it would change who pays, and no ${spec.kind} model with the same payer is available. ${where}`,
+              )
+            }
+            const next = configuredUsable
+              ? (({ model: _dropped, ...rest }) => rest)(value)
+              : { ...value, model: `${used.providerID}/${used.id}` }
+            const result = await execute(next, call)
+            const work: WorkModel = { model: used, insteadOf: asked }
+            const metadata = { ...result.metadata, [WORK_MODEL_KEY]: work }
+            const where = spec.setting
+              ? `to use it, set ${spec.setting}`
+              : "switch the chat's model to use another payer"
+            const said = renderWrapper(TOOL_MODEL_ID, {
+              label: handedOn(used),
+              body: `${handedOn(asked)} (${where})`,
+            })
+            return appendNote({ ...result, metadata }, said)
           }
+
+          if (configuredUsable) return execute(value, call)
           const pick = await pickSamePayer()
-          if (!pick) return noImageModel()
-          return execute({ ...value, model: `${pick.providerID}/${pick.id}` }, call)
+          if (!pick) throw new Error(spec.missing(value))
+          const upstreamDefault =
+            candidates.find((model) => model.providerID === session?.model?.providerID) ?? candidates[0]
+          if (upstreamDefault && isSame(upstreamDefault, pick)) return execute(value, call)
+          const result = await execute({ ...value, model: `${pick.providerID}/${pick.id}` }, call)
+          if (spec.keepFallbackNote && configured !== undefined) {
+            const reason = !preferred
+              ? "isn't available"
+              : variantMissing
+                ? `has no variant "${configured.variant}"`
+                : "doesn't accept input images"
+            const note = `${configuredRef(configured)} ${reason}; used ${pick.providerID}/${pick.id}.`
+            const anchor = "the notice gives the exact path."
+            if (typeof result.output === "string" && result.output.includes(anchor)) {
+              return { ...result, output: result.output.replace(anchor, `${anchor} ${note}`) }
+            }
+            return appendNote(result, note)
+          }
+          return result
         }
-
-        if (configuredUsable) return execute(value, call)
-        const pick = await pickSamePayer()
-        if (!pick) return noImageModel()
-        const upstreamDefault =
-          candidates.find((model) => model.providerID === session.model?.providerID) ?? candidates[0]
-        if (upstreamDefault && isSame(upstreamDefault, pick)) return execute(value, call)
-        return execute({ ...value, model: `${pick.providerID}/${pick.id}` }, call)
-      }
-    })
+      })
+    }
   })
 
   // A session with no explicit model (e.g. an automation running on 自动) falls back in `SessionRunnerModel.select` to
@@ -168,7 +258,7 @@ export async function registerWorkModels(context: Plugin.Context, input: Input) 
   // for makes the engine take the chat's own model (`packages/core/src/session/runner/model.ts`).
   await context.session.hook("experimental.model.resolve", async (event) => {
     if (event.kind !== "title" && event.kind !== "compaction") return
-    const chat = await chatModel(event.sessionID)
+    const chat = (await stepModel(event.sessionID)) ?? (await context.model.default()).data ?? undefined
     if (!chat || isAgentModelOfTheUser(directory, event.agent, event.model)) return
     if (!(await counts(chat, event.model))) event.model = chat as typeof event.model
   })

@@ -933,8 +933,8 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     assert_eq!(refusing.lines(), ["POST /api/session"]);
 }
 
-/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which works
-/// alone, is no conversation and is taken away again.
+/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which can do
+/// nothing, is no conversation and is taken away again.
 #[test]
 fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
     let server = LoopbackServer::start(|request| match request.line().as_str() {
@@ -956,7 +956,7 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
         json!({
             "id": "ses_1", "location": { "directory": "/work/project-b" }, "metadata": run, "agent": "build",
             "title": "自动化解析（临时）",
-            "permissions": [{ "action": "subagent", "resource": "*", "effect": "deny" }],
+            "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
         })
     );
     // It starts at once, as what a person sends does.

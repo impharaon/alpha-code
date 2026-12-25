@@ -227,9 +227,9 @@ impl AutomationEnginePort for EngineConnectionHandle {
 
     fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
         let staged = &question.staged;
-        // Its answer is all that is wanted of it: it hands no work on.
-        let alone = json!([{ "action": "subagent", "resource": "*", "effect": "deny" }]);
-        let more = [("title", json!(QUESTION_TITLE)), ("permissions", alone)];
+        // Its answer is all that is wanted of it: it reads a text of the user and does nothing.
+        let nothing = json!([{ "action": "*", "resource": "*", "effect": "deny" }]);
+        let more = [("title", json!(QUESTION_TITLE)), ("permissions", nothing)];
         self.create_run_session(staged, question.workspace_directory.as_ref(), &more)?;
         let body = json!({
             "id": staged.message_id.as_str(),

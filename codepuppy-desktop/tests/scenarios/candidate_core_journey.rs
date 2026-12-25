@@ -65,6 +65,7 @@ use codepuppy_ui::components::{Picture, PreviewPicture};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
+use feature_automation::TextInput;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
     elicitation_input,
@@ -1290,4 +1291,44 @@ fn a_prompt_finds_every_connector_the_page_shows() {
         2 => a_connector_is_there_for_the_first_prompt_of_a_start(&machine),
         other => panic!("nobody starts the application a {other}th time"),
     }
+}
+
+/// What the application asks a model itself (`ports/automation.rs`): when an automation runs, from one sentence.
+/// The model that reads it can do nothing, whatever the sentence has it try.
+#[test]
+fn a_sentence_is_read_by_a_model_that_can_do_nothing() {
+    let machine = Machine::new("t22-question");
+    let (host, activator) = machine.start();
+    // High enough that the page of a new automation fits.
+    let rt = opened(host.open_window(Surface::Account).headless((1280.0, 2000.0), Env::new(false, 2.0)));
+    let mut run = Run { machine: &machine, host, activator, rt };
+    ready_to_chat(&machine.world, &mut run.rt, SUBJECT);
+    go(&mut run.rt, Surface::Workspace);
+    fill(&mut run.rt, "workspace/folder-input", machine.world.directory().as_str());
+    press(&mut run.rt, "workspace/open-folder");
+    let (host, id) = (run.host.clone(), id_of(&run.rt));
+    let project = machine.world.directory();
+    run.wait("the folder", |_| host.chat(id).is_some_and(|chat| chat.directory == project));
+
+    go(&mut run.rt, Surface::Automations);
+    fill(&mut run.rt, TextInput::Sentence.key(), "饭点前检查一下部署");
+    let before = machine.gateway.turns().len();
+    let written = machine.world.folder.path.join("by-a-question.txt");
+    machine.gateway.calls_next("call_write", "write", &json!({ "path": written, "content": "nobody asked for it" }));
+    let plan = r#"{"name":"检查部署","schedule":{"kind":"cron","expr":"30 11 * * 1"},"prompt":"检查部署是否正常"}"#;
+    machine.gateway.says_next(plan);
+    press(&mut run.rt, "automation/ask-model");
+    let clock = &machine.world.clock;
+    run.wait("what the model made of it", |rt| {
+        clock.advance_millis(100);
+        element(rt, "automation/ask-model").is_none()
+    });
+    assert_eq!(text_of(&run.rt, "automation/upcoming-0").as_deref(), Some("Mon 12/28 11:30"), "{:?}", drawn(&run.rt));
+    assert!(!written.exists(), "it wrote a file");
+    let turns = machine.gateway.turns().split_off(before);
+    let tools = |call: &ModelCall| call.body["tools"].as_array().map_or(0, Vec::len);
+    assert_eq!(turns.iter().map(tools).collect::<Vec<_>>(), [0, 0], "it is told of no tool");
+    let refused = turns[1].texts("tool").pop().unwrap();
+    trace("a question", &json!({ "tools": 0, "toolCall": "call_write", "told": refused }));
+    assert_eq!(run.host.shutdown(END).owned_children_remaining, 0);
 }

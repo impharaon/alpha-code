@@ -8,7 +8,7 @@ use feature_customization::{CustomizationChannel, ItemRef};
 
 use super::*;
 use crate::application::extensions_host::PackageView;
-use crate::bindings::customization::{is_here, name_of, status_of};
+use crate::bindings::customization::{name_of, status_of};
 
 /// Key of the button that reads the installed packages again.
 pub const REREAD_KEY: &str = "app/packages-reread";
@@ -74,7 +74,7 @@ pub fn customization(
             (None, vec![SidePart::Page(state.actions(nodes![again]).into())])
         }
         PackageList::Known(packages) => {
-            let here = packages.iter().filter(|view| is_here(&view.package, project));
+            let here = packages.iter().filter(|view| view.package.key.counts_with(project));
             let mut here: Vec<(String, &PackageView)> =
                 here.map(|view| (name_of(&view.package, language), view)).collect();
             // In a Chinese window the names in Latin letters come last, as in the released client.

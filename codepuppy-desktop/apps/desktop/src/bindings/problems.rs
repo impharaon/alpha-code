@@ -13,7 +13,7 @@ use codepuppy_ui::{I18nCatalog, IconName, Message, Node, UiIntent, nodes};
 use feature_customization::ItemRef;
 use feature_settings::ProblemView;
 
-use super::customization::{is_here, name_of};
+use super::customization::name_of;
 use super::sidebar::package_key;
 use crate::application::extensions_host::{PackageTrouble, PackageView};
 
@@ -81,7 +81,7 @@ pub fn problems(
         let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
         Some(Problem::Package { item, name: name_of(&view.package, language), trouble: view.trouble? })
     };
-    let packages = packages.iter().filter(|view| is_here(&view.package, project)).filter_map(of_package);
+    let packages = packages.iter().filter(|view| view.package.key.counts_with(project)).filter_map(of_package);
     models.map(Problem::Models).into_iter().chain(packages).collect()
 }
 

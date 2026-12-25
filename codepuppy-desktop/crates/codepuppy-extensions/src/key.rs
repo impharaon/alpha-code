@@ -3,7 +3,7 @@
 //! The engine makes the same names by itself (`packages/ext/host/shared/package-key.ts`, `skillProjectionLeaf` of
 //! `extension-runtime-snapshot-read.ts`): both are held to the samples in `published.json` of T08.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 
 /// An installed package: its id, for everybody or for one project. Installed for two of them it is two packages.
@@ -20,6 +20,11 @@ impl PackageKey {
             InstallScope::Global => None,
             InstallScope::Project { project_id } => Some(project_id.as_str()),
         }
+    }
+
+    /// [`counts_in`] where the project that is open is known by the ledger's own key.
+    pub fn counts_with(&self, open: Option<&ProjectId>) -> bool {
+        self.project().is_none_or(|own| open.is_some_and(|open| open.as_str() == own))
     }
 }
 

@@ -1480,10 +1480,7 @@ impl HostCore {
 
 /// What the catalog has that is new for the packages installed for every project and for `project`.
 fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
-    let is_here = |row: &&PackageView| match &row.package.key.scope {
-        InstallScope::Global => true,
-        InstallScope::Project { project_id } => Some(project_id) == project,
-    };
+    let is_here = |row: &&PackageView| row.package.key.counts_with(project);
     let count =
         |is_one: fn(&PackageView) -> bool| view.packages.iter().filter(is_here).filter(|row| is_one(row)).count();
     let (newer, gone) = (count(|row| row.update.is_some()), count(|row| row.is_withdrawn));
@@ -1633,13 +1630,9 @@ impl DesktopHost {
             CustomizationAction::UpdateAll => {
                 let project = core.chat_project(window).map(|(project, ..)| project);
                 let newer = core.extensions.view.packages.iter().filter(|row| row.update.is_some());
-                let items =
-                    newer.map(|row| ItemRef { id: row.package.key.id.clone(), scope: row.package.key.scope.clone() });
-                let is_here = |item: &ItemRef| match &item.scope {
-                    InstallScope::Global => true,
-                    InstallScope::Project { project_id } => Some(project_id) == project.as_ref(),
-                };
-                for item in items.filter(is_here).collect::<Vec<_>>() {
+                let here = newer.map(|row| &row.package.key).filter(|key| key.counts_with(project.as_ref()));
+                let items = here.map(|key| ItemRef { id: key.id.clone(), scope: key.scope.clone() });
+                for item in items.collect::<Vec<_>>() {
                     let press = core.press_in(window)?;
                     core.install(press, item)?;
                 }
@@ -1848,6 +1841,7 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
+    use codepuppy_extensions::key::counts_in;
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
@@ -1870,8 +1864,7 @@ mod tests {
     use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
-        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-        ConnectorSignIns, applies,
+        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
@@ -2314,7 +2307,7 @@ mod tests {
         }
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
-            applies(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
+            counts_in(turn.project.as_ref(), folder) && !self.own.lock().unwrap().contains(folder)
         }
 
         fn opened(&self, _: &[CanonicalDirectory], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {

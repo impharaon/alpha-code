@@ -35,6 +35,7 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::definition::ConnectorEndpoint;
+use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
@@ -46,7 +47,7 @@ use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn, applies,
+    ConnectorSignIns, ConnectorTurn,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -151,16 +152,12 @@ fn name_of(launch: &ConnectorLaunch) -> Option<&str> {
     launch.entry()?.host_name.as_deref()
 }
 
-/// Whether the connector of `launch` is the one of `on` that counts in `folder`: of several under one name
-/// that is the one of the innermost project.
+/// Whether the connector of `launch` is the one of `on` that counts in `folder`: of two under one name that is the
+/// one the folder has for itself.
 fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[ConnectorLaunch]) -> bool {
-    let depth = |project: Option<CanonicalDirectory>| project.map_or(0, |project| project.as_str().len());
     let own = launch.project();
-    let is_inner = |other: &ConnectorLaunch| {
-        let project = other.project();
-        applies(project.as_ref(), folder) && depth(project) > depth(own.clone())
-    };
-    applies(own.as_ref(), folder) && !on.iter().any(|other| name_of(other) == name_of(launch) && is_inner(other))
+    let is_nearer = |other: &ConnectorLaunch| own.is_none() && other.project().as_ref() == Some(folder);
+    counts_in(own.as_ref(), folder) && !on.iter().any(|other| name_of(other) == name_of(launch) && is_nearer(other))
 }
 
 /// What the package of the connector the engine calls `name` in `folder` says of it. `None` when none that is on
@@ -618,7 +615,7 @@ impl EngineConnectors {
             let runs = held.is_some_and(|held| held.project == launch.project() && !held.is_off);
             // One that went off may have stood in the way of another package's of the same name.
             turned.iter().any(|turn| {
-                let is_there = turn.name == name && applies(turn.project.as_ref(), folder);
+                let is_there = turn.name == name && counts_in(turn.project.as_ref(), folder);
                 is_there && (!runs || turn.is_on && is_of(turn, launch))
             })
         });

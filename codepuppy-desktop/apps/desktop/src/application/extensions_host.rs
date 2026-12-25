@@ -91,10 +91,9 @@ use codepuppy_extensions::governance::{
 };
 use codepuppy_extensions::host_code::{self, HostCodeRefusal, HostCodeRuntime, LOAD_SHIM};
 use codepuppy_extensions::kept_catalog::{self, KeptCatalog};
-use codepuppy_extensions::key::package_folder;
+use codepuppy_extensions::key::{counts_in, package_folder};
 use codepuppy_extensions::package_validator::ArchiveNode;
 use codepuppy_extensions::reach::ConnectorService;
-pub use codepuppy_extensions::reach::applies;
 use codepuppy_extensions::settings::{Setting, SettingKind, SettingRefusal, read_entered, settings};
 pub use codepuppy_extensions::skill_consent::AskedSkill;
 use codepuppy_extensions::skill_consent::{
@@ -510,7 +509,7 @@ pub trait ConnectorLauncher: Send + Sync {
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
     /// or of another package. Waits for nothing.
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
-        applies(turn.project.as_ref(), folder)
+        counts_in(turn.project.as_ref(), folder)
     }
 
     /// Whatever runs connectors by itself has just opened `folders` and knows none of `on` there yet. Hands back
@@ -1340,11 +1339,17 @@ fn options_of(package: &RuntimePackage) -> Vec<OptionRow> {
     settings(package.option_defs.as_ref(), &package.secrets).into_iter().map(row).collect()
 }
 
+/// Whether `package` counts in the folder an engine calls `directory`.
+fn counts_at(package: &LedgerPackage, directory: &str) -> bool {
+    let project = package.project_path.as_ref();
+    project.is_none() || CanonicalDirectory::new(directory).is_ok_and(|folder| counts_in(project, &folder))
+}
+
 /// Whether `package` has a language service for `file`. It goes by the ending of the name, as the engine's
 /// own choice of a service does.
 fn speaks(package: &RuntimePackage, file: &ShownFile) -> bool {
     let ending = Path::new(&file.path).extension().map(|ending| format!(".{}", ending.to_string_lossy()));
-    applies(project_of(package).as_ref(), &file.project)
+    counts_in(project_of(package).as_ref(), &file.project)
         && ending.is_some_and(|ending| {
             let mut services = package.entries.iter().filter(|entry| entry.live() && entry.entry["kind"] == "lsp");
             services.any(|entry| entry.entry["server"]["extensionToLanguage"].get(&ending).is_some())
@@ -1749,7 +1754,7 @@ impl ExtensionsHost {
     pub fn waits_in(&self, turn: &ConnectorTurn, folder: Option<&CanonicalDirectory>) -> bool {
         match (folder, &self.services.launcher) {
             (Some(folder), Some(launcher)) => launcher.runs(turn, folder),
-            (Some(folder), None) => applies(turn.project.as_ref(), folder),
+            (Some(folder), None) => counts_in(turn.project.as_ref(), folder),
             (None, _) => !self.on.iter().any(|is| is.name == turn.name),
         }
     }

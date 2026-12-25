@@ -33,14 +33,6 @@ pub fn name_of(package: &LedgerPackage, language: &str) -> String {
     named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
 }
 
-/// Whether `package` is there where the project `project` is open: for all projects, or for this one.
-pub(super) fn is_here(package: &LedgerPackage, project: Option<&ProjectId>) -> bool {
-    match &package.key.scope {
-        InstallScope::Global => true,
-        InstallScope::Project { project_id } => Some(project_id) == project,
-    }
-}
-
 /// How `package` stands.
 pub(super) const fn status_of(package: &PackageView) -> RuntimeStatus {
     match package.state {
@@ -324,11 +316,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let Known { view, locale, .. } = known;
     let language = language(*locale);
     let project = known.project.as_ref().map(|(project, _)| project);
-    let is_here = |scope: &InstallScope| match scope {
-        InstallScope::Global => true,
-        InstallScope::Project { project_id } => Some(project_id) == project,
-    };
-    let rows = || view.packages.iter().filter(|row| is_here(&row.package.key.scope));
+    let rows = || view.packages.iter().filter(|row| row.package.key.counts_with(project));
     let mut packages: Vec<_> = rows().map(|row| installed(row, known, window)).collect();
     packages.sort_by_cached_key(|package| package.about.name.to_lowercase());
 

@@ -26,7 +26,7 @@ impl ExtensionsHost {
         let reason = |code, detail: Option<&str>| Some(HubStateReason { code, detail: detail.map(str::to_owned) });
         let installed = view.packages.iter().map(|row| {
             let package = &row.package;
-            let elsewhere = package.project_path.as_ref().is_some_and(|path| path.as_str() != request.directory);
+            let elsewhere = !counts_at(package, &request.directory);
             let (state, state_reason) = match row.state {
                 PackageRuntimeState::Disabled => (HubStateWord::Installed, reason(HubReasonCode::Disabled, None)),
                 _ if elsewhere => (
@@ -109,7 +109,7 @@ impl ExtensionsHost {
             let package = &row.package;
             let id = request.package_id.as_deref();
             let kind = request.kind.as_deref();
-            package.project_path.as_ref().is_none_or(|path| path.as_str() == request.directory)
+            counts_at(package, &request.directory)
                 && id.is_none_or(|id| {
                     package.key.id.as_str() == id || package.components.iter().any(|component| component.entry_id == id)
                 })

@@ -327,7 +327,7 @@ fn classify(
             .ok_or_else(|| ambiguous(AmbiguousCause::ServerError)),
         200..=299 => Ok(CloudAnswer::Body(response.body.clone())),
         401 => Err(MutationFailure::definite(CloudFailure::Unauthorized)),
-        402 => Err(MutationFailure::definite(CloudFailure::PaymentRequired)),
+        402 => Err(MutationFailure::definite(CloudFailure::PaymentRequired { code: error_code(&response.body) })),
         403 => Err(MutationFailure::definite(CloudFailure::Forbidden)),
         404 => Err(MutationFailure::definite(CloudFailure::NotFound)),
         408 => Err(ambiguous(AmbiguousCause::Timeout)),

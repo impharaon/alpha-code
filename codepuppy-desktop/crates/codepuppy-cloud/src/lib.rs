@@ -35,7 +35,7 @@ pub mod tasks;
 pub mod tools;
 pub mod video_archive;
 
-pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase};
+pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase, Stopping};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};

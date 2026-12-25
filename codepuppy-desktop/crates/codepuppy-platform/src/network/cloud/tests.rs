@@ -186,6 +186,7 @@ fn definite_refusals_are_mapped_and_carry_the_platform_error_code() {
         Reply::json(400, r#"{"error":{"code":"payload_invalid","message":"no"}}"#),
         Reply::json(401, "{}"),
         Reply::json(402, "{}"),
+        Reply::json(402, r#"{"error":{"code":"account_wallet_insufficient","message":"no"}}"#),
         Reply::json(403, "{}"),
         Reply::json(404, "{}"),
         Reply::json(409, "{}"),
@@ -197,7 +198,8 @@ fn definite_refusals_are_mapped_and_carry_the_platform_error_code() {
     let expected = [
         CloudFailure::InvalidRequest { code: Some(String::from("payload_invalid")) },
         CloudFailure::Unauthorized,
-        CloudFailure::PaymentRequired,
+        CloudFailure::PaymentRequired { code: None },
+        CloudFailure::PaymentRequired { code: Some(String::from("account_wallet_insufficient")) },
         CloudFailure::Forbidden,
         CloudFailure::NotFound,
         CloudFailure::Conflict,

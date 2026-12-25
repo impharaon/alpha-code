@@ -887,6 +887,119 @@ messages! {
         zh: "这个版本读不懂云服务的回答，请更新应用",
         en: "This version doesn’t understand the cloud’s answer. Update the app."
     }
+    CloudTaskTitle = "cloud.task.title" { zh: "发送云端任务", en: "Send a cloud task" }
+    CloudTaskSends = "cloud.task.sends" { zh: "发送到云端的内容", en: "What is sent to the cloud" }
+    CloudTaskCost = "cloud.task.cost" {
+        zh: "按实际用量结算；失败时已产生的费用仍会结算。",
+        en: "You are charged for actual usage. Costs already incurred are still charged if the task fails."
+    }
+    CloudTaskQuestion = "cloud.task.question" { zh: "调研问题", en: "Research question" }
+    CloudTaskCode = "cloud.task.code" { zh: "需要生成文档的代码片段", en: "Code to document" }
+    CloudTaskTopic = "cloud.task.topic" { zh: "文件内容与要求", en: "File content and requirements" }
+    CloudTaskDocType = "cloud.task.doc-type" { zh: "文档类型", en: "Document type" }
+    CloudTaskFillFirst = "cloud.task.fill-first" { zh: "请先填写「{}」", en: "Fill in “{}” first" }
+    CloudTaskUnfit = "cloud.task.unfit" { zh: "请先改好「{}」", en: "Correct “{}” first" }
+    CloudTaskFolder = "cloud.task.folder" { zh: "选择结果保存目录", en: "Choose a results folder" }
+    CloudTaskStart = "cloud.task.start" { zh: "发起任务", en: "Start task" }
+    CloudTaskSending = "cloud.task.sending" { zh: "正在发送…", en: "Sending…" }
+    CloudTaskRunning = "cloud.task.running" { zh: "云端执行中…", en: "Running in the cloud…" }
+    CloudTaskCancel = "cloud.task.cancel" { zh: "取消任务", en: "Cancel task" }
+    CloudTaskCancelling = "cloud.task.cancelling" {
+        zh: "正在取消…（等待云端确认）",
+        en: "Canceling… (waiting for cloud confirmation)"
+    }
+    CloudTaskCancelRejected = "cloud.task.cancel-rejected" {
+        zh: "任务已经结束，无法再取消。请查看最终结果。",
+        en: "The task has already ended and cannot be canceled. Check its final result."
+    }
+    CloudTaskDone = "cloud.task.done" { zh: "已完成", en: "Completed" }
+    CloudTaskRunFailed = "cloud.task.run-failed" {
+        zh: "任务失败或已取消，状态已保存到本地。请查看任务文件夹中的记录。",
+        en: "The task failed or was canceled. Its status has been saved locally. See the records in the task folder."
+    }
+    CloudTaskSaveFailed = "cloud.task.save-failed" {
+        zh: "任务状态已返回，但结果未能保存到本机。请检查目标文件夹的写入权限和磁盘空间；不要因此重复发送同一任务。",
+        en: "The task status was received, but its results could not be saved locally. Check write permissions for the destination folder and available disk space. Do not resend the same task because of this error."
+    }
+    CloudTaskSignInFirst = "cloud.task.sign-in-first" {
+        zh: "尚未登录或登录已过期。请登录平台账号后重试。",
+        en: "You are signed out or your sign-in has expired. Sign in to a platform account and try again."
+    }
+    CloudTaskAllowance = "cloud.task.allowance" {
+        zh: "会员额度已用完。默认不会自动扣钱包余额，充值也不能恢复；可以等额度窗口重置，或到网站账户页打开「额度用完后用余额付」。",
+        en: "Your membership allowance is used up. Wallet payments are off by default, and recharging will not restore the allowance. Wait for the allowance window to reset, or enable “Pay with wallet after allowance runs out” on the website account page."
+    }
+    CloudTaskWallet = "cloud.task.wallet" {
+        zh: "钱包余额不够这次任务要预留的金额。请先充值，或等在途任务结算后再试。",
+        en: "Your wallet balance is below the amount this task needs to reserve. Recharge first, or retry after ongoing tasks settle."
+    }
+    CloudTaskSuspended = "cloud.task.suspended" {
+        zh: "账户已被停用，请联系我们。",
+        en: "Your account has been suspended. Please contact us."
+    }
+    CloudTaskRetired = "cloud.task.retired" {
+        zh: "这项云端功能已停用，请在本机生成。",
+        en: "This cloud feature has been retired. Generate it locally instead."
+    }
+    CloudTaskChanged = "cloud.task.changed" {
+        zh: "这项云能力的要求已更新，请刷新定制中心或更新 Code Puppy。",
+        en: "This cloud capability’s requirements have changed. Refresh the customization center or update Code Puppy."
+    }
+    CloudTaskUnreachable = "cloud.task.unreachable" {
+        zh: "暂时连不上云端服务，稍后重试",
+        en: "Can’t reach the cloud service right now — try again later"
+    }
+    CloudTaskUnknownSend = "cloud.task.unknown-send" {
+        zh: "未能确认云端是否接收了任务。请先查看任务状态，避免重复发送。",
+        en: "It could not be confirmed whether the cloud received the task. Check the task status before sending again."
+    }
+    CloudTaskUnknownCancel = "cloud.task.unknown-cancel" {
+        zh: "未能确认任务是否取消。它可能仍在运行，请先查看任务状态。",
+        en: "Task cancellation could not be confirmed. It may still be running; check its status."
+    }
+    CloudTaskQueued = "cloud.task.queued" { zh: "任务正在排队…", en: "Task queued…" }
+    CloudTaskProgress = "cloud.task.progress" {
+        zh: "正在等待任务进度更新…",
+        en: "Waiting for a task progress update…"
+    }
+    CloudTaskCompleted = "cloud.task.completed" { zh: "任务已完成。", en: "Task completed." }
+    CloudTaskTooLarge = "cloud.task.too-large" {
+        zh: "任务请求超过 256 KiB，尚未发送。请减少发送的内容后重试。",
+        en: "The task request exceeds 256 KiB and has not been sent. Reduce its content and try again."
+    }
+    CloudTaskSecrets = "cloud.task.secrets" {
+        zh: "以下内容中发现疑似密钥：{}。任务尚未发送，请移除密钥后重试。",
+        en: "Possible secrets were found in: {}. The task has not been sent. Remove them and try again."
+    }
+    CloudTaskNeedsAccount = "cloud.task.needs-account" {
+        zh: "请先登录平台账号并切换到平台模式，再开启或发送云端任务。",
+        en: "Sign in to a platform account and switch to platform mode before enabling or sending cloud tasks."
+    }
+    CloudTaskRecovering = "cloud.task.recovering" {
+        zh: "正在恢复登录凭据，暂时无法开启云端功能或发送任务。应用会自动重试。",
+        en: "Sign-in credentials are being restored. Cloud features cannot be enabled and tasks cannot be sent yet. The app will retry automatically."
+    }
+    CloudTaskSignIn = "cloud.task.sign-in" { zh: "去登录", en: "Sign in" }
+    CloudTaskTopUp = "cloud.task.top-up" { zh: "去充值", en: "Recharge" }
+    CloudTaskOverflow = "cloud.task.overflow" { zh: "打开余额支付", en: "Enable wallet payments" }
+    CloudTaskAccount = "cloud.task.account" { zh: "你的账户", en: "Your account" }
+    CloudTaskBalance = "cloud.task.balance" { zh: "可用余额", en: "Available balance" }
+    CloudTaskPaysOver = "cloud.task.pays-over" {
+        zh: "额度用完后用余额付",
+        en: "Pay with wallet after allowance runs out"
+    }
+    CloudTaskOn = "cloud.task.on" { zh: "开", en: "On" }
+    CloudTaskOff = "cloud.task.off" { zh: "关", en: "Off" }
+    CloudTaskReady = "cloud.task.ready" { zh: "现在可以发起", en: "Ready to start" }
+    CloudTaskBlocked = "cloud.task.blocked" { zh: "现在发不了", en: "Can’t start now" }
+    CloudTaskRefused = "cloud.task.refused" {
+        zh: "平台现在不接受这项任务，请稍后再试。",
+        en: "The platform isn’t accepting this task right now. Try again later."
+    }
+    CloudTaskHold = "cloud.task.hold" {
+        zh: "预留 ¥{}，按实际用量结算；失败时已产生的费用仍会结算。",
+        en: "Reserves ¥{}; you are charged for actual usage. Costs already incurred are still charged if the task fails."
+    }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }

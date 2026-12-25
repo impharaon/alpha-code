@@ -204,7 +204,7 @@ impl From<CloudFailure> for VideoFailure {
         let code = match refusal {
             CloudFailure::Unauthorized => return Self::Unauthorized,
             CloudFailure::ContractIncompatible => return Self::ContractIncompatible,
-            CloudFailure::PaymentRequired => "payment-required",
+            CloudFailure::PaymentRequired { .. } => "payment-required",
             CloudFailure::Forbidden => "forbidden",
             CloudFailure::RateLimited => "rate-limited",
             CloudFailure::NotFound => "not-found",

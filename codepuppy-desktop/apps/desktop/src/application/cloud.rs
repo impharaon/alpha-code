@@ -1705,7 +1705,7 @@ fn lost(code: &str, message: &str, id: &RequestId, retryable: bool) -> CloudCall
 fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
     let (code, status) = match refusal {
         CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
-        CloudFailure::PaymentRequired => ("payment-required", Some(402)),
+        CloudFailure::PaymentRequired { .. } => ("payment-required", Some(402)),
         CloudFailure::Forbidden => ("forbidden", Some(403)),
         CloudFailure::NotFound => ("not-found", Some(404)),
         CloudFailure::Conflict => ("conflict", Some(409)),
@@ -1715,7 +1715,7 @@ fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
     };
     let next = match refusal {
         CloudFailure::Unauthorized => CloudFailureNext::CodepuppyAccess,
-        CloudFailure::PaymentRequired => CloudFailureNext::CloudAccountStatus,
+        CloudFailure::PaymentRequired { .. } => CloudFailureNext::CloudAccountStatus,
         _ if code.starts_with("account_") => CloudFailureNext::CloudAccountStatus,
         _ => CloudFailureNext::None,
     };

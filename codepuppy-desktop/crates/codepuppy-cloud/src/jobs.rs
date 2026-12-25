@@ -45,7 +45,11 @@ pub enum CloudFailure {
     #[error("the cloud credential was not accepted")]
     Unauthorized,
     #[error("the account cannot pay for this call")]
-    PaymentRequired,
+    PaymentRequired {
+        /// What is in the way: the plan is used up, the wallet has too little, or the account is suspended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
     #[error("the account may not make this call")]
     Forbidden,
     #[error("the cloud asked to slow down")]

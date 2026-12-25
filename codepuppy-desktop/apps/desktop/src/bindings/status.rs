@@ -456,7 +456,7 @@ const fn cloud_error(error: &CloudError) -> Message {
     match error {
         CloudError::Unreachable => Message::CloudUnreachable,
         CloudError::Refused(CloudFailure::Unauthorized) => Message::AccountReauthRequired,
-        CloudError::Refused(CloudFailure::PaymentRequired) => Message::ModelsSelectedNeedsCredit,
+        CloudError::Refused(CloudFailure::PaymentRequired { .. }) => Message::ModelsSelectedNeedsCredit,
         CloudError::Refused(CloudFailure::RateLimited) => Message::CloudRateLimited,
         CloudError::Payload(_) => Message::CloudOverLimit,
         // The limits this build was made with contradict each other.
@@ -662,7 +662,7 @@ mod tests {
             vec![
                 CloudError::Unreachable.into(),
                 CloudError::Refused(CloudFailure::Unauthorized).into(),
-                CloudError::Refused(CloudFailure::PaymentRequired).into(),
+                CloudError::Refused(CloudFailure::PaymentRequired { code: None }).into(),
                 CloudError::Refused(CloudFailure::RateLimited).into(),
                 CloudError::Refused(CloudFailure::Forbidden).into(),
                 CloudError::StaleEpoch.into(),

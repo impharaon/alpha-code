@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
 use crate::delivery::Delivery;
-use crate::jobs::PendingRun;
+use crate::jobs::{CloudFailure, DispatchOutcome, PendingRun};
 use crate::tasks::TaskOrder;
 use crate::tools::FirstPartyCloudTool;
 
@@ -70,6 +70,50 @@ impl JobStatus {
         let failure = failure.filter(|code| is_code(code)).map(str::to_owned);
         let result = wire.result.map(|value| serde_json::to_vec(&value)).transpose().map_err(incompatible)?;
         Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, result, failure })
+    }
+}
+
+impl JobStatus {
+    /// What the job says in words: what the released client shows of a result.
+    pub fn answer(&self) -> Option<String> {
+        let result: serde_json::Value = serde_json::from_slice(self.result.as_deref()?).ok()?;
+        let said = result.get("finalAnswer").or_else(|| result.get("docs")).unwrap_or(&result);
+        said.as_str().filter(|said| !said.is_empty()).map(str::to_owned)
+    }
+}
+
+/// What became of a request to stop a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stopping {
+    /// The cloud stops it. It has ended once its status says so.
+    Accepted,
+    /// It had ended before.
+    Ended,
+    /// Nobody knows whether the cloud heard it.
+    Unknown,
+    Refused(CloudFailure),
+}
+
+impl Stopping {
+    /// What `outcome` of a request to stop, or of the look at the job after one, says.
+    pub fn of(outcome: &DispatchOutcome) -> Self {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default)]
+            accepted: bool,
+        }
+        let body = match outcome {
+            DispatchOutcome::Answered { body, .. } => body,
+            DispatchOutcome::Refused { failure, .. } => return Self::Refused(failure.clone()),
+            _ => return Self::Unknown,
+        };
+        let is_accepted = serde_json::from_slice::<Answer>(body).is_ok_and(|answer| answer.accepted);
+        match JobStatus::decode(body).map(|status| status.phase) {
+            Ok(_) if is_accepted => Self::Accepted,
+            Ok(JobPhase::Cancelling | JobPhase::Cancelled) => Self::Accepted,
+            Ok(JobPhase::Completed | JobPhase::Failed) => Self::Ended,
+            _ => Self::Unknown,
+        }
     }
 }
 

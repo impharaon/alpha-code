@@ -221,9 +221,9 @@ fn definite_refusals_and_synchronous_answers_leave_the_ledger() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
-    h.transport.answer(Err(MutationFailure::definite(CloudFailure::PaymentRequired)));
+    h.transport.answer(Err(MutationFailure::definite(CloudFailure::PaymentRequired { code: None })));
     let refused = service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
-    assert!(matches!(refused, DispatchOutcome::Refused { failure: CloudFailure::PaymentRequired, .. }));
+    assert!(matches!(refused, DispatchOutcome::Refused { failure: CloudFailure::PaymentRequired { .. }, .. }));
     assert!(service.runs().is_empty());
 
     h.transport.answer(Ok(CloudAnswer::Body(br#"{"results":[]}"#.to_vec())));

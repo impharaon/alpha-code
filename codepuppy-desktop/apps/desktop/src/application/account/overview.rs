@@ -45,7 +45,7 @@ impl ReadFailure {
                 CloudFailure::Unauthorized => return Self::SignInOver,
                 CloudFailure::InvalidRequest { code: Some(code) } => return Self::Refused(code),
                 CloudFailure::InvalidRequest { code: None } => "http-4xx",
-                CloudFailure::PaymentRequired => "http-402",
+                CloudFailure::PaymentRequired { .. } => "http-402",
                 CloudFailure::Forbidden => "http-403",
                 CloudFailure::NotFound => "http-404",
                 CloudFailure::Conflict => "http-409",

@@ -77,7 +77,8 @@ use codepuppy_extensions::connection::{
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
-    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, connector_definitions,
+    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
+    connector_definitions,
 };
 use codepuppy_extensions::governance::{
     ConnectorHealth, ExtensionRuntimeProjection, HeldPackage, InstallConsent, InstallDecision, InstallInputs,
@@ -245,6 +246,8 @@ pub struct PackageView {
     pub connector: Option<ConnectorFacts>,
     /// How the package's connector is reached, as its definition says.
     pub transport: Option<ConnectorTransport>,
+    /// Its entries that run in the cloud, as its definition has them.
+    pub cloud: Vec<Value>,
     /// Whether the supervisor holds the package's host code in quarantine.
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
@@ -1282,6 +1285,10 @@ fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
     connector_definitions(&entries, &package.secrets)
 }
 
+fn cloud_of(package: &RuntimePackage) -> Vec<Value> {
+    cloud_entries(package.entries.iter().map(|entry| &entry.entry)).cloned().collect()
+}
+
 /// The connector of `package` as whoever runs it is told of a change.
 fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Option<ConnectorTurn> {
     let entry = entry_of(package, connector)?;
@@ -1863,6 +1870,7 @@ impl ExtensionsHost {
             transport: self
                 .runtime_package(&package.key)
                 .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint))),
+            cloud: self.runtime_package(&package.key).map(cloud_of).unwrap_or_default(),
             quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
             awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
             options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),

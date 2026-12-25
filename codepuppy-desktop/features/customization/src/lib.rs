@@ -9,6 +9,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_ui::components::Status;
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
+pub mod cloud_task;
 mod options;
 
 pub use options::{

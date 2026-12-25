@@ -134,17 +134,6 @@ fn next_on_the_wall(cron: &Cron, after_ms: i64, zone: &LocalZone) -> Option<i64>
     None
 }
 
-/// What to do when a slot comes due while a run of the same automation is still active.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OverlapPolicy {
-    /// Drop the slot.
-    #[default]
-    Skip,
-    /// Keep one slot waiting and run it when the active run ends.
-    QueueOne,
-}
-
 /// What to do with slots missed while the machine slept or the app was closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -154,14 +143,6 @@ pub enum CatchUpPolicy {
     /// Run once for all missed slots together.
     #[default]
     RunOnceOnWake,
-}
-
-/// Whether the automation already has a run in progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Busy {
-    Idle,
-    Running,
-    RunningWithQueued,
 }
 
 /// A slot chosen to run.
@@ -182,10 +163,6 @@ pub enum DueAction {
     Wait,
     /// Start a run for this slot.
     Fire(DueSlot),
-    /// A run is active; keep this slot for when it ends.
-    Queue(DueSlot),
-    /// A run is active and the policy drops overlapping slots.
-    SkipOverlap { slot: UtcTimestamp },
     /// Slots were missed and the policy skips them.
     SkipMissed { missed: u32 },
 }
@@ -203,7 +180,6 @@ pub struct ScheduleState<'a> {
     pub automation: &'a AutomationId,
     pub enabled: bool,
     pub spec: &'a ScheduleSpec,
-    pub overlap: OverlapPolicy,
     pub catch_up: CatchUpPolicy,
     pub anchor: UtcTimestamp,
     pub next_due: Option<UtcTimestamp>,
@@ -212,7 +188,7 @@ pub struct ScheduleState<'a> {
 /// Decides what is due at `now`. A wakeup at most [`ON_TIME_GRACE_MS`] after a single slot
 /// fires it; anything later is catch-up and follows the catch-up policy, firing at most once
 /// for the latest missed slot.
-pub fn evaluate(state: &ScheduleState<'_>, now: UtcTimestamp, zone: &LocalZone, busy: Busy) -> DueDecision {
+pub fn evaluate(state: &ScheduleState<'_>, now: UtcTimestamp, zone: &LocalZone) -> DueDecision {
     let Some(due) = state.next_due.filter(|_| state.enabled) else {
         return DueDecision { action: DueAction::Wait, next_due: state.next_due };
     };
@@ -232,12 +208,5 @@ pub fn evaluate(state: &ScheduleState<'_>, now: UtcTimestamp, zone: &LocalZone, 
             return DueDecision { action: DueAction::SkipMissed { missed: count.max(1) }, next_due };
         }
     };
-    let action = match (busy, state.overlap) {
-        (Busy::Idle, _) => DueAction::Fire(slot),
-        (Busy::Running, OverlapPolicy::QueueOne) => DueAction::Queue(slot),
-        (Busy::Running, OverlapPolicy::Skip) | (Busy::RunningWithQueued, _) => {
-            DueAction::SkipOverlap { slot: slot.slot }
-        }
-    };
-    DueDecision { action, next_due }
+    DueDecision { action: DueAction::Fire(slot), next_due }
 }

@@ -16,6 +16,7 @@ import { delimiter, dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Plugin } from "@opencode/plugin"
 import { codepuppyBootstrap, routePlatformUrl } from "../../util/src/codepuppy-bootstrap"
+import { installedProgramFolders } from "./policy/install-approval"
 import { registerPolicy } from "./policy/index"
 import { registerUpstreamRehome } from "./upstream-rehome"
 import {
@@ -192,6 +193,8 @@ export const CodePuppyExt: Plugin.Plugin = {
         const index = runtimeSnapshotCache().get(root)
         const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root, index), index?.allowSet, project.status === "project" ? project.directory : undefined,
           (path) => { try { return statSync(path).isDirectory() } catch { return false } })
+        // What was installed in a folder on no PATH of the user is found too, by the next command and in every chat.
+        for (const folder of installedProgramFolders()) if (!bins.includes(folder)) bins.push(folder)
         const pathKey = Object.keys(event.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
         if (bins.length) event.env[pathKey] = [...(event.env[pathKey] ? [event.env[pathKey]] : []), ...bins].join(delimiter)
       })

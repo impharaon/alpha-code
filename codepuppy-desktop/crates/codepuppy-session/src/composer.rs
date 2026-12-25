@@ -5,9 +5,10 @@
 //!
 //! Typing goes on at the end of the text, so what is asked for is always the last word of it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::session::PromptPartSnapshotV1;
+use serde::{Deserialize, Serialize};
 
 /// Files listed for one search.
 pub const FILES_LISTED: usize = 20;
@@ -318,13 +319,14 @@ pub fn mentions_for(
 }
 
 /// Something the user picked from the list for a message, which its text shows as `written`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mention {
     pub written: String,
     pub of: Mentioned,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Mentioned {
     Subagent {
         name: String,
@@ -336,13 +338,46 @@ pub enum Mentioned {
     },
 }
 
+/// Which of `mentions` the reader of `text` sees in it, each with where. A name counts where it stands whole:
+/// `@notes.md.txt` is no mention of `notes.md`. Of several things of one name as many count as the text has places
+/// for, those that were picked last.
+pub fn mentioned_in<'a>(text: &str, mentions: &'a [Mention]) -> Vec<(usize, &'a Mention)> {
+    let mut places: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find('@').map(|at| from + at) {
+        let is_here = |mention: &&Mention| text[at..].strip_prefix(&*mention.written).is_some_and(is_end_of_name);
+        let here = mentions.iter().filter(is_here).map(|mention| &*mention.written).max_by_key(|name| name.len());
+        if let Some(name) = here {
+            places.entry(name).or_default().push(at);
+        }
+        from = at + here.map_or(1, |name| name.len().max(1));
+    }
+    let of_name = |mentions: &[Mention], name: &str| mentions.iter().filter(|mention| mention.written == name).count();
+    let place = |(index, mention): (usize, &'a Mention)| {
+        let places = places.get(&*mention.written)?;
+        let later = of_name(&mentions[index + 1..], &mention.written);
+        let shown = places.len().min(of_name(mentions, &mention.written));
+        Some((*places.get(shown.checked_sub(later + 1)?)?, mention))
+    };
+    mentions.iter().enumerate().filter_map(place).collect()
+}
+
+/// Whether a name that `rest` comes after is over there. A stop or a comma behind it is not of the name.
+fn is_end_of_name(rest: &str) -> bool {
+    let mut rest = rest.chars();
+    let next = match rest.next() {
+        Some('.' | '-' | '/') => rest.next(),
+        next => next,
+    };
+    !next.is_some_and(|letter| letter.is_ascii_alphanumeric() || letter == '_')
+}
+
 /// The parts `mentions` add to a prompt that says `text`. What was taken out of the text again is not sent.
 pub fn mention_parts(text: &str, mentions: &[Mention]) -> Vec<PromptPartSnapshotV1> {
-    let part = |mention: &Mention| {
-        let before = &text[..text.find(&mention.written)?];
+    let part = |(at, mention): (usize, &Mention)| {
         // The engine counts as JavaScript does.
-        let start = before.encode_utf16().count();
-        Some(match &mention.of {
+        let start = text[..at].encode_utf16().count();
+        match &mention.of {
             Mentioned::Subagent { name } => PromptPartSnapshotV1::Agent {
                 name: name.clone(),
                 start,
@@ -354,15 +389,9 @@ pub fn mention_parts(text: &str, mentions: &[Mention]) -> Vec<PromptPartSnapshot
                 url: url.clone(),
                 filename: Some(name.clone()),
             },
-        })
-    };
-    let mut parts: Vec<PromptPartSnapshotV1> = Vec::new();
-    for found in mentions.iter().filter_map(part) {
-        if !parts.contains(&found) {
-            parts.push(found);
         }
-    }
-    parts
+    };
+    mentioned_in(text, mentions).into_iter().map(part).collect()
 }
 
 /// What a pick makes of the text, and what it does besides.

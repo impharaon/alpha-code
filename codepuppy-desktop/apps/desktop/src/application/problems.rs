@@ -59,10 +59,10 @@ impl DesktopHost {
         self.core.borrow_mut().open_package(window, item.clone());
         match trouble {
             PackageTrouble::NeedsSignIn => {
-                self.customization_action(window, CustomizationAction::AuthorizeConnector(item))
+                self.customization_action(window, CustomizationAction::AuthorizeConnector { item, part: None })
             }
             PackageTrouble::Disconnected => {
-                self.customization_action(window, CustomizationAction::TestConnection(item))
+                self.customization_action(window, CustomizationAction::TestConnection { item, part: None })
             }
             PackageTrouble::NeedsKey | PackageTrouble::Failed | PackageTrouble::Paused => Ok(()),
         }

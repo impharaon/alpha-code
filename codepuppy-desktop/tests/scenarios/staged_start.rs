@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{AuthState, Command as AccountCommand};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory};
 use codepuppy_contracts::layout::BuildChannel;
@@ -86,11 +86,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -492,6 +490,8 @@ fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_cha
     let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
     let outcome = first.cloud_dispatch(&call).unwrap();
     assert!(matches!(outcome, DispatchOutcome::Unconfirmed { .. }), "the network is gone: {outcome:?}");
+    let sends = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/v1/cloud/jobs")).count();
+    let before = sends();
     drop((rt, first));
 
     let host = outside.start(&root);
@@ -501,8 +501,7 @@ fn pending_cloud_runs_are_read_under_the_restored_account_and_frozen_when_it_cha
     let pending = host.cloud_snapshot().unwrap().pending;
     assert_eq!(pending.len(), 1);
     assert!(!pending[0].is_frozen(), "it belongs to the account that is signed in");
-    let sends = outside.http.sent().iter().filter(|sent| sent.url.ends_with("/v1/cloud/jobs")).count();
-    assert_eq!(sends, 1, "a restart never sends it again");
+    assert_eq!(sends(), before, "a restart never sends it again");
 
     sign_out(&host, window);
     assert!(host.cloud_snapshot().unwrap().pending[0].is_frozen());

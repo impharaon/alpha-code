@@ -53,7 +53,7 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudAnswer, CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ReconcileFinding};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, HostCodeAttemptId, InstallScope, PreviewResourceRef};
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, LayoutKey};
@@ -520,11 +520,9 @@ fn hourly(id: &str) -> AutomationTask {
         prompt: String::from("整理今天的提交并写一份简报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -1296,7 +1294,11 @@ mod on_a_managed_engine {
         // Trying a connector starts the engine, whatever comes of it.
         host.install_package(&install(&with_connector("notes"), false, false)).unwrap();
         let tried = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
-        host.customization_action(window, feature_customization::FeatureAction::TestConnection(tried)).unwrap();
+        host.customization_action(
+            window,
+            feature_customization::FeatureAction::TestConnection { item: tried, part: None },
+        )
+        .unwrap();
         poll_until(&host, "the engine", |host| !bench.heard("start").is_empty() && host.pending_background_jobs() == 0);
 
         let look = || {
@@ -1669,9 +1671,11 @@ mod with_the_engine_of_this_repository {
         wait(&mut rt, "the connection", |_| state("search") == Some(ConnectorState::Connected));
         let uses = |rt: &mut Runtime<WindowShell>, name: &str| {
             let read = json!({ "code": format!("return await tools.{name}.read({{}})") });
+            // Words of its own each time, or those of an earlier answer would pass for it.
+            let said = format!("{name} says it, {}", machine.gateway.turns().len());
             machine.gateway.calls_next(&format!("call_{name}"), "execute", &read);
-            machine.gateway.says_next(&format!("{name} says it"));
-            asks(rt, &format!("ask {name}"), &format!("{name} says it"));
+            machine.gateway.says_next(&said);
+            asks(rt, &format!("ask {name}"), &said);
             machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
         };
         let heard = uses(&mut rt, "search");
@@ -1684,6 +1688,12 @@ mod with_the_engine_of_this_repository {
         let heard = uses(&mut rt, "docs");
         assert!(heard.contains("the note says docs with 8 letters"), "{heard}");
         assert_eq!(machine.engine_processes(), engines, "all by the same engine");
+
+        // Nobody came back to a window since it was changed: what begins now works by it all the same.
+        rt.window_focus(false);
+        write(&file, document("search").as_bytes());
+        let heard = uses(&mut rt, "search");
+        assert!(heard.contains("the note says search with 8 letters"), "{heard}");
         let report = host.shutdown(PATIENCE);
         drop((rt, host));
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");

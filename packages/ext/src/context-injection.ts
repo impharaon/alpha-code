@@ -74,6 +74,7 @@ import {
 } from "./codepuppy-prompts"
 import { REBRAND_RULES } from "./prompt-rebrand"
 import type { PolicyDenyReason } from "./policy/gate"
+import type { PackageInstallOutcome } from "@opencode/plugin/codepuppy-package-manager"
 
 /** 计量单位:UTF-8 字节。全模块只此一处量长度。 */
 export function contextBytes(text: string): number {
@@ -698,6 +699,23 @@ export const NOTHING_PRODUCED_NOTE =
   "This call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
 
 /**
+ * What the app found where an install puts its programs, once its command had ended. A manager only says that it is done: whether
+ * the program can be called is another question, and a folder on no PATH is the usual reason why it cannot.
+ */
+export const INSTALL_OUTCOME_ID = "install.outcome"
+export function installOutcomeNote({ manager, folder, isTheirs, found, hidden, shadowed, fenced }: PackageInstallOutcome): string {
+  const lines = [
+    ...(isTheirs ? [] : ["The user's account may not write to this folder. Approving it does not change that: do not ask for it again, and tell the user."]),
+    ...found.map((name) => `${name}: ready, call it by its name.`),
+    ...hidden.map((name) => `${name}: this folder is not on the user's PATH. Commands you run find it by its name from now on; in their own terminal the user calls ${folder}/${name} or adds the folder to their PATH. Tell them.`),
+    ...shadowed.map(({ name, by }) => `${name}: its name calls another program, ${by}. Call ${folder}/${name}, and tell the user.`),
+    ...(fenced ? [`${manager} stayed in the sandbox, where it cannot write to this folder: Code Puppy runs it outside only when the command names it plainly. Do not work around this. Run the install again as a command of its own, with nothing in front of it (sudo, nohup, a variable) and not inside if, for or $(...).`] : []),
+    ...(isTheirs && !fenced && !found.length && !hidden.length && !shadowed.length ? ["No new program is there."] : []),
+  ]
+  return renderWrapper(INSTALL_OUTCOME_ID, { label: `${manager}, ${folder}`, body: lines.join("\n") })
+}
+
+/**
  * #1994(DESIGN-desktop-sole-authority-and-ux §4.1.2):引擎自带的管理 / 资源工具移到 `codepuppy` namespace(upstream-rehome.ts)后,
  * Code Mode 目录里那个 namespace 的说明。顶替上游 worktree 提示的那一句是 prompt-rebrand.ts 的 `worktree-hint` 规则。
  */
@@ -721,6 +739,7 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   defineWrapper({ id: PACKAGE_LANGUAGE_RESULT_ID, sink: "tool-output", template: "Language server {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_LANGUAGE_CONTEXT_ID, sink: "system", template: "Language server diagnostics from a file opened in the app: {label}\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_MEMORY_ID, sink: "system", template: "Agent memory file: {label}\nUse the existing file tools and permissions to read and update durable notes there.\n{body}", maxBytes: CAP_DESCRIPTION }),
+  defineWrapper({ id: INSTALL_OUTCOME_ID, sink: "tool-output", template: "Where this command installs programs ({label}):\n{body}", maxBytes: CAP_DESCRIPTION }),
   defineTemplate({ id: PACKAGE_PARTIAL_ID, sink: "system", template: "Partial task: {name}. Continue the child session for remaining work.", maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: USER_MEMORY_CONTEXT_ID, sink: "system", template: USER_MEMORY_CONTEXT_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
   defineWrapper({ id: PACKAGE_OUTPUT_STYLE_ID, sink: "command-description", template: "Set this conversation's output style: {label}{body}, or default", maxBytes: CAP_DESCRIPTION }),

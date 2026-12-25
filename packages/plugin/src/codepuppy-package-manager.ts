@@ -43,10 +43,32 @@ type LeasedNodes = {
 }
 export type PackageManagerExecutionLease = LeasedNodes & { executionSource: string }
 /** The lease of a host that goes by the engine's plan: the engine writes the command around the nodes that host took on. */
-export type PackageManagerHelperLease = LeasedNodes & { helper: string }
+export type PackageManagerHelperLease = LeasedNodes & {
+  helper: string
+  /** The host waits for the end of this command, also without a node, and says then what came of its installs. */
+  awaited?: true
+  /** The Seatbelt profile of this one command, when it is not the engine's: with the folder open that its install card named. */
+  fence?: string
+}
+/** What the host found where an install of the command puts its programs, once the command had ended. */
+export type PackageInstallOutcome = {
+  manager: string
+  /** The folder of the programs, and whether the user's account may write there. */
+  folder: string
+  isTheirs: boolean
+  /** The programs a shell finds there by name, those it does not find at all, and those it finds another one for. */
+  found: readonly string[]
+  hidden: readonly string[]
+  shadowed: readonly { name: string; by: string }[]
+  /** Nothing came of it because it stayed in the fence: only the host could have run it, and the way the command is written does not let it. */
+  fenced?: true
+}
 export type PreparedShellDelegate = {
-  executionSource: string
-  privateInput: ShellPrivateInput
+  /** What runs in place of the command, with what it alone reads. Absent when the command runs as it is written. */
+  executionSource?: string
+  privateInput?: ShellPrivateInput
+  /** What it runs under in place of the engine's fence. */
+  fence?: string
   bindProcess(input: { pid: number }): Promise<void>
   cancel(reason: "cancelled" | "timeout"): Promise<void>
   finish(): Promise<void>

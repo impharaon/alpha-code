@@ -85,6 +85,8 @@ pub struct PackageDefinition {
     pub tree: Vec<ArchiveEntry>,
     pub entries: Vec<DefinitionEntry>,
     pub connectors: Vec<ConnectorDefinition>,
+    /// The entries that run in the cloud, whole: what each asks for is the cloud's to read.
+    pub cloud: Vec<Value>,
     /// Whether installing it lets its code run inside the engine (ADR-040#host-code).
     pub host_code: bool,
     texts: PackageTexts,
@@ -134,6 +136,7 @@ impl PackageDefinition {
             tree: admission::archive_tree(array(value, "tree"))?,
             entries,
             connectors: connector_definitions(array(value, "entries"), array(value, "secrets")),
+            cloud: cloud_entries(array(value, "entries")).cloned().collect(),
             host_code: value.pointer("/risk/hostCode").and_then(Value::as_bool).ok_or(unreadable("risk"))?,
             texts,
         })
@@ -238,6 +241,11 @@ fn login(entry: &Value) -> Option<LoginNeed> {
         service_id: string(need, "serviceId").unwrap_or_default(),
         server_url: string(need, "serverUrl").unwrap_or_default(),
     })
+}
+
+/// Those of `entries` that run in the cloud.
+pub fn cloud_entries<'a>(entries: impl IntoIterator<Item = &'a Value>) -> impl Iterator<Item = &'a Value> {
+    entries.into_iter().filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("cloud"))
 }
 
 /// The connectors among a definition's (or a runtime snapshot's) `entries`, with the `secrets` of

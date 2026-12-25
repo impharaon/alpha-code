@@ -8,13 +8,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, IdError, ProjectId, RequestId,
+    AccountEpoch, AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId, IdError, ProjectId, RequestId,
 };
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::envelope;
 use crate::limits::CheckedLimits;
+use crate::tasks::TaskOrder;
 use crate::video_archive::{ClipRequest, VideoSource};
 use crate::{DomainError, limits::PayloadRejection};
 
@@ -164,6 +165,8 @@ pub enum CloudRoute {
     ScheduleEnd,
     /// The jobs those schedules started.
     FiredJobs,
+    /// What became of every time one of them was due.
+    ScheduleRuns,
     /// What a job made.
     JobFiles,
 }
@@ -178,6 +181,7 @@ impl CloudRoute {
             | Self::AccountOverview
             | Self::Schedules
             | Self::FiredJobs
+            | Self::ScheduleRuns
             | Self::JobFiles => HttpMethod::Get,
             Self::ScheduleChange => HttpMethod::Patch,
             Self::ScheduleEnd => HttpMethod::Delete,
@@ -212,6 +216,7 @@ impl CloudRoute {
             | Self::Schedules
             | Self::ScheduleEnd
             | Self::FiredJobs
+            | Self::ScheduleRuns
             | Self::JobFiles => PayloadClass::Control,
         }
     }
@@ -231,7 +236,16 @@ pub struct IdempotencyKey(String);
 impl IdempotencyKey {
     /// The key of `request`.
     pub fn for_request(request: &RequestId) -> Self {
-        Self(format!("cp-{}", Sha256Digest::hash_bytes(request.as_str().as_bytes()).to_hex()))
+        Self::of(request.as_str())
+    }
+
+    /// The key every attempt to have the cloud start `automation` goes under.
+    pub fn for_automation(automation: &AutomationId) -> Self {
+        Self::of(automation.as_str())
+    }
+
+    fn of(id: &str) -> Self {
+        Self(format!("cp-{}", Sha256Digest::hash_bytes(id.as_bytes()).to_hex()))
     }
 
     /// Accepts the `[A-Za-z0-9._-]{8,128}` form the platform requires.
@@ -353,6 +367,8 @@ pub struct CloudToolCall {
     /// Where in the session's project the caller wants the generated image. It is not sent: the host
     /// checks it before the call leaves, and writes the file.
     pub save_to: Option<String>,
+    /// Where what a dispatched task makes belongs. It is not sent: the ledger keeps it with the run.
+    pub order: Option<TaskOrder>,
 }
 
 impl CloudToolCall {
@@ -369,6 +385,7 @@ impl CloudToolCall {
             project: None,
             task: None,
             save_to: None,
+            order: None,
         }
     }
 
@@ -383,7 +400,7 @@ impl CloudToolCall {
             (None, _) => true,
         };
         let dispatches = self.tool == FirstPartyCloudTool::Dispatch;
-        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
+        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none() && self.order.is_none());
         let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
         let save_ok = self.save_to.is_none() || self.tool == FirstPartyCloudTool::ImageGenerate;
         job_ok && video_ok && dispatch_ok && task_ok && save_ok

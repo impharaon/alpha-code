@@ -45,7 +45,7 @@ use codepuppy_account::{
     RenewalSettlement, RouteMode, SealError, SignInGrant, WalletSession,
 };
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome,
+    AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, RunPhase, ScheduleSpec, TurnOutcome,
 };
 use codepuppy_cloud::{
     CloudAnswer, CloudFailure, CloudRoute, CloudToolCall, CloudTransportPort, ContentBlockSource,
@@ -940,11 +940,9 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
         prompt: String::from("review the changes"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor,
         next_due: None,
-        queued: None,
     };
     host.upsert_automation(task).unwrap();
     host.automation_action(rt.state.window(), AutomationAction::RunNow(id)).unwrap();

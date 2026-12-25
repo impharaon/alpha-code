@@ -134,11 +134,12 @@ impl SidecarHost for Host {
                 let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
+                    awaited: false,
                     helper_service: "helper".into(),
                     helper: "/helper".into(),
                     proofs: Redacted::new("\0ÿA".into()),
                 };
-                HostReply::PackageManager(PackageManagerReply::leased(lease).unwrap())
+                HostReply::PackageManager(PackageManagerReply::leased(lease, None).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
@@ -266,6 +267,7 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
         text: text.to_owned(),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -553,6 +555,7 @@ fn an_automation_prompt_waits_until_it_is_steered() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -935,6 +938,32 @@ fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
     assert!(bench.connections.is_empty(), "nothing reconnects to a port that may be another program's by now");
     assert!(!group_runs(started.process.pid()));
+
+    let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
+}
+
+/// Nothing in it hears a request to stop, and its pipe stays open for as long as it runs.
+#[test]
+fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
+    let bench = Bench::new("hangs");
+    let started = bench.start();
+    eventually("a heartbeat", || started.process.heartbeats() == 1);
+    let asking = thread::spawn({
+        let connection = started.connection.clone();
+        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+    });
+    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+    assert!(lock(&bench.host.lost).is_empty() && group_runs(started.process.pid()), "it does not end by itself");
+
+    let asked = Instant::now();
+    started.process.give_up();
+    eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(asking.join().unwrap(), "what it was asked fails");
+    assert_eq!(lock(&bench.host.lost).len(), 1);
+    assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
+    assert!(bench.connections.is_empty() && !group_runs(started.process.pid()));
 
     let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
     assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
@@ -1667,6 +1696,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };

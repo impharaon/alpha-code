@@ -735,7 +735,7 @@ export const IPC: Record<string, Binding> = {
     unserved: 1,
     proof: {
       says: [
-        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
         "unpacked(&place, &opened);",
         "listening, apiKey=[REDACTED], for [REDACTED]",
       ],
@@ -929,7 +929,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       says: [
         "asks_for_a_place(&host, window, &mut rt);",
-        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone(), left_out: vec![] });",
         "apiKey=[REDACTED], for [REDACTED]",
       ],
     },
@@ -1394,7 +1394,14 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "assert_eq!(begin(12), HostCodeBeginReply::Refused(HostCodeError::Quarantined));",
       ],
     },
-    seen: ["allow_consent", "begin_host_code", "customization/detail-crashed", "SupervisorEvent"],
+    seen: [
+      "allow_consent",
+      "begin_host_code",
+      "customization/detail-crashed",
+      "SupervisorEvent",
+      "hangs_and_is_ended",
+      "heartbeats",
+    ],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [
@@ -1603,7 +1610,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         'assert!(planted.starts_with("1 [") && planted.contains("allow"),',
         "let asked = run.card();",
-        'assert!(!marker.exists(), "it did not run");',
+        'assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");',
       ],
     },
     seen: ["fingerprint", "StaleFence"],
@@ -1639,7 +1646,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "what_is_planted_in_the_engine_allows_nothing",
       says: [
         '"insert into permission(id, project_id, action, resource, time_created, time_updated)',
-        'assert!(!marker.exists(), "it did not run");',
+        'assert!(!marker.exists() && !shows(&run.rt, "answer to a refusal"), "it went on");',
       ],
     },
     says: { closure: "引擎的库", gap: "库里的其他记录" },
@@ -1744,15 +1751,16 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     says: { closure: "filesystem.changed", gap: "事件由测试引擎" },
   },
   "project-agent-permissions": {
-    action: "ProjectConfigViewReply",
+    action: "ProjectExtensions",
     proof: {
       says: [
-        'ProjectConfigViewReply::new(dir("/work/repo"), false, sections());',
-        'assert_eq!(withheld, ["evil", "plugin-x", "deploy"]);',
+        "brings_programs(&world.folder.path);",
+        "assert_eq!(asked(&rt).unwrap(), ASKED);",
+        'assert_eq!(decisions(&world), decided(&world.folder.path, "trusted"));',
       ],
     },
     says: { gap: "只读代理" },
-    crate: "codepuppy-engine",
+    crate: "codepuppy-extensions",
   },
   "provider-allowlist": {
     action: "preflight_block_reason",
@@ -1767,15 +1775,16 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     says: { gap: "名单" },
   },
   "project-opencode-config-trust": {
-    action: "grant_project_trust",
+    action: "decide_project_trust",
     proof: {
       says: [
-        "assert!(!trusted(&rt, &directory));",
-        'press(&mut rt, "customization/project-trust-allow");',
-        "assert!(trusted(&rt, &directory));",
+        "press(&mut rt, TEXT_ONLY);",
+        'assert_eq!((decisions(&world), toast(&rt)), (decided(&world.folder.path, "denied"), None));',
+        "assert_eq!(now, both);",
       ],
     },
-    seen: ["trusted"],
+    seen: ["asked", "decisions"],
+    says: { gap: "单独确认" },
     crate: "codepuppy-desktop",
   },
   "package-disable-pending-mcp-requests": {

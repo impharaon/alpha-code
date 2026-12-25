@@ -250,6 +250,8 @@ pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<La
 pub(crate) struct LaterLaunch {
     pub(crate) workspace: Option<CanonicalDirectory>,
     pub(crate) links: Vec<String>,
+    /// It is no launch but a click on a notice of this process.
+    pub(crate) is_click: bool,
     /// For whoever acts on it, once that is done.
     pub(crate) receipt: Option<LaunchReceipt>,
 }
@@ -264,7 +266,7 @@ impl From<HandedLaunch> for LaterLaunch {
     /// A folder that cannot be opened here is not asked for.
     fn from(launch: HandedLaunch) -> Self {
         let workspace = launch.workspace.and_then(|path| chosen_folder(Path::new(&path)).ok());
-        Self { workspace, links: launch.deep_links, receipt: None }
+        Self { workspace, links: launch.deep_links, ..Self::default() }
     }
 }
 

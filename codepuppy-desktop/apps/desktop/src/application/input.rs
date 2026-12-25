@@ -318,14 +318,15 @@ impl DesktopHost {
             self.set_memory_draft(window, &text).ok();
             return;
         }
-        self.core.borrow_mut().type_setting(window, field, text);
+        self.core.borrow_mut().own::<SettingsScope>().type_setting(window, field, text);
     }
 
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
         let asked = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?));
-        if let Some(asked) = asked.or_else(|| core.automation_text(window, focused?)) {
+        let asked = asked.or_else(|| core.automation_text(window, focused?));
+        if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused?)) {
             return Some(asked);
         }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
@@ -350,6 +351,7 @@ impl DesktopHost {
             PageTextField::Builtin => core.type_builtin(window, text),
             PageTextField::PackageSearch => core.type_package_search(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
+            PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
         }
@@ -403,7 +405,7 @@ impl DesktopHost {
             core.append_draft(&key, &text).ok();
             return false;
         }
-        if let Some((field, text)) = core.leave_setting(window, setting) {
+        if let Some((field, text)) = core.own::<SettingsScope>().leave_setting(window, setting) {
             let current = core.setting_text(window, field);
             drop(core);
             if let Some(current) = current {
@@ -501,7 +503,7 @@ impl DesktopHost {
             let Some(composing) = composing else { return false };
             let mut core = self.core.borrow_mut();
             core.drop_composition(window);
-            core.compose_setting(window, composing);
+            core.own::<SettingsScope>().compose_setting(window, composing);
             drop(core);
             if let Ime::Commit(text) = event {
                 self.edit_settings_field(window, field, current + text);

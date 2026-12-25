@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
@@ -43,6 +43,7 @@ use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
+use codepuppy_desktop::bindings::project_trust::PROJECT_TRUST;
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
@@ -62,9 +63,9 @@ use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
-/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
-/// first two in a box of the system, which no page has.
-const PAGES: [&str; 75] = [
+/// `clear-credentials`, `clear-data`, `project-trust` and `tooltip` are not among those of `shot.ts`: the released
+/// client asks the first three in a box of the system, which no page has.
+const PAGES: [&str; 76] = [
     "home",
     "chat",
     "composer",
@@ -139,6 +140,7 @@ const PAGES: [&str; 75] = [
     "block",
     "clear-credentials",
     "clear-data",
+    "project-trust",
     "tooltip",
 ];
 
@@ -151,6 +153,12 @@ const HAS: [(&str, Option<&str>, bool); 5] = [
     ("package:video", None, false),
     ("package:supabase", None, true),
 ];
+
+/// What the project of `project-trust` keeps beside its code.
+const PROJECT_SETTINGS: &str = r#"{
+  "mcp": { "github": { "type": "local", "command": ["npx"] }, "linear": { "type": "remote", "url": "https://l.test" } },
+  "agent": { "reviewer": { "permission": { "edit": "deny" }, "model": "test/m" } }
+}"#;
 
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
@@ -485,6 +493,13 @@ impl App<'_> {
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
             "chat" => self.chats(),
+            "project-trust" => {
+                let own = Path::new(self.machine.world.directory().as_str()).join(".codepuppy");
+                write(&own.join("codepuppy.jsonc"), PROJECT_SETTINGS.as_bytes());
+                write(&own.join("plugins/sync.js"), b"export default {}\n");
+                self.chats();
+                self.until("the question", |rt| element(rt, PROJECT_TRUST).is_some());
+            }
             "composer" => {
                 self.chats();
                 compose(&mut self.rt, COMPOSER, "ba san jian shi", &WRITTEN.join("\n"));
@@ -878,11 +893,9 @@ impl App<'_> {
             prompt: name.to_owned(),
             enabled,
             schedule,
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.machine.world.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         // It stays in the folder it was made in.
         let daily = task(made.id.as_str(), DAILY, true, made.schedule);

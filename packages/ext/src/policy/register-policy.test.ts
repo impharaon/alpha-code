@@ -3714,6 +3714,28 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
     }),
   )
 
+  // U-56 (owner: 「不是设了启用，装软件还要弹卡。」): the user's own 启用 of 运行命令 answers for installs, alone or with its class.
+  // That the shell is on by default is no such answer: there the first install still asks (U-51).
+  it.live("U-56 an install asks nobody once the user switched 运行命令 on", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const line = ["npm i -g x", "x --version"]
+      const on = { state: "enabled", bindingDigest: identity.APP_BUILTIN_BINDING_DIGEST }
+      for (const records of [[{ selector: { level: "tool", canonical: "builtin::shell" }, ...on }], [classEnabled("builtin")]]) {
+        const { session, registration } = yield* setup({ internal: [ShellTool.Plugin], records })
+        expect(yield* Effect.promise(() => registration!.shellIsSwitchedOn())).toBe(true)
+        expect(Exit.isSuccess(yield* shell(session.id, "build", line, line))).toBe(true)
+        expect(Exit.isSuccess(yield* shell(session.id, "build", ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"]))).toBe(true)
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+      }
+      for (const records of [[], NEUTRAL, [{ selector: { level: "tool", canonical: "builtin::shell" }, state: "ask" }]]) {
+        const { session, registration } = yield* setup({ internal: [ShellTool.Plugin], records })
+        expect(yield* Effect.promise(() => registration!.shellIsSwitchedOn())).toBe(false)
+        yield* asksThenReject(session.id, line, line)
+      }
+    }),
+  )
+
   // C1 review round 1: a saved add-on grant is stored as an exact grant (main marks it when it saves, capability-policy-store.ts),
   // and every lookup honours that: it answers its own command and nothing else, even where its text reads as a wildcard (`?`).
   it.live("C1 review an exactly saved add-on grant answers only its own command, never as a wildcard", () =>

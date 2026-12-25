@@ -9,7 +9,7 @@ import type { Invocation } from "@codepuppy/kernel"
 import { ShellScan } from "../../../core/src/shell/scan"
 import { match } from "../../../core/src/util/wildcard"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
-import { directoryAccessMetadata } from "../../host/shared/directory-write-approval"
+import { directoryAccessMetadata, type DirectoryAccessTarget } from "../../host/shared/directory-write-approval"
 import { documentPythonEnvironmentFor } from "../../../util/src/codepuppy-document"
 // Code Puppy tool policy inside the extension (lane seams I3): everything L4 hangs on the OpenCode 2 plugin Context
 // goes through `registerPolicy`. The extension's `setup` awaits it first and awaits `seal()` last (L3 owns the call
@@ -88,6 +88,13 @@ export interface PolicyRegistration {
    * engine raised it. A call the gate did not prepare is refused (fail-closed).
    */
   readonly askInstall: (call: InstallCall) => Promise<HubInstallApproval | void>
+  /** U-56: whether the user themselves set 运行命令 to 启用, alone or with its class. Being on by default is no such word. */
+  readonly shellIsSwitchedOn: () => Promise<boolean>
+  /**
+   * Asks for the folders a command is about to write, before it runs, on the card of a folder (BR-08). A decline is rethrown as the
+   * engine raised it and ends the turn; "not-offered" when no card can open them or nobody is there to answer one.
+   */
+  readonly approveFolders: (call: { sessionID: string; messageID: string; callID: string }, folders: readonly string[]) => Promise<"approved" | "not-offered">
 }
 
 /** One tool call: provider call IDs repeat across sessions and messages, so all three identify it. */
@@ -265,6 +272,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     return [...rules, ...(facts ? invocationRules(sessionID, facts, call?.input) : []), ...(hook && facts ? packageHookRules(hook, facts) : [])]
   }
 
+  const shellIsSwitchedOn = async () => {
+    const facts = (await allFacts()).find((item) => item.permission === "shell")
+    if (!facts) return false
+    const { state, reason } = effectiveFor(facts, await store.snapshot(), [])
+    return state === "enabled" && reason.kind === "user"
+  }
+
   // Every approval the extension asks goes to the engine here; a plain decline it raises is the one the error mask keeps.
   const assertPermission = (input: unknown) => context.permission.assert(input as never).catch((error: unknown) => {
     secrets.engineDecline(error)
@@ -307,13 +321,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     if (request) await context.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
   }
   /** AB3: offer the card for the folders `output` names; resolves "approved" once main reads every one as writable. */
-  const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal): Promise<"approved" | "not-offered"> => {
-    const paths = await refusedWriteTargets(output)
-    if (!paths.length || !readWriteScope) return "not-offered"
+  const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal) =>
+    // The folder is the refused object's parent: creating, writing and renaming happen there.
+    approveWrites(call, (await refusedWriteTargets(output)).map((absolute) => ({ absolute, directory: path.dirname(absolute) })), signal)
+  const approveWrites = async (call: RefusedWriteCall, targets: DirectoryAccessTarget[], signal?: AbortSignal): Promise<"approved" | "not-offered"> => {
+    if (!targets.length || !readWriteScope) return "not-offered"
     // Nobody can click a card in an unattended run: its result and note stay as they are.
     if (await profile(call.sessionID, call.agent) !== undefined) return "not-offered"
-    // The folder is the refused object's parent: creating, writing and renaming happen there.
-    const targets = paths.map((absolute) => ({ absolute, directory: path.dirname(absolute) }))
     const classify = async (asked: typeof targets) => {
       const scope = await readWriteScope({ access: "write", targets: asked }).catch(() => undefined)
       return !scope || "error" in scope || scope.targets.length !== asked.length || scope.targets.some((target, index) => target.absolute !== asked[index]!.absolute) ? undefined : scope.targets
@@ -537,14 +551,16 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
     // What asks is the install: the tier allows the other commands of the line by itself, so a saved grant need not name them.
     const tierAllows = event.action === "shell" && event.effect === "allow"
-    if (tierAllows && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
+    // U-56 (owner: 「不是设了启用，装软件还要弹卡。」): the user's own 启用 of 运行命令 answers for installs too.
+    const switchedOn = tierAllows && await shellIsSwitchedOn()
+    if (tierAllows && !switchedOn && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
     // #2000 U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command runs outside the fence
     // (main, package-manager-plan.ts). It asks in every fenced tier on the ordinary card, which shows the command; 「始终允许」 saves
     // that literal command and only that literal command answers it again.
     const addons = event.action === "shell" && tier !== UNSANDBOXED_AGENT && event.effect !== "deny"
       ? declaredAddonResources(event.resources, declaredAddonCommands(readRuntimeSnapshot(bootstrap.paths.globalRoot)))
       : new Map<string, string>()
-    if (addons.size) {
+    if (addons.size && !switchedOn) {
       event.effect = "ask"
       const saving: typeof event & PermissionEvaluationSave = event
       saving.save = event.resources.map((resource, index) => addons.get(resource) ?? saving.save?.[index] ?? resource)
@@ -607,6 +623,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   })().catch(() => { /* Location disposal aborts the cleanup subscription. */ })
 
   return {
+    shellIsSwitchedOn,
+    approveFolders: ({ sessionID, messageID, callID }, folders) =>
+      approveWrites({ sessionID, messageID, id: callID }, folders.map((folder) => ({ absolute: folder, directory: folder }))),
     onPackagePermissionRequest: handler => {
       packagePermissionRequest = handler
       return () => { if (packagePermissionRequest === handler) packagePermissionRequest = undefined }

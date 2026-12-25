@@ -35,7 +35,50 @@ test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port que
   expect(summary.composition).toEqual(output.composition)
   expect(summary.fullQuery.slice(-2)).toEqual(["--workspace", join(repoRoot, "codepuppy-desktop")])
   expect(summary.definition.at).toEqual(output.definition.at)
+  expect(summary.contracts).toEqual(output.contracts.map((c: { name: string }) => c.name))
   expect(summary.difference).toEqual(output.difference)
-  expect(summary.tests).toEqual([...new Set(output.tests.map((t: { command: string }) => t.command))])
+  const directExpected = [...new Set(
+    output.tests
+      .filter((t: { kind: string; reasons: string[] }) => t.kind === "unit" || t.reasons.some(r => !r.includes("(via ")))
+      .map((t: { command: string }) => t.command),
+  )].sort()
+  const directExpanded = (summary.tests.direct as string[]).flatMap(cmd => {
+    const m = /^cargo test -p (\S+)(.*)$/.exec(cmd)!
+    const pkg = m[1]!
+    const out: string[] = []
+    if (m[2]!.includes(" --lib")) out.push(`cargo test -p ${pkg} --lib`)
+    for (const hit of m[2]!.matchAll(/ --test (\S+)/g)) out.push(`cargo test -p ${pkg} --test ${hit[1]}`)
+    return out
+  }).sort()
+  expect(directExpanded).toEqual(directExpected)
+  const totalUnique = new Set(output.tests.map((t: { command: string }) => t.command)).size
+  expect(directExpanded.length + summary.tests.viaHelper).toBe(totalUnique)
+  expect(short.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(40)
+  expect(short.stdout.length).toBeLessThanOrEqual(6000)
   expect(short.stdout.length).toBeLessThan(run.stdout.length)
+})
+
+test.if(hasRealWorkspace)("impact: --task T15 --compact runs under 3s within 40 lines and 6000 chars, and unknown/stale fail non-zero", () => {
+  const script = join(repoRoot, "scripts/native-architecture/impact.ts")
+  const t0 = performance.now()
+  const ok = spawnSync(process.execPath, [script, "--task", "T15", "--compact"], { encoding: "utf8" })
+  const elapsedMs = performance.now() - t0
+  expect(ok.status).toBe(0)
+  expect(elapsedMs).toBeLessThan(3000)
+  const lines = ok.stdout.trimEnd().split("\n")
+  expect(lines.length).toBeLessThanOrEqual(40)
+  expect(ok.stdout.length).toBeLessThanOrEqual(6000)
+  const parsed = JSON.parse(ok.stdout)
+  expect(parsed.task.id).toBe("T15")
+  expect(parsed.prerequisites.start).toEqual(["T05"])
+  expect(parsed.prerequisites.joint_test).toEqual(["T11", "T14"])
+  expect(parsed.shared_files.active_writers.status).toBe("not-checked")
+
+  const unknown = spawnSync(process.execPath, [script, "--task", "T99", "--compact"], { encoding: "utf8" })
+  expect(unknown.status).not.toBe(0)
+  expect(JSON.parse(unknown.stderr).code).toBe("unknown-task")
+
+  const stale = spawnSync(process.execPath, [script, "--task", "T15", "--expect-snapshot", "0".repeat(40), "--compact"], { encoding: "utf8" })
+  expect(stale.status).not.toBe(0)
+  expect(JSON.parse(stale.stderr).code).toBe("stale-source")
 })

@@ -62,7 +62,6 @@ use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
-use codepuppy_platform::fence::OfficeSockets;
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::{
     CurlFileFetcher, FenceTarget, FileFetchPort, HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile,
@@ -977,7 +976,6 @@ impl FenceInputs {
             relative_path(LayoutKey::Libreoffice)
         )));
         spec.loopback_egress_proxy_port = *proxy_port;
-        spec.office_sockets = OfficeSockets::of(Path::new(prepared.data_root.as_str()), &prepared.home);
         let profile = compile_seatbelt_profile(&spec).ok()?;
         let own = spec.engine_storage.into_iter().chain([spec.scratch]);
         let writable = spec.writable_roots.into_iter().chain(own).collect();

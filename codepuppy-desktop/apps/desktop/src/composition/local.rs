@@ -31,7 +31,7 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::{is_there, real_path};
+use codepuppy_platform::fence::{OfficeSockets, is_there, real_path};
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
@@ -272,6 +272,7 @@ pub(super) fn data_root_fence_of(
     let open = tools.map(|tools| tools.open_in(layout, &listed, FOLDERS_ANSWER)).unwrap_or_default();
     writable_roots.extend(open.caches);
     let caches = own_folder(&data_root, relative_path(LayoutKey::PackageManagers));
+    let office_sockets = home.and_then(|home| OfficeSockets::of(Path::new(data_root.as_str()), home));
     Some(FencePolicySpec {
         writable_roots,
         free_places: open.places,
@@ -282,7 +283,7 @@ pub(super) fn data_root_fence_of(
         credential_stores: listed.credentials().iter().map(FenceTarget::from).collect(),
         loopback_egress_proxy_port: None,
         unix_sockets: Vec::new(),
-        office_sockets: None,
+        office_sockets,
     })
 }
 

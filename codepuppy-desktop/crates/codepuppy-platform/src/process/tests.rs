@@ -188,6 +188,10 @@ impl ProcessTree for Scripted {
         // Asking a windowless process is refused on Windows; only the forced kill counts.
         if force { self.forced } else { TreeSignal::Failed }
     }
+
+    fn is_left(&mut self, _timeout: Duration) -> bool {
+        !self.killed
+    }
 }
 
 type Calls = std::sync::Arc<Mutex<Vec<&'static str>>>;

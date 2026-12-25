@@ -16,9 +16,11 @@
 //!
 //! An Office document or PDF is laid out in the native view where the host has one that does
 //! ([`PreviewService::lay_out_documents`]), and shown as pages of its text everywhere else, after a
-//! layout that failed too.
+//! layout that failed too. Recordings, films and pictures that move are shown there likewise; nothing else shows
+//! a recording.
 #![forbid(unsafe_code)]
 
+mod answer;
 mod content;
 mod convert;
 mod image;
@@ -28,10 +30,12 @@ mod path;
 mod placement;
 mod read;
 mod service;
+mod sheet;
 
+pub use answer::{answer_block, answer_language};
 pub use content::{
-    Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, is_document, kind_of_extension,
-    kind_of_media_type, opens_in_editor,
+    Carrier, ContentFacts, ContentKind, MediaFormat, OfficeFormat, PageFormat, RichBlockKind, classify, is_document,
+    kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
 pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
@@ -47,8 +51,11 @@ pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind, PageZoom,
 };
-pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck};
+pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
+pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
     A11yNodeKey, AccountEpoch, CanonicalDirectory, EngineGeneration, McpAppViewId, PreviewResourceRef, SurfaceMode,
@@ -97,7 +104,7 @@ pub enum PreviewFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewBody {
     /// Verified text; `truncated` when only its first [`MAX_TEXT_PREVIEW_BYTES`] are shown.
-    Text { text: String, truncated: bool },
+    Text { text: Arc<str>, truncated: bool, laid: TextLayout },
     /// A verified image: what its bytes say of it, and its pixels once they are decoded.
     Image { summary: ImageSummary, picture: PictureState },
     /// Pages converted by the bundled Office port.
@@ -284,6 +291,13 @@ pub enum Command {
         window: WindowId,
         shown: bool,
     },
+    /// Whether `window` is on the page of its preview now. When it goes to another page or chat, what is played
+    /// there ends and nothing is held of it; it is read again on the way back. Something over the page is
+    /// [`Command::ShowRegion`] alone.
+    ShowPage {
+        window: WindowId,
+        shown: bool,
+    },
     SetMinimized {
         window: WindowId,
         minimized: bool,
@@ -317,6 +331,7 @@ impl Command {
             | Self::CloseOverlay { window, .. }
             | Self::SetMode { window, .. }
             | Self::ShowRegion { window, .. }
+            | Self::ShowPage { window, .. }
             | Self::SetMinimized { window, .. }
             | Self::CloseWindow { window } => Some(*window),
         }

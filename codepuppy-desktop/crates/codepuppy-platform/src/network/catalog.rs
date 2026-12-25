@@ -1,6 +1,7 @@
-//! The platform's model catalog: `GET <platform>/v1/models`, answered as `ModelCatalogV4`
-//! (`packages/ui-mac/src/main/codepuppy-platform-models.ts`). The bytes are the models domain's to
-//! decode; nothing of them is read here.
+//! The lists of models the platform publishes: `GET <platform>/v1/models`, answered as `ModelCatalogV4`
+//! (`packages/ui-mac/src/main/codepuppy-platform-models.ts`), and `GET <platform>/v1/byok-catalog`, the
+//! providers a user can bring a key of, answered as `ByokCatalogV2` (`catalog-refresher.ts` there). The bytes
+//! are the models domain's to decode; nothing of them is read here.
 
 use std::fmt;
 use std::sync::Arc;
@@ -13,6 +14,8 @@ use crate::network::http::{HttpExchangePort, HttpRequest, HttpUrl, HttpVerb, Tra
 
 /// Path of the catalog below the platform endpoint.
 const MODELS_PATH: &str = "/v1/models";
+/// Path of the list of direct providers, in the generation the models domain reads.
+const PROVIDERS_PATH: &str = "/v1/byok-catalog?schema_version=2";
 /// Default deadline of one catalog request.
 pub const DEFAULT_CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -21,10 +24,13 @@ pub const DEFAULT_CATALOG_TIMEOUT: Duration = Duration::from_secs(8);
 pub enum CatalogFetchError {
     #[error("the platform refused the credential")]
     Unauthorized,
-    #[error("the platform was not reached")]
+    #[error("the platform could not be reached")]
     Unreachable,
-    #[error("the platform did not answer with a catalog")]
+    /// It may by the next time.
+    #[error("the platform cannot answer now")]
     Unavailable,
+    #[error("the platform did not answer with a catalog")]
+    Refused,
 }
 
 /// Reads the platform's model catalog.
@@ -53,22 +59,39 @@ impl PlatformModelCatalog {
     /// The catalog as the platform sends it to the holder of `bearer`. A read that ran out of time
     /// is made once more.
     pub fn fetch(&self, bearer: Redacted<String>) -> Result<Vec<u8>, CatalogFetchError> {
-        let unavailable = CatalogFetchError::Unavailable;
-        let endpoints = self.endpoints.endpoints(None).ok_or(unavailable)?;
-        let url = HttpUrl::parse(&format!("{}{MODELS_PATH}", endpoints.platform.as_str())).map_err(|_| unavailable)?;
-        let request = HttpRequest::new(HttpVerb::Get, url, self.timeout)
-            .header("Accept", "application/json")
-            .and_then(|request| request.bearer(bearer))
-            .map_err(|_| unavailable)?;
-        let answer = match self.http.exchange(&request) {
-            Err(TransportFailure::Timeout) => self.http.exchange(&request),
+        let request = self.request(MODELS_PATH)?.bearer(bearer).map_err(|_| CatalogFetchError::Refused)?;
+        self.answer(&request)
+    }
+
+    /// The providers a user can bring a key of. The list is the same for everybody, so who asks is not told.
+    pub fn fetch_providers(&self) -> Result<Vec<u8>, CatalogFetchError> {
+        self.answer(&self.request(PROVIDERS_PATH)?)
+    }
+
+    fn request(&self, path: &str) -> Result<HttpRequest, CatalogFetchError> {
+        let endpoints = self.endpoints.endpoints(None).ok_or(CatalogFetchError::Unreachable)?;
+        HttpUrl::parse(&format!("{}{path}", endpoints.platform.as_str()))
+            .and_then(|url| HttpRequest::new(HttpVerb::Get, url, self.timeout).header("Accept", "application/json"))
+            .map_err(|_| CatalogFetchError::Refused)
+    }
+
+    fn answer(&self, request: &HttpRequest) -> Result<Vec<u8>, CatalogFetchError> {
+        let answer = match self.http.exchange(request) {
+            Err(TransportFailure::Timeout) => self.http.exchange(request),
             answer => answer,
         };
-        let response = answer.map_err(|_| CatalogFetchError::Unreachable)?;
+        let response = answer.map_err(|failure| match failure {
+            TransportFailure::Timeout
+            | TransportFailure::Unreachable
+            | TransportFailure::ConnectionLost
+            | TransportFailure::TlsOrProtocol => CatalogFetchError::Unreachable,
+            TransportFailure::ResponseTooLarge | TransportFailure::NotPermitted => CatalogFetchError::Refused,
+        })?;
         match response.status {
             200 => Ok(response.body),
             401 => Err(CatalogFetchError::Unauthorized),
-            _ => Err(unavailable),
+            500..600 => Err(CatalogFetchError::Unavailable),
+            _ => Err(CatalogFetchError::Refused),
         }
     }
 }
@@ -106,8 +129,10 @@ mod tests {
             Reply::json(200, "{}"),
             Reply::json(401, "{}"),
             Reply::json(503, "{}"),
+            Reply::json(404, "{}"),
             Reply::Hang,
             Reply::Hang,
+            Reply::json(200, r#"{"schema_version":2}"#),
         ]);
         let endpoints = Arc::new(Endpoints(server.base()));
         let catalog = PlatformModelCatalog::new(Arc::new(SystemHttpClient::default()), endpoints)
@@ -120,6 +145,13 @@ mod tests {
         assert_eq!(fetch().unwrap(), b"{}", "the second try answered");
         assert_eq!(fetch(), Err(CatalogFetchError::Unauthorized));
         assert_eq!(fetch(), Err(CatalogFetchError::Unavailable));
+        assert_eq!(fetch(), Err(CatalogFetchError::Refused));
         assert_eq!(fetch(), Err(CatalogFetchError::Unreachable), "twice, not forever");
+
+        server.drain();
+        assert_eq!(catalog.fetch_providers().unwrap(), br#"{"schema_version":2}"#);
+        let received = server.next_request();
+        assert_eq!(received.request_line(), "GET /v1/byok-catalog?schema_version=2 HTTP/1.1");
+        assert_eq!(received.header("authorization"), None, "nobody is named for a public list");
     }
 }

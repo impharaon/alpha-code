@@ -1,64 +1,76 @@
-//! Customization Center (T19, 0.3.7 frame): four channels (skills, agents, connectors, packages), the
-//! installed list of the chosen channel with a detail pane for the selected entry, the installable
-//! catalog, the quarantine banner and the project trust prompt. The page only describes what the
-//! extensions domain decided; every press becomes a [`FeatureAction`] the application carries out.
+//! Customization Center: four channels (connectors, skills, agents, packages), each a list of what is installed
+//! and what the catalog has, and the page of one of them. It is laid out as the released client has it. The page
+//! only describes what the extensions domain decided; every press becomes a [`FeatureAction`] the application
+//! carries out.
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_ui::components::Status;
-use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
+use codepuppy_ui::components::{Stack, Status, Toast, ToastLook, Toasts};
+use codepuppy_ui::i18n::I18nCatalog;
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes};
 
+mod builtin;
+mod card;
+mod detail;
+mod list;
 mod options;
+mod prompt;
 
+pub use builtin::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, Builtin, BuiltinChange, BuiltinView, builtin_key};
+pub use card::{installed_key, offer_key, part_key};
 pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
 
-const CHANNELS_KEY: &str = "customization/channels";
-const INSTALLED_KEY: &str = "customization/installed-list";
-const CATALOG_KEY: &str = "customization/catalog";
-const QUARANTINE_KEY: &str = "customization/quarantine";
-const SKILLS_KEY: &str = "customization/skill-consents";
-/// Command id of the enable switch of the selected entry.
-pub const TOGGLE_COMMAND: &str = "customization.toggle";
-/// Command id of the uninstall button of the selected entry.
-pub const UNINSTALL_COMMAND: &str = "customization.uninstall";
-/// Command id of the authorize button of a selected entry that needs authorization.
-pub const AUTHORIZE_COMMAND: &str = "customization.authorize";
-/// Command id of the re-enable button of a selected quarantined entry.
-pub const RESET_QUARANTINE_COMMAND: &str = "customization.quarantine.reset";
-/// Command id of the connection test of a selected connector.
-pub const TEST_CONNECTION_COMMAND: &str = "customization.connector.test";
-/// Command id of the button that allows the current project's own extensions.
-pub const GRANT_PROJECT_TRUST_COMMAND: &str = "customization.project-trust.allow";
-/// Command id of the button that agrees to install what the consent prompt shows.
-pub const ALLOW_CONSENT_COMMAND: &str = "customization.consent.allow";
-/// Command id of the button that closes the consent prompt and installs nothing.
-pub const DISMISS_CONSENT_COMMAND: &str = "customization.consent.dismiss";
+/// The search of the list. What is typed closes the page of a package.
+pub const SEARCH_KEY: &str = "customization/search";
+const SEARCH_CLEAR: &str = "customization.search.clear";
+/// The button that opens what can be added.
+pub const ADD_KEY: &str = "customization/add";
+const UPDATE_ALL: &str = "customization.update-all";
+const READ_AGAIN: &str = "customization.read-again";
+/// The way back from the page of a package.
+const CRUMBS_KEY: &str = "customization/crumbs";
+const BACK: &str = "customization.back";
+const BACK_TO_PACKAGE: &str = "customization.back-to-package";
+/// The tabs of the page of a package, or of a part of one.
+pub const TABS_KEY: &str = "customization/tabs";
+const CLOSE_DIALOG: &str = "customization.dialog.close";
 
-/// Command id of the button that installs what an engine asked for in a chat.
-pub const CONFIRM_INSTALL_COMMAND: &str = "customization.install.confirm";
-/// Command id of the button that declines what an engine asked for in a chat.
-pub const DECLINE_INSTALL_COMMAND: &str = "customization.install.decline";
-/// The text field for the path of a file to import, and the button beside it.
+/// The lists a press on a card, or in its menu, is a choice of: which package it is about is the index.
+const INSTALLED_OPEN: &str = "customization/installed-open";
+const INSTALLED_SWITCH: &str = "customization/installed-switch";
+const INSTALLED_UPDATE: &str = "customization/installed-update";
+const INSTALLED_REMOVE: &str = "customization/installed-remove";
+const INSTALLED_AUTHORIZE: &str = "customization/installed-authorize";
+const INSTALLED_RESET: &str = "customization/installed-reset";
+const INSTALLED_TEST: &str = "customization/installed-test";
+const INSTALLED_OPTIONS: &str = "customization/installed-options";
+const OFFER_OPEN: &str = "customization/offer-open";
+const OFFER_INSTALL: &str = "customization/offer-install";
+/// The same for the parts of a package: the index is that of the package times [`PARTS`] and that of the part.
+const PART_OPEN: &str = "customization/part-open";
+const PART_SWITCH: &str = "customization/part-switch";
+const CLOUD_OPEN: &str = "customization/cloud-open";
+const PARTS: usize = 10_000;
+const SKILL_ALLOW: &str = "customization/skill-allow";
+const SKILL_LATER: &str = "customization/skill-later";
+
+const GRANT_PROJECT_TRUST: &str = "customization.project-trust.allow";
+/// The question whether to install what [`ConsentPrompt`] tells.
+pub const CONSENT_KEY: &str = "customization/consent";
+const CONSENT_ALLOW: &str = "customization.consent.allow";
+const CONSENT_DISMISS: &str = "customization.consent.dismiss";
+/// The question whether to install what an engine asked for in a chat.
+pub const REQUEST_KEY: &str = "customization/request";
+const REQUEST_CONFIRM: &str = "customization.install.confirm";
+const REQUEST_DECLINE: &str = "customization.install.decline";
+/// The text field for the path of a file to import, and the button under it (ADR-023#import).
 pub const IMPORT_INPUT_KEY: &str = "customization/import-path";
 pub const IMPORT_KEY: &str = "customization/import-start";
-/// Command id of the button that imports the file whose path was typed (ADR-023#import).
-pub const IMPORT_COMMAND: &str = "customization.import";
-/// Command id of the button that puts away the word about a command that was not run as approved.
-pub const DISMISS_UNSERVED_COMMAND: &str = "customization.unserved.dismiss";
-
-const INSTALL_BUTTONS: [ActionListButton; 1] =
-    [ActionListButton { part: "install", message: Message::CustomizationInstall.key() }];
-const RESET_BUTTONS: [ActionListButton; 1] =
-    [ActionListButton { part: "reset", message: Message::CustomizationQuarantineReset.key() }];
-
-/// The buttons of a skill that waits for the user, in this order.
-const SKILL_BUTTONS: [ActionListButton; 2] = [
-    ActionListButton { part: "allow", message: Message::ApprovalAllowAlways.key() },
-    ActionListButton { part: "later", message: Message::ModelsCustomCancel.key() },
-];
+const IMPORT_OPEN: &str = "customization.import.open";
+const IMPORT: &str = "customization.import";
 
 /// The four Customization Center channels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -82,12 +94,12 @@ impl CustomizationChannel {
         }
     }
 
-    const fn tab_key(self) -> &'static str {
+    const fn search(self) -> Message {
         match self {
-            Self::Skills => "customization/tab-skills",
-            Self::Agents => "customization/tab-agents",
-            Self::Connectors => "customization/tab-connectors",
-            Self::Packages => "customization/tab-packages",
+            Self::Skills => Message::CustomizationSearchSkills,
+            Self::Agents => Message::CustomizationSearchAgents,
+            Self::Connectors => Message::CustomizationSearchConnectors,
+            Self::Packages => Message::CustomizationSearchPackages,
         }
     }
 }
@@ -108,26 +120,14 @@ pub enum RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    /// The status badge every state shows, so a screen reader hears the state without the switch.
-    const fn badge(self) -> (Message, Tone) {
-        match self {
-            Self::Enabled => (Message::CustomizationStatusEnabled, Tone::Success),
-            Self::Disabled => (Message::CustomizationStatusDisabled, Tone::Neutral),
-            Self::PendingReload => (Message::CustomizationStatusPendingReload, Tone::Info),
-            Self::NeedsAuth => (Message::CustomizationNeedsAuth, Tone::Warning),
-            Self::NeedsConsent => (Message::CustomizationNeedsConsent, Tone::Warning),
-            Self::NeedsProjectTrust => (Message::CustomizationProjectTrust, Tone::Warning),
-            Self::Quarantined => (Message::CustomizationQuarantined, Tone::Danger),
-        }
-    }
-
     /// The word beside the name of a package, as the released client has it (`extension-status-word.ts`),
-    /// with how it goes.
-    pub const fn word(self) -> (Message, Status) {
+    /// with how it goes. One that `needs_key` waits for what the user types, not for a sign-in.
+    pub const fn word(self, needs_key: bool) -> (Message, Status) {
         match self {
             Self::Enabled => (Message::CustomizationStatusEnabled, Status::Success),
             Self::Disabled => (Message::CustomizationWordOff, Status::Idle),
             Self::PendingReload => (Message::CustomizationWordApplies, Status::Running),
+            Self::NeedsAuth if needs_key => (Message::CustomizationWordKey, Status::Warning),
             Self::NeedsAuth => (Message::CustomizationWordSignIn, Status::Warning),
             Self::NeedsConsent | Self::NeedsProjectTrust => (Message::CustomizationWordConfirm, Status::Warning),
             Self::Quarantined => (Message::CustomizationWordCrashed, Status::Error),
@@ -168,37 +168,231 @@ pub struct ItemRef {
     pub scope: InstallScope,
 }
 
-/// An entry of the skills, agents or packages channel, or of the catalog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CatalogItemCard {
-    pub item: ItemRef,
-    pub name: String,
-    /// One-line description; may be empty.
-    pub description: String,
-    pub status: RuntimeStatus,
+/// What a part of a package is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PartKind {
+    Connector,
+    /// A skill, or a command of one.
+    Skill,
+    Agent,
+    Cloud,
+    /// Something without a page of its own: its own code, a language server, a hook.
+    Other,
 }
 
-/// An installed connector.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConnectorRowView {
-    pub item: ItemRef,
-    pub name: String,
-    pub description: String,
-    pub transport: ConnectorTransport,
-    pub status: RuntimeStatus,
+impl PartKind {
+    /// The channel that lists it.
+    const fn channel(self) -> CustomizationChannel {
+        match self {
+            Self::Connector | Self::Cloud | Self::Other => CustomizationChannel::Connectors,
+            Self::Skill => CustomizationChannel::Skills,
+            Self::Agent => CustomizationChannel::Agents,
+        }
+    }
 }
 
-/// One quarantined entry the user may turn back on.
+/// One part of a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuarantinedEntry {
-    pub item: ItemRef,
+pub struct PartView {
+    /// Its id in the definition of the package.
+    pub id: String,
+    pub kind: PartKind,
+    /// What the engine calls it.
     pub name: String,
+    /// What the user calls it.
+    pub title: ChoiceLabel,
+    /// One line; may be empty.
+    pub description: ChoiceLabel,
+    pub is_on: bool,
+    /// What leaves this computer when a cloud task runs.
+    pub sends: Vec<String>,
+    /// How many minutes a cloud task takes at the most.
+    pub minutes: Option<u64>,
+    /// How a connector is reached.
+    pub reach: Option<Reach>,
 }
 
-/// Entries the host-code supervisor turned off after repeated crashes.
+/// How a connector is reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// By the command that starts it.
+    Program(String),
+    /// At this address.
+    Address(String),
+}
+
+/// How far the publisher stands behind a package.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Support {
+    FirstParty,
+    Curated,
+    #[default]
+    Community,
+}
+
+/// What is told of a package, installed or not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct QuarantineBannerView {
-    pub entries: Vec<QuarantinedEntry>,
+pub struct AboutPackage {
+    pub name: String,
+    /// One line; may be empty.
+    pub description: String,
+    pub version: String,
+    pub author: String,
+    pub support: Support,
+    pub is_reviewed: bool,
+    /// The shelf of the catalog it is on (`dev`, `office`); may be empty.
+    pub category: String,
+    pub licence: String,
+    /// The programs it needs on this computer.
+    pub programs: Vec<String>,
+    pub tools: Vec<String>,
+    /// The keys it needs, by what they are called.
+    pub keys: Vec<String>,
+    pub parts: Vec<PartView>,
+}
+
+impl AboutPackage {
+    /// The one part of a package that has no other, or `None`.
+    fn only_part(&self) -> Option<&PartView> {
+        let [only] = self.parts.as_slice() else { return None };
+        Some(only)
+    }
+
+    /// Whether all it has runs in the cloud.
+    fn is_cloud(&self) -> bool {
+        !self.parts.is_empty() && self.parts.iter().all(|part| part.kind == PartKind::Cloud)
+    }
+}
+
+/// An installed package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledPackage {
+    pub item: ItemRef,
+    pub about: AboutPackage,
+    pub status: RuntimeStatus,
+    /// What it waits for is a key and not a sign-in.
+    pub needs_key: bool,
+    /// Whether it lets the user set something.
+    pub has_options: bool,
+    /// The newer version the catalog has.
+    pub update: Option<String>,
+    /// It was installed from the catalog.
+    pub is_from_catalog: bool,
+    /// The catalog it came from does not offer it any more.
+    pub is_withdrawn: bool,
+    /// Where it stands in the catalog, if it is there.
+    pub place: Option<usize>,
+    /// How its connector is reached, when it has one.
+    pub transport: Option<ConnectorTransport>,
+    /// A press on it is on its way.
+    pub is_busy: bool,
+}
+
+impl InstalledPackage {
+    const fn is_of_project(&self) -> bool {
+        matches!(self.item.scope, InstallScope::Project { .. })
+    }
+
+    /// The word beside its name on its own page, with how it goes: there one that works is ready.
+    const fn word(&self) -> (Message, Status) {
+        match self.status {
+            RuntimeStatus::Enabled => (Message::CustomizationWordReady, Status::Success),
+            status => status.word(self.needs_key),
+        }
+    }
+}
+
+/// A package of the catalog that is not installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub package: PackageId,
+    pub about: AboutPackage,
+    /// Where it stands in the catalog.
+    pub place: usize,
+    pub is_busy: bool,
+}
+
+/// How far something the page shows was read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reading {
+    Loading,
+    Failed,
+    #[default]
+    Known,
+}
+
+/// What the page shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Shown {
+    #[default]
+    List,
+    Package(ItemRef),
+    /// The part with this id of an installed package; the way back leads to the package it was opened from.
+    Part {
+        item: ItemRef,
+        part: String,
+        from_package: bool,
+    },
+    /// A package of the catalog, or this cloud task of one.
+    Offer {
+        package: PackageId,
+        part: Option<String>,
+    },
+}
+
+/// A dialog the user opened on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageDialog {
+    /// The options of the package that is shown.
+    Options,
+    Import,
+    /// The words the user puts in place of those of the ability of the engine at this index.
+    Rewrite(usize),
+    /// Whether the engine shall do without the agent it works with.
+    DisableDefault,
+    /// Whether all abilities of the engine shall be as they came.
+    Defaults,
+}
+
+/// What a skill or an agent says about a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolRule {
+    Allowed,
+    /// It may be used, and is asked for each time.
+    Asked,
+    Denied,
+}
+
+/// The rule of one tool as the engine calls it, or of what of it `pattern` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleView {
+    pub tool: String,
+    pub pattern: Option<String>,
+    pub rule: ToolRule,
+}
+
+/// What a page of a part shows beside its [`PartView`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartText {
+    /// What the model is told.
+    pub instruction: String,
+    /// The files that come with it, with their bytes.
+    pub files: Vec<(String, u64)>,
+    pub rules: Vec<RuleView>,
+    /// What an agent asks for: the model, how hard it thinks, what it remembers, how many turns it takes.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub memory: Option<String>,
+    pub turns: Option<u64>,
+    /// The skills an agent starts with.
+    pub skills: Vec<String>,
+}
+
+/// What a press ended in, or that one is on its way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeView {
+    pub look: ToastLook,
+    pub words: ChoiceLabel,
 }
 
 /// A package that waits for the user's agreement before anything of it is installed: it runs its own
@@ -209,6 +403,7 @@ pub struct ConsentPrompt {
     pub name: String,
     /// One-line description; may be empty.
     pub description: String,
+    pub runs_code: bool,
     /// What of the original plugin did not survive the conversion, one line each.
     pub notes: Vec<String>,
 }
@@ -249,40 +444,90 @@ pub struct SkillPrompt {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewProps {
+    pub locale: Locale,
     pub channel: CustomizationChannel,
-    /// Installed entries of the skills, agents or packages channel.
-    pub installed: Vec<CatalogItemCard>,
-    /// Installed connectors, read on the connectors channel instead of `installed`.
-    pub connectors: Vec<ConnectorRowView>,
-    /// Installable entries of the chosen channel.
-    pub catalog: Vec<CatalogItemCard>,
-    pub selected: Option<ItemRef>,
+    pub shown: Shown,
+    /// What was typed into the search.
+    pub search: String,
+    /// The packages installed for every project and for the one that is open, by name.
+    pub installed: Vec<InstalledPackage>,
+    pub ledger: Reading,
+    /// The abilities the engine brings itself, once it is known what the user changed about them.
+    pub builtin: Vec<BuiltinView>,
+    /// What stands in the field of [`PageDialog::Rewrite`].
+    pub builtin_text: String,
+    /// What the catalog has beyond them, in its order.
+    pub offers: Vec<Offer>,
+    pub catalog: Reading,
+    /// What the project that is open is called.
+    pub project: Option<String>,
+    pub is_signed_in: bool,
+    /// The catalog is being asked for what is new.
+    pub is_checking: bool,
+    /// The tab of the page that is shown.
+    pub tab: usize,
+    /// More about the part that is shown.
+    pub part: PartText,
+    pub dialog: Option<PageDialog>,
     /// The path of a file to import, as far as it was typed.
     pub import_path: String,
-    /// The options of the selected entry's package.
+    /// The options of the package that is shown.
     pub options: Vec<OptionRow>,
-    pub quarantine: QuarantineBannerView,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
-    /// What this window's last refresh, install, authorization or connection test is doing or
-    /// ended in.
-    pub notice: Option<Message>,
+    pub notice: Option<NoticeView>,
     /// The install this window was asked to agree to.
     pub consent: Option<ConsentPrompt>,
     /// The first of the installs engines asked for.
     pub requested: Option<InstallPrompt>,
     pub skills: Vec<SkillPrompt>,
-    /// A command the user approved that this app could not run as approved, one line for each.
-    pub unserved_shell: Option<String>,
+}
+
+impl ViewProps {
+    const fn catalog_of(&self) -> I18nCatalog {
+        I18nCatalog::new(self.locale)
+    }
+
+    /// The installed package the page is about, with its index.
+    fn package(&self) -> Option<(usize, &InstalledPackage)> {
+        let (Shown::Package(item) | Shown::Part { item, .. }) = &self.shown else { return None };
+        self.installed.iter().enumerate().find(|(_, package)| package.item == *item)
+    }
+
+    /// The part of an installed package at `index` of the list of all parts.
+    fn part_at(&self, index: usize) -> Option<(&InstalledPackage, &PartView)> {
+        let package = self.installed.get(index / PARTS)?;
+        Some((package, package.about.parts.get(index % PARTS)?))
+    }
+}
+
+/// The index of a part in the list of all parts.
+const fn part_index(package: usize, part: usize) -> usize {
+    package * PARTS + part
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
     SelectChannel(CustomizationChannel),
-    Select(ItemRef),
+    /// Shows a package, a part of one, or the list again.
+    Show(Shown),
+    ShowTab(usize),
+    ClearSearch,
+    /// Opens the dialog, for the options after showing their package.
+    Open(PageDialog),
+    OpenOptions(ItemRef),
+    CloseDialog,
+    /// Installs the package, or the newer version of an installed one.
     Install(ItemRef),
+    UpdateAll,
     ToggleEnabled {
         item: ItemRef,
+        enabled: bool,
+    },
+    /// Switches the part with this id.
+    TogglePart {
+        item: ItemRef,
+        part: String,
         enabled: bool,
     },
     Uninstall(ItemRef),
@@ -291,6 +536,9 @@ pub enum FeatureAction {
     TestConnection(ItemRef),
     ResetQuarantine(ItemRef),
     RefreshCatalog,
+    /// Reads the installed packages again that could not be read.
+    ReadAgain,
+    SignIn,
     /// Reads the file whose path was typed and asks for consent to what it becomes.
     Import,
     /// Turns the option of this key on or off, without saving it.
@@ -298,6 +546,7 @@ pub enum FeatureAction {
         key: String,
         on: bool,
     },
+    ChangeBuiltin(BuiltinChange),
     /// Saves what was changed about the options of the entry.
     SaveOptions(ItemRef),
     /// Agrees to install exactly what the prompt for this entry shows.
@@ -310,387 +559,113 @@ pub enum FeatureAction {
     AllowSkill(SkillRef),
     /// Not now: asked again when something changes about the skill.
     PutOffSkill(SkillRef),
-    DismissUnserved,
-}
-
-/// What the detail pane needs of an installed entry, whichever channel it comes from.
-struct InstalledEntry<'a> {
-    item: &'a ItemRef,
-    name: &'a str,
-    description: &'a str,
-    status: RuntimeStatus,
-    transport: Option<ConnectorTransport>,
-}
-
-fn installed(props: &ViewProps) -> Vec<InstalledEntry<'_>> {
-    if props.channel == CustomizationChannel::Connectors {
-        props
-            .connectors
-            .iter()
-            .map(|row| InstalledEntry {
-                item: &row.item,
-                name: &row.name,
-                description: &row.description,
-                status: row.status,
-                transport: Some(row.transport),
-            })
-            .collect()
-    } else {
-        props
-            .installed
-            .iter()
-            .map(|card| InstalledEntry {
-                item: &card.item,
-                name: &card.name,
-                description: &card.description,
-                status: card.status,
-                transport: None,
-            })
-            .collect()
-    }
-}
-
-fn selected<'a>(props: &'a ViewProps) -> Option<InstalledEntry<'a>> {
-    let wanted = props.selected.as_ref()?;
-    installed(props).into_iter().find(|entry| entry.item == wanted)
-}
-
-fn button(key: &'static str, message: Message, command: &'static str) -> Node {
-    Node::Button { key, message: message.key(), command, enabled: true }
-}
-
-fn channel_tabs(channel: CustomizationChannel) -> Node {
-    Node::Tabs {
-        key: CHANNELS_KEY,
-        label_message: Message::CustomizationChannelsLabel.key(),
-        tabs: CustomizationChannel::ALL
-            .into_iter()
-            .map(|tab| Choice::message(tab.tab_key(), tab.message().key(), tab == channel, true))
-            .collect(),
-    }
-}
-
-fn quarantine_banner(banner: &QuarantineBannerView) -> Vec<Node> {
-    if banner.entries.is_empty() {
-        return Vec::new();
-    }
-    vec![
-        Node::Alert { key: "customization/quarantined", message: Message::CustomizationQuarantined.key() },
-        Node::ActionList {
-            key: QUARANTINE_KEY,
-            label_message: Message::CustomizationQuarantined.key(),
-            buttons: RESET_BUTTONS.to_vec(),
-            entries: banner.entries.iter().map(|entry| entry.name.clone()).collect(),
-            enabled: true,
-        },
-    ]
-}
-
-fn project_trust_prompt() -> Vec<Node> {
-    vec![
-        Node::Notice { key: "customization/project-trust", message: Message::CustomizationProjectTrust.key() },
-        button(
-            "customization/project-trust-allow",
-            Message::CustomizationProjectTrustAllow,
-            GRANT_PROJECT_TRUST_COMMAND,
-        ),
-    ]
-}
-
-fn notice(message: Message) -> Node {
-    if matches!(message, Message::CustomizationConnectorFailed | Message::CustomizationImportFailed) {
-        Node::Alert { key: "customization/notice", message: message.key() }
-    } else {
-        Node::Notice { key: "customization/notice", message: message.key() }
-    }
-}
-
-fn consent_prompt(prompt: &ConsentPrompt) -> Node {
-    let mut children = vec![Node::Text { key: "customization/consent-name", text: prompt.name.clone() }];
-    if !prompt.description.trim().is_empty() {
-        children.push(Node::Text { key: "customization/consent-description", text: prompt.description.clone() });
-    }
-    if !prompt.notes.is_empty() {
-        children.push(Node::Text { key: "customization/consent-notes", text: prompt.notes.join("\n") });
-    }
-    children.push(Node::Row {
-        key: "customization/consent-actions",
-        children: vec![
-            button("customization/consent-allow", Message::CustomizationConsentAllow, ALLOW_CONSENT_COMMAND),
-            button("customization/consent-dismiss", Message::ModelsCustomCancel, DISMISS_CONSENT_COMMAND),
-        ],
-    });
-    Node::Section { key: "customization/consent", title_message: Message::CustomizationNeedsConsent.key(), children }
-}
-
-fn install_prompt(prompt: &InstallPrompt) -> Node {
-    let mut children = vec![Node::Text { key: "customization/request-name", text: prompt.name.clone() }];
-    if !prompt.description.trim().is_empty() {
-        children.push(Node::Text { key: "customization/request-description", text: prompt.description.clone() });
-    }
-    children.push(Node::Text { key: "customization/request-package", text: prompt.package.as_str().to_owned() });
-    let scope =
-        if prompt.directory.is_some() { Message::CustomizationScopeProject } else { Message::CustomizationScopeGlobal };
-    let label = ChoiceLabel::Message(scope.key());
-    children.push(Node::Badge { key: "customization/request-scope", tone: Tone::Neutral, label });
-    if let Some(directory) = &prompt.directory {
-        children.push(Node::Text { key: "customization/request-directory", text: directory.clone() });
-    }
-    if prompt.runs_code {
-        let message = Message::CustomizationNeedsConsent.key();
-        children.push(Node::Notice { key: "customization/request-code", message });
-    }
-    children.push(Node::Row {
-        key: "customization/request-actions",
-        children: vec![
-            button("customization/request-confirm", Message::CustomizationInstallConfirm, CONFIRM_INSTALL_COMMAND),
-            button("customization/request-decline", Message::CustomizationInstallDecline, DECLINE_INSTALL_COMMAND),
-        ],
-    });
-    Node::Section { key: "customization/request", title_message: Message::CustomizationInstallConfirm.key(), children }
-}
-
-fn skill_prompts(skills: &[SkillPrompt]) -> Option<Node> {
-    let line = |prompt: &SkillPrompt| {
-        let of = [&prompt.name, &prompt.server_name, &prompt.description];
-        of.into_iter().filter(|text| !text.trim().is_empty()).map(String::as_str).collect::<Vec<_>>().join(" · ")
-    };
-    (!skills.is_empty()).then(|| Node::Section {
-        key: "customization/skill-consent",
-        title_message: Message::CustomizationNeedsConsent.key(),
-        children: vec![Node::ActionList {
-            key: SKILLS_KEY,
-            label_message: Message::CustomizationNeedsConsent.key(),
-            buttons: SKILL_BUTTONS.to_vec(),
-            entries: skills.iter().map(line).collect(),
-            enabled: true,
-        }],
-    })
-}
-
-/// What the user approved and this app did not do, by name.
-fn unserved(command: &str) -> Node {
-    Node::Section {
-        key: "customization/unserved",
-        title_message: Message::ApprovalDeny.key(),
-        children: vec![
-            Node::Alert { key: "customization/unserved-notice", message: Message::AutomationRunFailed.key() },
-            Node::Text { key: "customization/unserved-command", text: command.to_owned() },
-            button("customization/unserved-dismiss", Message::ApprovalDismiss, DISMISS_UNSERVED_COMMAND),
-        ],
-    }
-}
-
-fn installed_section(props: &ViewProps) -> Node {
-    let entries = installed(props);
-    let child = if entries.is_empty() {
-        Node::Notice { key: "customization/empty", message: Message::CustomizationEmpty.key() }
-    } else {
-        Node::Listbox {
-            key: INSTALLED_KEY,
-            message: Message::CustomizationPackagesLabel.key(),
-            choices: entries
-                .iter()
-                .map(|entry| {
-                    let chosen = props.selected.as_ref() == Some(entry.item);
-                    Choice::text("customization/installed-item", entry.name, chosen, true)
-                })
-                .collect(),
-        }
-    };
-    Node::Section {
-        key: "customization/installed",
-        title_message: Message::CustomizationPackagesLabel.key(),
-        children: vec![child],
-    }
-}
-
-fn detail(channel: CustomizationChannel, entry: &InstalledEntry<'_>) -> Node {
-    let mut children = vec![Node::Text { key: "customization/detail-name", text: entry.name.to_owned() }];
-    if !entry.description.trim().is_empty() {
-        children.push(Node::Text { key: "customization/detail-description", text: entry.description.to_owned() });
-    }
-    let (status, tone) = entry.status.badge();
-    let scope = match entry.item.scope {
-        InstallScope::Global => Message::CustomizationScopeGlobal,
-        InstallScope::Project { .. } => Message::CustomizationScopeProject,
-    };
-    let mut badges = vec![
-        Node::Badge { key: "customization/detail-status", tone, label: ChoiceLabel::Message(status.key()) },
-        Node::Badge {
-            key: "customization/detail-scope",
-            tone: Tone::Neutral,
-            label: ChoiceLabel::Message(scope.key()),
-        },
-    ];
-    if let Some(transport) = entry.transport {
-        badges.push(Node::Badge {
-            key: "customization/detail-transport",
-            tone: Tone::Neutral,
-            label: ChoiceLabel::Text(transport.identifier().to_owned()),
-        });
-    }
-    children.push(Node::Row { key: "customization/detail-badges", children: badges });
-    let mut actions = Vec::new();
-    if entry.status == RuntimeStatus::Quarantined {
-        actions.push(button(
-            "customization/detail-reset",
-            Message::CustomizationQuarantineReset,
-            RESET_QUARANTINE_COMMAND,
-        ));
-    } else {
-        actions.push(Node::Switch {
-            key: "customization/detail-enabled",
-            message: Message::CustomizationEnable.key(),
-            on: entry.status.switched_on(),
-            command: TOGGLE_COMMAND,
-        });
-    }
-    if entry.status == RuntimeStatus::NeedsAuth {
-        actions.push(button("customization/detail-authorize", Message::CustomizationAuthorize, AUTHORIZE_COMMAND));
-    }
-    if entry.transport.is_some() {
-        actions.push(button(
-            "customization/detail-test",
-            Message::CustomizationTestConnection,
-            TEST_CONNECTION_COMMAND,
-        ));
-    }
-    actions.push(button("customization/detail-uninstall", Message::CustomizationUninstall, UNINSTALL_COMMAND));
-    children.push(Node::Row { key: "customization/detail-actions", children: actions });
-    Node::Section { key: "customization/detail", title_message: channel.message().key(), children }
-}
-
-/// Where the user names a file of another tool to import: an MCP configuration, a skill or an agent.
-fn import_row(path: &str) -> Node {
-    Node::Row {
-        key: "customization/import",
-        children: vec![
-            Node::TextInput {
-                key: IMPORT_INPUT_KEY,
-                label_message: Message::CustomizationImport.key(),
-                value: path.to_owned(),
-                placeholder_message: Message::CustomizationImportPath.key(),
-                editable: true,
-            },
-            Node::Button {
-                key: IMPORT_KEY,
-                message: Message::CustomizationImport.key(),
-                command: IMPORT_COMMAND,
-                enabled: !path.trim().is_empty(),
-            },
-        ],
-    }
-}
-
-fn catalog(cards: &[CatalogItemCard]) -> Option<Node> {
-    (!cards.is_empty()).then(|| Node::Section {
-        key: "customization/catalog-section",
-        title_message: Message::CustomizationCatalogLabel.key(),
-        children: vec![Node::ActionList {
-            key: CATALOG_KEY,
-            label_message: Message::CustomizationCatalogLabel.key(),
-            buttons: INSTALL_BUTTONS.to_vec(),
-            entries: cards.iter().map(|card| card.name.clone()).collect(),
-            enabled: true,
-        }],
-    })
 }
 
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![
-        Node::Heading { key: "customization/title", message: Message::NavCustomization.key() },
-        channel_tabs(props.channel),
-    ];
-    children.extend(quarantine_banner(&props.quarantine));
-    if props.project_trust.is_some() {
-        children.extend(project_trust_prompt());
+    let mut children = match &props.shown {
+        Shown::Package(_) => detail::package(props),
+        Shown::Part { part, .. } => detail::part(props, part),
+        Shown::Offer { package, part } => detail::offer(props, package, part.as_deref()),
+        Shown::List => None,
     }
-    children.push(Node::Row {
-        key: "customization/toolbar",
-        children: vec![button(
-            "customization/refresh",
-            Message::CustomizationRefresh,
-            Command::CustomizationRefresh.id_str(),
-        )],
-    });
-    children.push(import_row(&props.import_path));
-    children.extend(props.notice.map(notice));
-    children.extend(props.consent.as_ref().map(consent_prompt));
-    children.extend(props.requested.as_ref().map(install_prompt));
-    children.extend(skill_prompts(&props.skills));
-    children.extend(props.unserved_shell.as_deref().map(unserved));
-    children.push(installed_section(props));
-    if let Some(entry) = selected(props) {
-        children.push(detail(props.channel, &entry));
-        children.extend(options::node(&props.options));
-    }
-    children.extend(catalog(&props.catalog));
-    Node::Column { key: "customization/root", children }
+    .unwrap_or_else(|| list::view(props));
+    children.extend(prompt::dialog(props));
+    let toasts = props.notice.iter();
+    let toasts = toasts.map(|notice| Toast::new("customization/notice", notice.look, notice.words.clone())).collect();
+    children.push(Toasts::new("customization/notices", toasts).into());
+    Stack::column("customization/root").gap(16).max_width(880).children(children).into()
 }
 
 /// The page action a rendered control asks for, or `None` when the intent is not this page's or does
 /// not apply to what is shown.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
-    match intent {
-        UiIntent::Choose { listbox: CHANNELS_KEY, index } => {
-            CustomizationChannel::ALL.get(index).copied().map(FeatureAction::SelectChannel)
-        }
-        UiIntent::Choose { listbox: INSTALLED_KEY, index } => {
-            installed(props).get(index).map(|entry| FeatureAction::Select(entry.item.clone()))
-        }
-        UiIntent::Choose { listbox: CATALOG_KEY, index } => {
-            props.catalog.get(index).map(|card| FeatureAction::Install(card.item.clone()))
-        }
-        UiIntent::Choose { listbox: QUARANTINE_KEY, index } => {
-            props.quarantine.entries.get(index).map(|entry| FeatureAction::ResetQuarantine(entry.item.clone()))
-        }
-        UiIntent::Choose { listbox: SKILLS_KEY, index } => {
-            let skill = props.skills.get(index / SKILL_BUTTONS.len())?.skill.clone();
-            let allows = index % SKILL_BUTTONS.len() == 0;
-            Some(if allows { FeatureAction::AllowSkill(skill) } else { FeatureAction::PutOffSkill(skill) })
-        }
-        UiIntent::Choose { .. } => options::intent_action(props, selected(props)?.item, intent),
+    let own = match intent {
+        UiIntent::Choose { listbox, index } => chosen(props, listbox, index),
+        UiIntent::Command(id) => pressed(props, id),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
-        UiIntent::Command(IMPORT_COMMAND) => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import),
-        UiIntent::Command(CONFIRM_INSTALL_COMMAND) => {
-            props.requested.as_ref().map(|prompt| FeatureAction::ConfirmInstall(prompt.request.clone()))
+    };
+    own.or_else(|| options::intent_action(props, intent)).or_else(|| builtin::intent_action(props, intent))
+}
+
+fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {
+    let installed = || props.installed.get(index);
+    let item = || installed().map(|package| package.item.clone());
+    let offer = || props.offers.get(index);
+    let everywhere = |package: &PackageId| ItemRef { id: package.clone(), scope: InstallScope::Global };
+    let is = |status| move |package: &&InstalledPackage| package.status == status;
+    Some(match listbox {
+        TABS_KEY => FeatureAction::ShowTab(index),
+        INSTALLED_OPEN => FeatureAction::Show(Shown::Package(item()?)),
+        INSTALLED_SWITCH => {
+            let package = installed().filter(|package| package.status != RuntimeStatus::Quarantined)?;
+            FeatureAction::ToggleEnabled { item: package.item.clone(), enabled: !package.status.switched_on() }
         }
-        UiIntent::Command(DECLINE_INSTALL_COMMAND) => {
-            props.requested.as_ref().map(|prompt| FeatureAction::DeclineInstall(prompt.request.clone()))
+        INSTALLED_UPDATE => {
+            FeatureAction::Install(installed().filter(|package| package.update.is_some())?.item.clone())
         }
-        UiIntent::Command(GRANT_PROJECT_TRUST_COMMAND) => {
-            props.project_trust.clone().map(FeatureAction::GrantProjectTrust)
+        INSTALLED_REMOVE => FeatureAction::Uninstall(item()?),
+        INSTALLED_AUTHORIZE => {
+            FeatureAction::AuthorizeConnector(installed().filter(is(RuntimeStatus::NeedsAuth))?.item.clone())
         }
-        UiIntent::Command(ALLOW_CONSENT_COMMAND) => {
-            props.consent.as_ref().map(|prompt| FeatureAction::AllowConsent(prompt.item.clone()))
+        INSTALLED_RESET => {
+            FeatureAction::ResetQuarantine(installed().filter(is(RuntimeStatus::Quarantined))?.item.clone())
         }
-        UiIntent::Command(DISMISS_UNSERVED_COMMAND) => {
-            props.unserved_shell.as_ref().map(|_| FeatureAction::DismissUnserved)
+        INSTALLED_TEST => {
+            FeatureAction::TestConnection(installed().filter(|package| package.transport.is_some())?.item.clone())
         }
-        UiIntent::Command(DISMISS_CONSENT_COMMAND) => props.consent.as_ref().map(|_| FeatureAction::DismissConsent),
-        UiIntent::Command(id) if Command::from_id_str(id) == Some(Command::CustomizationRefresh) => {
-            Some(FeatureAction::RefreshCatalog)
+        INSTALLED_OPTIONS => {
+            FeatureAction::OpenOptions(installed().filter(|package| package.has_options)?.item.clone())
         }
-        UiIntent::Command(id) => {
-            let entry = selected(props)?;
-            let item = entry.item.clone();
-            match id {
-                TOGGLE_COMMAND if entry.status != RuntimeStatus::Quarantined => {
-                    Some(FeatureAction::ToggleEnabled { item, enabled: !entry.status.switched_on() })
-                }
-                UNINSTALL_COMMAND => Some(FeatureAction::Uninstall(item)),
-                AUTHORIZE_COMMAND if entry.status == RuntimeStatus::NeedsAuth => {
-                    Some(FeatureAction::AuthorizeConnector(item))
-                }
-                RESET_QUARANTINE_COMMAND if entry.status == RuntimeStatus::Quarantined => {
-                    Some(FeatureAction::ResetQuarantine(item))
-                }
-                TEST_CONNECTION_COMMAND if entry.transport.is_some() => Some(FeatureAction::TestConnection(item)),
-                _ => options::intent_action(props, &item, intent),
+        OFFER_OPEN => FeatureAction::Show(Shown::Offer { package: offer()?.package.clone(), part: None }),
+        OFFER_INSTALL => FeatureAction::Install(everywhere(&offer().filter(|offer| !offer.is_busy)?.package)),
+        CLOUD_OPEN => {
+            let offer = props.offers.get(index / PARTS)?;
+            let part = offer.about.parts.get(index % PARTS)?.id.clone();
+            FeatureAction::Show(Shown::Offer { package: offer.package.clone(), part: Some(part) })
+        }
+        PART_OPEN => {
+            let (package, part) = props.part_at(index)?;
+            let from_package = matches!(props.shown, Shown::Package(_));
+            FeatureAction::Show(Shown::Part { item: package.item.clone(), part: part.id.clone(), from_package })
+        }
+        PART_SWITCH => {
+            let (package, part) = props.part_at(index)?;
+            let enabled = !(part.is_on && package.status.switched_on());
+            let item = package.item.clone();
+            // A package with nothing else goes with its only part.
+            match package.about.only_part() {
+                Some(_) => FeatureAction::ToggleEnabled { item, enabled },
+                None => FeatureAction::TogglePart { item, part: part.id.clone(), enabled },
             }
         }
-    }
+        SKILL_ALLOW => FeatureAction::AllowSkill(props.skills.get(index)?.skill.clone()),
+        SKILL_LATER => FeatureAction::PutOffSkill(props.skills.get(index)?.skill.clone()),
+        _ => return None,
+    })
+}
+
+fn pressed(props: &ViewProps, id: &str) -> Option<FeatureAction> {
+    let requested = || props.requested.as_ref().map(|prompt| prompt.request.clone());
+    Some(match id {
+        SEARCH_CLEAR => FeatureAction::ClearSearch,
+        UPDATE_ALL => FeatureAction::UpdateAll,
+        READ_AGAIN => FeatureAction::ReadAgain,
+        BACK => FeatureAction::Show(Shown::List),
+        BACK_TO_PACKAGE => FeatureAction::Show(Shown::Package(props.package()?.1.item.clone())),
+        CLOSE_DIALOG => FeatureAction::CloseDialog,
+        IMPORT_OPEN => FeatureAction::Open(PageDialog::Import),
+        IMPORT => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import)?,
+        REQUEST_CONFIRM => FeatureAction::ConfirmInstall(requested()?),
+        REQUEST_DECLINE => FeatureAction::DeclineInstall(requested()?),
+        GRANT_PROJECT_TRUST => FeatureAction::GrantProjectTrust(props.project_trust.clone()?),
+        CONSENT_ALLOW => FeatureAction::AllowConsent(props.consent.as_ref()?.item.clone()),
+        CONSENT_DISMISS => props.consent.as_ref().map(|_| FeatureAction::DismissConsent)?,
+        id => match Command::from_id_str(id)? {
+            Command::CustomizationRefresh => FeatureAction::RefreshCatalog,
+            Command::AccountSignIn => FeatureAction::SignIn,
+            _ => return None,
+        },
+    })
 }
 
 #[cfg(test)]

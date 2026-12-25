@@ -557,13 +557,17 @@ describe("#1551 AC7 transport failures carry stage, detail and received bytes in
 
   test("connection drops mid-body → stage=body, received counts what arrived, detail carries the cause code", async () => {
     // 原始 socket:回响应头与第一块 8 字节,然后不发终止块直接断开(Bun fetch 实测 → ECONNRESET)。
+    // 那 8 个字节写进 .part 之后才断:定时断开,机器忙时会抢在读取之前。
+    let cut: Timer | undefined
     const server = Bun.listen({
       hostname: "127.0.0.1",
       port: 0,
       socket: {
         data(socket) {
           socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nABCDEFGH\r\n")
-          setTimeout(() => socket.end(), 20)
+          cut ??= setInterval(() => {
+            if (fs.readdirSync(dir).some((name) => fs.statSync(path.join(dir, name)).size === 8)) socket.end()
+          }, 5)
         },
       },
     })
@@ -581,6 +585,7 @@ describe("#1551 AC7 transport failures carry stage, detail and received bytes in
       expect(line).not.toContain(TOKEN)
       expect(residueIn(dir)).toEqual([])
     } finally {
+      clearInterval(cut)
       server.stop(true)
     }
   })

@@ -7,6 +7,9 @@
 
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[cfg(target_os = "macos")]
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -443,8 +446,7 @@ fn the_program_takes_the_calls_of_its_updater_before_its_own_arguments() {
     std::fs::create_dir_all(&home.path).unwrap();
     let run = |argument: &str| {
         let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_codepuppy-desktop"));
-        program.arg(argument).env("HOME", &home.path).env("CFFIXED_USER_HOME", &home.path);
-        program.output().unwrap()
+        home::live_in(&mut program, &home.path).arg(argument).output().unwrap()
     };
     // A helper that is told nothing to do gives up with a code of its own.
     assert_eq!(run("--apply-update").status.code(), Some(2));

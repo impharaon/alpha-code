@@ -83,6 +83,8 @@ function join(types: Array<Type | undefined>): Type | undefined {
 /** The declarations of the workspace and the types they are written with. */
 export class Declarations {
   readonly callables: Callable[] = []
+  /** The first of them of each path. */
+  private readonly callablePaths = new Map<string, Callable>()
   private readonly decls = new Map<string, Decl>()
   private readonly methods = new Map<string, Map<string, Signature>>()
   private readonly byName = new Map<string, Signature[]>()
@@ -255,7 +257,7 @@ export class Declarations {
     } catch (error) {
       one.unread = (error as Error).message
     }
-    this.callables.push(one)
+    this.keep(one)
     return signature
   }
   private constant(node: ModuleNode, item: RustItem, path: string) {
@@ -269,7 +271,15 @@ export class Declarations {
     } catch (error) {
       one.unread = (error as Error).message
     }
+    this.keep(one)
+  }
+  private keep(one: Callable) {
     this.callables.push(one)
+    if (!this.callablePaths.has(one.signature.path)) this.callablePaths.set(one.signature.path, one)
+  }
+  /** What is called or read by `path`. */
+  callableAt(path: string): Callable | undefined {
+    return this.callablePaths.get(path)
   }
   private constantType(node: ModuleNode, item: RustItem) {
     let to = item.head + 2
@@ -493,7 +503,7 @@ export class Declarations {
   /** The function a path names, a method by its type included. */
   signatureOf(chain: string[]): Signature | undefined {
     const decl = this.decls.get(chain.join("::"))
-    if (decl?.item.kind === "fn") return this.callables.find(one => one.signature.path === decl.path)?.signature
+    if (decl?.item.kind === "fn") return this.callableAt(decl.path)?.signature
     const type = this.typeOf(chain.slice(0, -1))
     return type && this.methodOf(type, chain.at(-1)!)
   }
@@ -739,7 +749,7 @@ export class ValueReader {
     if (target.fields) return { type: target.type, isGiven: false }
     const decl = this.all.declared(target.chain.join("::"))
     if (decl?.item.kind === "const" || decl?.item.kind === "static") {
-      const type = this.all.callables.find(one => one.signature.path === decl.path)?.signature.ret
+      const type = this.all.callableAt(decl.path)?.signature.ret
       return { type, isGiven: false }
     }
     return { type: this.all.typeOf(target.chain), isGiven: false }

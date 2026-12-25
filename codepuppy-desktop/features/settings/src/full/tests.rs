@@ -155,7 +155,6 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         A::SetShortcut(..) | A::ResetKeybinds => "keybinds",
         A::SetMemoryInject(_) => "memory.inject",
         A::SetMemoryMaxItems(_) => "memory.max_items",
-        A::SetNewChatModel(_) => "models.new_chat",
         A::SetNotification(AlertKind::Agent, _) => "notifications.agent",
         A::SetNotification(AlertKind::Permissions, _) => "notifications.permissions",
         A::SetNotification(AlertKind::Errors, _) => "notifications.errors",
@@ -174,6 +173,7 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::ConfirmMemoryCandidate(_)
         | A::DismissMemoryCandidate(_)
         | A::SaveCapability(_)
+        | A::OpenCapabilityFile
         | A::RevokeRule(_)
         | A::ExportLogs
         | A::RestartEngine
@@ -334,7 +334,7 @@ fn every_enabled_control_dispatches_an_action_that_edits_only_its_own_field() {
         groups,
         ["appearance", "general", "keybinds", "memory", "notifications", "sounds"],
         "every preference group has a control but the permissions, which each chat has of its own (U-27), and the \
-         models, whose control stands on their page"
+         models, which have a page of their own"
     );
 }
 
@@ -891,6 +891,7 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
         assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
         let tree = view(&props);
         assert!(tree.find("settings/capability-problem").is_none(), "{status:?}");
+        assert!(tree.find("settings/capability-open").is_none(), "{status:?}");
         assert_eq!(can_press(&tree, "settings/capability-save"), saves, "{status:?}");
     }
     let file = String::from("/data/capability");
@@ -900,6 +901,9 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
     let reason = tree.find("settings/capability-problem");
     assert!(matches!(reason, Some(Node::Alert { message: "settings.capability.no-text", .. })), "{reason:?}");
     assert!(matches!(tree.find("settings/capability-file"), Some(Node::Text { text, .. }) if *text == file));
+    let open = intent_action(&props, UiIntent::Command("settings.capability.open"));
+    assert_eq!(open, Some(FeatureAction::OpenCapabilityFile));
+    assert!(tree.find("settings/capability-open").is_some());
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
     // What a save met is shown under the text: what is stored, and what was typed.
     let clash = |place: &str, stored: &str, typed: Option<&str>| ClashView {

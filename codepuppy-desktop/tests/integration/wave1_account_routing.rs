@@ -37,6 +37,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use codepuppy_account::{
     AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier,
@@ -81,7 +82,8 @@ use codepuppy_models::{Command as ModelsCommand, ModelsService, byok_adapter};
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
-    CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
+    CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProbeFailure, ProbeTarget, ProxyFence, SurfaceSpec,
+    WebOrigin, WebSurfaceError,
 };
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{Env, Runtime};
@@ -549,6 +551,14 @@ impl CatalogFeedPort for Website {
             gate.pass();
         }
         answer
+    }
+
+    fn fetch_providers(&self) -> Result<Vec<u8>, CatalogFetchError> {
+        Err(CatalogFetchError::Unavailable)
+    }
+
+    fn ask_service(&self, _: ProbeTarget) -> Result<Duration, ProbeFailure> {
+        Err(ProbeFailure::Unreachable)
     }
 }
 

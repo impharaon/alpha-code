@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
-use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
+use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityEditError, ClashingPlace, DocumentState, DomainError as SettingsError,
@@ -15,7 +15,6 @@ use codepuppy_settings::{
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
-use feature_settings::new_chat::{ModelOption, NewChatModel};
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
     FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
@@ -100,18 +99,6 @@ pub const fn health(state: DocumentState) -> DocumentHealth {
         DocumentState::UiInvalid => DocumentHealth::UiInvalid,
         DocumentState::Corrupt => DocumentHealth::Corrupt,
     }
-}
-
-fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
-    models
-        .choices
-        .iter()
-        .map(|choice| ModelOption {
-            reference: format!("{}/{}", choice.key.provider_id.as_str(), choice.key.model_id.as_str()),
-            name: choice.name.clone(),
-            unavailable: choice.unavailable,
-        })
-        .collect()
 }
 
 /// What one window shows of the settings page besides the published snapshot.
@@ -218,20 +205,6 @@ pub fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
     status::window_error(refused)
 }
 
-/// The model of new chats from the published snapshots. `models` is the resolution of the chat the window shows,
-/// and `refused` why the window's last edit of the settings was not made.
-pub fn new_chat_model(
-    settings: &SettingsSnapshot,
-    models: &ModelsSnapshot,
-    refused: Option<&HostError>,
-) -> NewChatModel {
-    NewChatModel {
-        saved: settings.ui.as_ref().map(|authority| authority.value.models.new_chat.clone()),
-        options: new_chat_options(models),
-        refused: refused.map(|refused| last_error(refused, health(settings.state))),
-    }
-}
-
 /// `found`, and after them the one that is `chosen` and not there any more: a file is opened with what the system
 /// has for it then.
 fn editors(mut found: Vec<EditorChoice>, chosen: &str) -> Vec<EditorChoice> {
@@ -316,18 +289,25 @@ pub fn apply(
             }
             // A window that showed the defaults of a document that is whole by now changes what is stored.
             let base = base.or(published.ui.as_ref());
-            committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)))
+            committed(service.edit_ui(base, |ui| action.edit_ui(ui)))
         }
     }
 }
 
-/// Whether what `action` stores can be read back. The new-chat model is, with the models domain's
-/// parser: a reference it cannot read is no edit.
-fn reads_back(action: &SettingsAction) -> bool {
-    match action {
-        SettingsAction::SetNewChatModel(reference) => reference.is_empty() || preferred_model_ref(reference).is_some(),
-        _ => true,
-    }
+/// Like [`apply`] for the model new chats start on: `provider/model`, or empty for the recommendation of the
+/// platform. One the models domain cannot read back is no edit.
+pub fn set_new_chat_model(
+    service: &DesktopSettings,
+    base: Option<&SettingsAuthority>,
+    reference: &str,
+) -> (SettingsEffect, Option<SettingsAuthority>) {
+    committed(service.edit_ui(base, |ui| {
+        let is_read_back = reference.is_empty() || preferred_model_ref(reference).is_some();
+        if is_read_back {
+            reference.clone_into(&mut ui.models.new_chat);
+        }
+        is_read_back
+    }))
 }
 
 fn committed(

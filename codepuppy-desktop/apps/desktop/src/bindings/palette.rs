@@ -12,6 +12,7 @@ use feature_settings::ProblemView;
 
 use super::customization::{channel_of, name_of};
 use super::sidebar::{SidebarTarget, settings_pages};
+use crate::navigation::Surface;
 
 /// Key of the field, and of the list below it.
 pub const PALETTE: &str = "app/palette";
@@ -86,6 +87,7 @@ pub fn settings(catalog: &I18nCatalog) -> Vec<PaletteEntry> {
     for (target, label, icon) in settings_pages() {
         let contents = match &target {
             SidebarTarget::Section(section) => section.contents(),
+            SidebarTarget::Page(Surface::Models) => feature_models::providers::contents(),
             _ => Vec::new(),
         };
         let contents: Vec<String> = contents.into_iter().map(|words| catalog.text(words).to_owned()).collect();

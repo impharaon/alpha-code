@@ -304,8 +304,6 @@ pub enum FeatureAction {
     ConfirmMemoryCandidate(String),
     /// The user dismisses the candidate with this identity: it is deleted (ADR-025#workspace).
     DismissMemoryCandidate(String),
-    /// `provider/model`, or empty for automatic.
-    SetNewChatModel(String),
     SetNotification(AlertKind, bool),
     SetSoundEnabled(AlertKind, bool),
     SetSound(AlertKind, String),
@@ -313,6 +311,8 @@ pub enum FeatureAction {
     TrySound(AlertKind),
     /// Store this text as the capability document.
     SaveCapability(String),
+    /// Open the file of the capability document, which something is wrong with, outside the application.
+    OpenCapabilityFile,
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
     /// The logs of the application as one file.
@@ -370,7 +370,6 @@ impl FeatureAction {
             }),
             Self::SetMemoryInject(on) => ui.memory.inject = *on,
             Self::SetMemoryMaxItems(limit) if MEMORY_MAX_ITEMS.contains(limit) => ui.memory.max_items = *limit,
-            Self::SetNewChatModel(reference) => ui.models.new_chat.clone_from(reference),
             Self::SetNotification(kind, on) => match kind {
                 AlertKind::Agent => ui.notifications.agent = *on,
                 AlertKind::Permissions => ui.notifications.permissions = *on,
@@ -396,6 +395,7 @@ impl FeatureAction {
             | Self::ConfirmMemoryCandidate(_)
             | Self::DismissMemoryCandidate(_)
             | Self::SaveCapability(_)
+            | Self::OpenCapabilityFile
             | Self::RevokeRule(_)
             | Self::ExportLogs
             | Self::RestartEngine

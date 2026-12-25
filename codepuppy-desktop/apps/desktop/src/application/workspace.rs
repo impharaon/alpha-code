@@ -10,26 +10,33 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_platform::pty::interactive_shell;
+use codepuppy_platform::pty::{PtySessionSpec, interactive_shell};
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
 use codepuppy_platform::{
     NativeWebViewBackend, PreviewDocumentSource, PtyError, PtyOutputChunk, PtySessionHandle, PtySize, WebSurfaceError,
     directory_identity,
 };
+use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
     FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits,
     TypedLine, WindowWork,
 };
-use feature_workspace::{ChangeAction, FileEdit, FilesShown, RailState, ReviewShown, WorkspaceTab};
+use feature_workspace::{
+    ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
+    TextLaid, WorkspaceTab,
+};
 
 use super::receipts::Scope;
 use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
 
+mod answers;
 mod chat_reads;
+mod comments;
 mod pictures;
 mod produced;
 mod review;
@@ -87,6 +94,8 @@ pub(super) struct WorkspaceScope {
     app_state: AppStateFileStore,
     folders: user_files::UserFolders,
     previews: PreviewScope,
+    /// The blocks of answers that are open in them.
+    answers: answers::AnswerBlocks,
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
 }
@@ -132,6 +141,8 @@ pub struct WorkspaceWindow {
     pub tree_row_limit: usize,
     pub selected_change: Option<String>,
     pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
+    /// The text in Markdown the window shows as it is written. Any other is shown as it reads.
+    pub source_of: Option<PreviewResourceRef>,
 }
 
 /// What a window keeps of the workspace page.
@@ -143,6 +154,8 @@ pub(crate) struct WorkspacePart {
     typed: String,
     /// Where the layout last had the region of the native preview view.
     region: Option<codepuppy_preview::NativeBounds>,
+    /// The text in Markdown that was read last for its preview, and that as it is drawn.
+    page: Option<(Arc<str>, MarkdownFile)>,
     /// The cells the layout last had room for in a terminal.
     room: Option<PtySize>,
     /// Its terminal has the keyboard.
@@ -175,6 +188,11 @@ impl WindowPart for WorkspacePart {
 impl WorkspacePart {
     pub(crate) const fn typed(&self) -> &str {
         self.typed.as_str()
+    }
+
+    /// What the window writes about a line of the changes, while it does.
+    pub(crate) fn comment_text(&self) -> Option<&str> {
+        self.review.comment_text()
     }
 }
 
@@ -217,8 +235,8 @@ impl ChangedFiles {
 pub trait PreviewViewsPort: Send + Sync {
     /// Where the views load their documents from, on any thread.
     fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>);
-    /// The documents the views show as they are laid out.
-    fn laid_out_formats(&self) -> Vec<codepuppy_preview::OfficeFormat> {
+    /// The documents the views show as they are laid out, and what they play.
+    fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
         Vec::new()
     }
     /// The documents a view laid out since this was asked last, or could not (`false`).
@@ -365,6 +383,7 @@ impl WorkspaceScope {
                 views,
                 had_views: false,
             },
+            answers: answers::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
         }
@@ -1024,6 +1043,9 @@ impl HostCore {
     /// What reads the bytes `grant` is for: the reader those of a file, and the timeline has the text of a
     /// message. `None` leaves the read to another adapter.
     fn preview_source(&self, grant: &codepuppy_preview::ReadGrant) -> Option<PreviewSource> {
+        if let Some((_, text)) = self.workspace.answers.text_of(&grant.resource) {
+            return Some(Box::new(move || Ok(vec![text.into_bytes()])));
+        }
         // Only a part of a message has such a text; the authority is asked about nothing else again.
         if let Some(text) = self.message_text(&grant.resource)
             && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
@@ -1047,9 +1069,16 @@ impl HostCore {
         check: codepuppy_preview::ReadCheck,
     ) -> Result<(), TaskSubmitError> {
         let read = move || -> Settle<WorkspaceScope> {
+            let is_markdown = check.is_markdown();
             let read = source().map_err(Into::into).and_then(|chunks| check.check(&chunks));
+            // Here as well, for a large text takes longer to read than a window may go undrawn.
+            let text = read.as_ref().ok().filter(|_| is_markdown).and_then(codepuppy_preview::CheckedRead::text);
+            let page = text.map(|text| (Arc::clone(text), MarkdownFile::read(text)));
             let ended = codepuppy_preview::Command::ReadEnded { window, request, read };
-            Box::new(move |_, _, effects| {
+            Box::new(move |own, _, effects| {
+                if let Some(part) = own.window(window) {
+                    part.page = page;
+                }
                 // The change of the account or the engine asked for its own read; this one is awaited by no
                 // pane then.
                 effects.raise(WorkspaceEffect::Preview(ended));
@@ -1120,7 +1149,8 @@ impl HostCore {
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, codepuppy_preview::DomainError> {
         let (session, reports) = (self.conversation.snapshot(), &self.automation);
-        let ports = MessageTexts { granted: self.workspace.previews.authority.as_ref(), session, reports };
+        let (granted, answers) = (self.workspace.previews.authority.as_ref(), &self.workspace.answers);
+        let ports = MessageTexts { granted, session, reports, answers };
         self.workspace.previews.service.apply(command, &ports)
     }
 
@@ -1137,16 +1167,19 @@ impl HostCore {
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
         let terminals = chat.map(|chat| self.workspace.terminals_of(window, &chat.workspace)).unwrap_or_default();
         let pane = self.workspace.previews.service.pane(window);
-        let name =
-            codepuppy_ui::I18nCatalog::new(state.summary.locale).text(codepuppy_ui::Message::WorkspaceTerminalTab);
-        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals, name) };
+        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals) };
         let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
+        if let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, laid, .. }, .. } = &mut props.preview.state
+            && let Some((_, page)) = part.page.as_ref().filter(|(read, _)| Arc::ptr_eq(read, text))
+        {
+            *laid = TextLaid::Page(page.clone());
+        }
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
         props.typed.clone_from(&part.typed);
         props.width = state.columns.width(Column::Rail, state.is_in_chat()).max(0.0) as u16;
         props.has_chat = chat.is_some_and(|chat| chat.session.is_some());
-        props.turn = self.turn_state(state);
+        props.turn = self.turn_state(window, state);
         if props.files_shown == FilesShown::Produced {
             props.produced = self.produced_state(state);
         }
@@ -1208,8 +1241,12 @@ impl HostCore {
     /// Tells the preview pane of `window` whether the window draws the region of its native view now, not
     /// on another page, under a menu, nor while the file is edited in its place, and where that is.
     fn follow_region(&mut self, window: WindowId) {
+        let is_there = self.rail_page(window) == Some(WorkspaceTab::Preview);
+        if self.workspace.previews.service.page_is_shown(window) == Some(!is_there) {
+            self.preview(codepuppy_preview::Command::ShowPage { window, shown: is_there }).ok();
+        }
         let is_covered = self.windows.get(&window).is_none_or(|state| state.parts.workspace().is_covered);
-        let is_on_page = self.rail_page(window) == Some(WorkspaceTab::Preview) && !is_covered;
+        let is_on_page = is_there && !is_covered;
         let file = self.file_shown_in(window).filter(|_| is_on_page);
         let is_edited =
             file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
@@ -1264,6 +1301,18 @@ impl HostCore {
         Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
     }
 
+    /// Where the file on `page`, which was pressed, is listed there. The row of a file is known by its name, so the
+    /// press on it goes with the row to the frame that was drawn since and brings the place it has in that one.
+    fn file_as_pressed(&self, window: WindowId, page: &feature_workspace::ViewProps, index: usize) -> Option<usize> {
+        let drawn = self.windows.get(&window)?.presented.as_ref().and_then(|drawn| drawn.workspace.as_ref());
+        let Some(drawn) = drawn else { return Some(index) };
+        let (FilesState::Listed(since), FilesState::Listed(then)) = (&drawn.props.files, &page.files) else {
+            return None;
+        };
+        let pressed = since.get(index)?;
+        then.iter().position(|file| file.path == pressed.path)
+    }
+
     /// The user took the folder `directory` for `window`. A new chat goes there with everything that is written in
     /// it.
     fn take_folder(&mut self, window: WindowId, workspace: WorkspaceId, directory: CanonicalDirectory) {
@@ -1284,8 +1333,13 @@ impl HostCore {
     ) {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
         if current.as_ref().is_some_and(|chat| chat.workspace == workspace) {
+            let is_left = current.as_ref().is_some_and(|chat| chat.session != session);
             if let Some(state) = self.windows.get_mut(&window) {
                 state.chat = Some(ChatSlot { workspace, directory, session });
+            }
+            if is_left {
+                // What was played beside the chat ends with it; its file is there again with the next poll.
+                self.preview(codepuppy_preview::Command::ShowPage { window, shown: false }).ok();
             }
             self.show_unsent(window);
             return;
@@ -1580,9 +1634,15 @@ impl HostCore {
         self.look_again(window)
     }
 
-    /// Opens, stages or puts back one changed file. The list and the diff are read again afterwards,
-    /// whether or not git agreed.
-    fn change_file(&mut self, window: WindowId, path: String, action: ChangeAction) -> Result<(), HostError> {
+    /// Opens, stages or puts back one changed file, the one that was `seen`. The list and the diff are read
+    /// again afterwards, whether or not git agreed.
+    fn change_file(
+        &mut self,
+        window: WindowId,
+        path: String,
+        seen: Option<RevisionToken>,
+        action: ChangeAction,
+    ) -> Result<(), HostError> {
         let chat = self.chat_of(window)?;
         self.own::<WorkspaceScope>().view(window)?.selected_change = Some(path.clone());
         let look = self.look_at_changes(&chat.workspace);
@@ -1604,8 +1664,8 @@ impl HostCore {
         let git = Arc::clone(&self.workspace.disk.git);
         let change = move || -> Settle<WorkspaceScope> {
             let done = match action {
-                ChangeAction::Stage | ChangeAction::Open => git.stage(&chat.directory, &path),
-                ChangeAction::Revert => git.revert(&chat.directory, &path),
+                ChangeAction::Stage | ChangeAction::Open => git.stage(&chat.directory, &path, seen.as_ref()),
+                ChangeAction::Revert => git.revert(&chat.directory, &path, seen.as_ref()),
             };
             let found = look.run(&chat.directory);
             Box::new(move |own, _, effects| {
@@ -1641,6 +1701,11 @@ impl HostCore {
         self.own::<WorkspaceScope>().view(window)?.tab = WorkspaceTab::Preview;
         self.follow_region(window);
         Ok(())
+    }
+
+    /// What the preview of `window` is on.
+    fn shown_resource(&self, window: WindowId) -> Option<PreviewResourceRef> {
+        self.workspace.previews.service.pane(window)?.current().map(|shown| shown.resource.clone())
     }
 
     /// Closes the file that is open; its tab goes with it.
@@ -1781,6 +1846,7 @@ fn park_page(view: WorkspaceWindow, previewed: Option<String>, typed: String) ->
         tab: _,
         review_shown: _,
         files_shown: _,
+        source_of: _,
         folder,
         folder_limits,
         tree_row_limit,
@@ -1797,6 +1863,7 @@ fn unpark_page(page: ParkedPage, was: &WorkspaceWindow) -> WorkspaceWindow {
         tab: was.tab,
         review_shown: was.review_shown,
         files_shown: was.files_shown,
+        source_of: None,
         folder: page.folder,
         folder_limits: page.folder_limits,
         tree_row_limit: page.tree_row_limit,
@@ -1839,12 +1906,14 @@ fn message_text<'a>(
     }
 }
 
-/// What the host's authority grants and, besides, the texts of the messages the host holds: the
-/// report of an automation run is one. Its digest is taken from the very text that is then read.
+/// What the host's authority grants and, besides, the texts the host holds: those of messages, of which the
+/// report of an automation run is one, and the blocks of answers that are open. Its digest is taken from the very
+/// text that is then read.
 struct MessageTexts<'a> {
     granted: &'a dyn codepuppy_preview::Ports,
     session: &'a codepuppy_session::Snapshot,
     reports: &'a AutomationScope,
+    answers: &'a answers::AnswerBlocks,
 }
 
 impl codepuppy_preview::Ports for MessageTexts<'_> {
@@ -1854,15 +1923,17 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
         fence: &EpochFence,
     ) -> Result<codepuppy_preview::AuthorisedResource, codepuppy_preview::DomainError> {
         self.granted.authorise(resource, fence).or_else(|refused| {
-            let text = message_text(self.session, self.reports, resource).ok_or(refused)?;
+            let markdown = || codepuppy_preview::ContentFacts {
+                claimed_media_type: Some(String::from("text/markdown")),
+                ..Default::default()
+            };
+            let message = || Some((markdown(), message_text(self.session, self.reports, resource)?.to_owned()));
+            let (facts, text) = self.answers.text_of(resource).or_else(message).ok_or(refused)?;
             Ok(codepuppy_preview::AuthorisedResource {
                 fence: fence.clone(),
                 location: None,
                 plan: codepuppy_preview::ReadPlan::Bytes {
-                    facts: codepuppy_preview::ContentFacts {
-                        claimed_media_type: Some(String::from("text/markdown")),
-                        ..Default::default()
-                    },
+                    facts,
                     integrity: codepuppy_preview::ExpectedIntegrity {
                         total_bytes: Some(text.len() as u64),
                         final_digest: Some(codepuppy_platform::crypto::sha256(text.as_bytes())),
@@ -2011,6 +2082,15 @@ impl DesktopHost {
     pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let pressed = self.core.borrow().pressed_page(window)?;
         let Some((page, stays)) = pressed else { return Ok(()) };
+        let intent = match intent {
+            UiIntent::Choose { listbox: feature_workspace::FILES_KEY, index } => {
+                match self.core.borrow().file_as_pressed(window, &page, index) {
+                    Some(index) => UiIntent::Choose { listbox: feature_workspace::FILES_KEY, index },
+                    None => return Ok(()),
+                }
+            }
+            intent => intent,
+        };
         match feature_workspace::intent_action(&page, intent) {
             Some(action) if stays || matches!(action, WorkspaceAction::SelectTab(_)) => {
                 self.workspace_action(window, action)
@@ -2056,7 +2136,7 @@ impl DesktopHost {
                 let workspace = core.chat_of(window)?.workspace;
                 core.show_file(window, workspace, path)?;
             }
-            WorkspaceAction::Change { path, action } => core.change_file(window, path, action)?,
+            WorkspaceAction::Change { path, seen, action } => core.change_file(window, path, seen, action)?,
             WorkspaceAction::Review(action) => core.act_on_review(window, action)?,
             WorkspaceAction::OpenWith { path } => core.open_with(window, path)?,
             WorkspaceAction::QuickLook { path } => core.look_at_file(window, path)?,
@@ -2086,6 +2166,11 @@ impl DesktopHost {
             }
             WorkspaceAction::Zoom(step) => core.zoom_preview(window, step)?,
             WorkspaceAction::CopyImage => core.copy_image(window)?,
+            WorkspaceAction::ShowSource(shows) => {
+                let shown = core.shown_resource(window).filter(|_| shows);
+                core.own::<WorkspaceScope>().view(window)?.source_of = shown;
+            }
+            WorkspaceAction::OpenLink(link) => core.follow_link_of_file(window, &link)?,
         }
         core.kernel.redraw();
         Ok(())
@@ -2123,7 +2208,7 @@ mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
-    use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk, PtySessionSpec};
+    use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
     use codepuppy_ui::Message;
     use codepuppy_ui::host::{Mods, Runtime};
     use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
@@ -2184,9 +2269,16 @@ mod tests {
         (composition.desktop_host(config, environment), terminals)
     }
 
+    /// The page of `window` has room for a terminal, which nothing here draws.
+    pub(super) fn has_room(host: &DesktopHost, window: WindowId) {
+        let act = codepuppy_ui::TerminalAct::Fits { columns: 80, rows: 24 };
+        host.terminal_act(window, UiIntent::Terminal { terminal: feature_workspace::TERMINAL_SCREEN_KEY, act });
+    }
+
     /// A window with one new terminal.
     fn terminal(host: &DesktopHost) -> (WindowId, ResourceLease) {
         let window = host.open_window(Surface::Workspace).window();
+        has_room(host, window);
         host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
         (window, host.window_leases(window).remove(0))
     }
@@ -2330,7 +2422,7 @@ mod tests {
         draw(rt);
     }
 
-    fn props(host: &DesktopHost, window: WindowId) -> feature_workspace::ViewProps {
+    pub(super) fn props(host: &DesktopHost, window: WindowId) -> feature_workspace::ViewProps {
         let core = host.core.borrow();
         core.workspace_page_props(window, core.windows.get(&window).unwrap())
     }
@@ -2404,7 +2496,7 @@ mod tests {
 
     fn shown_text(host: &DesktopHost, window: WindowId) -> Option<String> {
         match page_state(host, window) {
-            PreviewPaneState::Ready { body: PreviewBodyView::Text { text }, .. } => Some(text),
+            PreviewPaneState::Ready { body: PreviewBodyView::Text { text, .. }, .. } => Some(text.to_string()),
             _ => None,
         }
     }
@@ -2442,7 +2534,7 @@ mod tests {
             WorkspaceAction::NewTerminal,
             WorkspaceAction::CloseWorkspace,
             WorkspaceAction::ShowFolder { path: String::from("src") },
-            WorkspaceAction::Change { path: String::from("a"), action: ChangeAction::Revert },
+            WorkspaceAction::Change { path: String::from("a"), seen: None, action: ChangeAction::Revert },
         ] {
             assert_eq!(host.workspace_action(window, action), Err(HostError::NoWorkspace));
         }
@@ -2565,6 +2657,18 @@ mod tests {
         assert_eq!(folder.read("b.txt"), "b changed\n", "a press on a.txt never puts b.txt back");
         assert_eq!(folder.read("a.txt"), "a changed\n", "what was staged is what is there");
 
+        // What another program saved since the row was drawn is not lost: nothing is done, and it says so.
+        let changed = Some(HostError::Workspace(DomainError::Git(GitError::Changed)));
+        for (part, saved) in [("revert", "another editor\n"), ("stage", "and once more\n")] {
+            draw(&mut one);
+            folder.put("b.txt", saved);
+            press_as_drawn(&mut one, &change_button(0, part));
+            host.flush_background();
+            host.poll_background();
+            assert_eq!((folder.read("b.txt").as_str(), host.job_error(first)), (saved, changed.clone()), "{part}");
+            assert_eq!(changes(&host, first), ["b.txt"], "{part}: the list is read again");
+        }
+
         // Once drawn again, the first row is b.txt and the same press means it.
         draw(&mut one);
         press(&mut one, &change_button(0, "revert"));
@@ -2576,9 +2680,9 @@ mod tests {
         folder.remove("a.txt");
         press(&mut two, "workspace/tab-files");
         assert_eq!(files(&host, first), ["b.txt", "c.txt"]);
-        press_as_drawn(&mut one, &format!("{}#1", feature_workspace::FILE_OPTION_KEY));
-        host.flush_background();
-        assert_eq!(shown_text(&host, first).as_deref(), Some("b\n"));
+        press_as_drawn(&mut one, &codepuppy_ui::components::tree_row_key(feature_workspace::FILES_KEY, "b.txt"));
+        draw(&mut one);
+        assert_eq!(shown_text(&host, first).as_deref(), Some("b\n"), "{:?}", props(&host, first).preview);
     }
 
     #[test]
@@ -3363,7 +3467,7 @@ mod tests {
         choose(&mut page.rt, page.window, feature_workspace::WAY_KEY, 0);
         page.open("b.txt");
         assert_eq!((props(&page.host, page.window).draft, props(&page.host, page.window).typed.as_str()), (None, ""));
-        page.press_entry(Message::WorkspacePreviewBack);
+        page.press_entry(Message::WorkspaceFilePrevious);
         let row = line_row(&page.host, page.window, "one mine");
         choose(&mut page.rt, page.window, feature_workspace::DRAFT_KEY, row);
         page.stays_for(gone, FAILED);
@@ -3460,7 +3564,7 @@ mod tests {
         host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("b.txt") }).unwrap();
         draw(&mut page.rt);
         assert_eq!(said(&host, window), [Message::WorkspaceFileChangedOutside.key()], "in the status bar");
-        page.press_entry(Message::WorkspacePreviewBack);
+        page.press_entry(Message::WorkspaceFilePrevious);
         let row = line_row(&host, window, "one mine");
         choose(&mut page.rt, window, feature_workspace::DRAFT_KEY, row);
         page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
@@ -3682,6 +3786,9 @@ mod tests {
         fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
             self.0.resize(session, size)
         }
+        fn takes_size(&self, session: PtySessionHandle) -> bool {
+            self.0.takes_size(session)
+        }
         fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
             self.0.take_output(session)
         }
@@ -3751,6 +3858,7 @@ mod tests {
         });
         let open = || {
             let window = host.open_window(Surface::Workspace).window();
+            has_room(&host, window);
             host.workspace_intent(window, UiIntent::Command(feature_workspace::NEW_TERMINAL_COMMAND)).unwrap();
             host.flush_background();
             assert_eq!(props(&host, window).terminals.len(), 1, "a window sees no terminal of another");
@@ -3991,8 +4099,8 @@ mod tests {
             ("xlsxwriter.xlsx", "workspace/preview-pages", "Region     │ Total\n华东       │ 42\n"),
             ("quartz.pdf", "workspace/preview-pages", "第二行 with 中文"),
             ("reportlab.pdf", "workspace/preview-pages", "━━ 2 ━━\n\nPage two – café"),
-            ("pillow.png", "workspace/preview-image", "image/png · 48 × 32 · "),
-            ("drawing.svg", "workspace/preview-image", "image/svg+xml · 30 × 20 · "),
+            ("pillow.png", feature_workspace::PICTURE_KEY, "image/png · 48 × 32 · "),
+            ("drawing.svg", "workspace/preview-image-words", "image/svg+xml · 30 × 20 · "),
             ("drawing.svg", "workspace/preview-image-words", "架构图"),
         ];
         for (name, key, says) in expected {
@@ -4002,8 +4110,8 @@ mod tests {
             // It is drawn, and what is drawn says it.
             assert!(rt.find(feature_workspace::PREVIEW_SURFACE_KEY).is_some() && rt.find(key).is_some(), "{name}");
             let nodes = rt.accessibility_tree().nodes;
-            let drawn = nodes.iter().find(|(_, node)| node.author_id() == Some(key)).unwrap().1.value().unwrap();
-            assert!(drawn.contains(says), "{name}: {drawn}");
+            let says_it = |said: Option<&str>| said.is_some_and(|said| said.contains(says));
+            assert!(nodes.iter().any(|(_, node)| says_it(node.value()) || says_it(node.label())), "{name}: {says}");
             // The view that draws the pages or the pixels still gets the verified bytes themselves.
             let current = host.preview_pane(window).unwrap().status;
             let codepuppy_preview::PreviewStatus::Ready(ready) = current else { panic!("{name}") };
@@ -4025,12 +4133,11 @@ mod tests {
     fn picture(host: &DesktopHost, window: WindowId) -> Option<((u32, u32), usize, String)> {
         let page = feature_workspace::view(&props(host, window));
         assert_eq!(page.validate(), Ok(()));
-        let codepuppy_ui::Node::RasterImage { width, height, rgba, .. } = page.find(feature_workspace::PICTURE_KEY)?
-        else {
-            panic!("the picture is no picture")
-        };
-        let colours: BTreeSet<&[u8]> = rgba.chunks(4).collect();
-        Some(((*width, *height), colours.len(), codepuppy_platform::crypto::sha256(rgba).to_hex()))
+        let picture = page.find(feature_workspace::PICTURE_KEY)?;
+        let picture = &<&codepuppy_ui::components::PreviewPicture>::try_from(picture).unwrap().picture;
+        let colours: BTreeSet<&[u8]> = picture.rgba.chunks(4).collect();
+        let digest = codepuppy_platform::crypto::sha256(&picture.rgba).to_hex();
+        Some(((picture.width, picture.height), colours.len(), digest))
     }
 
     #[test]
@@ -4082,7 +4189,7 @@ mod tests {
         // A cut one says what it is and shows neither its own pixels nor those of the one before.
         open(&mut rt, "cut.png");
         assert_eq!(picture(&host, window), None);
-        assert!(rt.find("workspace/preview-image").is_some() && rt.find("workspace/preview-picture-failed").is_some());
+        assert!(rt.find("workspace/preview-picture-failed").is_some());
         assert_eq!(role(&rt, feature_workspace::PICTURE_KEY), None);
 
         // Pixels that arrive after the window went on are dropped.
@@ -4312,13 +4419,16 @@ mod tests {
         shown: Mutex<Option<codepuppy_preview::PageZoom>>,
         ended: Mutex<Vec<(WindowId, Sha256Digest, bool)>>,
         opens_none: AtomicBool,
+        /// How often there was no view any more.
+        closed: AtomicUsize,
     }
 
     impl PreviewViewsPort for SilentViews {
         fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
 
-        fn laid_out_formats(&self) -> Vec<codepuppy_preview::OfficeFormat> {
-            vec![codepuppy_preview::OfficeFormat::Docx]
+        fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
+            use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat};
+            vec![PageFormat::Office(OfficeFormat::Docx), PageFormat::Media(MediaFormat::Mp4)]
         }
 
         fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -4327,7 +4437,11 @@ mod tests {
 
         fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
             let placed = panes.panes.iter().find_map(|pane| Some((pane.window, pane.native.placement.as_ref()?)));
-            *self.shown.lock().unwrap() = placed.as_ref().map(|(_, native)| native.zoom);
+            let was =
+                std::mem::replace(&mut *self.shown.lock().unwrap(), placed.as_ref().map(|(_, native)| native.zoom));
+            if was.is_some() && placed.is_none() {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+            }
             let fails = self.opens_none.load(Ordering::SeqCst);
             let failure = WebSurfaceError::Backend(codepuppy_platform::web_surface::BackendOperation::Create);
             placed.into_iter().filter(|_| fails).map(|(window, _)| (window, failure.clone())).collect()
@@ -4364,6 +4478,9 @@ mod tests {
             draw(rt);
         };
         let shown = || *views.shown.lock().unwrap();
+        // The page says that the text stands in for the document.
+        let said = codepuppy_ui::I18nCatalog::new(Locale::default()).text(Message::WorkspacePreviewNotLaidOut);
+        let stands_in = |rt: &Runtime<WindowShell>| rt.elements().iter().any(|info| info.text.as_deref() == Some(said));
 
         open(&mut rt, "python-docx.docx");
         // Its place is known once it was drawn.
@@ -4388,16 +4505,63 @@ mod tests {
         // The next one cannot be laid out: what it says is read instead, and the page says why.
         open(&mut rt, "textutil.docx");
         ends(&mut rt, false);
-        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_some());
+        assert!(rt.find("workspace/preview-pages").is_some() && stands_in(&rt));
         assert!(rt.find("workspace/preview-zoom").is_none() && shown().is_none());
         // Neither can one no view opens for.
         views.opens_none.store(true, Ordering::SeqCst);
         open(&mut rt, "python-docx.docx");
         draw(&mut rt);
-        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_some());
+        assert!(rt.find("workspace/preview-pages").is_some() && stands_in(&rt));
         // What the views do not lay out at all is read as text without a word about it.
         open(&mut rt, "openpyxl.xlsx");
-        assert!(rt.find("workspace/preview-pages").is_some() && rt.find("workspace/preview-not-laid-out").is_none());
+        assert!(rt.find("workspace/preview-pages").is_some() && !stands_in(&rt));
+    }
+
+    /// A film is over once its page or its chat is left, and nothing of it is held. It is there again where the
+    /// window comes back to it. What hangs over it, and a chat that begins, leave it alone.
+    #[test]
+    fn a_film_is_over_when_its_page_or_its_chat_is_left() {
+        let folder = Folder::new("film", &[("notes.md", "# notes")]);
+        let film = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/samples/platform-sample.mp4");
+        run_tool("/bin/cp", &[film, "film.mp4"], &folder.0);
+        let digest = Sha256Digest::hash_bytes(include_bytes!("../../../../tests/samples/platform-sample.mp4"));
+        let views = Arc::new(SilentViews::default());
+        let ours = Arc::clone(&views);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_views = Some(ours);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1000.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        open_row(&mut rt, window, "film.mp4");
+        let seen = |rt: &mut Runtime<WindowShell>| {
+            // It is read and has its place after the first of them.
+            (0..3).for_each(|_| draw(rt));
+            let is_shown = views.shown.lock().unwrap().is_some();
+            (is_shown, host.preview_document(&digest).is_some(), views.closed.load(Ordering::SeqCst))
+        };
+        assert_eq!(seen(&mut rt), (true, true, 0));
+        for is_covered in [true, false] {
+            host.core.borrow_mut().cover_page(window, is_covered);
+            assert_eq!(seen(&mut rt), (true, true, 0), "covered: {is_covered}");
+        }
+        host.core.borrow_mut().chat_becomes(window, Some(SessionId::new("ses_1").unwrap()));
+        assert_eq!(seen(&mut rt), (true, true, 0), "the chat beside it has begun");
+
+        press(&mut rt, WorkspaceTab::Files.key());
+        assert_eq!(seen(&mut rt), (false, false, 1), "another page of the rail");
+        press(&mut rt, WorkspaceTab::Preview.key());
+        assert_eq!(seen(&mut rt), (true, true, 1));
+        host.set_surface(window, Surface::Account);
+        assert_eq!(seen(&mut rt), (false, false, 2), "another page of the window");
+        host.set_surface(window, Surface::Workspace);
+        assert_eq!(seen(&mut rt), (true, true, 2));
+        host.open_chat_session(window, Some(SessionId::new("ses_2").unwrap())).ok();
+        assert_eq!(seen(&mut rt), (true, true, 3), "another chat of the folder: it begins anew");
+        host.close_window(window);
+        assert_eq!(host.preview_document(&digest), None);
     }
 
     fn ready_document(body: PreviewBodyView) -> PreviewPaneState {

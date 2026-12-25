@@ -28,11 +28,12 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
-use codepuppy_preview::{CancellationToken, PictureJob, PreviewRequestId};
-use codepuppy_ui::components::{Markdown, open_key};
+use codepuppy_preview::{CancellationToken, ContentKind, PictureJob, PreviewRequestId, PreviewStatus};
+use codepuppy_ui::components::{CodeView, Markdown, Picture, PreviewPicture, open_key, panel_key};
 use codepuppy_ui::host::{CopyError, Env, FileDialogKind, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, list_item_key};
-use feature_workspace::WorkspaceTab;
+use feature_conversation::FeatureAction as ConversationAction;
+use feature_workspace::{FeatureAction as WorkspaceAction, READ_AS_KEY, WorkspaceTab};
 use serde_json::{Value, json};
 
 use crate::entrypoints::*;
@@ -58,10 +59,15 @@ struct Applications {
 }
 
 impl Applications {
-    /// Each is a file of the workspace and handed over as one, so that nothing else in its place goes along.
+    /// Each is a file of the workspace and handed over as one, so that nothing else in its place goes along;
+    /// but for the configuration, which is the application's own.
     fn take(&self, handed: Handed<'_>, by: &str) -> Result<(), SystemFailure> {
-        let Handed::OfWorkspace { workspace, file } = handed else { panic!("{handed:?} goes to {by}") };
-        self.given.lock().unwrap().push((workspace.join(file), by.to_owned()));
+        let file = match handed {
+            Handed::OfWorkspace { workspace, file } => workspace.join(file),
+            Handed::Own(path) if path.ends_with("config.jsonc") => path.to_owned(),
+            Handed::Own(_) => panic!("{handed:?} goes to {by}"),
+        };
+        self.given.lock().unwrap().push((file, by.to_owned()));
         self.refuses.lock().unwrap().pop().map_or(Ok(()), Err)
     }
 
@@ -162,6 +168,40 @@ fn folders(rt: &Runtime<WindowShell>) -> Vec<String> {
 
 fn label(choice: &codepuppy_ui::Choice) -> String {
     codepuppy_ui::render::choice_text(choice, &codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::EnUs))
+}
+
+/// The user broke the configuration by hand: home says that it has no effect, and opens it there and in the
+/// settings with their editor. Mended, home is quiet again.
+#[test]
+fn a_configuration_without_effect_is_named_on_home_and_opened() {
+    use codepuppy_desktop::bindings::status::CONFIGURATION_KEY;
+    let desktop = Desktop::new("files-configuration");
+    let path = desktop.world.root.compose().layout.path(codepuppy_contracts::layout::LayoutKey::Config).to_owned();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, r#"{"mcp":"#).unwrap();
+    let (_host, mut rt) = desktop.start(true, Surface::Conversation);
+    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION_KEY).is_some();
+    until(&mut rt, "the line on home", is_named);
+    let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
+        press(rt, button);
+        rt.state.host().flush_background();
+        let given = desktop.applications.given();
+        assert_eq!(given, by.iter().map(|by| (path.clone(), (*by).to_owned())).collect::<Vec<_>>(), "{button}");
+        assert_eq!(error(rt), None);
+    };
+    opened(&mut rt, "home/configuration-open", &["the default one"]);
+    // Nothing opens a file of its kind: the user sees where it is.
+    desktop.applications.refuses.lock().unwrap().push(SystemFailure::Unsupported);
+    opened(&mut rt, "home/configuration-open", &["the default one", "the file manager"]);
+
+    go(&mut rt, Surface::Settings);
+    press(&mut rt, "settings/tab-tools");
+    until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
+    opened(&mut rt, "settings/capability-open", &["the default one"]);
+
+    fs::write(&path, r#"{"mcp":{}}"#).unwrap();
+    go(&mut rt, Surface::Conversation);
+    until(&mut rt, "a quiet home", |rt| !is_named(rt));
 }
 
 /// The key that opens a project asks the system for the folder, a new chat begins in the one that was
@@ -270,7 +310,7 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
     assert!(element(&rt, feature_workspace::FILE_MENU_KEY).is_none(), "there is no file yet");
 
     rail::enter(&mut rt, "main.rs");
-    until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
+    until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
     assert_eq!(taken(&mut rt, Message::WorkspaceFileOpenWith), [by("main.rs", "the default one")]);
     assert_eq!(taken(&mut rt, Message::WorkspaceFileRevealInFinder), [by("main.rs", "the file manager")]);
     assert_eq!(taken(&mut rt, Message::WorkspaceFileQuickLook), [by("main.rs", "quick look")]);
@@ -286,7 +326,7 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
     let given = taken(&mut rt, Message::WorkspaceFileOpenWith);
     assert_eq!((given, error(&rt)), (vec![by("main.rs", EDITOR), by("main.rs", "the default one")], None));
     rail::enter(&mut rt, "table.csv");
-    until(&mut rt, "the table", |rt| node(rt, "workspace/preview-text").is_some());
+    until(&mut rt, "the table", |rt| element(rt, "workspace/preview-table").is_some());
     assert_eq!(taken(&mut rt, Message::WorkspaceFileOpenWith), [by("table.csv", "the default one")]);
 
     // What has no preview can be opened all the same.
@@ -431,10 +471,8 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
     }
 
     press_link(&mut rt, 0);
-    until(&mut rt, "the report", |rt| {
-        matches!(node(rt, "workspace/preview-text"), Some(Node::Text { text, .. }) if text == "# 报告\n")
-            || text_of(rt, "workspace/preview-text").as_deref() == Some("# 报告\n")
-    });
+    until(&mut rt, "the report", |rt| rail::reads(rt).as_deref() == Some("# 报告\n"));
+    assert!(node(&rt, feature_workspace::MARKDOWN_KEY).is_some(), "as it reads, and not as it is written");
     assert_eq!(error(&rt), None);
     go(&mut rt, Surface::Conversation);
     until(&mut rt, "the answer", |rt| shows(rt, shown));
@@ -443,6 +481,76 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
         says(rt, "workspace/preview-failed") == Some(Message::WorkspaceFileGone.key())
     });
     assert!(desktop.applications.given().is_empty());
+}
+
+/// A block of an answer is open by itself, drawn as what it is, and there again on the way back, when another
+/// chat is shown.
+#[test]
+fn a_block_of_an_answer_is_open_by_itself_and_there_again_on_the_way_back() {
+    let desktop = Desktop::new("files-blocks");
+    let (host, mut rt) = desktop.start(true, Surface::Conversation);
+    ready_to_chat(&desktop.world, &mut rt, "acct_blocks");
+    let session = send(&desktop.world, &mut rt, "画出来");
+    desktop.world.engine.say(&session, "画好了\n\n```mermaid\ngraph TD\n  A --> B\n```\n");
+    desktop.world.engine.end_turn(&session);
+    let open = |rt: &mut Runtime<WindowShell>, info: &str, source: &str| {
+        let block = ConversationAction::OpenBlock { info: info.to_owned(), source: source.to_owned() };
+        host.conversation_action(id_of(rt), block).unwrap();
+        refresh(rt);
+    };
+    let tab = |rt: &Runtime<WindowShell>| label_of(rt, WorkspaceTab::Preview.key()).unwrap();
+    let kind = |rt: &Runtime<WindowShell>| match host.preview_pane(id_of(rt)).unwrap().status {
+        PreviewStatus::Ready(ready) => Some((ready.kind, ready.content.unwrap().digest)),
+        _ => None,
+    };
+
+    // A page is a page: the view that shows it gets the very text.
+    let page = "<p>一页</p>";
+    open(&mut rt, "html", page);
+    until(&mut rt, "the page", |rt| kind(rt).is_some_and(|(kind, _)| kind == ContentKind::SandboxedHtml));
+    let digest = kind(&rt).unwrap().1;
+    assert_eq!(host.preview_document(&digest).as_deref(), Some(page.as_bytes()));
+    assert_eq!(tab(&rt), "From the answer");
+
+    // A table has its rows, and code its colours.
+    open(&mut rt, "csv", "a,b\n1,2");
+    until(&mut rt, "the table", |rt| node(rt, "workspace/preview-table").is_some());
+    let source = "fn main() {}";
+    open(&mut rt, "rust", source);
+    until(&mut rt, "the code", |rt| rail::reads(rt).as_deref() == Some(source));
+    let code = node(&rt, "workspace/preview-text").unwrap();
+    assert_eq!(<&CodeView>::try_from(&code).unwrap().language.as_deref(), Some("rust"));
+
+    // What an answer draws has a button there, and is drawn by itself with no text to turn to. One that is open
+    // stays where it is.
+    let steps = "graph TD\n  A --> B";
+    until(&mut rt, "the answer", |rt| shows(rt, "画好了"));
+    let words = drawn(&rt).into_iter().find(|(_, text)| text == "画好了").unwrap().0;
+    let button = format!("{}:block1:open", words.strip_suffix(":block0").unwrap());
+    until(&mut rt, "its button", |rt| element(rt, &button).is_some());
+    (0..2).for_each(|_| press(&mut rt, &button));
+    let drawn = format!("```mermaid\n{steps}\n```\n");
+    until(&mut rt, "the steps", |rt| rail::reads(rt).as_deref() == Some(drawn.as_str()));
+    assert_eq!((tab(&rt).as_str(), element(&rt, READ_AS_KEY).is_none()), ("Diagram", true));
+    let grey = codepuppy_ui::Palette::LIGHT.subtle_background.color();
+    assert_eq!(element(&rt, &panel_key("workspace/root")).unwrap().fill, grey, "down to the end of the page");
+    assert_eq!(host.preview_pane(id_of(&rt)).unwrap().history.len(), 4);
+    assert_accessible(&rt);
+
+    // The chat is another one, and what was open is still there.
+    host.conversation_action(id_of(&rt), ConversationAction::NewChat).unwrap();
+    refresh(&mut rt);
+    let back = |rt: &mut Runtime<WindowShell>| {
+        host.workspace_action(id_of(rt), WorkspaceAction::PreviewBack).unwrap();
+        refresh(rt);
+    };
+    back(&mut rt);
+    until(&mut rt, "the code again", |rt| {
+        kind(rt) == Some((ContentKind::PlainCodeOrDiff, codepuppy_platform::crypto::sha256(source.as_bytes())))
+    });
+    (0..2).for_each(|_| back(&mut rt));
+    until(&mut rt, "the page again", |rt| kind(rt) == Some((ContentKind::SandboxedHtml, digest)));
+    assert_eq!(error(&rt), None);
 }
 
 /// A picture is copied as a PNG whatever its file is, and a double press hands the file on.
@@ -481,9 +589,8 @@ fn a_picture_goes_on_the_clipboard_and_with_a_double_press_to_its_application() 
     show(&mut rt, "pillow.jpg");
     let png = copied(&mut rt, Err(CopyError::Failed(String::from("no"))));
     assert_eq!(error(&rt), refused(Message::WorkspaceImageNotCopied));
-    let Some(Node::RasterImage { width, height, rgba, .. }) = node(&rt, feature_workspace::PICTURE_KEY) else {
-        panic!("the picture is gone")
-    };
+    let shown = node(&rt, feature_workspace::PICTURE_KEY).expect("the picture is gone");
+    let Picture { width, height, rgba } = <&PreviewPicture>::try_from(&shown).unwrap().picture.clone();
     let job = PictureJob {
         window: id_of(&rt),
         request: PreviewRequestId::new(1),
@@ -573,7 +680,7 @@ fn the_documents_a_chat_wrote_are_listed_with_their_check_and_open_in_the_previe
     assert_accessible(&rt);
 
     press(&mut rt, &list_item_key(feature_workspace::PRODUCED_KEY, 0));
-    until(&mut rt, "the plan", |rt| text_of(rt, "workspace/preview-text").is_some_and(|text| text.contains("plan")));
+    until(&mut rt, "the plan", |rt| rail::reads(rt).is_some_and(|text| text.contains("plan")));
     // Somebody else writes over it, and the folder says so.
     fs::write(&plan, "# another plan\n").unwrap();
     let changed = json!({ "file": plan, "event": "change" });

@@ -82,10 +82,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     write(&folder.join("closed/plan.md"), b"the plan\n");
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    let text = |rt: &Runtime<WindowShell>| match node(rt, "workspace/preview-text")? {
-        Node::TextInput { value, .. } => Some(value),
-        other => panic!("{other:?}"),
-    };
+    let text = rail::reads;
     let reason = |rt: &Runtime<WindowShell>| {
         ["workspace/preview-failed", "workspace/preview-blocked"].iter().find_map(|key| says(rt, key))
     };
@@ -93,7 +90,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     let (kept, away) = (folder.join("notes.md"), folder.join("notes.away"));
     rail::finds(&mut rt, "notes.md");
     std::fs::rename(&kept, &away).unwrap();
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "notes.md");
+    press(&mut rt, &rail::file("notes.md"));
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     assert_eq!(text(&rt), None);
     std::fs::rename(&away, &kept).unwrap();
@@ -110,7 +107,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     press(&mut rt, "workspace/files-read");
     rail::finds(&mut rt, "plan.md");
     allow(&folder.join("closed"), 0o000);
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "plan.md");
+    press(&mut rt, &rail::file("plan.md"));
     let closed = reason(&rt);
     allow(&folder.join("closed"), 0o700);
     assert_eq!(closed, Some(Message::WorkspaceFileNoPermission.key()));
@@ -120,7 +117,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
 
     // Back at the notes they are what is loaded again, not the file that was chosen last.
     std::fs::rename(&kept, &away).unwrap();
-    rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+    rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     std::fs::rename(&away, &kept).unwrap();
     press(&mut rt, "workspace/preview-reload");
@@ -153,7 +150,7 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
     ];
     for (happens, reason) in becomes {
         rail::enter(&mut rt, "notes.md");
-        until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
+        until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
         rail::of_file(&mut rt, Message::WorkspaceFileEdit);
         until(&mut rt, "the line", |rt| line(rt).as_deref() == Some("one"));
         press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
@@ -174,8 +171,8 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
         // Another file is a way out, and the text is there when the window comes back to it.
         rail::enter(&mut rt, "other.md");
-        until(&mut rt, "the other file", |rt| node(rt, "workspace/preview-text").is_some());
-        rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+        until(&mut rt, "the other file", |rt| rail::reads(rt).is_some());
+        rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
         until(&mut rt, "the edit again", |rt| offers(rt, "workspace/draft-line", "1  one mine").is_some());
         choose(&mut rt, "workspace/draft-line", "1  one mine");
         until(&mut rt, "its line", |rt| line(rt).as_deref() == Some("one mine"));
@@ -632,15 +629,13 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     publish_catalog(&world.platform);
     let host = world.start();
     let mut rt = window(&host, Surface::Customization);
-    press(&mut rt, "customization/tab-connectors");
-    press(&mut rt, "customization/refresh");
+    show_catalog(&mut rt);
     let video = pid("package:video");
     let packages = stored(&world, LayoutKey::Packages);
     std::fs::create_dir_all(&packages).unwrap();
     allow(&packages, 0o500);
-    let offered = entries(&rt, "customization/catalog");
-    let at = offered.iter().position(|name| name == "Audio and video").unwrap();
-    press(&mut rt, &action_list_key("customization/catalog", at, "install"));
+    let install = install_key(&rt, "Audio and video");
+    press(&mut rt, &install);
     until(&mut rt, "the refusal", |rt| host_of(rt).job_error(id_of(rt)).is_some());
     allow(&packages, 0o700);
     assert_eq!(failure(&rt), Some(Message::AppDataNoPermission));
@@ -649,10 +644,8 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     assert_eq!(failure(&rt), None);
 
     let mut other = window(&host, Surface::Customization);
-    press(&mut other, "customization/tab-connectors");
-    choose(&mut other, "customization/installed-item", video.as_str());
-    press_only(&mut rt, "customization/detail-uninstall");
-    settle_writes(&mut rt);
+    open_installed(&mut other, &video);
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
     // This window was pressed before it drew that.
     let item = ItemRef { id: video.clone(), scope: InstallScope::Global };
     host.customization_action(id_of(&other), CustomizationAction::Uninstall(item)).unwrap();

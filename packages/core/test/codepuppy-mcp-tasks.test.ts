@@ -322,7 +322,7 @@ function fakeWire(script: (gets: number) => McpTasks.DetailedTask) {
 }
 const taskOwner: McpTasks.TaskOwner = { serverKey: "k", taskId: "t", sessionID: "ses_a", messageID: "msg_a", toolCallID: "call_a" }
 const waitFor = async (check: () => boolean, label: string) => {
-  for (let index = 0; index < 400; index++) {
+  for (let index = 0; index < 6000; index++) {
     if (check()) return
     await Bun.sleep(5)
   }

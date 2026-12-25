@@ -38,6 +38,7 @@ pub mod bindings {
     pub mod models;
     pub mod palette;
     pub mod problems;
+    pub(crate) mod providers;
     pub mod review;
     pub mod settings;
     pub mod sidebar;
@@ -47,16 +48,18 @@ pub mod bindings {
     pub mod workspace;
 }
 
+pub use application::automation_wakes::ScheduledWakes;
+pub use application::notices::{NoticeClicks, Notices};
 pub use application::pages::Place;
 pub use application::{
     BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
-    UpdateState, UserFiles,
+    UpdateState, UserFiles, Woken,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
     ArgumentError, BUILD_CHANNEL, EngineSummary, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE,
     claim_data_root, desktop_host, engine_smoke, headless_smoke, launch, launch_config, parse_arguments,
-    production_host, run, run_at,
+    production_host, run, run_at, wake,
 };
 pub use composition::account_link::CatalogFeedPort;
 pub use composition::engine::{

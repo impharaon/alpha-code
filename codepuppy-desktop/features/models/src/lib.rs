@@ -11,6 +11,7 @@ use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
 
 pub mod form;
 pub mod picker;
+pub mod providers;
 
 pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
 pub use picker::{
@@ -113,6 +114,8 @@ pub enum FeatureAction {
     Reconcile,
     /// What a control of the open searchable picker asks for.
     Picker(PickerAction),
+    /// What a control of the page 「模型与服务商」 asks for.
+    Providers(providers::ProvidersAction),
 }
 
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {

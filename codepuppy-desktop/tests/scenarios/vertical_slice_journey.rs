@@ -130,7 +130,7 @@ fn journey(locale: Locale, system_dark: bool) {
     type_font_size(&mut rt1, 16);
     settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
-    press(&mut rt1, Surface::Models.tab_key());
+    show_models(&mut rt1);
     assert_eq!(host.window(id1).unwrap().surface, Surface::Models);
     key(&mut rt1, Key::Command('L'), Mods::CMD | Mods::SHIFT);
     let toggled = host.window(id1).unwrap().theme;

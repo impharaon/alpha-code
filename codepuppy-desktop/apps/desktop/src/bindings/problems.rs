@@ -4,6 +4,7 @@
 //! finds them. Nothing takes one off the list but that it works again.
 
 use codepuppy_contracts::entities::ProjectId;
+use codepuppy_models::ListFailure;
 use codepuppy_ui::components::{
     Align, Badge, Button, Divider, Ink, Place as PopupPlace, Popover, Pressable, Stack, Text, TextSize,
 };
@@ -14,7 +15,6 @@ use feature_settings::ProblemView;
 
 use super::customization::{is_here, name_of};
 use super::sidebar::package_key;
-use crate::application::CatalogProblem;
 use crate::application::extensions_host::{PackageTrouble, PackageView};
 
 /// Key of what the title bar says of them.
@@ -31,7 +31,7 @@ pub enum Problem {
         trouble: PackageTrouble,
     },
     /// The list of the platform's models never came.
-    Models(CatalogProblem),
+    Models(ListFailure),
 }
 
 impl Problem {
@@ -57,9 +57,9 @@ impl Problem {
             }
             Self::Models(why) => {
                 let why = match why {
-                    CatalogProblem::Network => Message::ProblemNetwork,
-                    CatalogProblem::Server => Message::ProblemServer,
-                    CatalogProblem::Outdated => Message::ProblemOutdated,
+                    ListFailure::Network => Message::ProblemNetwork,
+                    ListFailure::Server => Message::ProblemServer,
+                    ListFailure::NeedsUpdate => Message::ProblemOutdated,
                 };
                 (catalog.text(Message::ProblemModels).to_owned(), Some(why), Message::CommonRetry)
             }
@@ -74,7 +74,7 @@ pub fn problems(
     packages: &[PackageView],
     project: Option<&ProjectId>,
     language: &str,
-    models: Option<CatalogProblem>,
+    models: Option<ListFailure>,
 ) -> Vec<Problem> {
     let of_package = |view: &PackageView| {
         let key = &view.package.key;
@@ -165,9 +165,9 @@ mod tests {
             assert_eq!(said(of_package(trouble)), [title, "", action], "{trouble:?}");
         }
         for (why, detail) in [
-            (CatalogProblem::Network, "网络连接失败"),
-            (CatalogProblem::Server, "服务器出错"),
-            (CatalogProblem::Outdated, "需要更新 Code Puppy"),
+            (ListFailure::Network, "网络连接失败"),
+            (ListFailure::Server, "服务器出错"),
+            (ListFailure::NeedsUpdate, "需要更新 Code Puppy"),
         ] {
             assert_eq!(said(Problem::Models(why)), ["平台模型清单暂时取不到", detail, "重试"]);
         }
@@ -177,7 +177,7 @@ mod tests {
     fn the_title_bar_has_them_behind_one_button_and_nothing_without_any() {
         let catalog = I18nCatalog::new(Locale::ZhCn);
         assert_eq!(title_bar(&[], &catalog), None);
-        let problems = [Problem::Models(CatalogProblem::Server), of_package(PackageTrouble::NeedsKey)];
+        let problems = [Problem::Models(ListFailure::Server), of_package(PackageTrouble::NeedsKey)];
         let views = problems.map(|problem| problem.view(&catalog));
         let bar = title_bar(&views, &catalog).unwrap();
         bar.validate().unwrap();

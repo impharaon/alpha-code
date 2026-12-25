@@ -4,11 +4,10 @@
 //! [`view`] draws one page over [`ViewProps`]: a title over cards ([`codepuppy_ui::components::SettingGroup`])
 //! with a row ([`codepuppy_ui::components::SettingRow`]) for everything that can be set. Every page has a file
 //! of its own in `sections`. [`intent_action`] maps a rendered control to its [`FeatureAction`]. The model of
-//! new chats stands on the page of the models: [`new_chat`].
+//! new chats stands on the page of the models, which `feature-models` draws.
 #![forbid(unsafe_code)]
 
 mod full;
-pub mod new_chat;
 mod sections;
 
 pub use full::{

@@ -4,6 +4,7 @@
 use codepuppy_ui::components::{PaletteState, moved, palette_row_key, ranked};
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{Column, CommandRegistry, I18nCatalog};
+use feature_customization::Shown;
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use super::*;
@@ -280,7 +281,7 @@ impl DesktopHost {
             PaletteTarget::Extension(channel, item) => {
                 self.set_surface(window, Surface::Customization);
                 self.customization_action(window, CustomizationAction::SelectChannel(channel))?;
-                self.customization_action(window, CustomizationAction::Select(item))?;
+                self.customization_action(window, CustomizationAction::Show(Shown::Package(item)))?;
             }
             PaletteTarget::Problem(problem) => self.solve_problem(window, &problem)?,
             PaletteTarget::Command(command) => self.run_command(window, command)?,

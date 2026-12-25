@@ -12,9 +12,8 @@ use codepuppy_account::{
     AccountService, DomainError as AccountError, PkceCallback, RouteSelection, Snapshot as AccountSnapshot,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, ContentDigest,
-    EngineGeneration, MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId,
-    SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, EngineGeneration, MessageId,
+    PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{EngineModelRef, ModelKey};
@@ -107,8 +106,8 @@ use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
-pub use self::models::CatalogProblem;
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
+use self::notices::Notices;
 use self::pages::{Drawing, Place};
 use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
@@ -123,8 +122,9 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 pub(crate) mod account;
 pub mod approval_desk;
 pub(crate) mod approvals;
-mod automation;
+pub(crate) mod automation;
 pub mod automation_host;
+pub mod automation_wakes;
 pub(crate) mod background;
 mod cloud;
 mod conversation;
@@ -140,6 +140,7 @@ mod local_import;
 mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
+pub mod notices;
 pub(crate) mod pages;
 mod palette;
 mod problems;
@@ -157,12 +158,13 @@ mod window;
 mod workspace;
 
 pub(crate) use account::wallet::WalletFrame;
-pub(crate) use customization::CustomizationWindow;
+pub(crate) use customization::{CustomizationWindow, language};
 pub(crate) use frame::{Frame, OpenFrame};
 pub use models::CustomListState;
+pub(crate) use models::ServiceTest;
 pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
-pub use startup::{BackgroundPlan, BackgroundResume};
+pub use startup::{BackgroundPlan, BackgroundResume, Woken};
 pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;
 pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};

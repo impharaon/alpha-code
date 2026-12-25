@@ -137,6 +137,8 @@ trait ProcessTree: std::fmt::Debug + Send + Sync {
     fn kill_leader(&mut self) -> io::Result<()>;
     /// Asks the whole tree to terminate, or kills it when `force`. Takes at most a few `timeout`s.
     fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal;
+    /// Whether a process of the tree still runs, as far as that can be told.
+    fn is_left(&mut self, timeout: Duration) -> bool;
 }
 
 /// A tree led by a child this process spawned. The handle keeps the leader's process id from being
@@ -164,6 +166,11 @@ impl ProcessTree for SpawnedTree {
         } else {
             signal_group(leader, force, timeout)
         }
+    }
+
+    fn is_left(&mut self, timeout: Duration) -> bool {
+        // Windows knows a tree by its leader alone, so what became of the rest is not told before it is killed.
+        cfg!(target_os = "windows") || group_is_left(self.child.id(), timeout)
     }
 }
 
@@ -250,6 +257,40 @@ impl ManagedChild {
         Ok(self.exited)
     }
 
+    /// Like [`Self::try_status`] for a child that others may outlive for good reasons: what it left behind is asked
+    /// to end first, and killed after `grace` only.
+    pub(crate) fn finished(&mut self, grace: Duration) -> io::Result<Option<ExitStatus>> {
+        let Some(status) = self.tree.try_wait()? else { return Ok(None) };
+        self.exited = Some(status);
+        self.clear(grace);
+        Ok(Some(status))
+    }
+
+    /// Like [`Self::stop`], but `grace` is that of the whole tree: it does not end with the leader.
+    pub(crate) fn stop_tree(&mut self, grace: Duration) {
+        drop(self.stdin.take());
+        self.clear(grace);
+    }
+
+    /// Asks everything of the tree to end and kills what is left of it after `grace`.
+    fn clear(&mut self, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        self.tree.signal(false, SIGNAL_TIMEOUT);
+        while Instant::now() < deadline {
+            if self.exited.is_none() {
+                self.exited = self.tree.try_wait().ok().flatten();
+            }
+            if self.exited.is_some() && !self.tree.is_left(SIGNAL_TIMEOUT) {
+                self.tree_ended = true;
+                return;
+            }
+            thread::sleep(DRAIN_POLL);
+        }
+        self.tree_ended = self.tree.signal(true, SIGNAL_TIMEOUT) != TreeSignal::Failed;
+        let _ = self.tree.kill_leader();
+        self.exited_within(REAP_TIMEOUT, SIGNAL_TIMEOUT);
+    }
+
     /// Checks for the exit until `limit` has passed, at least once.
     fn exited_within(&mut self, limit: Duration, signal_timeout: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + limit;
@@ -325,6 +366,12 @@ fn signal_group(leader: u32, force: bool, timeout: Duration) -> TreeSignal {
         Some(_) => TreeSignal::Gone,
         None => TreeSignal::Failed,
     }
+}
+
+/// Whether the Unix process group `leader` led still has a process.
+fn group_is_left(leader: u32, timeout: Duration) -> bool {
+    let args = ["-0", "--", &format!("-{leader}")].map(OsString::from).to_vec();
+    signal_tool(Path::new("/bin/kill"), args, timeout).is_none_or(|code| code == 0)
 }
 
 /// Signals the Windows process tree below `leader`, which was started at `started`.

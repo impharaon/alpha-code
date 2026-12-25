@@ -66,6 +66,15 @@ export function approvesCommand(approved: readonly string[], runs: readonly stri
   return approved.length - at === runs.length && runs.every((word, offset) => approved[at + offset] === word)
 }
 
+/**
+ * Whether a planned command may leave the fence with what this call's approval covers (the card, or a saved 「始终允许」). A software
+ * install — brew's included — and a declared add-on command need it word for word; with none — an unattended run (automations run in
+ * 自动, where nobody answers a card), a tier that never asks — they keep the fence. brew's other package work asks no card.
+ */
+export function mayLeaveFence(plan: { kind: "homebrew" | "addon" | "install"; program: string; argv: readonly string[] }, approvedCommands: readonly (readonly string[])[]): boolean {
+  return (plan.kind === "homebrew" && !isGlobalPackageInstall(["brew", ...plan.argv])) || approvedCommands.some((words) => approvesCommand(words, [plan.program, ...plan.argv]))
+}
+
 /** The manager a global install runs with (`pip` for pip, pip3 and `python -m pip`), or undefined when the words are not one. */
 export function globalInstallManager([name = "", ...args]: readonly string[]): string | undefined {
   const manager = name === "pip3" ? "pip" : name

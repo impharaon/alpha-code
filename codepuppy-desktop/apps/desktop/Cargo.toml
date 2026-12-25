@@ -130,6 +130,10 @@ name = "wallet_window"
 path = "../../tests/scenarios/wallet_window.rs"
 
 [[test]]
+name = "own_providers"
+path = "../../tests/scenarios/own_providers.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 
@@ -230,6 +234,10 @@ path = "../../tests/integration/candidate_packaging_and_backup.rs"
 [[test]]
 name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
+
+[[test]]
+name = "cloud_schedules"
+path = "../../tests/scenarios/cloud_schedules.rs"
 
 [[test]]
 name = "hc05_full_journey"

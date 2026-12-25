@@ -566,6 +566,7 @@ fn a_problem_is_listed_wherever_the_user_looks_until_it_is_solved() {
     world.platform.state().account_errors.insert(String::from(MODELS), 503);
     go(&mut rt, Surface::Account);
     sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    gives_up_on_the_models(&world, &mut rt);
     until(&mut rt, "the answer", |rt| element(rt, PROBLEMS_KEY).is_some());
     let mut there = window(&host);
     press(&mut there, DIAGNOSTICS);

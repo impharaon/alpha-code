@@ -38,7 +38,9 @@ arms. What leads to it is an entry of the sidebar (`src/bindings/sidebar.rs`: a 
 
 The entries of the settings, in their four groups, are the table `SETTINGS` in `src/bindings/sidebar.rs`. An entry leads to a
 page of its own (`Surface::Account`, `Surface::Models`: the crates `features/account` and `features/models`) or to a section
-of `Surface::Settings`. Every section is one file in `features/settings/src/sections/`:
+of `Surface::Settings`. The entry of `Surface::Models` and links lead to `feature_models::providers`
+(`HostCore::enter_page`); the page with the picker, in the same place, has only its command until the composer has the picker.
+Every section is one file in `features/settings/src/sections/`:
 
 | Section | File |
 | --- | --- |

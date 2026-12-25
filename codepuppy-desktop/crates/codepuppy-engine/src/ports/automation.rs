@@ -4,15 +4,17 @@
 //! wake goes on with the same turn and ends it with an idle mark of its own.
 
 use codepuppy_automation::{
-    AUTOMATIC_AGENT, AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome,
+    AUTOMATIC_AGENT, AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe, TurnOutcome,
 };
-use codepuppy_contracts::entities::{MessageId, PartId, PreviewResourceRef, StagedPromptRef, TurnId};
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, MessageId, PartId, PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
+};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
 use serde_json::{Value, json};
 
 use super::{Effect, Located, PromptRefusal, SessionRefusal};
-use crate::client::{ExchangeFailure, NotSentReason};
+use crate::client::{EngineRequest, ExchangeFailure, NotSentReason};
 use crate::connection::EngineConnectionHandle;
 use crate::connection::history::{EngineReadError, read_active, read_background, read_messages};
 use crate::session_shapes::{delivery_name, delivery_of, text};
@@ -25,6 +27,9 @@ const CONTINUE_METADATA_KEY: &str = "codepuppyContinue";
 /// Messages read per page when a turn is looked for; an automation's own turn is recent.
 const PAGE: &str = "50";
 const MAX_PAGES: usize = 1_000;
+/// What the session of a question is called while it is there: the engine has no model name one that has a
+/// name.
+const QUESTION_TITLE: &str = "自动化解析（临时）";
 /// The error a provider's content filter ends a turn with.
 const CONTENT_FILTER: &str = "provider.content-filter";
 
@@ -70,12 +75,17 @@ const fn read_cause(error: EngineReadError) -> AmbiguousCause {
 /// The report of a finished turn: the last text of its newest answer.
 fn report_of(answer: &Value) -> Option<PreviewResourceRef> {
     let id = text(answer, "id")?;
-    let content = answer.get("content").and_then(Value::as_array)?;
-    let texts = content.iter().filter(|part| text(part, "type") == Some("text")).count();
+    answer.get("content").and_then(Value::as_array)?;
     Some(PreviewResourceRef::RichBlock {
         message_id: MessageId::new(id).ok()?,
-        part_id: PartId::new(format!("{id}:text:{}", texts.saturating_sub(1))).ok()?,
+        part_id: PartId::new(format!("{id}:text:{}", texts_of(answer).count().saturating_sub(1))).ok()?,
     })
+}
+
+/// The texts of an answer.
+fn texts_of(answer: &Value) -> impl Iterator<Item = &Value> {
+    let content = answer.get("content").and_then(Value::as_array).into_iter().flatten();
+    content.filter(|part| text(part, "type") == Some("text"))
 }
 
 /// What of a session can still go on with a turn that has an idle mark.
@@ -131,6 +141,37 @@ fn turn_probe(newest_first: &[Value], message: &MessageId, at_work: AtWork) -> O
 }
 
 impl EngineConnectionHandle {
+    /// Creates the session a run nobody attends works in: in `project`, or where the engine starts its own.
+    fn create_run_session(
+        &self,
+        staged: &StagedPromptRef,
+        project: Option<&CanonicalDirectory>,
+        more: &[(&str, Value)],
+    ) -> Result<(), MutationFailure<EngineRefusal>> {
+        let directory = project.or_else(|| self.default_directory());
+        let directory = directory.map(|directory| self.directories().to_engine(directory)).transpose();
+        let directory = directory.map_err(|_| MutationFailure::definite(EngineRefusal::InvalidRequest))?;
+        let run = Some(staged.run_id.as_str());
+        let created = self.create_session_with(&staged.session_id, directory.as_deref(), run, more);
+        created.map(|_| ()).map_err(|refusal| {
+            MutationFailure::definite(match refusal {
+                SessionRefusal::Invalid => EngineRefusal::InvalidRequest,
+                SessionRefusal::Missing | SessionRefusal::Unavailable | SessionRefusal::Unanswered(_) => {
+                    EngineRefusal::Conflict
+                }
+            })
+        })
+    }
+
+    fn post_run_prompt(&self, staged: &StagedPromptRef, body: &Value) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.post_prompt(&staged.session_id, body).map_err(|failure| match failure {
+            MutationFailure::Definite { error } => MutationFailure::definite(error.into()),
+            MutationFailure::Ambiguous { correlation_id, cause } => {
+                MutationFailure::Ambiguous { correlation_id, cause }
+            }
+        })
+    }
+
     /// Where the turn of a delivered prompt stands. What runs is read before the messages: work that
     /// ends in the background wakes the session before it leaves the list of running jobs, and a
     /// session that has come to rest wrote its idle mark before. A stopped run waits for neither.
@@ -157,6 +198,13 @@ impl EngineConnectionHandle {
         // It was a message a moment ago: a revert took it back.
         Ok(StagedProbe::Absent)
     }
+
+    /// The last text of the answer `message`, which is among the newest messages of a run that just ended.
+    fn read_answer(&self, session: &SessionId, message: &MessageId) -> Option<String> {
+        let (page, _) = read_messages(self, session, PAGE, None).ok()?;
+        let answer = page.iter().find(|entry| text(entry, "id") == Some(message.as_str()))?;
+        texts_of(answer).last().and_then(|part| text(part, "text")).map(str::to_owned)
+    }
 }
 
 impl AutomationEnginePort for EngineConnectionHandle {
@@ -164,18 +212,7 @@ impl AutomationEnginePort for EngineConnectionHandle {
         let staged = &request.staged;
         // The run minted its session's id, and a repeated create returns the same session. Everything the
         // engine does for a session it does in the folder that was named here.
-        let directory = request.workspace_directory.as_ref().or_else(|| self.default_directory());
-        let directory = directory.map(|directory| self.directories().to_engine(directory)).transpose();
-        let directory = directory.map_err(|_| MutationFailure::definite(EngineRefusal::InvalidRequest))?;
-        let run = Some(staged.run_id.as_str());
-        self.create_session(&staged.session_id, directory.as_deref(), run).map_err(|refusal| {
-            MutationFailure::definite(match refusal {
-                SessionRefusal::Invalid => EngineRefusal::InvalidRequest,
-                SessionRefusal::Missing | SessionRefusal::Unavailable | SessionRefusal::Unanswered(_) => {
-                    EngineRefusal::Conflict
-                }
-            })
-        })?;
+        self.create_run_session(staged, request.workspace_directory.as_ref(), &[])?;
         let body = json!({
             "id": staged.message_id.as_str(),
             "text": request.prompt,
@@ -185,12 +222,27 @@ impl AutomationEnginePort for EngineConnectionHandle {
             // The engine goes by the agent of the session; this one says that the prompt is for no other.
             "agent": AUTOMATIC_AGENT,
         });
-        self.post_prompt(&staged.session_id, &body).map_err(|failure| match failure {
-            MutationFailure::Definite { error } => MutationFailure::definite(error.into()),
-            MutationFailure::Ambiguous { correlation_id, cause } => {
-                MutationFailure::Ambiguous { correlation_id, cause }
-            }
-        })
+        self.post_run_prompt(staged, &body)
+    }
+
+    fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        let staged = &question.staged;
+        // Its answer is all that is wanted of it: it hands no work on.
+        let alone = json!([{ "action": "subagent", "resource": "*", "effect": "deny" }]);
+        let more = [("title", json!(QUESTION_TITLE)), ("permissions", alone)];
+        self.create_run_session(staged, question.workspace_directory.as_ref(), &more)?;
+        let body = json!({
+            "id": staged.message_id.as_str(),
+            "text": question.text,
+            "metadata": { RUN_METADATA_KEY: staged.run_id.as_str() },
+            "agent": AUTOMATIC_AGENT,
+        });
+        self.post_run_prompt(staged, &body)
+    }
+
+    fn remove(&self, staged: &StagedPromptRef) -> bool {
+        let request = EngineRequest::delete(&["api", "session", staged.session_id.as_str()]);
+        matches!(self.effect(&request), Effect::Done(_) | Effect::Refused { status: 404, .. })
     }
 
     fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -225,5 +277,10 @@ impl AutomationEnginePort for EngineConnectionHandle {
             Err(EngineReadError::SessionNotFound) => StagedProbe::Absent,
             Err(error) => StagedProbe::Unreachable { cause: read_cause(error) },
         }
+    }
+
+    fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
+        let PreviewResourceRef::RichBlock { message_id, .. } = report else { return None };
+        self.read_answer(&staged.session_id, message_id)
     }
 }

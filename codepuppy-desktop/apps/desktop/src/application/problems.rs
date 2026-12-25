@@ -46,7 +46,7 @@ impl DesktopHost {
         let (item, trouble) = match problem {
             None => return Ok(()),
             Some(Problem::Models(_)) => {
-                self.core.borrow_mut().fetch_platform_catalog();
+                self.core.borrow_mut().ask_for_lists();
                 return Ok(());
             }
             Some(Problem::Package { item, trouble, .. }) => (item, trouble),

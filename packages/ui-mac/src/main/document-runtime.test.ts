@@ -263,7 +263,11 @@ test.skipIf(process.platform !== "darwin")("mac extraction copies the mounted bu
   const bundle = join(root, "volume", "LibreOffice.app", "Contents", "MacOS")
   mkdirSync(bundle, { recursive: true }); writeFileSync(join(bundle, "soffice"), "fixture executable")
   const archive = join(root, "fixture.dmg")
-  expect(spawnSync("/usr/bin/hdiutil", ["create", "-quiet", "-srcfolder", join(root, "volume"), "-volname", "LibreOffice", "-format", "UDRW", archive]).status).toBe(0)
+  // 造映像是准备,不是被测的事:系统同时在挂别的映像时会报「资源忙」,再造一次即可;三次都不成就把系统的话写出来。
+  const create = () => spawnSync("/usr/bin/hdiutil", ["create", "-ov", "-srcfolder", join(root, "volume"), "-volname", "LibreOffice", "-format", "UDRW", archive], { encoding: "utf8" })
+  let made = create()
+  for (let again = 0; again < 2 && made.status !== 0; again++) made = create()
+  expect({ status: made.status, said: made.status === 0 ? "" : made.stderr }).toEqual({ status: 0, said: "" })
   const destination = join(root, "candidate"); mkdirSync(destination)
   await extractDocumentRuntime({ archive, destination, platform: "darwin-arm64", python: process.execPath, resources: root, signal: new AbortController().signal })
   expect(readFileSync(join(destination, "LibreOffice/Contents/MacOS/soffice"), "utf8")).toBe("fixture executable")

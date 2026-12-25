@@ -302,7 +302,7 @@ fn the_modes_switch_surfaces_and_the_status_banner_is_announced() {
     assert_eq!(element(&rt, NAV_KEY).role, "navigation");
     assert_eq!(element(&rt, BODY_KEY).role, "main");
     let mode = element(&rt, "nav/models");
-    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型与服务商")));
+    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型")));
     press_at(&mut rt, "nav/models");
     assert_eq!(rt.state.surface, Surface::Models);
     press_at(&mut rt, "nav/settings");

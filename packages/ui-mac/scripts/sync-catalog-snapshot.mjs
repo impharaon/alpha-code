@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Signed V2 snapshots are verified by the desktop channel consumer and the kernel, never reparsed here.
-import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
@@ -38,5 +38,7 @@ try {
     writeFileSync(target, bytes)
     writeFileSync(metadata, JSON.stringify({ version: result.version, packages: result.catalog.usable.length, sha256: result.sha256, snapshotDigest: result.snapshotDigest, source: CHANNEL_BASE_URL, fetchedAt: result.fetchedAt }, null, 2) + "\n")
   }
+  // The native client is built without this package, so the same publication lies with it.
+  copyFileSync(target, resolve(import.meta.dirname, "../../../codepuppy-desktop/apps/desktop/assets/catalog.json"))
   console.log(`Verified V2 snapshot ${result.version}: ${result.catalog.usable.length} packages`)
 } finally { await store.close() }

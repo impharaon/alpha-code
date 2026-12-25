@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use codepuppy_platform::system::files::save_text;
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::system::files::{CopyPlace, save_text};
 use codepuppy_ui::I18nCatalog;
 use feature_account::menu::{MenuAccount, MenuAction, MenuProps};
 use feature_account::{AccountViewState, Loaded};
@@ -174,9 +175,15 @@ impl DesktopHost {
 
     /// The user said where `text` goes, in a dialog of `window`.
     pub(crate) fn save_text(&self, window: WindowId, place: PathBuf, text: String) {
+        let place = CopyPlace::chosen_now(place);
         let save = move || -> Settle<AccountScope> {
             let saved = save_text(&text, &place);
-            let failed = |_| HostError::OperationRefused(Message::AccountBillsNotExported);
+            let failed = |failure| {
+                HostError::OperationRefused(match failure {
+                    SystemFailure::Taken => Message::WorkspaceFileCopyTaken,
+                    _ => Message::AccountBillsNotExported,
+                })
+            };
             Box::new(move |_, _, _| saved.err().map(failed))
         };
         // The user has the file whoever is signed in by then.

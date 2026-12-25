@@ -15,8 +15,9 @@ pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
-mod local_time;
+pub mod login_shell;
 pub mod network;
+pub mod package_managers;
 pub mod packaging;
 pub mod process;
 pub mod proxy;
@@ -58,14 +59,21 @@ pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
+pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
     CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
-    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
-    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+    LoopbackHttpClient, ModelApi, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ProbeFailure,
+    ProbeTarget, ReconcileEndpoint, RequestError, ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient,
+    TransportFailure, UploadSourcePort, user_proxy,
+};
+pub use package_managers::{
+    EnginePackageManagers, HomebrewInstallation, PackageLease, PackageManagerSetup, PackageManagers, PackageStop,
+    PlannedCommand, PlannedKind,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, installed_program, own_executable,
+    packaged_resources,
 };
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

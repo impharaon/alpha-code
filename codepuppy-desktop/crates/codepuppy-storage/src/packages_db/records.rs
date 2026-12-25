@@ -3,12 +3,14 @@
 //! checked to be JSON before they are stored.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
 };
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::facts::PackageFacts;
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -210,6 +212,10 @@ pub struct LedgerPackage {
     pub preinstalled: bool,
     /// What its definition calls it; `None` for a definition without a name.
     pub texts: Option<PackageTexts>,
+    /// What its definition tells of it and its parts.
+    pub facts: Arc<PackageFacts>,
+    /// Whether it came from the catalog or with the app.
+    pub is_from_catalog: bool,
     pub components: Vec<LedgerComponent>,
 }
 

@@ -30,23 +30,32 @@ use codepuppy_storage::CapabilityConfigFileStore;
 use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
 use super::HostError;
-use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
+use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view, set_new_chat_model};
 use crate::composition::local::MemoryContext;
 use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError, WriteGate};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
 
-/// One queued settings action of one window.
+/// What a window has written into the settings.
+#[derive(Debug)]
+pub enum SettingsEdit {
+    /// What their page asks for.
+    Page(SettingsAction),
+    /// The model new chats start on, which the page of the models offers.
+    NewChatModel(String),
+}
+
+/// One queued settings edit of one window.
 #[derive(Debug)]
 pub struct WriteJob {
     pub window: WindowId,
     /// The authority the window showed when the user acted.
     pub base: Option<SettingsAuthority>,
-    pub action: SettingsAction,
+    pub edit: SettingsEdit,
 }
 
-/// What a queued action did, for the window that asked.
+/// What a queued edit did, for the window that asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteDone {
     pub window: WindowId,
@@ -88,15 +97,20 @@ impl WriterState {
             Some((from, produced)) if *from == named && stored != named => Some(produced.clone()),
             _ => job.base,
         };
-        let (effect, produced) = apply(&self.service, base.as_ref(), &job.action);
+        let (effect, produced) = match &job.edit {
+            SettingsEdit::Page(action) => apply(&self.service, base.as_ref(), action),
+            SettingsEdit::NewChatModel(reference) => set_new_chat_model(&self.service, base.as_ref(), reference),
+        };
         if let Some(produced) = produced {
             self.chain.insert(job.window, (named, produced));
         }
         // Whether and how much memory goes along holds for engines that run already. A choice they do
         // not hear of did not take effect, and making it again tries again.
         let carries = matches!(
-            job.action,
-            SettingsAction::SetMemoryInject(_) | SettingsAction::SetMemoryMaxItems(_) | SettingsAction::Repair
+            job.edit,
+            SettingsEdit::Page(
+                SettingsAction::SetMemoryInject(_) | SettingsAction::SetMemoryMaxItems(_) | SettingsAction::Repair
+            )
         );
         let context = self.context.as_ref().filter(|_| carries && matches!(effect, SettingsEffect::Committed { .. }));
         match context.map(|context| context.refresh()) {
@@ -135,6 +149,15 @@ impl CapabilityDesk {
         let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
         let file = self.service.as_ref()?.ports().path();
         self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, clashes, file))
+    }
+
+    /// Whether what was last read has no effect: the engine goes on with the last one it could use.
+    pub fn is_broken(&self) -> bool {
+        match &self.stored {
+            None => false,
+            Some(Ok(stored)) => !stored.is_usable,
+            Some(Err(_)) => true,
+        }
     }
 
     /// The document was read again.
@@ -211,7 +234,11 @@ impl SettingsWriter {
     /// Queues `job` and returns its number. Never waits for a commit; a full or stopped writer refuses the
     /// job.
     pub fn submit(&mut self, job: WriteJob) -> u64 {
-        let edit = (job.window, self.number_edit(), job.action.saving_row());
+        let row = match &job.edit {
+            SettingsEdit::Page(action) => action.saving_row(),
+            SettingsEdit::NewChatModel(_) => None,
+        };
+        let edit = (job.window, self.number_edit(), row);
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
         if let Err(refused) = self.lane.submit(edit, run) {

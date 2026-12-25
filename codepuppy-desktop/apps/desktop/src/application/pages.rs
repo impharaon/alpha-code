@@ -4,14 +4,13 @@
 
 use codepuppy_ui::components::Stack;
 use feature_conversation::SubmissionState;
-use feature_settings::new_chat::{self, NewChatModel};
 
 use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::problems as problems_binding;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
 use crate::bindings::{broken, gone};
-use crate::windows::PresentedWorkspace;
+use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,11 +63,6 @@ pub(super) struct Drawing<'a> {
     pub(super) sidebar: &'a Sidebar,
     /// What does not work.
     pub(super) problems: &'a [ProblemView],
-}
-
-/// The page of the models under the card with the model of new chats, which the settings keep.
-fn under_the_new_chat_card(new_chat: &NewChatModel, page: Node) -> Node {
-    Stack::column("models/cards").gap(24).children(vec![new_chat::view(new_chat), page]).into()
 }
 
 impl HostCore {
@@ -126,12 +120,16 @@ impl HostCore {
                     && props.total_rows == 0
                     && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
                 let page = feature_conversation::view(&props);
-                if is_home { status_binding::greeted(page) } else { page }
+                if !is_home {
+                    return Some(page);
+                }
+                let page = status_binding::greeted(page);
+                if self.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
             }
-            Surface::Models => {
-                let models = page?.models()?;
-                under_the_new_chat_card(&models.new_chat, feature_models::view(&models.props))
-            }
+            Surface::Models => match page? {
+                PresentedPage::Providers(props) => feature_models::providers::view(props),
+                page => feature_models::view(page.models()?),
+            },
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(page?.customization()?),
             Surface::Automations => feature_automation::view(page?.automations()?),
@@ -180,8 +178,8 @@ impl DesktopHost {
             UiIntent::Placed { region: feature_workspace::TURN_KEY, width, .. } => {
                 return self.place_changes(window, width);
             }
-            UiIntent::Placed { x, y, width, height, .. } => {
-                if place == Place::Rail {
+            UiIntent::Placed { region, x, y, width, height } => {
+                if place == Place::Rail && region == feature_workspace::PREVIEW_SURFACE_KEY {
                     self.place_preview(window, NativeBounds { x, y, width, height });
                 }
                 return;
@@ -231,6 +229,9 @@ impl DesktopHost {
     /// Takes a press on the page `surface`.
     fn take_on_page(&self, window: WindowId, surface: Surface, intent: UiIntent) -> Result<(), HostError> {
         match surface {
+            Surface::Conversation if intent == UiIntent::Command(status_binding::OPEN_CONFIGURATION) => {
+                self.core.borrow_mut().open_configuration(window)
+            }
             Surface::Conversation if gone::is_of(&intent) => self.gone_intent(window, intent),
             Surface::Conversation => self.conversation_intent(window, intent),
             Surface::Models => self.models_intent(window, intent),

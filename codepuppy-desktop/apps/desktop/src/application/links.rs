@@ -68,10 +68,12 @@ impl HostCore {
                 });
                 self.show_package(window, tab.map(navigation::extension_channel), selected);
             }
-            DeepLinkRoute::OpenAutomations { automation_id } => self.select_automation(window, automation_id.clone()),
+            DeepLinkRoute::OpenAutomations { automation_id, run_id } => {
+                self.show_automation(window, automation_id.clone(), run_id.clone());
+            }
             DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
         }
-        self.switch_surface(window, surface);
+        self.enter_page(window, surface);
         if let Some(section) = section {
             self.open_section(window, section);
         }

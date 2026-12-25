@@ -31,25 +31,31 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
-    AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, IdError, MessageId, PartId, RequestId, SessionId,
-    WindowId,
+    AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, IdError, MessageId, PartId, PreviewResourceRef,
+    RequestId, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::bootstrap::FirstWindow;
 use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineStart};
 use codepuppy_desktop::composition::managed_engine::{ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::{
-    CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostSeams, LaunchMode, LaunchOptions, Surface,
-    WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, production_host, run_at,
+    CompositionProfile, DesktopHost, HostConfig, HostEnvironment, HostSeams, LaunchMode, LaunchOptions, ScheduledWakes,
+    Surface, WaitingWindow, WindowShell, claim_data_root, compose_for_profile, launch_config, production_host, run_at,
+    wake,
 };
 use codepuppy_platform::crypto::sha256;
+use codepuppy_platform::system::scheduled_wake::{
+    LaunchdWakes, RegisteredWake, ScheduledWakePort, WAKE_LINK, WakeJob, WakeName, WakeState,
+};
 use codepuppy_platform::{
-    ELECTRON_DATA_DIRS, HandedLaunch, InstanceClaim, RunningInstance, claim_instance, claim_root, directory_identity,
+    ELECTRON_DATA_DIRS, HandedLaunch, InstanceClaim, RunningInstance, SystemClock, claim_instance, claim_root,
+    directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
 use codepuppy_workspace::{AppStateCommand, ClearLevel};
@@ -85,6 +91,9 @@ const TASK: &str = "CODEPUPPY_OWNERSHIP_TASK";
 const ENGINE: &str = "CODEPUPPY_OWNERSHIP_ENGINE";
 /// While this file is there it stands still where it opens a window, and says so beside it.
 const GATE: &str = "CODEPUPPY_OWNERSHIP_GATE";
+
+/// It has the system start it when that task is due: `label|folder`, the jobs of [`JobsHere`].
+const JOBS: &str = "CODEPUPPY_OWNERSHIP_JOBS";
 
 /// Tells it to clear its data, as a press on the settings page does. Any other line is an hour that passes.
 const CLEAR: &str = "clear";
@@ -223,6 +232,9 @@ impl Played {
             let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
             let workspace = launch_config(launch.workspace.as_deref().map(Path::new)).unwrap().workspace;
             let opened = composed.unwrap().desktop_host(HostConfig { workspace, ..signed_out });
+            if let Ok(jobs) = std::env::var(JOBS) {
+                opened.wake_by(JobsHere::named(&jobs).wakes(layout.root.as_path()));
+            }
             hosts.set(hosts.get() + 1);
             for link in launch.deep_links.iter().chain(&later) {
                 opened.ingest_deep_link(link).unwrap();
@@ -250,11 +262,16 @@ impl Played {
                 let waiting = waiting.app("Code Puppy (test)");
                 let arrives = waiting.on_open_url.unwrap();
                 let mut waiting = waiting.headless_runtime(VIEWPORT, Env::new(false, 2.0));
+                let mut links = 0;
                 let host = loop {
-                    if !self.obeys(|link| waiting.update(|window, tx| arrives(window, link, tx))) {
+                    let goes_on = self.obeys(|link| {
+                        waiting.update(|window, tx| arrives(window, link, tx));
+                        links += 1;
+                    });
+                    if !goes_on {
                         return;
                     }
-                    self.say(json!({ "waits": true, "hosts": self.hosts.get() }));
+                    self.say(json!({ "waits": true, "hosts": self.hosts.get(), "links": links }));
                     waiting.frame(0.1);
                     if let Some(host) = self.host.borrow().clone() {
                         break host;
@@ -266,7 +283,10 @@ impl Played {
             }
         };
         if std::env::var_os(TASK).is_some() {
-            host.upsert_automation(self.hourly()).unwrap();
+            let (schedule, catch_up) = (self.hourly_but_not_now(), CatchUpPolicy::RunOnceOnWake);
+            let is_known = std::env::var_os(JOBS).is_some();
+            let task = if is_known { AutomationTask { schedule, catch_up, ..self.hourly() } } else { self.hourly() };
+            host.upsert_automation(task).unwrap();
         }
         let mut claims = 0;
         let mut windows = vec![(host.open_windows()[0].window(), window)];
@@ -340,6 +360,16 @@ impl Played {
             next_due: None,
             queued: None,
         }
+    }
+
+    /// Once an hour, at the minute that is the farthest ahead of the system, which starts nothing by itself while a
+    /// test runs, and of the clock of the test: whoever is started for one time has ended before the next.
+    fn hourly_but_not_now(&self) -> ScheduleSpec {
+        let clocks: [&dyn ClockPort; 2] = [&SystemClock::new(), &*self.outside.clock];
+        let minutes = clocks.map(|clock| clock.now_utc().epoch_millis() / 60_000);
+        let ahead = |minute: &i64| minutes.iter().map(|now| (minute - now).rem_euclid(60)).min();
+        let minute = (0..60).max_by_key(ahead).unwrap();
+        ScheduleSpec::cron(&format!("{minute} * * * *")).unwrap()
     }
 }
 
@@ -620,7 +650,7 @@ fn a_waiting_launch_takes_the_place_of_a_process_that_died() {
     next.until("the window that says so", |said| said["waits"] == true);
     // Its clock is where the one of the other was.
     next.an_hour_passes();
-    assert_eq!(next.settled(), json!({ "waits": true, "hosts": 0 }));
+    assert_eq!(next.settled(), json!({ "waits": true, "hosts": 0, "links": 0 }));
     owner.dies();
     next.until("the application in its place", |said| {
         said["hosts"] == 1 && opened_on(said, &asked) == 1 && shows_memory(said) && said["runs"] == 1
@@ -663,6 +693,8 @@ fn a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet() {
     next.until("the window that says so", |said| said["waits"] == true);
     arrived.recv_timeout(PATIENCE).expect("its folder is on its way");
     next.opens(MEMORY);
+    // The window ends with what is acted on, unless it has something else to bring by then.
+    next.until("its link", |said| said["links"] == 1);
     let taken = owner.take_launches().pop().expect("it arrived");
     assert_eq!(taken.launch, HandedLaunch { workspace: Some(asked.clone()), deep_links: Vec::new() });
     taken.receipt.acted();
@@ -983,4 +1015,230 @@ fn a_data_root_that_cannot_be_told_from_another_does_not_open() {
         assert!(error.contains("the data root cannot be used: "), "{mode}: {error}");
     }
     assert_eq!(written(&folder.path).len(), 1);
+}
+
+// ── a start by the system ───────────────────────────────────────────────────────────────────
+
+/// The real program as a job of the system starts it, on data roots nobody has, somebody has, and somebody
+/// has who stands still: it ends by itself, it hands over, or it says that it may be tried again. It opens
+/// no window and becomes no second host.
+#[test]
+fn the_program_of_a_wake_goes_to_the_one_that_runs_or_ends_by_itself() {
+    if plays() {
+        return;
+    }
+    let test = "the_program_of_a_wake_goes_to_the_one_that_runs_or_ends_by_itself";
+    let root = TempRoot::new("ownership-woken", BuildChannel::Dev);
+    let ends = |within: Duration| {
+        let mut program = open_application(Path::new(PROGRAM), root.path.to_str().unwrap(), &[WAKE_LINK]);
+        program.ended(within, || {}).expect("a wake stays without anything to do").code()
+    };
+    assert_eq!(ends(ENDS_WITHIN), Some(0), "nothing is due and nobody runs");
+    assert!(claim_root(&root.path).unwrap().is_some(), "it left the data root taken");
+
+    let mut owner = Player::start(test, &root, &[]);
+    let before = owner.until("the first host", |said| said["hosts"] == 1);
+    assert_eq!(ends(ENDS_WITHIN), Some(0));
+    assert_eq!(owner.settled(), before, "a wake asks for nothing the user sees");
+    owner.signal("-STOP");
+    assert_eq!(ends(SAYS_SO_WITHIN), Some(IN_USE));
+    owner.signal("-CONT");
+    owner.quits();
+}
+
+/// The jobs of an application of one test. They are written down in a folder of the test and not where the
+/// system looks for those of the user, so it tells nobody of them, and it forgets them with the test.
+#[cfg(target_os = "macos")]
+struct JobsHere {
+    label: String,
+    folder: PathBuf,
+}
+
+/// Before the argument that tells this test binary that a job started it.
+#[cfg(target_os = "macos")]
+const WOKEN: &str = "woken-on:";
+
+#[cfg(target_os = "macos")]
+impl JobsHere {
+    fn named(jobs: &str) -> Self {
+        let (label, folder) = jobs.split_once('|').unwrap();
+        Self { label: label.to_owned(), folder: PathBuf::from(folder) }
+    }
+
+    fn name(&self) -> String {
+        format!("{}|{}", self.label, self.folder.display())
+    }
+
+    fn launchd(&self) -> LaunchdWakes {
+        LaunchdWakes::new(&self.label, self.folder.join("agents"))
+    }
+
+    /// The seam of the application on `root`, whose jobs start [`what_a_job_of_the_system_starts`].
+    fn wakes(&self, root: &Path) -> ScheduledWakes {
+        struct ThisTest {
+            wakes: LaunchdWakes,
+            arguments: Vec<String>,
+        }
+        impl ScheduledWakePort for ThisTest {
+            fn register(&self, job: &WakeJob) -> Result<(), SystemFailure> {
+                assert_eq!(job.arguments, [WAKE_LINK]);
+                self.wakes.register(&WakeJob { arguments: self.arguments.clone(), ..job.clone() })
+            }
+            fn remove(&self, name: &WakeName) -> Result<(), SystemFailure> {
+                self.wakes.remove(name)
+            }
+            fn registered(&self) -> Result<Vec<RegisteredWake>, SystemFailure> {
+                self.wakes.registered()
+            }
+        }
+        let told = format!("{WOKEN}{}|{}", self.name(), root.display());
+        let arguments = ["--exact", "what_a_job_of_the_system_starts", &told].map(String::from).to_vec();
+        let port = Arc::new(ThisTest { wakes: self.launchd(), arguments });
+        ScheduledWakes { port, program: std::env::current_exe().unwrap() }
+    }
+
+    fn registered(&self) -> Vec<(String, WakeState)> {
+        let registered = self.launchd().registered().unwrap().into_iter();
+        registered.map(|wake| (wake.name.as_str().to_owned(), wake.state)).collect()
+    }
+
+    /// Has the system start the job `name` now, as it does when it is due.
+    fn is_due(&self, name: &str) {
+        let user = Command::new("/bin/launchctl").arg("manageruid").output().unwrap().stdout;
+        let service = format!("gui/{}/{}.wake.{name}", String::from_utf8(user).unwrap().trim(), self.label);
+        assert!(Command::new("/bin/launchctl").args(["kickstart", &service]).status().unwrap().success());
+    }
+
+    /// What the processes of the jobs said at their end.
+    fn ended(&self) -> Vec<Value> {
+        let notes = std::fs::read_dir(self.folder.join("ended")).unwrap();
+        let read = |note: std::io::Result<std::fs::DirEntry>| std::fs::read(note.unwrap().path()).unwrap();
+        notes.map(read).filter_map(|note| serde_json::from_slice(&note).ok()).collect()
+    }
+
+    /// The one that `is` so, once there is one.
+    fn until(&self, what: &str, is: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let ended = self.ended();
+            if let Some(ended) = ended.iter().find(|ended| is(ended)) {
+                return ended.clone();
+            }
+            assert!(Instant::now() < deadline, "{what} did not happen: {ended:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Forgets the jobs of a test, however that ends.
+#[cfg(target_os = "macos")]
+struct Forgets<'a>(&'a JobsHere);
+
+#[cfg(target_os = "macos")]
+impl Drop for Forgets<'_> {
+    fn drop(&mut self) {
+        let wakes = self.0.launchd();
+        for wake in wakes.registered().unwrap_or_default() {
+            wakes.remove(&wake.name).ok();
+        }
+    }
+}
+
+/// No test by itself: what the jobs of the test below start. It is the application as `launch` makes it for a
+/// wake, but for the engine, which ends every turn it starts, and a clock that is an hour on.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_a_job_of_the_system_starts() {
+    let Some(told) = std::env::args().find_map(|word| word.strip_prefix(WOKEN).map(str::to_owned)) else { return };
+    let (jobs, data_root) = told.rsplit_once('|').unwrap();
+    let (jobs, root) = (JobsHere::named(jobs), TempRoot::borrowed(PathBuf::from(data_root), BuildChannel::Dev));
+    let options = LaunchOptions {
+        mode: LaunchMode::Wake,
+        data_root: Some(root.path.clone()),
+        workspace: None,
+        deep_links: Vec::new(),
+    };
+    let outside = Outside::new(CountingEngine::managed());
+    outside.clock.advance_millis(3_600_000);
+    let (inbox, clock) = (outside.engine.inbox.clone(), outside.clock.clone());
+    std::thread::spawn(move || {
+        loop {
+            let workspace_id = WorkspaceId::new("wrk_reports").unwrap();
+            let report = PreviewResourceRef::WorkspaceFile { workspace_id, relative_path: String::from("brief.md") };
+            let staged: Vec<_> = inbox.stages.lock().unwrap().iter().map(|stage| stage.staged.clone()).collect();
+            // One that was staged ends once it was started as well.
+            if inbox.execution_count() == staged.len() {
+                staged.iter().for_each(|run| inbox.finish(run, TurnOutcome::Completed { report: report.clone() }));
+            }
+            clock.advance_millis(100);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let hosts = Cell::new(0);
+    let in_the_job = std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job.starts_with(&jobs.label));
+    let woken = wake(&options, |instance| {
+        hosts.set(hosts.get() + 1);
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        let composed =
+            compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams(), instance)?;
+        let host = composed.desktop_host(outside.config());
+        host.wake_by(jobs.wakes(&root.path));
+        Ok(host)
+    });
+    let said = json!({
+        "in_the_job": in_the_job,
+        "hosts": hosts.get(),
+        "executed": outside.engine.inbox.execution_count(),
+        "window": woken.as_ref().is_ok_and(Option::is_some),
+        "error": woken.err().map(|error| error.to_string()),
+    });
+    std::fs::write(jobs.folder.join("ended").join(std::process::id().to_string()), said.to_string()).unwrap();
+}
+
+/// A task is made, the application is closed, and the system starts it when the task is due: that process
+/// runs it to its end without a window and ends. While the application is open the same job goes to it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_task_runs_while_the_application_is_closed() {
+    if plays() {
+        return;
+    }
+    let test = "a_task_runs_while_the_application_is_closed";
+    let root = TempRoot::new("ownership-closed", BuildChannel::Dev);
+    let folder = TempRoot::new("ownership-jobs", BuildChannel::Dev);
+    std::fs::create_dir_all(folder.path.join("ended")).unwrap();
+    std::fs::create_dir_all(folder.path.join("agents")).unwrap();
+    let label = format!("com.tide.codepuppy.wake-check.{}", std::process::id());
+    let jobs = JobsHere { label, folder: folder.path.clone() };
+    let _forgets = Forgets(&jobs);
+    let told = jobs.name();
+    let armed = [(String::from("automations"), WakeState::Armed)];
+
+    let mut first = Player::start(test, &root, &[(TASK, "1"), (JOBS, &told)]);
+    first.until("the task", |said| said["hosts"] == 1);
+    // Whether the system heard of it by now or only while the application quits.
+    first.quits();
+    assert_eq!(jobs.registered(), armed);
+
+    jobs.is_due("automations");
+    let woken = jobs.until("the process of the job", |ended| ended["hosts"] == 1);
+    assert_eq!(woken, json!({ "in_the_job": false, "hosts": 1, "executed": 1, "window": false, "error": null }));
+    let left = || claim_root(&root.path).unwrap().is_some();
+    let deadline = Instant::now() + PATIENCE;
+    while !left() {
+        assert!(Instant::now() < deadline, "it stays on the data root");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(jobs.registered(), armed, "the next time comes as well");
+
+    // The run is in the ledger, and the application does not run it again.
+    let mut second = Player::start(test, &root, &[(JOBS, &told)]);
+    let open = second.until("the run", |said| said["runs"] == 1);
+    assert_eq!((&open["hosts"], &open["executed"]), (&json!(1), &json!(0)));
+    jobs.is_due("automations");
+    let handed_over = |ended: &Value| ended["hosts"] == 0 && ended["in_the_job"] == false;
+    let brought = jobs.until("the job beside the application", handed_over);
+    assert_eq!((&brought["executed"], &brought["error"]), (&json!(0), &Value::Null));
+    assert_eq!(second.settled(), open, "a wake asks for nothing the user sees");
+    second.quits();
 }

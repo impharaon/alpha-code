@@ -111,7 +111,8 @@ fn a_window_has_its_modes_at_the_left_then_the_sidebar_and_the_page() {
     assert!(element(&rt, "account/menu-settings").is_none(), "it closes with what was asked for");
 }
 
-/// Every section of the settings, the account and the models are entries of one sidebar.
+/// Every section of the settings, the account and the models are entries of one sidebar. The page with the picker
+/// of the models is not among them, and its command still leads there.
 #[test]
 fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_is() {
     let world = World::new("shell-settings");
@@ -131,6 +132,20 @@ fn the_sidebar_of_the_settings_leads_to_every_section_and_says_where_the_window_
     press(&mut rt, SettingsSectionTab::Memory.tab_key());
     assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Memory));
     assert!(host.shows(id_of(&rt), Surface::Settings), "a section is on the settings page");
+    let shown =
+        |rt: &Runtime<WindowShell>| ["models/providers-add", "models/picker"].map(|key| element(rt, key).is_some());
+    show_models(&mut rt);
+    assert_eq!(shown(&rt), [false, true], "the page with the picker");
+    press(&mut rt, Surface::Models.tab_key());
+    assert_eq!(shown(&rt), [true, false], "its entry leads to the page of the settings");
+    show_models(&mut rt);
+    host.ingest_deep_link("codepuppy://settings?section=models").unwrap();
+    refresh(&mut rt);
+    refresh(&mut rt);
+    assert_eq!(shown(&rt), [true, false], "and so does a link");
+    go(&mut rt, Surface::Conversation);
+    press(&mut rt, Surface::Settings.tab_key());
+    assert!(host.shows(id_of(&rt), Surface::Settings));
 }
 
 /// The workspace opens beside the chat, and both take what is typed into them. A press on the same button
@@ -283,12 +298,14 @@ fn a_press_on_a_notice_closes_that_of_the_chat_it_was_drawn_in() {
     assert_eq!(said(&rt), None);
 }
 
-/// The refresh of the catalog fails without a network; the window is back at the chat then.
+/// An install fails without a network; the window is back at the chat then.
 fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
     world.platform.state().offline = true;
     press(rt, Surface::Customization.tab_key());
-    press(rt, "customization/tab-connectors");
-    press(rt, "customization/refresh");
+    show_catalog(rt);
+    let install = install_key(rt, "Audio and video");
+    scroll_to(rt, &install);
+    press(rt, &install);
     press(rt, Surface::Conversation.tab_key());
     assert!(element(rt, NOTICES_KEY).is_some(), "it says so in the corner");
 }
@@ -1341,7 +1358,7 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
     assert!(element(&rt, &digest).is_some() && element(&rt, &plan).is_some());
     press(&mut rt, NEW_AUTOMATION_KEY);
     until(&mut rt, "the field of a new one", |rt| {
-        focused(rt).as_deref() == Some(feature_automation::INSTRUCTIONS_INPUT_KEY)
+        focused(rt).as_deref() == Some(feature_automation::TextInput::Sentence.key())
     });
 
     // It runs, and how long it does goes on by itself.

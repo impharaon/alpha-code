@@ -19,10 +19,10 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
-    KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
@@ -56,6 +56,10 @@ pub(crate) enum SystemAsk {
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
+    /// The same for a row of a list, or a part of one, which is scrolled into view.
+    FocusPart(String),
+    /// The row with this key gets the keyboard, in the middle of what is seen of its list. The path leads to it.
+    Centre { path: String, row: String },
     /// What is keyed so is scrolled into view.
     Reveal(String),
     /// The window goes full screen, or comes back.
@@ -422,6 +426,8 @@ pub struct WindowShell {
 
 impl WindowShell {
     pub(crate) fn new(host: DesktopHost, window: WindowId) -> WindowShell {
+        let slots = NativeSlots::default();
+        slots.hear_paste(PasteContentHandler::new(window_paste));
         WindowShell {
             host,
             window,
@@ -431,7 +437,7 @@ impl WindowShell {
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
-            slots: NativeSlots::default(),
+            slots,
             has_dialog: false,
             drawn: Cell::new(false),
             once_drawn: None,
@@ -636,6 +642,22 @@ impl WindowShell {
         }
     }
 
+    /// Lets the user choose the folder an automation works in, when the page asks for that. While a dialog is
+    /// open another one is not asked for: the first press is what it answers.
+    fn ask_for_project(&mut self, tx: &mut Tx) {
+        let Some(automation) = self.host.take_project_question(self.window).filter(|_| !self.has_dialog) else {
+            return;
+        };
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        let title = I18nCatalog::new(locale).text(Message::AutomationProjectTitle).to_owned();
+        self.has_dialog = true;
+        let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+        tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+            shell.has_dialog = false;
+            shell.host.project_chosen(shell.window, automation, chosen.map_err(|error| error.kind()));
+        });
+    }
+
     /// Runs a command picked in the menu. Picked while no window is shown, it shows the one it ran in.
     fn take_menu(&self, command: Command) {
         let taken = self.host.run_command(self.window, command);
@@ -832,17 +854,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             // While an input method has something open, for whichever chat, Rune asks no window but only what has
             // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
             .on_key_preview(typed_key)
-            .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
-                if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
-                    return;
-                }
-                // Everything else hears of text only.
-                let text = content.text();
-                if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
-                    return;
-                }
-                shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
-            })
+            .on_paste_content(window_paste)
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
@@ -916,6 +928,15 @@ impl WindowShell {
             SystemAsk::Focus(key) => {
                 let has_ring = ![feature_workspace::TERMINAL_SCREEN_KEY, gone::NEW_KEY].contains(&key);
                 tx.focus_when_shown(key, has_ring);
+            }
+            SystemAsk::FocusPart(key) => {
+                tx.scroll_into_view(key.clone());
+                tx.focus_when_shown(key, true);
+            }
+            SystemAsk::Centre { path, row } => {
+                // At once: a glide goes only as far as the piece around lines that were not made yet.
+                tx.scroll_center_in_instant(RAIL_KEY, path);
+                tx.focus_when_shown(row, true);
             }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
@@ -1021,6 +1042,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         shell.have_done(ask, tx);
     }
     shell.show_for_chat(tx);
+    shell.ask_for_project(tx);
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
@@ -1045,6 +1067,19 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
     taken
+}
+
+/// What is pasted goes to what has the focus, on the page and in a dialog over it.
+fn window_paste(shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx) {
+    if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
+        return;
+    }
+    // Everything else hears of text only.
+    let text = content.text();
+    if text.is_empty() || shell.host.paste_in_terminal(shell.window, text, tx.focused()) {
+        return;
+    }
+    shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
 }
 
 /// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune

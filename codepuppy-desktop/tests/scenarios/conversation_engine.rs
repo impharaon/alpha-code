@@ -20,6 +20,8 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::time::Instant;
+
 use candidate::*;
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
@@ -27,13 +29,15 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::action_list_key;
+use codepuppy_ui::components::StatusMark;
 use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN,
-    EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
+    EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
 };
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use production::poll_until;
 use serde_json::Value;
 use support::*;
@@ -72,7 +76,7 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
-        self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }
 
@@ -408,6 +412,69 @@ fn a_document_and_a_long_clip_are_read_on_this_computer() {
     for name in ["季度报告.docx", "会议.mov"] {
         assert!(names.iter().any(|shown| shown == name), "{names:?}");
     }
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// What is installed, changed and set while the engine runs is there for the next message of the chat.
+#[test]
+fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
+    let machine = machine("chat-extensions");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let file = machine.world.root.path.join("other-tool/skills/notes/SKILL.md");
+    let brings = |run: &mut Run, says: &str| {
+        write(&file, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-skills");
+        import_from(&mut run.rt, file.to_str().unwrap());
+        press(&mut run.rt, "customization/consent:allow");
+        let status = |rt: &Runtime<WindowShell>| {
+            let [(key, _)] = &cards(rt, "customization/installed/all/")[..] else {
+                return Some(String::from("absent"));
+            };
+            let status = node(rt, &format!("{key}:status"))?;
+            Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
+        };
+        run.wait("the engine has the skill", |rt| status(rt).is_none());
+        go(&mut run.rt, Surface::Conversation);
+    };
+    let is_offered = |run: &mut Run, asked: &str| {
+        fill(&mut run.rt, COMPOSER, asked);
+        let is_there = node(&run.rt, OFFERS_MARKED).is_some();
+        empty(&mut run.rt, COMPOSER);
+        is_there
+    };
+    let offers = |run: &mut Run, asked: &str, is_there: bool| {
+        let deadline = Instant::now() + ENGINE_PATIENCE;
+        while is_offered(run, asked) != is_there {
+            assert!(Instant::now() < deadline, "{asked}: {is_there}");
+        }
+    };
+    let last = || machine.gateway.turns().last().unwrap().texts("user").join("\n");
+
+    assert!(!is_offered(&mut run, "/notes"));
+    for says in ["Write it down.", "Write it down twice."] {
+        brings(&mut run, says);
+        offers(&mut run, "/notes", true);
+        run.asks("/notes milk", says);
+        assert!(last().contains(says), "{}", last());
+    }
+
+    offers(&mut run, "@explore", true);
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-skills");
+    choose_in(&mut run.rt, "customization/builtin/command:init:menu", Message::CustomizationRewrite);
+    fill(&mut run.rt, BUILTIN_TEXT_KEY, "Count the files of this folder.");
+    press(&mut run.rt, BUILTIN_SAVE_KEY);
+    assert_eq!(page_says(&run.rt).as_deref(), Some(Message::CustomizationBuiltinSaved.key()));
+    press(&mut run.rt, "app/customize-agents");
+    choose_in(&mut run.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
+    go(&mut run.rt, Surface::Conversation);
+    offers(&mut run, "@explore", false);
+    run.asks("/init", "one file");
+    assert!(last().ends_with("\nCount the files of this folder."), "{}", last());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }

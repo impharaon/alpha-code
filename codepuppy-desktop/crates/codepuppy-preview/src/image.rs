@@ -11,6 +11,7 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::PreviewRequestId;
+use crate::content::MediaFormat;
 use crate::convert::xml::{Event, Xml};
 use crate::office::CancellationToken;
 
@@ -176,6 +177,11 @@ impl ImageSummary {
     /// Whether [`decode_picture`] takes images of this type.
     pub(crate) fn is_decoded(&self) -> bool {
         matches!(self.media_type, Some("image/png" | "image/jpeg" | "image/webp"))
+    }
+
+    /// What it is for a page that shows it, where its pixels are not decoded.
+    pub(crate) fn media(&self) -> Option<MediaFormat> {
+        MediaFormat::ALL.into_iter().find(|format| format.is_picture() && Some(format.media_type()) == self.media_type)
     }
 
     pub(crate) fn of(bytes: &[u8]) -> Self {

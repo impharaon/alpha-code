@@ -19,6 +19,7 @@ const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", messa
 /// Says that this system has no sandbox, whatever tier a chat is in.
 pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
 const CAPABILITY_SAVE: &str = "settings.capability.apply";
+const CAPABILITY_OPEN: &str = "settings.capability.open";
 /// What is stored and what was typed, where a save met another change of the document.
 pub const CAPABILITY_CLASHES: &str = "settings/capability-clashes";
 
@@ -51,6 +52,8 @@ fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> SettingGr
     if let Some(CapabilityProblemView { reason, file }) = &document.problem {
         parts.push(Node::Alert { key: "settings/capability-problem", message: reason.key() });
         parts.push(Node::Text { key: "settings/capability-file", text: file.clone() });
+        let open = Button::new("settings/capability-open", Message::ConfigurationOpen);
+        parts.push(open.sm().press(CAPABILITY_OPEN).into());
     }
     let label = Message::SettingsCapabilityLabel;
     parts.push(text_field(props, SettingsTextField::Capability, label, label));
@@ -77,9 +80,15 @@ pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
 }
 
 pub(super) fn command(props: &ViewProps, id: &str) -> Option<FeatureAction> {
-    let document = props.capability.as_ref().filter(|_| id == CAPABILITY_SAVE)?;
-    let is_edited = document.status == CapabilityDocumentStatus::Edited;
-    is_edited.then(|| FeatureAction::SaveCapability(document.text.clone()))
+    let document = props.capability.as_ref()?;
+    match id {
+        CAPABILITY_SAVE => {
+            let is_edited = document.status == CapabilityDocumentStatus::Edited;
+            is_edited.then(|| FeatureAction::SaveCapability(document.text.clone()))
+        }
+        CAPABILITY_OPEN => document.problem.is_some().then_some(FeatureAction::OpenCapabilityFile),
+        _ => None,
+    }
 }
 
 pub(super) fn choose(props: &ViewProps, list: &str, index: usize) -> Option<FeatureAction> {

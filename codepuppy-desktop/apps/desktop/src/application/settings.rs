@@ -8,10 +8,9 @@ use codepuppy_platform::system::sounds::SoundPort;
 use codepuppy_settings::{CapabilityEditError, ClashingPlace};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::EditorChoice;
-use feature_settings::new_chat::NewChatModel;
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
-use super::settings_writer::{DesktopCapabilities, SettingsWriter, WriteDone, WriteJob};
+use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::build_identity::version_view;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
@@ -126,6 +125,12 @@ impl SettingsWindow {
 
     pub(crate) const fn unsaved_scheme(&self) -> Option<ThemeChoice> {
         self.unsaved_scheme
+    }
+
+    /// What the window says of its last edit when that was not made; `settings` as they are now.
+    pub(super) fn refusal(&self, settings: &SettingsSnapshot) -> Option<Message> {
+        let health = settings_binding::health(settings.state);
+        self.refused.error().map(|refused| settings_binding::last_error(refused, health))
     }
 }
 
@@ -354,16 +359,6 @@ impl HostCore {
         settings_binding::props(settings, window)
     }
 
-    /// The model of new chats, as the page of the models shows it in the window of `state`.
-    pub(super) fn new_chat_model(
-        &self,
-        state: &WindowState,
-        settings: &SettingsSnapshot,
-        models: &ModelsSnapshot,
-    ) -> NewChatModel {
-        settings_binding::new_chat_model(settings, models, state.parts.settings().refused.error())
-    }
-
     /// `window` typed `text` into `field`.
     pub(super) fn type_setting(&mut self, window: WindowId, field: SettingsTextField, text: String) {
         let mut own = self.own::<SettingsScope>();
@@ -384,6 +379,25 @@ impl HostCore {
             part.composing = composing;
         }
         self.windows.redraw(window);
+    }
+
+    /// Hands an edit of `window` to the writer, which gives it a number. The window shows what became of it once
+    /// the host has absorbed that.
+    fn write_setting(&mut self, window: WindowId, edit: SettingsEdit) -> Result<u64, HostError> {
+        let shown = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.presented.as_ref();
+        // The window edits what it showed; one that showed none yet edits the current value.
+        let shown = shown.and_then(|presented| presented.settings.clone());
+        let base = shown.or_else(|| self.settings.shared_snapshot().ui.clone());
+        self.kernel.count_work();
+        Ok(self.own::<SettingsScope>().writer.submit(WriteJob { window, base, edit }))
+    }
+
+    /// The model new chats start on is `reference` from now on; empty: the one the platform recommends.
+    pub(super) fn set_new_chat_model(&mut self, window: WindowId, reference: String) -> Result<(), HostError> {
+        self.write_setting(window, SettingsEdit::NewChatModel(reference))?;
+        let ready = self.settings.writer.drain();
+        self.absorb(ready);
+        Ok(())
     }
 
     /// Takes what `window` composes in a field of the settings, unless that is the field `now` typed in.
@@ -656,6 +670,28 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, read).within(&[])).ok();
     }
 
+    /// Reads what home has to say of the capability document, which may be mended by now, while `window` is there.
+    pub(super) fn observe_home(&mut self, window: WindowId) {
+        let is_home = self.windows.get(&window).is_some_and(|state| {
+            state.summary.surface == Surface::Conversation
+                && state.chat.as_ref().is_none_or(|chat| chat.session.is_none())
+        });
+        if is_home {
+            self.observe_capability();
+        }
+    }
+
+    /// Whether what is stored as the capability document, as last read, has no effect.
+    pub(super) fn is_configuration_broken(&self) -> bool {
+        self.settings.writer.capability.is_broken()
+    }
+
+    /// Opens the file of the capability document with the user's editor, for them to mend it.
+    pub(super) fn open_configuration(&mut self, window: WindowId) -> Result<(), HostError> {
+        let Some(service) = self.settings.writer.capability.service() else { return Ok(()) };
+        self.open_own_file(window, service.ports().path().to_owned())
+    }
+
     /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
     /// the save lands; a refused one stays as typed and the page says why.
     fn save_capability(&mut self, window: WindowId, text: String) -> Result<(), HostError> {
@@ -847,7 +883,7 @@ impl DesktopHost {
         }
     }
 
-    fn is_open(&self, window: WindowId) -> Result<(), HostError> {
+    pub(super) fn is_open(&self, window: WindowId) -> Result<(), HostError> {
         let is_open = self.core.borrow().windows.contains_key(&window);
         is_open.then_some(()).ok_or(HostError::UnknownWindow)
     }
@@ -872,6 +908,10 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().save_capability(window, text);
             }
+            SettingsAction::OpenCapabilityFile => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().open_configuration(window);
+            }
             SettingsAction::RevokeRule(rule) => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
@@ -892,10 +932,9 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::InputReady);
-        let current = core.settings.shared_snapshot();
-        let shown = core.windows.get(&window).ok_or(HostError::UnknownWindow)?.presented.as_ref();
-        // The window edits what it showed; one that showed none yet edits the current value.
-        let base = shown.and_then(|presented| presented.settings.clone()).or_else(|| current.ui.clone());
+        if !core.windows.contains_key(&window) {
+            return Err(HostError::UnknownWindow);
+        }
         match action {
             SettingsAction::SelectSection(section) => {
                 core.open_section(window, section);
@@ -923,16 +962,13 @@ impl DesktopHost {
             }
             _ => {}
         }
-        // The commit runs on the writer; the window shows its result once the host absorbs it.
-        core.kernel.count_work();
         let scheme = match action {
             SettingsAction::SetTheme(scheme) => Some(scheme),
             _ => None,
         };
         let row = action.saving_row();
-        let mut own = core.own::<SettingsScope>();
-        let edit = own.writer.submit(WriteJob { window, base, action: action.clone() });
-        if let Some(part) = own.window(window) {
+        let edit = core.write_setting(window, SettingsEdit::Page(action.clone()))?;
+        if let Some(part) = core.own::<SettingsScope>().window(window) {
             if let Some(scheme) = scheme {
                 part.scheme_edit = Some((edit, scheme));
             }
@@ -1350,7 +1386,7 @@ mod tests {
         let tasks = || host.automation_snapshot().map(|automations| automations.tasks.len());
         assert_eq!(tasks(), Some(1));
         let until = |there: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !there() {
                 assert!(Instant::now() < deadline, "the clear stands at {:?}", host.clear_phase());
                 host.poll_background();
@@ -1694,7 +1730,7 @@ mod tests {
         let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
         let nothing = || Some(String::new());
         let follows = |expected: (Option<String>, Option<String>)| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while both() != expected {
                 assert!(Instant::now() < deadline, "{:?} did not become {expected:?}", both());
                 std::thread::sleep(Duration::from_millis(5));

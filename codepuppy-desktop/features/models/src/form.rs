@@ -5,6 +5,7 @@
 
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_ui::components::Checked;
 use codepuppy_ui::{Choice, Message, Node, UiIntent};
 
 use crate::picker::PickerAction;
@@ -82,7 +83,7 @@ pub enum EndpointProtocol {
 impl EndpointProtocol {
     pub const ALL: [EndpointProtocol; 2] = [Self::OpenAi, Self::Anthropic];
 
-    const fn label(self) -> Message {
+    pub(crate) const fn label(self) -> Message {
         match self {
             Self::OpenAi => Message::ModelsCustomProtocolOpenAi,
             Self::Anthropic => Message::ModelsCustomProtocolAnthropic,
@@ -104,7 +105,9 @@ pub enum FormProblem {
 /// What a window typed into the open form and has not saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustomProviderForm {
-    /// The built-in provider whose key the form takes, and nothing else; `None` for a custom endpoint.
+    /// It adds a provider and asks which one, instead of taking a key of one or changing an endpoint.
+    pub is_adding: bool,
+    /// The provider whose key the form takes, and nothing else; `None` for a custom endpoint.
     pub built_in: Option<ProviderId>,
     /// The endpoint being edited; `None` adds a new one. Its id stays: the key and the engine know it
     /// by that.
@@ -114,6 +117,8 @@ pub struct CustomProviderForm {
     pub protocol: EndpointProtocol,
     pub base_url: String,
     pub model: String,
+    /// Whether the models read images: the stored ones, and [`Checked::Mixed`] says it of some of them.
+    pub images: Checked,
     /// A new key. Blank keeps the one that is stored.
     pub api_key: Redacted<String>,
     /// The save that has exactly this text on its way; none once the text changed since.
@@ -122,6 +127,11 @@ pub struct CustomProviderForm {
 }
 
 impl CustomProviderForm {
+    /// The form that adds a key of `provider`, or a custom endpoint while there is no such provider.
+    pub fn adding(provider: Option<ProviderId>) -> Self {
+        Self { is_adding: true, built_in: provider, ..Self::default() }
+    }
+
     /// The form that takes the key of the built-in provider `provider`.
     pub fn for_key_of(provider: ProviderId) -> Self {
         Self { built_in: Some(provider), ..Self::default() }
@@ -163,13 +173,40 @@ impl CustomProviderForm {
         self.changed();
     }
 
+    /// The models read images, or none of them does.
+    pub const fn set_images(&mut self, on: bool) {
+        self.images = if on { Checked::On } else { Checked::Off };
+        self.changed();
+    }
+
+    /// What is added is a key of `provider`, or a custom endpoint. A key that was typed for another one goes.
+    pub fn choose(&mut self, provider: Option<ProviderId>) {
+        self.built_in = provider;
+        self.api_key = Redacted::default();
+        self.changed();
+    }
+
+    /// What has to be filled in before anything can be done with the form.
+    pub fn missing(&self) -> Option<Message> {
+        let is_blank = |field| self.text(field).trim().is_empty();
+        let needed = [
+            (CustomProviderField::Name, Message::ProvidersFillName),
+            (CustomProviderField::BaseUrl, Message::ProvidersFillAddress),
+            (CustomProviderField::Model, Message::ProvidersFillModels),
+        ];
+        let endpoint = needed.into_iter().filter(|_| self.built_in.is_none());
+        let needs_key = self.editing.is_none();
+        let key = needs_key.then_some((CustomProviderField::ApiKey, Message::ProvidersFillKey));
+        endpoint.chain(key).find(|(field, _)| is_blank(*field)).map(|(_, words)| words)
+    }
+
     const fn changed(&mut self) {
         self.saving = None;
         self.problem = None;
     }
 
     /// What the field shows: its text, or a dot for each character of a key.
-    fn shown(&self, field: CustomProviderField) -> String {
+    pub(crate) fn shown(&self, field: CustomProviderField) -> String {
         match field {
             CustomProviderField::ApiKey => KEY_DOT.repeat(self.api_key.expose_secret().chars().count()),
             field => self.text(field).to_owned(),

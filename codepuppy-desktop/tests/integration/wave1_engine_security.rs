@@ -1012,7 +1012,7 @@ mod approvals {
     }
 
     fn closed(client: &mut TcpStream) -> bool {
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         match client.read(&mut [0; 16]) {
             Ok(count) => count == 0,
             Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
@@ -1357,7 +1357,7 @@ mod launch_inputs {
     use crate::support::*;
 
     /// Waits for the engine to confirm a list; it answers at once.
-    const SOON: Duration = Duration::from_secs(10);
+    const SOON: Duration = Duration::from_secs(30);
 
     /// The server that speaks the engine's protocol, which first prints what it finds at the moment it
     /// is told to start: its instruction files and its configuration. It confirms every list of

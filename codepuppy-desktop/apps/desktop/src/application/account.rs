@@ -928,6 +928,7 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
                 system: crate::application::system::SystemPorts::default(),
             };
@@ -1101,6 +1102,30 @@ mod tests {
         assert_eq!(desktop.wallet_says(), None, "nobody waits for it any more");
         desktop.sign_in("b");
         assert_eq!((root.wallets(), desktop.wallets()), (Vec::new(), Vec::new()));
+    }
+
+    /// The dialog of the system asked about what was there. What another program puts there after that is not
+    /// what the user agreed to lose.
+    #[test]
+    fn the_bills_replace_what_the_user_agreed_to_and_nothing_that_came_there_since() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        let place = root.partitions().join("bills.csv");
+        let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap();
+        let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
+        let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
+        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());
+        write(&place);
+        drop(busy);
+        desktop.settle();
+        assert_eq!(there(), only("kept"), "and nothing it began is left");
+        let taken = HostError::OperationRefused(Message::WorkspaceFileCopyTaken);
+        assert_eq!(desktop.host.job_error(desktop.window), Some(taken));
+
+        // The same place once more: the dialog has asked about what is there now.
+        desktop.host.save_text(desktop.window, place, "ours".to_owned());
+        desktop.settle();
+        assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use super::*;
 use crate::bindings::gone;
 use crate::shell::SystemAsk;
-use crate::windows::{PresentedModels, PresentedSettings, PresentedWorkspace};
+use crate::windows::{PresentedSettings, PresentedWorkspace};
 
 impl HostCore {
     /// What every place of `window` shows now under `settings`, with what the rail and the sidebar are drawn
@@ -34,10 +34,12 @@ impl HostCore {
                     rules: state.parts.approvals().saved_rules().cloned(),
                     props: self.settings_props(state, settings),
                 }))),
-                Surface::Models => Some(PresentedPage::Models(Box::new(PresentedModels {
-                    new_chat: self.new_chat_model(state, settings, &models),
-                    props: self.models_props(window, state, settings, &models),
-                }))),
+                Surface::Models if state.parts.models().shows_providers() => {
+                    Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
+                }
+                Surface::Models => {
+                    Some(PresentedPage::Models(Box::new(self.models_props(window, state, settings, &models))))
+                }
                 Surface::Customization => {
                     Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
                 }
@@ -172,6 +174,7 @@ impl DesktopHost {
             state.links_ready = true;
             state.opening.extend(core.links.mark_ready(window).into_iter().map(Opening::Link));
             core.open_waiting(window);
+            core.observe_home(window);
         }
         if let Some(state) = core.windows.get_mut(&window) {
             state.columns.fit(width);

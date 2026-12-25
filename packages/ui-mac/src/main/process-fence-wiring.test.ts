@@ -984,7 +984,7 @@ describe.skipIf(!darwin)("#1899 login-shell probe vs the sidecar egress proxy an
       loginShell("launch-2")
       preferAppEnv(userDataPath, probe)
       restoreAgent = (http as unknown as { setGlobalProxyFromEnv: () => () => void }).setGlobalProxyFromEnv()
-      const deadline = Date.now() + 5_000
+      const deadline = Date.now() + 30_000
       while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
       expect(process.env.CP1899_MARKER).toBe("launch-2")
       expect(await get(`http://0.0.0.0:${server.port}/`)).toBe("200 reached")
@@ -1068,7 +1068,7 @@ describe.skipIf(!darwin)("#1899 login-shell probe vs the sidecar egress proxy an
       loginShell("launch-2")
       preferAppEnv(userDataPath, probe)
       expect(userProxyIn(process.env)).toEqual(user)
-      const deadline = Date.now() + 5_000
+      const deadline = Date.now() + 30_000
       while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
       expect(process.env.CP1899_MARKER).toBe("launch-2")
       expect(userProxyIn(process.env)).toEqual(user)

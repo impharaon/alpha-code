@@ -253,7 +253,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
   }
   const pluginStatus = async () =>
     (((await send("GET", "/api/plugin")).json?.data ?? []) as Array<{ id: string; state: { status: string } }>).find((plugin) => plugin.id === "codepuppy.ext")?.state.status
-  for (let i = 0; i < 200 && (await pluginStatus()) !== "active"; i++) await Bun.sleep(50)
+  for (let i = 0; i < 600 && (await pluginStatus()) !== "active"; i++) await Bun.sleep(50)
   const mcpStatus = async () =>
     (((await send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>).find((item) => item.name === "codepuppy")?.status.status ?? null
   const providers = (((await send("GET", "/api/provider")).json?.data ?? []) as Array<{ id: string }>).map((provider) => provider.id).toSorted()

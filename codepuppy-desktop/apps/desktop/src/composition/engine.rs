@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe};
+use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner,
-    SessionId, StagedPromptRef,
+    AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId,
+    PreviewResourceRef, ServerOwner, SessionId, StagedPromptRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, ResolvedDataLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef};
@@ -48,7 +48,7 @@ use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
-use codepuppy_workspace::{ToolWrite, TurnPatch};
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
@@ -117,7 +117,7 @@ pub trait EngineLivePort: Send + Sync {
         self.connection().ok_or(EngineReadError::Refused)?.list_chats()
     }
     /// What the last turn of `session` changed. Waits for the engine, so never on the UI thread.
-    fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+    fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
     }
     /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
@@ -268,6 +268,13 @@ pub trait EngineActivatorPort: Send + Sync {
     /// to date.
     fn refresh_models(&self, _instance: EngineInstanceId) -> bool {
         true
+    }
+    /// The packages changed in a way an engine that runs takes only by loading its configuration again, which
+    /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it.
+    /// Returns the number of the change, which [`SidecarAnswers::packages_loaded`] hears once every one of them
+    /// did; `None` when none runs, as one that starts later reads what there is by then.
+    fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+        None
     }
     /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
     /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
@@ -958,6 +965,12 @@ impl LazyEngine {
         }
     }
 
+    /// Has every engine that runs take up what changed about the packages
+    /// ([`EngineActivatorPort::load_packages`]).
+    pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+        self.activator.load_packages(builtin)
+    }
+
     /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;
     /// the next request that finds it idle replaces it. One that nothing needs ends now, with the processes it
     /// runs inside that fence.
@@ -1444,7 +1457,7 @@ impl LazyEngine {
         &self,
         session: &SessionId,
         generation: EngineGeneration,
-    ) -> Option<Result<Vec<TurnPatch>, EngineReadError>> {
+    ) -> Option<Result<TurnPatches, EngineReadError>> {
         self.on_live_of(generation, "conversation.changes", |live| live.turn_changes(session))
     }
 
@@ -1891,6 +1904,23 @@ impl AutomationEnginePort for LazyAutomation {
         .unwrap_or_else(|_| Err(unanswered()))
     }
 
+    fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.call(|engine| {
+            let asked = engine.automation.ask(question);
+            if !matches!(asked, Err(MutationFailure::Definite { .. })) {
+                self.engine.turn_started_in(&question.staged.session_id, engine.generation);
+            }
+            asked
+        })
+        .unwrap_or_else(|_| Err(unanswered()))
+    }
+
+    /// Only the engine that has it takes it away; one that ended is not started for that.
+    fn remove(&self, staged: &StagedPromptRef) -> bool {
+        let demand = EngineDemand::automation(ActivationPolicy::OnEvent, ActivationReason::Recovery);
+        self.engine.with_engine_at_work(demand, |engine| engine.automation.remove(staged)).unwrap_or(false)
+    }
+
     fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
         self.call(|engine| {
             let steered = engine.automation.steer(staged);
@@ -1918,5 +1948,11 @@ impl AutomationEnginePort for LazyAutomation {
         self.engine
             .with_engine_at_work(demand, |engine| engine.automation.probe(staged))
             .unwrap_or(StagedProbe::Unreachable { cause: AmbiguousCause::Transport })
+    }
+
+    /// Read from the engine that just said how the run ended, and from no other.
+    fn report_text(&self, staged: &StagedPromptRef, report: &PreviewResourceRef) -> Option<String> {
+        let demand = EngineDemand::automation(ActivationPolicy::OnEvent, ActivationReason::Recovery);
+        self.engine.with_engine_at_work(demand, |engine| engine.automation.report_text(staged, report)).ok()?
     }
 }

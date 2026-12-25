@@ -8,12 +8,13 @@ pub use codepuppy_account::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, base64url, code_challenge,
 };
 use codepuppy_account::{
-    AccountOverview, ActivePlan, AuthState, Edition, EndpointKey, MembershipState, ProcessEndpointOverrides,
-    Snapshot as AccountSnapshot,
+    AccountOverview, ActivePlan, AuthState, Edition, EndpointKey, EnvSecretName, EnvironmentKey, MembershipState,
+    ProcessEndpointOverrides, Snapshot as AccountSnapshot,
 };
 use codepuppy_cloud::{LedgerAmount, LedgerKind, LedgerTransaction, SpendSource, daily_spend, spend_sources};
-use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_models::AccountFacts;
+use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
+use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
 use codepuppy_ui::{ChoiceLabel, Locale, Message, format_change, format_money, grouped, yuan};
 use feature_account::menu::{MenuSummary, TrendView};
 use feature_account::{
@@ -282,6 +283,15 @@ pub fn process_endpoints(read: impl Fn(&str) -> Option<String>) -> ProcessEndpoi
         cloud: pin(EndpointKey::Cloud),
         mcp: pin(EndpointKey::Mcp),
     }
+}
+
+/// The names the keys of the built-in providers have in the environment, with what `read` finds under them.
+pub fn environment_keys(read: impl Fn(&str) -> Option<String>) -> Vec<EnvironmentKey> {
+    let named = |adapter: &ByokAdapter| {
+        let (provider, name) = (ProviderId::new(adapter.id).ok()?, EnvSecretName::parse(adapter.key_env).ok()?);
+        Some(EnvironmentKey { provider, name, exported: read(adapter.key_env).map(Redacted::new) })
+    };
+    BYOK_ADAPTERS.iter().filter_map(named).collect()
 }
 
 #[cfg(test)]

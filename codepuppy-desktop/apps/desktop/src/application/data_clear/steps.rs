@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_engine::EngineConnectionHandle;
 use codepuppy_platform::{RootOwnership, WalletOwner};
-use codepuppy_workspace::WipeAuthorization;
+use codepuppy_workspace::{ClearAbortReason, WipeAuthorization};
 
 use super::{CLEAR_RECHECK, CLEAR_WITHIN, ClearReceipt, ClearTicket, StepEnded, Wipe};
+use crate::application::automation_wakes::ScheduledWakes;
 use crate::application::extensions_host::ExtensionsLook;
 use crate::application::models::StoredCustomProviders;
 use crate::application::sidecar_answers::ShutAnswers;
@@ -119,7 +120,8 @@ impl Wipe {
         if let Some(subsystem) = runs {
             let ended = if signed_out.is_some() {
                 let extensions = root.look();
-                StepEnded::Forgotten(Forgotten { account: false, connectors: false, wallets: false, extensions })
+                let kept = Forgotten { account: false, connectors: false, wallets: false, extensions };
+                StepEnded::Forgotten(Box::new(kept))
             } else {
                 StepEnded::Kept { subsystem, domains: self.again.then(|| root.read()) }
             };
@@ -132,12 +134,12 @@ impl Wipe {
                 root.reopen_ledger(root.packages.unopened());
                 StepEnded::Wiped { credentials_gone, emptied: root.empty(leave) }
             }
-            leave => StepEnded::Forgotten(Forgotten {
+            leave => StepEnded::Forgotten(Box::new(Forgotten {
                 account: credentials_gone,
                 connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
                 wallets: root.forget_wallets(),
                 extensions: root.look(),
-            }),
+            })),
         };
         ClearReceipt { ticket: self.ticket, ended }
     }
@@ -216,8 +218,8 @@ pub(super) struct ClearedDomains {
 
 /// What became of the data root a clear emptied.
 pub(super) struct Emptied {
-    /// Whether nothing is left in it.
-    pub(super) removed: bool,
+    /// Whether nothing is left in it, nor of it in the system.
+    pub(super) removed: Result<(), ClearAbortReason>,
     pub(super) domains: Box<ClearedDomains>,
 }
 
@@ -240,6 +242,8 @@ pub(super) struct ClearedRoot {
     pub(super) packages: PackagesLedgerSource,
     pub(super) runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub(super) automations: Arc<Mutex<AutomationHost>>,
+    /// The jobs the system starts the application by.
+    pub(super) wakes: Option<ScheduledWakes>,
     pub(super) cloud: Arc<CloudHost>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) diagnostics: Arc<RuntimeDiagnostics>,
@@ -311,9 +315,16 @@ impl ClearedRoot {
         if let Some(egress) = &self.egress {
             egress.reset();
         }
+        // First what would start the application again: should this process end in between, the next start
+        // registers it for what is still there.
+        let wakes_gone = self.wakes.as_ref().is_none_or(ScheduledWakes::clear);
         let wallets_gone = self.forget_wallets();
-        let is_empty = self.diagnostics.while_nothing_is_written(|| self.wiper.wipe(authorization)).is_ok();
-        Emptied { removed: wallets_gone && is_empty, domains: self.read() }
+        let removed = match self.diagnostics.while_nothing_is_written(|| self.wiper.wipe(authorization)) {
+            Ok(_) if !wakes_gone => Err(ClearAbortReason::WakesLeft),
+            Ok(_) if wallets_gone => Ok(()),
+            _ => Err(ClearAbortReason::WipeFailed),
+        };
+        Emptied { removed, domains: self.read() }
     }
 
     /// Reads every domain from what is there now.

@@ -195,5 +195,9 @@ use_cases! {
     /// Changes a chat of the sidebar, or takes in how the windows were arranged.
     Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
     Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
+    /// A site was taken back.
+    Sites(SitesScope, SitesWindow, SitesEffect): sites, sites_effect;
+    /// The rules of the tools were changed.
+    ToolRules(ToolRulesScope, ToolRulesWindow, ToolRulesEffect): tool_rules, tool_rules_effect;
     DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
 }

@@ -127,6 +127,10 @@ impl EngineEgress {
         let fence = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
         self.advance(fence).ok_or_else(superseded)?;
         let Some(listener) = self.listener() else { return Ok(None) };
+        if let Some(desk) = listener.desk() {
+            // Nothing runs in this one yet.
+            desk.set_pass_basis(start.generation, None);
+        }
         let unavailable = || StartFailure::clean("engine-egress-unavailable");
         let port = listener.listen(&self.engine, fence).map_err(|NotListening| unavailable())?;
         let minted = self.engine.mint_engine_lease(fence).map_err(|error| match error {
@@ -142,7 +146,7 @@ impl EngineEgress {
     /// before the data root is emptied. Not from a frame.
     pub fn reset(&self) {
         if let Some(desk) = self.desk() {
-            desk.set_pass_basis(None);
+            desk.set_pass_basis(self.engine.current_fence().engine_generation, None);
             // A document that cannot be read allowed nothing.
             for record in desk.sites().unwrap_or_default() {
                 desk.forget_site(&record.site).ok();

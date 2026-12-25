@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 
 const VERSION: u32 = 1;
 
+/// The workspace of the rules that count wherever a folder has none of its own (`USER_GLOBAL_WORKSPACE`).
+pub const EVERYWHERE: &str = "user-global";
+
 /// Why a document cannot be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ToolPolicyError {
@@ -55,6 +58,10 @@ impl ToolPolicyPartition {
             return Err(ToolPolicyError::UnnamedPartition);
         }
         Ok(Self { account, workspace })
+    }
+
+    pub fn workspace(&self) -> &str {
+        &self.workspace
     }
 
     /// The name of its file, which tells neither (`policyFilePath`).
@@ -131,6 +138,27 @@ impl TryFrom<RecordParts> for ToolPolicyRecord {
             return Err(ToolPolicyError::InvalidRecord);
         }
         Ok(Self { selector, state, binding_digest })
+    }
+}
+
+impl ToolPolicyRecord {
+    /// The choice of `state` for what `selector` names. `digest` is what the user saw of a service or a tool; it
+    /// is only kept where the choice lets that through.
+    pub fn new(
+        selector: ToolPolicySelector,
+        state: ToolPolicyState,
+        digest: Option<String>,
+    ) -> Result<Self, ToolPolicyError> {
+        let binding_digest = digest.filter(|_| state == ToolPolicyState::Enabled);
+        RecordParts { selector, state, binding_digest }.try_into()
+    }
+
+    pub const fn selector(&self) -> &ToolPolicySelector {
+        &self.selector
+    }
+
+    pub const fn state(&self) -> ToolPolicyState {
+        self.state
     }
 }
 

@@ -36,12 +36,14 @@ mod files;
 pub(crate) mod history;
 mod offers;
 mod records;
+mod tool_rules;
 
 pub use self::connectors::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;
+pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

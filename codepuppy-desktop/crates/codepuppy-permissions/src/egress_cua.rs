@@ -147,6 +147,7 @@ pub struct EgressPass {
     pub destination: EgressDestination,
     pub basis: PassBasis,
     pub fence: EpochFence,
+    pub issued_at: UtcTimestamp,
     pub expires_at: UtcTimestamp,
 }
 
@@ -290,6 +291,7 @@ impl EgressPolicy {
             destination: destination.clone(),
             basis,
             fence: self.fence.clone(),
+            issued_at: clock.now_utc(),
             expires_at: self.expiry(clock),
         };
         self.passes.insert(lease, pass.clone());

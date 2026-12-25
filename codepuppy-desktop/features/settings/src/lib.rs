@@ -7,16 +7,18 @@
 //! new chats stands on the page of the models: [`new_chat`].
 #![forbid(unsafe_code)]
 
+pub mod allowed;
 mod full;
 pub mod new_chat;
 mod sections;
+pub mod tool_rules;
 
 pub use full::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, FeatureAction, MemoryCandidateView,
     MemoryProjectionStatus, MemoryProjectionView, SavedRuleView, SettingsTextField, ViewProps, intent_action, view,
 };
 pub use sections::{
-    AlertKind, EndpointKind, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, SAVED_RULES, SettingsSectionTab,
+    AlertKind, EndpointKind, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, SettingsSectionTab,
 };
 
 /// Font sizes offered by the page: every size the document accepts.

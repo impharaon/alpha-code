@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
 use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_ui::Message;
+use codepuppy_permissions::protected::ClosedProject;
+use codepuppy_ui::components::{Badge, Glyph, Stack, Tooltip};
+use codepuppy_ui::{IconName, Message, Node, nodes};
 use codepuppy_workspace::{
     DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError, GitHunk,
     GitLineKind, IdentityError, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
@@ -17,6 +19,7 @@ use feature_workspace::{
 };
 
 use crate::application::{FolderLook, WorkspaceFacts, WorkspaceWindow};
+use crate::composition::engine::ProjectOpened;
 
 /// Why something of an open folder did not work, in words that name what to do next.
 pub const fn error_message(error: &DomainError) -> Message {
@@ -45,6 +48,27 @@ pub const fn error_message(error: &DomainError) -> Message {
         | DomainError::DuplicateLease
         | DomainError::ForeignLeaseOwner => Message::AppItemChanged,
     }
+}
+
+/// Why the engine does not write in a folder the user opened, if it does not. One that is not there is not
+/// called closed: the page of the folder says that.
+pub const fn read_only(opened: ProjectOpened) -> Option<Message> {
+    match opened {
+        ProjectOpened::Opened | ProjectOpened::Missing => None,
+        ProjectOpened::Closed(ClosedProject::HomeOrData) => Some(Message::WorkspaceReadOnlyHome),
+        ProjectOpened::Closed(ClosedProject::Configuration) => Some(Message::WorkspaceReadOnlyConfiguration),
+        ProjectOpened::Refused | ProjectOpened::Unconfirmed => Some(Message::WorkspaceReadOnlyNotNow),
+    }
+}
+
+/// Key of the mark that says that the folder of a chat is not written.
+pub const READ_ONLY_KEY: &str = "workspace/read-only";
+
+/// The mark of a folder nothing is written in, which says `why` to whoever points at it.
+pub fn read_only_mark(why: Message) -> Node {
+    let lock = Glyph::new("workspace/read-only:mark", IconName::Lock).size(12);
+    let words = Badge::new("workspace/read-only:words", Message::WorkspaceReadOnly);
+    Tooltip::new(Stack::row(READ_ONLY_KEY).gap(4).children(nodes![lock, words]), why).into()
 }
 
 const fn file_message(error: FileError) -> Message {

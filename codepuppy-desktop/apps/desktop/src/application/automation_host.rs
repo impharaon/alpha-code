@@ -36,7 +36,7 @@ use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::{RootOwnership, WakeDetector};
 use feature_automation::TaskField;
 
-use crate::composition::engine::{DirectoryOpened, EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
+use crate::composition::engine::{EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine, ProjectOpened};
 use crate::composition::local::FENCE_REVISION;
 use crate::runtime::{IdleBlocker, ResourceKey};
 
@@ -256,9 +256,7 @@ impl UnattendedList<'_> {
 fn open_projects(ports: &EngineRuntimePorts, runs: &[UnattendedRun]) -> bool {
     let projects: BTreeSet<&CanonicalDirectory> =
         runs.iter().filter_map(|run| run.workspace_directory.as_ref()).collect();
-    projects
-        .into_iter()
-        .all(|project| ports.live.open_directory(project, FENCE_REVISION) != DirectoryOpened::Unconfirmed)
+    projects.into_iter().all(|project| ports.live.open_project(project, FENCE_REVISION) != ProjectOpened::Unconfirmed)
 }
 
 impl UnattendedRunsPort for UnattendedList<'_> {

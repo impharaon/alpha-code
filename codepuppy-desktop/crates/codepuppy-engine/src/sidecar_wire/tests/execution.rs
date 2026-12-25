@@ -1,5 +1,8 @@
 //! The fence, the credentials and the calls that leave the fence, against the parsers of the sidecar.
 
+use codepuppy_contracts::entities::SessionId;
+use codepuppy_permissions::egress_documents::EgressSessionRef;
+use codepuppy_permissions::network_activity::{RunningWork, WorkReport};
 use codepuppy_permissions::unfence::UnfenceRefusal;
 
 use super::*;
@@ -157,16 +160,24 @@ fn a_report_of_what_may_connect_names_its_sessions_and_is_confirmed_by_its_numbe
     call.as_object_mut().unwrap().extend([("messageID".into(), json!("msg_1")), ("callID".into(), json!("call_1"))]);
     let tool = json!({ "kind": "tool", "invocationID": "i", "ref": call, "tool": "shell" });
     let shell = json!({ "kind": "shell", "session": session, "shellID": "s" });
-    let named =
-        |count| vec![EngineSessionRef { generation: 1, session_id: "ses_1".into(), directory: "/w".into() }; count];
+    let of = || EgressSessionRef {
+        generation: 1,
+        session: SessionId::new("ses_1").unwrap(),
+        directory: CanonicalDirectory::new("/w").unwrap(),
+    };
+    let called = || RunningWork::Tool { invocation: "i".to_owned(), session: of() };
+    let runs = || RunningWork::Shell { shell: "s".to_owned(), session: of() };
 
     let one = json!({ "type": "codepuppy.network.activity", "id": 7, "seq": 3, "op": "enter", "activity": tool });
-    let report = NetworkActivityReport { seq: 3, sessions: named(1) };
+    let report = NetworkActivityReport { seq: 3, work: WorkReport::Began(called()) };
     assert_eq!(taken("codepuppy.network.activity", one.clone()), Ok(SidecarInbound::NetworkActivity(report)));
+    let over = json!({ "type": "codepuppy.network.activity", "id": 7, "seq": 3, "op": "leave", "activity": shell });
+    let report = NetworkActivityReport { seq: 3, work: WorkReport::Ended(runs()) };
+    assert_eq!(taken("codepuppy.network.activity", over), Ok(SidecarInbound::NetworkActivity(report)));
     let all = json!({
         "type": "codepuppy.network.snapshot", "id": 7, "generation": 1, "seq": 4, "activities": [tool, shell],
     });
-    let report = NetworkActivityReport { seq: 4, sessions: named(2) };
+    let report = NetworkActivityReport { seq: 4, work: WorkReport::All(vec![called(), runs()]) };
     assert_eq!(
         taken("codepuppy.network.snapshot", json!({ "message": all })),
         Ok(SidecarInbound::NetworkActivity(report))

@@ -982,7 +982,7 @@ mod tests {
     use crate::composition::StartOrder;
     use crate::composition::engine::{
         DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts,
-        EngineSite, EngineStart,
+        EngineSite, EngineStart, ProjectOpened,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1084,8 +1084,8 @@ mod tests {
         works_for: Mutex<BTreeMap<SessionId, SessionId>>,
         /// The folders opened in the fence, and how many prompts were staged before each.
         opened: Mutex<Vec<(String, usize)>>,
-        /// What becomes of the next of them; the ones after are open.
-        fence: Mutex<VecDeque<DirectoryOpened>>,
+        /// What becomes of them; they are open unless it says otherwise.
+        fence: Mutex<Option<DirectoryOpened>>,
         /// The questions that wait, each with the folder it is asked in, and those that were taken back.
         questions: Mutex<Vec<(CanonicalDirectory, EngineElicitation)>>,
         taken_back: Mutex<Vec<String>>,
@@ -1334,7 +1334,11 @@ mod tests {
             let staged = self.0.inbox.stages.load(Ordering::SeqCst);
             let opened = directories.iter().map(|directory| (directory.as_str().to_owned(), staged));
             self.0.inbox.opened.lock().unwrap().extend(opened);
-            self.0.inbox.fence.lock().unwrap().pop_front().unwrap_or(DirectoryOpened::Opened)
+            self.0.inbox.fence.lock().unwrap().unwrap_or(DirectoryOpened::Opened)
+        }
+
+        fn open_project(&self, project: &CanonicalDirectory, limit: Duration) -> ProjectOpened {
+            self.open_directory(project, limit).into()
         }
 
         fn extension_active(&self) -> bool {
@@ -2659,7 +2663,9 @@ mod tests {
         let opened = world.inbox().opened.lock().unwrap().clone();
         assert_eq!(*world.inbox().projects.lock().unwrap(), [Some(project.clone())]);
         assert_eq!(opened.first(), Some(&(project.as_str().to_owned(), 0)), "before anything of the run was sent");
-        assert!(opened.iter().all(|(folder, _)| folder == project.as_str()), "{opened:?}");
+        let shown = host.chat(window).unwrap().directory;
+        let is_meant = |folder: &str| folder == project.as_str() || folder == shown.as_str();
+        assert!(opened.iter().all(|(folder, _)| is_meant(folder)), "{opened:?}");
 
         let run = only_run(&host).staged.session_id;
         let form = format!(r#"{{ "id": "frm_1", "sessionID": "{}", "title": "?", "fields": [] }}"#, run.as_str());
@@ -2684,13 +2690,13 @@ mod tests {
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
         rest(&host);
-        let answers = [DirectoryOpened::Unconfirmed, DirectoryOpened::Refused];
-        world.inbox().fence.lock().unwrap().extend(answers);
+        *world.inbox().fence.lock().unwrap() = Some(DirectoryOpened::Unconfirmed);
         world.clock.advance_millis(HOUR);
         drive(&host, "the refusal", |host| host.job_error(window).is_some());
         rest(&host);
         assert_eq!((runs(&host).len(), world.inbox().counts()), (0, (0, 0, 0)));
 
+        *world.inbox().fence.lock().unwrap() = Some(DirectoryOpened::Refused);
         world.pass(RETRY_AFTER);
         drive(&host, "the run", runs_now);
         assert_eq!((runs(&host).len(), world.inbox().counts()), (1, (1, 1, 1)), "the slot was still due");

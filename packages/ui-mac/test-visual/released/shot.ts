@@ -41,6 +41,12 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 设置里的一节,从开着的对话过去:这一节说的是那个文件夹。 */
+const ofTheFolder = (go: (view: Page) => Promise<unknown>) => async (view: Page) => {
+  await openChat(view)
+  await go(view)
+}
+
 /** 设置里的一节,滚到最下面。 */
 const toTheEnd = (name: string) => async (view: Page) => {
   await section(name)(view)
@@ -75,6 +81,8 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "model-picker": { go: (view) => view.getByRole("button", { name: "DeepSeek V4 Flash" }).first().click(), sees: ["DeepSeek V4 Pro"] },
   approval: { go: openChat, sees: ["ls -la", "始终允许"] },
   settings: { go: button("设置"), sees: ["语言"] },
+  "settings-tools": { go: ofTheFolder(section("工具与网络")), sees: ["运行命令", "weekly-report"] },
+  "settings-sites": { go: ofTheFolder(toTheEnd("工具与网络")), sees: ["git status", "pypi.org:443"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   "account-signed-out": { go: section("账户与用量"), sees: ["登录后可以查看账户与用量"] },
   "account-used-up": { go: section("账户与用量"), sees: ["账单", "17:00"] },

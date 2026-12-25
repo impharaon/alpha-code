@@ -14,10 +14,8 @@ use codepuppy_ui::{
 };
 
 use super::*;
-use crate::{DocumentHealth, NO_OS_SANDBOX, SAVED_RULES};
-
-/// The hint beside the folders that were allowed for good.
-const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
+use crate::tool_rules::tests::{rules, view as tools};
+use crate::{DocumentHealth, NO_OS_SANDBOX};
 
 fn settings() -> CodePuppySettings {
     let mut ui = CodePuppySettings::default();
@@ -63,10 +61,6 @@ fn inverted() -> CodePuppySettings {
     ui
 }
 
-fn rule(action: &str, resource: &str) -> SavedRuleView {
-    SavedRuleView { action: action.to_owned(), resource: resource.to_owned() }
-}
-
 fn props(section: SettingsSectionTab) -> ViewProps {
     let ui = settings();
     let shortcuts = ShortcutReport::new(&ui.keybinds, KeyPlatform::Mac);
@@ -88,7 +82,9 @@ fn props(section: SettingsSectionTab) -> ViewProps {
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
             problem: None,
         }),
-        saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
+        tools: ToolsView::default(),
+        allowed: AllowedView::default(),
+        sites: None,
         os_sandbox: false,
         keychain: false,
         clearing: false,
@@ -217,6 +213,8 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::ResetEndpoints
         | A::SaveCapability(_)
         | A::RevokeRule(_)
+        | A::RevokeSite(_)
+        | A::Tools(_)
         | A::ClearCredentials
         | A::ClearData
         | A::Repair => return None,
@@ -675,7 +673,7 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         assert_eq!(tree.component::<Segmented>("settings/theme").unwrap().chosen, Some(1));
         props.section = SettingsSectionTab::Tools;
         let tree = view(&props);
-        assert!(tree.find(SAVED_RULES).is_some(), "what was allowed can be taken back all the same");
+        assert!(tree.find("settings/allowed").is_some(), "what was allowed can be taken back all the same");
         assert!(tree.find("settings/capability-text").is_some());
         props.section = SettingsSectionTab::Appearance;
         let tree = view(&props);
@@ -858,6 +856,7 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
     assert_eq!((save(&props), props.editable(SettingsTextField::Capability)), (None, false));
 }
 
+/// With names that are too long for the page. A table of them scrolls in its own frame.
 #[test]
 fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
     for tab in SettingsSectionTab::ALL {
@@ -870,6 +869,11 @@ fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
             reason: Message::SettingsCapabilityBroken,
             file: format!("/Users/someone{}/capability", "/a folder with a long name".repeat(9)),
         });
+        let mut rules = rules();
+        rules.groups[0].row.title = "cloud_video_understand_with_a_name_that_goes_on_and_on".repeat(3).into();
+        rules.groups[0].row.failed = Some(Message::SettingsToolsNotSaved);
+        rules.groups[0].row.confirm = Some([Message::SettingsToolsConfirm, Message::SettingsFolderRuleHint]);
+        props.tools = ToolsView { project: Some("weekly-report".repeat(9)), ..tools(rules) };
         for locale in [Locale::ZhCn, Locale::EnUs] {
             for font_size in [8, 14, 72] {
                 let rt = runtime_at(view(&props), locale, font_size);
@@ -930,30 +934,6 @@ fn the_permissions_section_has_no_switch_that_approves_everything() {
         assert_eq!(switches.count(), 0);
         assert_eq!(intent_action(&props, UiIntent::Command("settings.auto-approve")), None);
     }
-}
-
-#[test]
-fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_back() {
-    let mut props = props(SettingsSectionTab::Tools);
-    props.saved_rules.extend([rule("shell", "git *"), rule("edit", "*"), rule("webfetch", "https://a.test/*")]);
-    let tree = view(&props);
-    let Some(Node::ActionList { entries, buttons, enabled: true, .. }) = tree.find(SAVED_RULES) else {
-        panic!("no rules")
-    };
-    assert_eq!(entries, &["cargo test", "/Users/a/图", "git", "edit", "webfetch · https://a.test/*"]);
-    assert_eq!(buttons.len(), 1);
-    let hint = |props: &ViewProps| view(props).find(FOLDER_RULE_HINT).cloned();
-    let from_when = Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() };
-    assert_eq!(hint(&props), Some(from_when), "a folder is not closed to the turn that runs");
-    let revoke = |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: SAVED_RULES, index });
-    for (index, saved) in props.saved_rules.iter().enumerate() {
-        assert_eq!(revoke(&props, index), Some(FeatureAction::RevokeRule(saved.clone())));
-    }
-    assert_eq!(revoke(&props, props.saved_rules.len()), None);
-    props.saved_rules.retain(|rule| rule.action != "external_directory");
-    assert_eq!(hint(&props), None, "anything else counts from the next call on");
-    props.saved_rules.clear();
-    assert!(view(&props).find(SAVED_RULES).is_none());
 }
 
 #[test]

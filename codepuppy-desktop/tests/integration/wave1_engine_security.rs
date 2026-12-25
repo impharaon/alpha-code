@@ -755,10 +755,12 @@ mod approvals {
         DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, ProxyFence,
     };
     use codepuppy_storage::PolicyDocument;
+    use codepuppy_ui::components::Text;
     use codepuppy_ui::host::Runtime;
-    use codepuppy_ui::{Locale, approval_part_key};
+    use codepuppy_ui::{ChoiceLabel, Locale, approval_part_key, list_item_key};
     use feature_account::FeatureAction as AccountAction;
     use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
+    use feature_settings::allowed::SITES;
 
     use crate::fixtures::{CountingSecrets, browser_sign_in, grant, sealed_composition, signed_out_config};
     use crate::production::poll_until;
@@ -1164,6 +1166,89 @@ mod approvals {
         assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"v\":1,\"sites\":[]}\n");
     }
 
+    #[track_caller]
+    fn until(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+        for _ in 0..500 {
+            refresh(rt);
+            if done(rt) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} did not happen");
+    }
+
+    /// The sites the page of `rt` lists, in its order.
+    fn listed_sites(rt: &Runtime<WindowShell>) -> Vec<String> {
+        let page = host_of(rt).page(rt.state.window()).unwrap();
+        let sites = (0..).map_while(|at| page.component::<Text>(&list_item_key("settings/site", at)));
+        let words = |site: &Text| match &site.words {
+            ChoiceLabel::Text(site) => site.clone(),
+            ChoiceLabel::Message(words) => panic!("{words}"),
+        };
+        sites.map(words).collect()
+    }
+
+    /// The page lists what is allowed for good and what is allowed until the engine ends. The button of a row
+    /// ends the connections of that site alone, and the next one is asked about.
+    #[test]
+    fn a_site_is_taken_back_on_the_page_and_its_connection_ends_at_once() {
+        const ONCE: &str = "once.example.com:443";
+        let root = TempRoot::new("c5-site-page", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let engine = Engine::new(&composition, world.clock.clone());
+        host.serve_egress(Arc::clone(&engine.desk));
+        let mut rt = chat(&host, "ses_page");
+        let mut settings = runtime(host.open_window(Surface::Settings), false);
+        press(&mut settings, "settings/tab-tools");
+        assert_eq!(listed_sites(&settings), [""; 0]);
+
+        let mut open = |site: &str, answer: &str| {
+            let mut client = engine.connect(site);
+            poll_until(&host, "the card", |host| !pending(host).is_empty());
+            refresh(&mut rt);
+            press(&mut rt, &card(answer));
+            let far = engine.tunnelled(&mut client);
+            world.clock.advance_millis(60_000);
+            (client, far)
+        };
+        let (mut always, mut far_always) = open(SITE, "allow-always");
+        let (mut once, mut far_once) = open(ONCE, "allow-once");
+        let shows = |sites: &'static [&'static str]| move |rt: &Runtime<WindowShell>| listed_sites(rt) == sites;
+        until(&mut settings, "both sites, the newest first", shows(&[ONCE, "docs.example.com"]));
+
+        press(&mut settings, &list_item_key(SITES, 1));
+        assert!(closed(&mut always) && closed(&mut far_always));
+        until(&mut settings, "the other site", shows(&[ONCE]));
+        assert!(names(&engine).is_empty(), "and it is off the disk");
+        once.write_all(b"more").unwrap();
+        far_once.read_exact(&mut [0; 4]).unwrap();
+        press(&mut settings, &list_item_key(SITES, 0));
+        assert!(closed(&mut once) && closed(&mut far_once));
+        until(&mut settings, "no site", shows(&[]));
+
+        // What cannot be written down counts no more all the same, and the page says that it would again.
+        let (mut always, _far) = open(SITE, "allow-always");
+        until(&mut settings, "the site", shows(&["docs.example.com"]));
+        let path = composition.policy.path(PolicyDocument::EgressSites);
+        let may = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path.parent().unwrap(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        may(0o500);
+        press(&mut settings, &list_item_key(SITES, 0));
+        assert!(closed(&mut always));
+        until(&mut settings, "what became of it", |rt| element(rt, "settings/sites-failed").is_some());
+        may(0o700);
+        let kept = || std::fs::read_to_string(path).unwrap();
+        assert!(names(&engine).is_empty() && kept().contains("docs.example.com"), "{}", kept());
+        press(&mut settings, "settings/sites-failed:retry");
+        until(&mut settings, "the end of it", |rt| element(rt, "settings/sites-failed").is_none());
+        assert!(!kept().contains("docs.example.com") && listed_sites(&settings).is_empty(), "{}", kept());
+    }
+
     #[test]
     fn a_connection_the_permission_mode_lets_through_is_recorded_without_a_card() {
         let root = TempRoot::new("c5-passes", BuildChannel::Dev);
@@ -1173,7 +1258,7 @@ mod approvals {
         let log = composition.policy.path(PolicyDocument::EgressPasses);
         let work = EgressSessionRef { generation: 1, session: session("ses_mode"), directory: workspace() };
         let basis = EgressPassBasis::new(vec![EgressPassSession { session: work, tier: EgressPassTier::Allow }], 4);
-        engine.desk.set_pass_basis(basis);
+        engine.desk.set_pass_basis(EngineGeneration::new(1), basis);
 
         // A log that cannot be read is left alone and holds no connection up; what it misses is
         // written once it can be.
@@ -1192,7 +1277,7 @@ mod approvals {
         assert!(engine.desk.held().is_empty());
 
         // Without the mode the user is asked again.
-        engine.desk.set_pass_basis(None);
+        engine.desk.set_pass_basis(EngineGeneration::new(1), None);
         let _client = engine.connect("two.example.com:443");
         for _ in 0..500 {
             if !engine.desk.held().is_empty() {
@@ -2199,14 +2284,19 @@ mod launch_inputs {
             codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
             codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
             codepuppy_contracts::runtime::RuntimeState,
+            codepuppy_desktop::Place,
+            codepuppy_desktop::bindings::workspace::READ_ONLY_KEY,
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
             codepuppy_session::timeline::ExecutionStatus,
+            codepuppy_ui::components::{Text, Tooltip},
             codepuppy_ui::host::Runtime,
-            codepuppy_ui::{Node, UiIntent},
+            codepuppy_ui::{ChoiceLabel, Message, UiIntent, list_item_key},
             feature_conversation::ApprovalAnswer,
             feature_models::FeatureAction as ModelsAction,
+            feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT},
             feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab},
+            feature_workspace::FeatureAction as WorkspaceAction,
         };
 
         use super::*;
@@ -2881,6 +2971,29 @@ mod launch_inputs {
                 self.reaches_engine(count);
             }
 
+            /// The user opens `folder` as a project in the window.
+            fn enters(&self, folder: &CanonicalDirectory) {
+                let path = folder.as_str().to_owned();
+                self.host.workspace_action(self.window, WorkspaceAction::OpenDirectory { path }).unwrap();
+                let is_there = |host: &DesktopHost| {
+                    host.chat(self.window).unwrap().directory == *folder && host.pending_background_jobs() == 0
+                };
+                poll_until(&self.host, "the project", is_there);
+                // The engine hears of it with the next poll.
+                self.host.poll_background();
+                self.host.flush_background();
+            }
+
+            /// Why nothing is written in the folder of the window, as its title bar says.
+            fn is_read_only_because(&self) -> Option<Message> {
+                let tools = self.host.place(self.window, Place::Tools)?;
+                let mark = tools.component::<Tooltip>(&format!("{READ_ONLY_KEY}:tip"))?;
+                match mark.words {
+                    ChoiceLabel::Message(why) => Message::from_key(why),
+                    ChoiceLabel::Text(_) => None,
+                }
+            }
+
             /// The engine ends by itself.
             fn engine_ends(&self, bench: &Bench) {
                 self.extension.say(&json!({ "method": "GET", "path": "/test/exit" }));
@@ -2932,7 +3045,7 @@ mod launch_inputs {
                 self.host.settings_action(page, permissions).unwrap();
                 self.host.flush_background();
                 assert_eq!(self.listed(page), [folder.as_str()]);
-                let taken_back = UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
+                let taken_back = UiIntent::Choose { listbox: ALLOWED, index: 0 };
                 self.host.settings_intent(page, taken_back).unwrap();
                 self.host.flush_background();
                 assert_eq!((self.listed(page), self.host.job_error(page)), (Vec::new(), None));
@@ -2967,10 +3080,13 @@ mod launch_inputs {
 
             /// What the page of the permissions lists.
             fn listed(&self, page: WindowId) -> Vec<String> {
-                match self.host.page(page).unwrap().find(feature_settings::SAVED_RULES) {
-                    Some(Node::ActionList { entries, .. }) => entries.clone(),
-                    _ => Vec::new(),
-                }
+                let shown = self.host.page(page).unwrap();
+                let rules = (0..).map_while(|at| shown.component::<Text>(&list_item_key(ALLOWED_CONTENT, at)));
+                let words = rules.map(|rule| match &rule.words {
+                    ChoiceLabel::Text(rule) => rule.clone(),
+                    ChoiceLabel::Message(words) => panic!("{words}"),
+                });
+                words.collect()
             }
         }
 
@@ -3026,6 +3142,41 @@ mod launch_inputs {
             chat.sends_to_engine(2);
             assert!(!chat.writes_in(&opened), "the user is asked again");
             assert!(!on_disk(&bench).contains(opened.as_str()), "{}", on_disk(&bench));
+        }
+
+        /// BR-03 of the write fence: a project is written from the moment the user opens it, by the engine that
+        /// runs as by the next one, and nobody is asked. What the application keeps is none, and the window says so.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_project_is_written_from_the_moment_the_user_opens_it_unless_the_application_keeps_it() {
+            if !has_sandboxes() {
+                return;
+            }
+            let (bench, outside) = (Bench::installed("a7-project", true), Outside::new(CountingEngine::managed()));
+            let chat = Asking::new(&bench, &outside);
+            let folders = Folders::of("a7-project");
+            let (first, second) = (folders.make("first"), folders.make("second"));
+            let (said, revisions) = (on_disk(&bench), || chat.extension.heard("fence-revision").len());
+            assert!(!chat.writes_in(&first), "nobody opened it yet");
+            chat.enters(&first);
+            assert!(chat.writes_in(&first), "the engine that was warmed up has it");
+            assert!(!chat.writes_in(&second));
+
+            let before = revisions();
+            chat.sends_to_engine(1);
+            assert!(chat.writes_in(&first), "so has the next one");
+            assert_eq!(revisions(), before, "which starts with it");
+            chat.enters(&second);
+            assert!(chat.writes_in(&first) && chat.writes_in(&second));
+            chat.is_the_only_engine(1);
+            assert_eq!((revisions(), chat.is_read_only_because()), (before + 1, None));
+
+            let own = std::fs::canonicalize(bench.root.path.join("state")).unwrap();
+            chat.enters(&CanonicalDirectory::new(own.to_str().unwrap()).unwrap());
+            assert_eq!(chat.is_read_only_because(), Some(Message::WorkspaceReadOnlyHome));
+            assert_eq!((revisions(), on_disk(&bench)), (before + 1, said), "nothing was opened or written of it");
+            chat.enters(&first);
+            assert_eq!((revisions(), chat.is_read_only_because()), (before + 1, None));
         }
 
         /// "Always" is one rule of the account and the project. Every engine of that account starts with the

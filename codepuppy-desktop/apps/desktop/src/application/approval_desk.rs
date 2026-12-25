@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, CanonicalToolId, DecisionId,
-    IdError, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
+    EngineGeneration, IdError, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
@@ -39,8 +39,8 @@ use codepuppy_permissions::egress_cua::{
     InteractiveConfirmation, MAX_COMPUTER_USE_SESSION_MILLIS, ScreenSignal,
 };
 use codepuppy_permissions::egress_documents::{
-    EgressGrantRecord, EgressPassBasis, EgressPassRecord, EgressSite, EgressSiteKind, EgressSitesDocument,
-    append_passes,
+    EgressGrantRecord, EgressPassBasis, EgressPassRecord, EgressSite, EgressSiteKind, EgressSitesDocument, PassLines,
+    pass_lines,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::OpenPlace;
@@ -62,6 +62,8 @@ pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
+
+pub(crate) mod sites;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -984,8 +986,7 @@ pub struct HeldConnection {
 
 impl HeldConnection {
     fn title(&self) -> String {
-        let (host, port) = (self.destination.host(), self.destination.port());
-        if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+        sites::place(self.destination.host(), self.destination.port())
     }
 
     fn facts(&self) -> Result<ApprovalFacts, IdError> {
@@ -1031,11 +1032,19 @@ struct EgressState {
     /// `None` until the document was read, and while it cannot be.
     sites: Option<EgressSitesDocument>,
     questions: Vec<Question>,
+    /// The engine that said last whether connections pass without a question, and why they do.
+    vouching: Option<EngineGeneration>,
     basis: Option<EgressPassBasis>,
     /// Passes not on disk yet.
     unwritten: Vec<EgressPassRecord>,
+    /// Where the whole lines of the pass log end; `None` until it was read.
+    log_end: Option<usize>,
     passes: u64,
     approvals: u64,
+    /// Counts the changes of what the settings page lists.
+    revision: u64,
+    /// The last change of the sites did not reach the disk.
+    is_unsaved: bool,
 }
 
 /// The egress policy of this computer. It serves the engines' proxies on loopback ports, lets through
@@ -1133,6 +1142,7 @@ impl EgressState {
             }
         }
         self.sites = Some(sites);
+        self.revision += 1;
     }
 }
 
@@ -1195,7 +1205,11 @@ impl EgressDesk {
 
     fn save_sites(&self, sites: &EgressSitesDocument) -> Result<(), MutationFailure<StorageFailure>> {
         let bytes = sites.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        self.documents.commit(PolicyDocument::EgressSites, &bytes)
+        let saved = self.documents.commit(PolicyDocument::EgressSites, &bytes);
+        let mut state = lock(&self.state);
+        state.is_unsaved = saved.is_err();
+        state.revision += 1;
+        saved
     }
 
     /// The sites the user allowed for good. Reads the document the first time; not from a frame.
@@ -1251,6 +1265,7 @@ impl EgressDesk {
         });
         if approved && let Some(question) = state.questions.get_mut(index) {
             question.allowed = Some(true);
+            state.revision += 1;
             self.changed.notify_all();
         }
         approved
@@ -1265,12 +1280,16 @@ impl EgressDesk {
         self.changed.notify_all();
     }
 
-    /// Whether connections nobody allowed pass now, because every session at work runs in a permission
-    /// mode that lets them. Only public addresses are reached that way, and each is recorded. It
-    /// speaks for connections that open from now on.
-    pub fn set_pass_basis(&self, basis: Option<EgressPassBasis>) {
-        lock(&self.state).basis = basis;
-        self.changed.notify_all();
+    /// Whether connections nobody allowed pass now, because everything that runs in `engine` is of a tier that
+    /// does not ask. Only public addresses are reached that way, and each is recorded. It speaks for the
+    /// connections that open from now on and for those that are held. An engine that another took the place of
+    /// has no say any more.
+    pub fn set_pass_basis(&self, engine: EngineGeneration, basis: Option<EgressPassBasis>) {
+        let mut state = lock(&self.state);
+        if Some(engine) >= state.vouching {
+            (state.vouching, state.basis) = (Some(engine), basis);
+            self.changed.notify_all();
+        }
     }
 
     /// Closes every tunnel the policy no longer admits.
@@ -1350,17 +1369,38 @@ impl EgressDesk {
             state.unwritten.push(record);
         }
         let _writing = lock(&self.writing);
-        let records = lock(&self.state).unwritten.clone();
-        let log = match self.documents.read(PolicyDocument::EgressPasses) {
-            Ok(RawReadOutcome::Missing) => Vec::new(),
-            Ok(RawReadOutcome::Bytes(bytes)) => bytes,
-            Err(_) => return,
+        let (records, end) = {
+            let state = lock(&self.state);
+            (state.unwritten.clone(), state.log_end)
         };
-        let written = append_passes(&log, &records)
-            .is_ok_and(|bytes| self.documents.commit(PolicyDocument::EgressPasses, &bytes).is_ok());
-        if written {
-            lock(&self.state).unwritten.drain(..records.len());
+        if records.is_empty() {
+            // Whoever wrote before this took it along.
+            return;
         }
+        let written = self.log_passes(&records, end);
+        let mut state = lock(&self.state);
+        // After a failure it is read once more: it may hold half of a line, or be another one.
+        state.log_end = written.ok();
+        if state.log_end.is_some() {
+            state.unwritten.drain(..records.len());
+        }
+        state.revision += 1;
+    }
+
+    /// Adds `records` to the pass log, whose whole lines end at `end` where that is known. Returns where they
+    /// end then. A log that cannot be read is left as it is.
+    fn log_passes(&self, records: &[EgressPassRecord], end: Option<usize>) -> Result<usize, StorageFailure> {
+        let log = match end {
+            Some(_) => Vec::new(),
+            None => match self.documents.read(PolicyDocument::EgressPasses)? {
+                RawReadOutcome::Missing => Vec::new(),
+                RawReadOutcome::Bytes(bytes) => bytes,
+            },
+        };
+        let PassLines { end: whole, lines } = pass_lines(&log, records).map_err(|_| StorageFailure::Unreadable)?;
+        let end = end.unwrap_or(whole);
+        self.documents.append(PolicyDocument::EgressPasses, end, &lines)?;
+        Ok(end + lines.len())
     }
 }
 

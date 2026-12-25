@@ -22,8 +22,7 @@ pub use diagnostics::EndpointKind;
 pub use general::GeneralToggle;
 pub use memory::MEMORY_MAX_ITEMS;
 pub use notifications::AlertKind;
-pub(crate) use tools::FOLDER_RULE;
-pub use tools::{NO_OS_SANDBOX, SAVED_RULES};
+pub use tools::NO_OS_SANDBOX;
 
 use codepuppy_ui::{Message, Node, UiIntent};
 
@@ -125,6 +124,7 @@ impl SettingsSectionTab {
     pub(crate) fn head(self, props: &ViewProps) -> Vec<Node> {
         match self {
             Self::Keybinds => shortcuts::head(props),
+            Self::Tools => tools::head(props),
             _ => Vec::new(),
         }
     }

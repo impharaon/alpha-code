@@ -21,6 +21,7 @@ use feature_models::CustomProviderField;
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
+use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
@@ -83,6 +84,8 @@ impl PresentedPage {
 pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
     pub(crate) rules: Option<SavedRules>,
+    /// Whose rules of the tools it showed.
+    pub(crate) tools: Option<RulesOf>,
     pub props: feature_settings::ViewProps,
 }
 
@@ -180,6 +183,8 @@ pub(crate) enum PageTextField {
     ChatName,
     /// The search over everything.
     Palette,
+    /// The search of the tools in the settings.
+    ToolSearch,
 }
 
 impl PageTextField {
@@ -196,6 +201,7 @@ impl PageTextField {
             Self::Option { field, .. } => feature_customization::option_input(field),
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
+            Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
         }
     }
 
@@ -329,7 +335,9 @@ impl WindowState {
                 .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
             Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
                 .then_some((PageTextField::Import, self.parts.extensions().import_input())),
-            Surface::Settings | Surface::Account => None,
+            Surface::Settings => (key == feature_settings::tool_rules::TOOL_SEARCH)
+                .then_some((PageTextField::ToolSearch, self.parts.tool_rules().query())),
+            Surface::Account => None,
         }
     }
 

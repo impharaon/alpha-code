@@ -33,6 +33,7 @@ pub use connection::{
     ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, ConnectorTimeouts,
     DirectoryRefusal, DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections,
     EngineConnector, EngineReadError, EngineTraffic, LocalConnector, OpenError, SignInState, StopAuthority,
+    ToolRulesError, ToolRulesOf,
 };
 pub use instructions::{SessionCapabilities, plan_instructions};
 pub use managed::{

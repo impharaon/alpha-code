@@ -13,7 +13,9 @@ use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Skeleton, Stack};
 use codepuppy_ui::{Command, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
-use crate::sections::{AlertKind, EndpointKind, FOLDER_RULE, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, TABS_KEY};
+use crate::allowed::{AllowedView, SitesView};
+use crate::sections::{AlertKind, EndpointKind, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, TABS_KEY};
+use crate::tool_rules::{ToolsAction, ToolsView};
 use crate::{DocumentHealth, FONT_SIZES, SettingsSectionTab};
 
 /// A field of the page the user types into. Keystrokes and input method events reach the field
@@ -189,27 +191,13 @@ impl std::fmt::Debug for CapabilityDocumentView {
     }
 }
 
-/// One call the user allowed for good: an engine permission action and what it is allowed for.
+/// One call the user allowed for good: an engine permission action, what it is allowed for and where.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SavedRuleView {
     pub action: String,
     pub resource: String,
-}
-
-impl SavedRuleView {
-    /// The rule in the user's words where it has some: a folder or a command as it is, anything else with
-    /// the action it allows (`capabilityContent` of `settings-tools.tsx`).
-    pub(crate) fn label(&self) -> String {
-        let resource = self.resource.as_str();
-        match self.action.as_str() {
-            FOLDER_RULE => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
-            "shell" | "bash" => resource.strip_suffix(" *"),
-            action if resource == "*" => Some(action),
-            action => return format!("{action} · {resource}"),
-        }
-        .unwrap_or(resource)
-        .to_owned()
-    }
+    /// In every project, or in the one the window works in.
+    pub is_everywhere: bool,
 }
 
 /// Everything the full page shows.
@@ -224,8 +212,11 @@ pub struct ViewProps {
     pub memory: MemoryProjectionView,
     /// The capability document; `None` until it was read, or where no editor of it is connected.
     pub capability: Option<CapabilityDocumentView>,
-    /// What the user allowed for good where the window works, for the account that is signed in.
-    pub saved_rules: Vec<SavedRuleView>,
+    /// Every tool with its rule.
+    pub tools: ToolsView,
+    pub allowed: AllowedView,
+    /// The sites chats may connect to; `None` where nothing stands between them and the network.
+    pub sites: Option<SitesView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
     /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
@@ -338,8 +329,11 @@ pub enum FeatureAction {
     ResetEndpoints,
     /// Store this text as the capability document.
     SaveCapability(String),
+    Tools(ToolsAction),
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
+    /// Take back the site with this [`crate::allowed::SiteRow::id`].
+    RevokeSite(String),
     /// Sign out and forget every stored credential.
     ClearCredentials,
     /// Remove everything the desktop stored on this computer.
@@ -414,7 +408,9 @@ impl FeatureAction {
             | Self::SetEndpoint(..)
             | Self::ResetEndpoints
             | Self::SaveCapability(_)
+            | Self::Tools(_)
             | Self::RevokeRule(_)
+            | Self::RevokeSite(_)
             | Self::ClearCredentials
             | Self::ClearData
             | Self::Repair => return false,
@@ -493,11 +489,10 @@ pub fn view(props: &ViewProps) -> Node {
         parts.push(Skeleton::new("settings/reading").into());
     }
     parts.extend(cards);
-    PageScaffold::new(section.section_key(), section.message())
-        .centered()
-        .actions(section.head(props))
-        .children(nodes![Stack::column("settings/cards").gap(24).children(parts)])
-        .into()
+    let page = PageScaffold::new(section.section_key(), section.message()).centered();
+    // The list of the tools is long: its search and whose rules it shows stay in reach.
+    let page = if section == SettingsSectionTab::Tools { page.sticky() } else { page };
+    page.actions(section.head(props)).children(nodes![Stack::column("settings/cards").gap(24).children(parts)]).into()
 }
 
 /// What a rendered control of the page asks for, or `None` when the intent is not this page's or the control

@@ -67,6 +67,11 @@ fn under_the_new_chat_card(new_chat: &NewChatModel, page: Node) -> Node {
     Stack::column("models/cards").gap(24).children(vec![new_chat::view(new_chat), page]).into()
 }
 
+/// Whether the page of `state` is about the folder of its chat, old or new.
+fn surface_shows_a_chat(state: &WindowState) -> bool {
+    state.summary.surface.mode() == SurfaceMode::Chat && !state.misses_chat()
+}
+
 impl HostCore {
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
@@ -91,7 +96,10 @@ impl HostCore {
                 parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog)).or_else(clear)
             }
             Place::Palette => drawing.state.parts.palette().view(),
-            Place::Tools => None,
+            Place::Tools => {
+                let chat = drawing.state.chat.as_ref().filter(|_| surface_shows_a_chat(drawing.state))?;
+                self.workspace.read_only(&chat.directory).map(workspace_binding::read_only_mark)
+            }
         }
     }
 

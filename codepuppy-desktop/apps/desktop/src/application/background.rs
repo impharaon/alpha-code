@@ -180,6 +180,8 @@ impl DesktopHost {
             core.restore_after_frame();
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
+            core.follow_tool_rules();
+            core.follow_sites();
             core.wipe_ended_epochs();
             for window in core.windows.ids() {
                 if core.windows.get(&window).is_some_and(|state| state.links_ready) {

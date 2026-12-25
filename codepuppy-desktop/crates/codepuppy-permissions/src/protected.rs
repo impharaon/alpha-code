@@ -79,6 +79,8 @@ fn below(root: &CanonicalDirectory, relative: &str) -> String {
 pub struct ProtectedRoots {
     /// Data roots: closed, except where the fence opens the engine's own storage inside them.
     data_roots: Vec<CanonicalDirectory>,
+    /// The homes `configuration` lies in.
+    homes: Vec<CanonicalDirectory>,
     /// Closed whatever is opened around or in them.
     configuration: Vec<ProtectedLocation>,
     /// Closed for reading too.
@@ -107,6 +109,7 @@ impl ProtectedRoots {
     #[must_use]
     pub fn with_home(mut self, home: &CanonicalDirectory) -> Self {
         self.configuration.extend(CONFIGURATION_IN_HOME.iter().map(|(kind, name)| kind(below(home, name))));
+        self.homes.push(home.clone());
         self
     }
 
@@ -220,10 +223,32 @@ impl ProtectedRoots {
         self.may_open(place.path()) && !path_within(home, place.path()) && !holds_data
     }
 
+    /// Why no engine writes in `project`, a real folder the user opened as one, which it otherwise does without a
+    /// question; `None` when it does. A home or what holds a data root is no project as a whole
+    /// (`checkWorkspaceDirectory` of `process-fence-profile.ts`), though an approval may open it.
+    pub fn closes_project(&self, project: &CanonicalDirectory) -> Option<ClosedProject> {
+        let path = project.as_str();
+        let around = |own: &CanonicalDirectory| path_within(own.as_str(), path);
+        let is_data = self.data_roots.iter().any(|root| path_within(path, root.as_str()));
+        if is_data || is_file_system(path) || self.data_roots.iter().chain(&self.homes).any(around) {
+            return Some(ClosedProject::HomeOrData);
+        }
+        self.closes(project).then_some(ClosedProject::Configuration)
+    }
+
     /// Whether `directory` is a protected location or lies in one.
     pub fn closes(&self, directory: &CanonicalDirectory) -> bool {
         self.standing(directory.as_str(), &[]) == WriteStanding::Protected
     }
+}
+
+/// Why no engine writes in a folder the user opened as a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClosedProject {
+    /// It is or holds the home or a data root, or lies in a data root.
+    HomeOrData,
+    /// It is another protected location or lies in one.
+    Configuration,
 }
 
 /// Whether `dir` is `/` or the root of a drive.

@@ -10,7 +10,8 @@
 //! list of protected locations), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
 //! passes and computer-use grants),
 //! [`egress_documents`] (the remembered sites and the pass log), [`tool_policy`] (the document of
-//! the user's tool settings), [`unfence`] (when one tool call may leave the fence) and
+//! the user's tool settings), [`tool_inventory`] (every tool with the rule it goes by), [`unfence`] (when
+//! one tool call may leave the fence), [`network_activity`] (when its connections need no question) and
 //! [`approval_reply`] (the engine reply port and which answers a card may offer).
 #![forbid(unsafe_code)]
 
@@ -20,9 +21,11 @@ pub mod egress_cua;
 pub mod egress_documents;
 pub mod fingerprint;
 pub mod free_writes;
+pub mod network_activity;
 pub mod partitions;
 pub mod protected;
 pub mod rules;
+pub mod tool_inventory;
 pub mod tool_policy;
 pub mod unfence;
 

@@ -277,13 +277,19 @@ impl HostCore {
         settings: &SettingsSnapshot,
     ) -> feature_settings::ViewProps {
         let part = state.parts.settings();
+        let is_tools = part.section == SettingsSectionTab::Tools;
+        let tools = is_tools.then(|| self.tools_view(state));
+        let allowed = tools.as_ref().map(|tools| self.allowed_view(state, tools.is_everywhere)).unwrap_or_default();
+        let sites = if is_tools { self.sites_view(state) } else { None };
         let window = WindowSettings {
             section: part.section,
             refused: part.refused.error().cloned(),
             unsaved_scheme: part.unsaved_scheme,
             memory: settings_binding::memory_view(&part.memory),
             capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
-            saved_rules: self.saved_rules_of(state),
+            tools: tools.unwrap_or_default(),
+            allowed,
+            sites,
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             clearing: self.data_clear.is_running(),
@@ -347,7 +353,9 @@ impl HostCore {
             SettingsSectionTab::Memory => self.observe_memory(Some(window)),
             SettingsSectionTab::Tools => {
                 self.observe_capability();
-                self.observe_saved_rules(window);
+                self.open_saved_rules(window);
+                self.open_tool_rules(window);
+                self.follow_sites();
             }
             _ => {}
         }
@@ -715,7 +723,7 @@ impl DesktopHost {
 
     /// A press on the settings page.
     pub fn settings_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let (action, listed) = {
+        let (action, listed, tools) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
@@ -725,7 +733,9 @@ impl DesktopHost {
             let waiting = props.memory.candidates.clone();
             if let Some(drawn) = drawn {
                 // The press was made on the lists as they were drawn.
-                props.saved_rules.clone_from(&drawn.props.saved_rules);
+                props.tools.clone_from(&drawn.props.tools);
+                props.allowed.clone_from(&drawn.props.allowed);
+                props.sites.clone_from(&drawn.props.sites);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
             }
             let action = feature_settings::intent_action(&props, intent);
@@ -736,10 +746,11 @@ impl DesktopHost {
                 }
                 _ => true,
             });
-            (action, drawn.and_then(|drawn| drawn.rules.clone()))
+            (action, drawn.and_then(|drawn| drawn.rules.clone()), drawn.and_then(|drawn| drawn.tools.clone()))
         };
         match action {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
+            Some(SettingsAction::Tools(action)) => self.core.borrow_mut().tools_action(window, action, tools.as_ref()),
             Some(SettingsAction::ClearCredentials) => {
                 self.core.borrow_mut().ask_to_clear(window, ClearLevel::Credentials)
             }
@@ -778,6 +789,11 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
+            SettingsAction::RevokeSite(site) => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().revoke_site(window, site);
+            }
+            SettingsAction::Tools(action) => return self.core.borrow_mut().tools_action(window, action, None),
             SettingsAction::ClearCredentials => {
                 self.is_open(window)?;
                 return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);

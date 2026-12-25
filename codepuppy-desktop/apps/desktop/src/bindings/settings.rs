@@ -14,10 +14,12 @@ use codepuppy_settings::{
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{Message, ShortcutReport, ThemeChoice};
+use feature_settings::allowed::{AllowedView, SitesView};
 use feature_settings::new_chat::{ModelOption, NewChatModel};
+use feature_settings::tool_rules::ToolsView;
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EndpointKind,
-    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SavedRuleView,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
     SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
 };
 
@@ -119,8 +121,10 @@ pub struct WindowSettings {
     pub unsaved_scheme: Option<ThemeChoice>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
+    pub tools: ToolsView,
     /// What the user allowed for good where the window works.
-    pub saved_rules: Vec<SavedRuleView>,
+    pub allowed: AllowedView,
+    pub sites: Option<SitesView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
     /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
@@ -199,7 +203,9 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         endpoints: settings.endpoints.clone(),
         memory: window.memory,
         capability: window.capability,
-        saved_rules: window.saved_rules,
+        tools: window.tools,
+        allowed: window.allowed,
+        sites: window.sites,
         os_sandbox: window.os_sandbox,
         keychain: window.keychain,
         clearing: window.clearing,

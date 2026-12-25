@@ -113,7 +113,9 @@ use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
+use self::sites::{SitesEffect, SitesScope, SitesWindow};
 use self::startup::StagedStart;
+use self::tool_rules::{ToolRulesEffect, ToolRulesScope, ToolRulesWindow};
 use self::use_cases::{Own, WindowPart, put_back};
 use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -146,7 +148,9 @@ pub(crate) mod settings_writer;
 mod shell;
 mod sidebar;
 mod sidecar_answers;
+mod sites;
 pub mod startup;
+pub(crate) mod tool_rules;
 mod use_cases;
 mod web_views;
 mod window;
@@ -305,6 +309,8 @@ struct HostCore {
     workspace: WorkspaceScope,
     shell: ShellScope,
     palette: PaletteScope,
+    sites: SitesScope,
+    tool_rules: ToolRulesScope,
     data_clear: ClearScope,
 }
 
@@ -476,6 +482,8 @@ impl DesktopHost {
             workspace: WorkspaceScope::start(workspace, &fence),
             shell,
             palette: PaletteScope::default(),
+            sites: SitesScope::default(),
+            tool_rules: ToolRulesScope::default(),
             data_clear: ClearScope::start(wiper, engine_database),
         };
         if !is_staged {

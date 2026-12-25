@@ -56,13 +56,14 @@ use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
+use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER, WriteStanding};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::{
     HostTarget, RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, user_home, user_proxy,
+    prepare_channel_root, restat_within, user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -77,13 +78,13 @@ use super::connectors::PackagedCredentials;
 use super::egress::EngineEgress;
 use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
-    EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
+    EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart, ProjectOpened,
 };
 use super::free_places::tool_variables;
-use super::local::data_root_fence_of;
+use super::local::{FENCE_REVISION, FOLDERS_ANSWER, data_root_fence_of, protected_in};
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
-use crate::application::approval_desk::WriteFence;
+use crate::application::approval_desk::{EgressDesk, WriteFence};
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 use crate::runtime::{AcquireError, RuntimeDiagnostics, StartFailure, StopReport};
 
@@ -375,6 +376,9 @@ struct KnownEngine {
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
+    work: Mutex<OpenWork>,
+    /// Decides about its connections, where they are held.
+    egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
     opened: Mutex<VecDeque<String>>,
     /// The platform's endpoint it was started for.
@@ -388,6 +392,14 @@ struct KnownEngine {
     /// It is being given the credentials it had to load without.
     recovering: AtomicBool,
     gone: AtomicBool,
+}
+
+/// What runs in an engine that may connect.
+#[derive(Default)]
+struct OpenWork {
+    work: EngineWork,
+    /// The sessions it was of so far, each with those it works for. That never changes.
+    lineages: BTreeMap<SessionId, Vec<SessionId>>,
 }
 
 /// The tables an engine was handed since its start.
@@ -542,11 +554,40 @@ impl KnownEngine {
         process.notify(&HostNotice::EgressProxy(proxy.unwrap_or_default())).ok();
     }
 
-    /// Takes what its extension says is running. Nothing is made of it but whether it speaks of this
-    /// engine: the cards of its connections name no tool yet.
-    fn confirm(&self, report: &NetworkActivityReport) -> NetworkActivityReply {
-        let own = |session: &EngineSessionRef| session.generation == self.generation.get();
-        NetworkActivityReply { seq: report.seq, ok: report.sessions.iter().all(own) }
+    /// Takes what its extension says is running. It waits for the answer before the tool goes on, so the
+    /// first connection of that is decided by its own tier already.
+    fn confirm(&self, NetworkActivityReport { seq, work }: NetworkActivityReport) -> NetworkActivityReply {
+        // One whose end nobody heard of. What the engine does not say counts as running.
+        let is_over = |work: &RunningWork| {
+            let session = work.session();
+            let shell = work.shell().zip(self.running.get());
+            let runs = shell.and_then(|(shell, (_, connection))| {
+                connection.shell_runs(&session.session, &session.directory, shell)
+            });
+            runs == Some(false)
+        };
+        let work = work.without(is_over);
+        for session in work.running().iter().map(RunningWork::session) {
+            if !lock(&self.work).lineages.contains_key(&session.session)
+                && let Some((_, connection)) = self.running.get()
+                && let Some(lineage) = connection.session_lineage(&session.session, session.directory.as_str())
+            {
+                lock(&self.work).lineages.insert(session.session.clone(), lineage);
+            }
+        }
+        let ok = lock(&self.work).work.take(self.generation.get(), seq, work);
+        self.vouch();
+        NetworkActivityReply { seq, ok }
+    }
+
+    /// Says whether its connections need a question now: that depends on what runs and on the tier of each.
+    fn vouch(&self) {
+        let Some(egress) = &self.egress else { return };
+        // Held until it was said, so that the last to look is the last to speak.
+        let open = lock(&self.work);
+        let sessions = lock(&self.sessions).clone();
+        let tier = |session: &SessionId| sessions.tier(open.lineages.get(session)?);
+        egress.set_pass_basis(self.generation, open.work.basis(tier).filter(|_| !self.is_gone()));
     }
 }
 
@@ -595,7 +636,7 @@ impl Question {
                 Some(HostReply::PinnedFile(engine.pinned.deliver(&asked.file_id)))
             }
             (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
-                Some(HostReply::NetworkActivity(engine.confirm(report)))
+                Some(HostReply::NetworkActivity(engine.confirm(report.clone())))
             }
             (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted)), Some(engine)) => {
                 Some(HostReply::ToolPolicyWrite(answers.write_tool_policy(admitted, &engine.tool_policy, asked)))
@@ -739,6 +780,7 @@ impl EngineDesk {
     fn forget(&self, generation: EngineGeneration) {
         if let Some(engine) = lock(&self.engines).remove(&generation) {
             engine.gone.store(true, Ordering::SeqCst);
+            engine.vouch();
         }
     }
 
@@ -842,7 +884,7 @@ struct Plan {
 /// What the fence of one engine is compiled from, now and whenever the user opens another folder.
 struct FenceInputs {
     layout: ResolvedDataLayout,
-    /// The folders its account had opened for good as it started.
+    /// The folders its account had opened for good as it started, and those it had open then.
     folders: Vec<CanonicalDirectory>,
     prepared: Prepared,
     /// The one way to the network.
@@ -855,6 +897,19 @@ impl FenceInputs {
     /// read-only and the credential files are out of reach (ADR-051#sandbox). With it comes what the engine
     /// is told of where it may write. Every folder is looked at each time, those that are open already
     /// included: what is no longer what the user opened is closed.
+    /// What stays closed whatever is opened.
+    fn protected(&self) -> Option<ProtectedRoots> {
+        let Prepared { data_root, home, data, .. } = &self.prepared;
+        protected_in(&self.layout, data_root, Some(home), Some(data))
+    }
+
+    /// Adds `projects`, the folders the user has open, to the ones it starts with.
+    fn with_projects(mut self, projects: Vec<CanonicalDirectory>) -> Option<Self> {
+        let protected = self.protected()?;
+        self.folders.extend(projects.into_iter().filter(|project| protected.closes_project(project).is_none()));
+        Some(self)
+    }
+
     fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
         let Self { layout, folders, prepared, proxy_port } = self;
         let folders = [folders, opened].concat();
@@ -922,6 +977,40 @@ impl LiveFence {
             RevisionDelivery::Refused => DirectoryOpened::Refused,
             RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
         }
+    }
+}
+
+/// Where the folders the user opens while an engine runs come in.
+struct Door {
+    fence: LiveFence,
+    known: Arc<KnownEngine>,
+    process: ManagedEngineProcess,
+    /// The extension is what changes the fence of an engine that runs.
+    is_answered: bool,
+}
+
+impl Door {
+    fn open(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
+        self.fence.open(directories, &self.known.fence, |revision| {
+            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        })
+    }
+
+    /// Opens `project` without a question, because the user opened it. It costs nothing where it is open
+    /// already, also as a part of what the user granted.
+    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) -> ProjectOpened {
+        let Some(protected) = self.fence.inputs.protected() else { return ProjectOpened::Refused };
+        let stands = |fence: &WriteFence| protected.standing(project.as_str(), &fence.writable);
+        if lock(&self.known.fence).as_ref().map(stands) == Some(WriteStanding::Writable) {
+            return ProjectOpened::Opened;
+        }
+        if let Some(why) = protected.closes_project(project) {
+            return ProjectOpened::Closed(why);
+        }
+        if matches!(restat_within(&[project.as_str()], FOLDERS_ANSWER).pop(), Some(Some(Err(_)))) {
+            return ProjectOpened::Missing;
+        }
+        if self.is_answered { self.open(std::slice::from_ref(project), limit).into() } else { ProjectOpened::Refused }
     }
 }
 
@@ -1377,13 +1466,15 @@ impl ManagedEngineActivator {
         let taken_back = self.taken_back.load(Ordering::SeqCst);
         // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
         let account = sources.policy_account(start.account_epoch);
+        let refused = || StartFailure::clean("engine-fence-refused");
         let fence = (host_target() == HostTarget::MacOs).then(|| FenceInputs {
             layout: self.layout.clone(),
             folders: self.policy.folders_of(&account),
             prepared: prepared.clone(),
             proxy_port,
         });
-        let refused = || StartFailure::clean("engine-fence-refused");
+        let projects = self.desk.admitted().map(|(answers, _)| answers.projects()).unwrap_or_default();
+        let fence = fence.map(|fence| fence.with_projects(projects).ok_or_else(refused)).transpose()?;
         let fence_runtime = match fence {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
@@ -1412,6 +1503,8 @@ impl ManagedEngineActivator {
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
+            work: Mutex::default(),
+            egress: self.egress.get().and_then(|egress| egress.desk()),
             opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
@@ -1481,7 +1574,8 @@ struct LiveConnection {
     connection: EngineConnectionHandle,
     known: Arc<KnownEngine>,
     credentials: Arc<CredentialSources>,
-    fence: Option<LiveFence>,
+    /// `None` where this system has no fence.
+    door: Option<Arc<Door>>,
     events: EngineEventStream,
     /// On `clock`, the supervisor's own.
     http_ready_at: MonotonicInstant,
@@ -1528,15 +1622,17 @@ impl EngineLivePort for LiveConnection {
         // Before the engine hears of it: from then on none of them leaves the fence.
         let ids = sessions.iter().filter_map(|session| SessionId::new(session.session_id.as_str()).ok());
         lock(&self.known.sessions).set_unattended(ids);
+        self.known.vouch();
         let published = self.process.publish_unattended(sessions);
         published.map_or(UnattendedDelivery::NotDelivered, |published| published.wait(limit))
     }
 
     fn open_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
-        let Some(fence) = &self.fence else { return DirectoryOpened::NoFence };
-        fence.open(directories, &self.known.fence, |revision| {
-            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
-        })
+        self.door.as_ref().map_or(DirectoryOpened::NoFence, |door| door.open(directories, limit))
+    }
+
+    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) -> ProjectOpened {
+        self.door.as_ref().map_or(ProjectOpened::Opened, |door| door.open_project(project, limit))
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
@@ -1549,16 +1645,22 @@ impl EngineLivePort for LiveConnection {
 }
 
 /// Sends the prompts of the user, and knows by the time the engine has one whether the chat works
-/// outside the fence.
+/// outside the fence. The folder of the chat is open by then.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
+    door: Option<Arc<Door>>,
 }
 
 impl WatchedPrompts {
     fn prompted(&self, submission: &PromptSubmissionSnapshot) {
+        if let Some(door) = &self.door {
+            // One that stays closed keeps no prompt back: the turn finds out what it may do there.
+            door.open_project(&submission.directory, FENCE_REVISION);
+        }
         if let Some(session) = &submission.session_id {
             lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
+            self.known.vouch();
         }
     }
 }
@@ -1632,12 +1734,20 @@ impl EngineActivatorPort for ManagedEngineActivator {
             known.recover(&self.desk.credentials);
         }
         let clock = Arc::clone(&self.clock);
+        let door = fence.map(|inputs| {
+            Arc::new(Door {
+                fence: LiveFence { inputs, opened: Mutex::default() },
+                known: Arc::clone(&known),
+                process: process.clone(),
+                is_answered: extension_ready_at.is_some(),
+            })
+        });
         let live = LiveConnection {
             process,
             connection: connection.clone(),
             known: Arc::clone(&known),
             credentials: Arc::clone(&self.desk.credentials),
-            fence: fence.map(|inputs| LiveFence { inputs, opened: Mutex::default() }),
+            door: door.clone(),
             events,
             http_ready_at,
             extension_ready_at,
@@ -1656,7 +1766,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
-            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known }),
+            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known, door }),
             control: connection.clone(),
             approvals: connection.clone(),
             registration: Arc::new(registration),
@@ -1884,6 +1994,8 @@ mod tests {
             tool_policy: PathBuf::new(),
             fence: Mutex::default(),
             sessions: Mutex::default(),
+            work: Mutex::default(),
+            egress: None,
             opened: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),

@@ -186,6 +186,19 @@ impl EngineConnectionHandle {
         }
     }
 
+    /// Whether `shell`, which `session` started in `directory`, still runs. `None` when the engine does not say.
+    pub fn shell_runs(&self, session: &SessionId, directory: &CanonicalDirectory, shell: &str) -> Option<bool> {
+        let request = EngineRequest::get(&["api", "shell", shell]).query("location[directory]", directory.as_str());
+        let answer = self.send(&request).ok()?;
+        if answer.status == 404 {
+            return Some(false);
+        }
+        let answer = answer.json::<Value>().filter(|_| answer.is_success())?;
+        let info = answer.get("data")?;
+        let of = info.get("metadata").and_then(|metadata| text(metadata, "sessionID"));
+        Some(text(info, "status") == Some("running") && of == Some(session.as_str()))
+    }
+
     /// Creates a session under an id minted here, in a directory as the engine names it. The engine
     /// returns the existing one for an id it already has, so this can be repeated.
     /// An automation run says so in `run`, which keeps its session off the lists of conversations, and works

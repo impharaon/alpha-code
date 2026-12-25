@@ -26,6 +26,7 @@ use feature_workspace::{ChangeAction, FileEdit, FilesShown, RailState, ReviewSho
 
 use super::receipts::Scope;
 use super::*;
+use crate::composition::engine::ProjectOpened;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
 
@@ -68,8 +69,10 @@ pub struct WorkspaceFacts {
 pub(super) struct WorkspaceScope {
     /// Shared with the folder lane, which attaches windows after a lookup.
     service: Arc<DesktopWorkspaces>,
-    /// Shared with the preview authority and the approval check.
+    /// Shared with the preview authority, the approval check and the engines, which write in them.
     roots: WorkspaceRoots,
+    /// What the engine made of each of them when it was told of it last.
+    opened: BTreeMap<CanonicalDirectory, ProjectOpened>,
     /// The workspace a new window composes in: the one the start named, or without a default folder the one
     /// chosen last. `None` until there is one. Never the data root.
     default_directory: Option<CanonicalDirectory>,
@@ -343,6 +346,7 @@ impl WorkspaceScope {
         Self {
             service: Arc::new(WorkspaceService::new(folders, IdentityOptions::default())),
             roots,
+            opened: BTreeMap::new(),
             default_directory,
             disk,
             facts: BTreeMap::new(),
@@ -373,6 +377,16 @@ impl WorkspaceScope {
     /// The open workspaces.
     pub(super) fn snapshot(&self) -> WorkspaceSnapshot {
         self.service.snapshot()
+    }
+
+    /// The folders the windows have open.
+    pub(super) const fn roots(&self) -> &WorkspaceRoots {
+        &self.roots
+    }
+
+    /// Why the engine does not write in the open folder `directory`, as far as it was told of it.
+    pub(super) fn read_only(&self, directory: &CanonicalDirectory) -> Option<Message> {
+        workspace_binding::read_only(*self.opened.get(directory)?)
     }
 
     pub(super) fn is_root_open(&self, directory: &CanonicalDirectory) -> bool {
@@ -711,7 +725,7 @@ impl HostCore {
     }
 
     /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
-    /// does not take them for idle. None is started or kept for it.
+    /// writes in them and does not take them for idle. None is started or kept for it.
     pub(super) fn report_viewed_folders(&mut self, engine: &Arc<LazyEngine>) {
         let generation = self.server.generation();
         if engine.running_generation() != Some(generation) {
@@ -723,11 +737,15 @@ impl HostCore {
         }
         let (engine, clock) = (Arc::clone(engine), Arc::clone(&self.kernel.clock));
         let tell = move || -> Settle<WorkspaceScope> {
-            let left = engine.folders_viewed(generation, due);
+            let viewed = engine.folders_viewed(generation, due);
             Box::new(move |own, standing, _| {
                 // Another engine is told of every folder.
                 if standing.is_current() {
-                    own.service.views_not_taken(&left, now_ms(clock.as_ref()));
+                    let left = viewed.iter().filter(|viewed| !viewed.is_noted).map(|viewed| viewed.folder.clone());
+                    own.service.views_not_taken(&left.collect::<Vec<_>>(), now_ms(clock.as_ref()));
+                    let roots = own.roots.clone();
+                    own.opened.retain(|folder, _| roots.is_open(folder));
+                    own.opened.extend(viewed.into_iter().map(|viewed| (viewed.folder, viewed.opened)));
                 }
                 None
             })

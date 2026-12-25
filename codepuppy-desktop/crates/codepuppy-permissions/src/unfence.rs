@@ -4,9 +4,10 @@
 //! every single call of such a chat, and the host only lets the built-in tools through, only while it
 //! knows the chat and only where somebody watches it. Whatever it does not know stays in the fence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::permissions::PermissionTier;
 
 /// The agent of a chat the user took out of the fence (`UNSANDBOXED_AGENT` of `permission-tier.ts`).
 pub const UNSANDBOXED_AGENT: &str = "codepuppy-unsandboxed";
@@ -34,6 +35,8 @@ pub struct EngineSessions {
     /// The chats the user sent a prompt to outside the fence. A choice they take back counts from the
     /// next step on, which the extension sees to; the calls of the step that runs still are its own.
     declared: BTreeSet<SessionId>,
+    /// The tier of the last prompt the user sent to each chat.
+    tiers: BTreeMap<SessionId, PermissionTier>,
     unattended: BTreeSet<SessionId>,
 }
 
@@ -43,11 +46,21 @@ impl EngineSessions {
         if agent == Some(UNSANDBOXED_AGENT) {
             self.declared.insert(session.clone());
         }
+        self.tiers.insert(session.clone(), PermissionTier::from_agent_name(agent));
     }
 
     /// The sessions that run without anybody to ask, in place of those before.
     pub fn set_unattended(&mut self, sessions: impl IntoIterator<Item = SessionId>) {
         self.unattended = sessions.into_iter().collect();
+    }
+
+    /// The tier the first session of `lineage` works in: that of the nearest chat the user sent a prompt to.
+    /// What runs unattended works without asking. `None` when this host sent none of them anything.
+    pub fn tier(&self, lineage: &[SessionId]) -> Option<PermissionTier> {
+        if lineage.iter().any(|session| self.unattended.contains(session)) {
+            return Some(PermissionTier::Auto);
+        }
+        lineage.iter().find_map(|session| self.tiers.get(session)).copied()
     }
 
     /// Whether one call of `tool` may leave the fence. `lineage` is the session that makes it and the
@@ -101,6 +114,26 @@ mod tests {
         // The turn that still runs keeps the choice it was started with.
         sessions.prompted(&chat, Some("codepuppy-ask"));
         assert_eq!(sessions.may_leave_fence("write", std::slice::from_ref(&chat)), Ok(()));
+    }
+
+    #[test]
+    fn a_subagent_works_in_the_tier_of_its_chat() {
+        let (chat, child) = (session("ses_chat"), session("ses_child"));
+        let lineage = [child.clone(), chat.clone()];
+        let mut sessions = EngineSessions::default();
+        assert_eq!(sessions.tier(&lineage), None);
+        for (agent, tier) in [
+            (Some("codepuppy-ask"), PermissionTier::Ask),
+            (Some("reviewer"), PermissionTier::Auto),
+            (Some(UNSANDBOXED_AGENT), PermissionTier::FullUnsandboxed),
+            (Some("codepuppy-readonly"), PermissionTier::ReadOnly),
+        ] {
+            sessions.prompted(&chat, agent);
+            assert_eq!(sessions.tier(&lineage), Some(tier));
+        }
+        sessions.set_unattended([chat]);
+        assert_eq!(sessions.tier(&lineage), Some(PermissionTier::Auto));
+        assert_eq!(sessions.tier(&[]), None);
     }
 
     #[test]

@@ -296,6 +296,10 @@ impl EgressPassRecord {
         self.destination.port
     }
 
+    pub const fn at(&self) -> &SavedAt {
+        &self.at
+    }
+
     fn sound(&self) -> bool {
         pass_id(&self.id) && utc_time(&self.at) && !self.sessions.is_empty()
     }
@@ -312,16 +316,25 @@ pub fn read_passes(log: &[u8]) -> Result<Vec<EgressPassRecord>, EgressDocumentEr
         .ok_or(EgressDocumentError::Unreadable)
 }
 
-/// The log with `records` added; those it holds already are not added again.
-pub fn append_passes(log: &[u8], records: &[EgressPassRecord]) -> Result<Vec<u8>, EgressDocumentError> {
+/// What makes a log hold more passes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassLines {
+    /// How many bytes of the log are whole records. What follows them goes.
+    pub end: usize,
+    /// What is written after them.
+    pub lines: Vec<u8>,
+}
+
+/// The lines that add `records` to `log`; those it holds already are not added again.
+pub fn pass_lines(log: &[u8], records: &[EgressPassRecord]) -> Result<PassLines, EgressDocumentError> {
     let known: BTreeSet<String> = read_passes(log)?.into_iter().map(|record| record.id).collect();
-    let complete = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
-    let mut bytes = log.get(..complete).unwrap_or_default().to_vec();
+    let end = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let mut lines = Vec::new();
     for record in records.iter().filter(|record| !known.contains(&record.id)) {
-        serde_json::to_writer(&mut bytes, record).map_err(|_| EgressDocumentError::Unreadable)?;
-        bytes.push(b'\n');
+        serde_json::to_writer(&mut lines, record).map_err(|_| EgressDocumentError::Unreadable)?;
+        lines.push(b'\n');
     }
-    Ok(bytes)
+    Ok(PassLines { end, lines })
 }
 
 #[cfg(test)]
@@ -397,7 +410,7 @@ mod tests {
 
     #[test]
     fn a_pass_is_one_line_as_v1_writes_it() {
-        let log = append_passes(b"", &[pass(1)]).unwrap();
+        let log = pass_lines(b"", &[pass(1)]).unwrap().lines;
         let line = concat!(
             r#"{"event":"egress.policy-pass","id":"abababab-abab-abab-abab-abababababab:1","at":"2026-12-22T09:11:45.120Z","#,
             r#""destination":{"host":"example.com","port":443},"basis":"allow-all","attribution":{"kind":"unknown"},"#,
@@ -412,15 +425,14 @@ mod tests {
 
     #[test]
     fn an_unfinished_last_line_is_repaired_and_a_broken_record_never_overwritten() {
-        let mut log = append_passes(b"", &[pass(1), pass(2)]).unwrap();
-        let whole = log.clone();
-        log.extend_from_slice(br#"{"event":"egress.pol"#);
+        let whole = pass_lines(b"", &[pass(1), pass(2)]).unwrap().lines;
+        let log = [&whole, br#"{"event":"egress.pol"#.as_slice()].concat();
         assert_eq!(read_passes(&log).unwrap().len(), 2);
-        let repaired = append_passes(&log, &[pass(2), pass(3)]).unwrap();
-        assert_eq!(read_passes(&repaired).unwrap(), [pass(1), pass(2), pass(3)], "a known pass is not added again");
-        assert!(repaired.starts_with(&whole));
+        let added = pass_lines(&log, &[pass(2), pass(3)]).unwrap();
+        assert_eq!(added.end, whole.len(), "what a crash left goes");
+        assert_eq!(read_passes(&added.lines).unwrap(), [pass(3)], "a known pass is not added again");
 
-        let line = String::from_utf8(append_passes(b"", &[pass(1)]).unwrap()).unwrap();
+        let line = String::from_utf8(pass_lines(b"", &[pass(1)]).unwrap().lines).unwrap();
         for broken in [
             String::from("{}\n"),
             line.replace("\"port\":443", "\"port\":0"),
@@ -428,7 +440,7 @@ mod tests {
             line.replace("\"tierRevision\"", "\"other\""),
             line.replace("\"tier\":\"allow\"", "\"tier\":\"ask\""),
         ] {
-            assert_eq!(append_passes(broken.as_bytes(), &[pass(9)]), Err(EgressDocumentError::Unreadable), "{broken}");
+            assert_eq!(pass_lines(broken.as_bytes(), &[pass(9)]), Err(EgressDocumentError::Unreadable), "{broken}");
         }
     }
 }

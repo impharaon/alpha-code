@@ -1780,13 +1780,15 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
     let settings = desk.open(Surface::Settings);
     let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
-    let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
-        Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),
-        _ => Vec::new(),
+    let rule = codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED_CONTENT, 0);
+    let listed = |desk: &Desk| {
+        let page = desk.host.page(desk.id(settings)).unwrap();
+        page.component::<codepuppy_ui::components::Text>(&rule).map(|rule| rule.words.clone())
     };
-    desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
-    desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
+    let allowed = codepuppy_ui::ChoiceLabel::from("echo c5-renamed".to_owned());
+    desk.until("the rule", |desk| listed(desk).as_ref() == Some(&allowed));
+    desk.press(settings, &codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED, 0));
+    desk.until("the end of the rule", |desk| listed(desk).is_none() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");
     desk.until("the card of the call that is not allowed any more", |desk| {

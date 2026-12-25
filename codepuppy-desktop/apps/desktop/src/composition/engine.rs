@@ -42,6 +42,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_permissions::protected::ClosedProject;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -53,6 +54,7 @@ use codepuppy_workspace::{ToolWrite, TurnPatch};
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
+use super::local::FENCE_REVISION;
 use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -170,6 +172,11 @@ pub trait EngineLivePort: Send + Sync {
     fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
         self.open_directories(std::slice::from_ref(directory), limit)
     }
+    /// Opens `project`, a folder the user has open, in the fence of the running engine like
+    /// [`Self::open_directories`]. Nobody is asked: the user opened it.
+    fn open_project(&self, _project: &CanonicalDirectory, _limit: Duration) -> ProjectOpened {
+        ProjectOpened::Opened
+    }
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
     fn push_credentials(&self, _limit: Duration) -> RevisionDelivery {
@@ -193,6 +200,40 @@ pub enum DirectoryOpened {
     Unconfirmed,
     /// The engine runs without a fence, as on a system that gives it none.
     NoFence,
+}
+
+/// What became of the folder of a project in the fence of a running engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectOpened {
+    /// The engine writes in it, as one without a fence does everywhere.
+    Opened,
+    /// No engine writes in it.
+    Closed(ClosedProject),
+    /// It is not there now.
+    Missing,
+    /// The engine goes on with the fence it had.
+    Refused,
+    /// It did not say in time, or ended before it could be told.
+    Unconfirmed,
+}
+
+impl From<DirectoryOpened> for ProjectOpened {
+    fn from(opened: DirectoryOpened) -> Self {
+        match opened {
+            DirectoryOpened::Opened | DirectoryOpened::NoFence => Self::Opened,
+            DirectoryOpened::Refused => Self::Refused,
+            DirectoryOpened::Unconfirmed => Self::Unconfirmed,
+        }
+    }
+}
+
+/// What the engine made of a folder a window has open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderViewed {
+    pub folder: CanonicalDirectory,
+    pub opened: ProjectOpened,
+    /// Whether the engine took it that the folder is looked at.
+    pub is_noted: bool,
 }
 
 /// The credentials of the connectors, as whoever keeps them hands them out for the one table an engine
@@ -1504,17 +1545,18 @@ impl LazyEngine {
         self.taken_back().remove(&question);
     }
 
-    /// Tells the engine of `generation` that the windows have `folders` open. It is not held for that: a
-    /// window that only stays open is no reason to keep an engine nobody uses. Never on the UI thread.
-    /// Returns those it did not take.
-    pub fn folders_viewed(
-        &self,
-        generation: EngineGeneration,
-        mut folders: Vec<CanonicalDirectory>,
-    ) -> Vec<CanonicalDirectory> {
+    /// Tells the engine of `generation` that the windows have `folders` open, which it writes in from then on. It
+    /// is not held for that: a window that only stays open is no reason to keep an engine nobody uses. Never on
+    /// the UI thread.
+    pub fn folders_viewed(&self, generation: EngineGeneration, folders: Vec<CanonicalDirectory>) -> Vec<FolderViewed> {
         let live = self.live_of(generation);
-        folders.retain(|folder| !live.as_ref().is_some_and(|live| live.folder_viewed(folder)));
-        folders
+        let view = |folder: CanonicalDirectory| {
+            // First the fence: what the engine starts in the folder as it hears of it works under that.
+            let opened = live.as_ref().map(|live| live.open_project(&folder, FENCE_REVISION));
+            let is_noted = live.as_ref().is_some_and(|live| live.folder_viewed(&folder));
+            FolderViewed { folder, opened: opened.unwrap_or(ProjectOpened::Unconfirmed), is_noted }
+        };
+        folders.into_iter().map(view).collect()
     }
 
     /// Opens `directories` in the fence of the engine of `generation`. See

@@ -30,6 +30,25 @@ fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
     }
 }
 
+/// What the user opens as a project is written without a question, but for a home and what this application or
+/// the engine keeps, each for the reason the user is told.
+#[test]
+fn a_project_is_open_unless_it_is_the_home_or_what_the_application_keeps() {
+    let protected = listed().with_homebrew("/opt/homebrew", "/opt/homebrew/bin/brew", |_| true);
+    let data = |relative: &str| format!("{DATA}/{relative}");
+    let home = ["/", "/Users", "/Users/a", "/Users/a/Library", "/Users/a/Library/Application Support", DATA];
+    let home = home.map(str::to_owned).into_iter().chain([data("credentials"), data("anything")]);
+    for closed in home {
+        assert_eq!(protected.closes_project(&dir(&closed)), Some(ClosedProject::HomeOrData), "{closed}");
+    }
+    for closed in ["/Users/a/.config/opencode", "/Users/a/.opencode/plugins", "/opt/homebrew/Cellar"] {
+        assert_eq!(protected.closes_project(&dir(closed)), Some(ClosedProject::Configuration), "{closed}");
+    }
+    for open in ["/Users/a/work", "/Users/a/.config", "/Users/ab", "/opt/homebrew", "/Volumes/disk/work"] {
+        assert_eq!(protected.closes_project(&dir(open)), None, "{open}");
+    }
+}
+
 /// The three cases: a protected location is refused, a folder that holds one may be approved, and once
 /// it is, everything in it opens but the protected location.
 #[test]

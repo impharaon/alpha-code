@@ -35,13 +35,20 @@ use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, InstallScope};
+use codepuppy_contracts::entities::{AccountId, AutomationId, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
+use codepuppy_permissions::egress_cua::EgressDestination;
+use codepuppy_permissions::egress_documents::{
+    EgressPassBasis, EgressPassRecord, EgressPassSession, EgressPassTier, EgressSessionRef,
+};
+use codepuppy_permissions::partitions::policy_account;
+use codepuppy_permissions::rules::{AccountPartition, SavedAt};
+use codepuppy_storage::PolicyDocument;
 use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::frame::ACCOUNT_KEY;
@@ -52,18 +59,20 @@ use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
 use feature_workspace::{TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 34] = [
+const PAGES: [&str; 36] = [
     "home",
     "chat",
     "composer",
     "model-picker",
     "approval",
     "settings",
+    "settings-tools",
+    "settings-sites",
     "account",
     "account-signed-out",
     "account-used-up",
@@ -202,6 +211,9 @@ fn main() {
     has_the_account_of_the_released_side(&world, page);
     publish_catalog(&world.platform);
     let clock = world.clock.clone();
+    if page == "settings-sites" {
+        allows_what_the_released_side_does(&world);
+    }
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
@@ -278,6 +290,39 @@ fn has_the_account_of_the_released_side(world: &World, page: &str) {
     state.ledger["transactions"] = lines.collect();
 }
 
+/// What the user allowed for good, and where chats went without asking: `allowed` of
+/// `packages/ui-mac/test-visual/released/tools.ts`.
+fn allows_what_the_released_side_does(world: &World) {
+    let user = policy_account(&AccountId::new("acct_screen").unwrap()).unwrap();
+    let AccountPartition::Account { account_id: user } = user else { panic!("{user:?}") };
+    let rule = |action: &str, resource: &str, at: &str| json!({ "action": action, "resource": resource, "effect": "allow", "at": at });
+    let rules = [
+        rule("external_directory", "/Users/me/资料/*", "2026-12-18T06:20:00.000Z"),
+        rule("shell", "git status *", "2026-12-16T02:05:00.000Z"),
+        rule("websearch", "*", "2026-12-15T09:40:00.000Z"),
+    ];
+    let site = |host: &str, at: &str| json!({ "site": { "kind": "host", "value": host }, "at": at });
+    let sites =
+        [site("github.com", "2026-12-17T01:12:30.000Z"), site("registry.npmjs.org", "2026-12-19T08:03:10.000Z")];
+    let session = SessionId::new("ses_before").unwrap();
+    let session = EgressSessionRef { generation: 1, session, directory: world.directory() };
+    let basis = EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 1).unwrap();
+    let pypi = EgressDestination::new("pypi.org", 443).unwrap();
+    let pass = |number: u64, at: &str| {
+        let record = EgressPassRecord::new([1; 16], number, SavedAt::parse(at).unwrap(), &pypi, &basis);
+        format!("{}\n", serde_json::to_string(&record).unwrap())
+    };
+    let policy = world.root.compose().policy;
+    let keeps = |what, document: Value| write(policy.path(what), document.to_string().as_bytes());
+    keeps(
+        PolicyDocument::CapabilityRules,
+        json!({ "version": 1, "partitions": { user.as_str(): { "user-global": rules } } }),
+    );
+    keeps(PolicyDocument::EgressSites, json!({ "v": 1, "sites": sites }));
+    let passes = [pass(1, "2026-12-18T03:00:00.000Z"), pass(2, "2026-12-20T05:30:00.000Z")];
+    write(policy.path(PolicyDocument::EgressPasses), passes.concat().as_bytes());
+}
+
 /// Where an element is that says something or can be used, its role, its key and what it says.
 fn measured(info: &ElementInfo) -> Option<String> {
     let said = [&info.text, &info.label, &info.accessible_name].into_iter().flatten().find(|said| !said.is_empty())?;
@@ -310,6 +355,13 @@ impl App<'_> {
     fn press(&mut self, key: &str) {
         scroll_to(&mut self.rt, key);
         press(&mut self.rt, key);
+    }
+
+    /// Scrolls the page down as far as it goes.
+    fn goes_to_the_end(&mut self) {
+        self.rt.wheel(800.0, 500.0, -4000.0);
+        self.rt.frame(1.0 / 60.0);
+        self.rt.settle_all();
     }
 
     fn until(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
@@ -356,12 +408,19 @@ impl App<'_> {
                 self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
+            "settings-tools" | "settings-sites" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press("settings/tab-tools");
+                self.until("the tools", |rt| says(rt, "运行命令"));
+                if page == "settings-sites" {
+                    self.until("the sites", |rt| element(rt, "settings/pass#0").is_some());
+                    self.goes_to_the_end();
+                }
+            }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);
-                self.rt.wheel(800.0, 500.0, -4000.0);
-                self.rt.frame(1.0 / 60.0);
-                self.rt.settle_all();
+                self.goes_to_the_end();
             }
             "account-menu" => press(&mut self.rt, ACCOUNT_KEY),
             "account-signed-out" | "account-loading" | "account-failed" => self.is_signed_out(page),

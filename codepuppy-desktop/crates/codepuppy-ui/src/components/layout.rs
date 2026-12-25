@@ -308,6 +308,7 @@ pub struct Stack {
     pub justify: Justify,
     pub is_wrapping: bool,
     pub is_growing: bool,
+    pub width: Option<u16>,
     pub max_width: Option<u16>,
     pub scrolls_at: Option<u16>,
     pub children: Vec<Node>,
@@ -324,6 +325,7 @@ impl Stack {
             justify: Justify::Start,
             is_wrapping: is_row,
             is_growing: false,
+            width: None,
             max_width: None,
             scrolls_at: None,
             children: Vec::new(),
@@ -351,6 +353,8 @@ impl Stack {
         fn one_line() => is_wrapping = false;
         /// Takes the room its neighbours leave.
         fn grow() => is_growing = true;
+        /// As wide as this whatever is in it, where there is room.
+        fn width(points: u16) => width = Some(points);
         fn max_width(points: u16) => max_width = Some(points);
         /// Higher than this it scrolls.
         fn scrolls_at(points: u16) => scrolls_at = Some(points);
@@ -414,6 +418,9 @@ impl Part for Stack {
         }
         if self.is_growing {
             stack = stack.grow(1.0).shrink();
+        }
+        if let Some(wide) = self.width {
+            stack = stack.w(f32::from(wide));
         }
         if let Some(most) = self.max_width {
             stack = stack.max_w(f32::from(most));

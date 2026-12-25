@@ -186,6 +186,14 @@ pub(super) struct AnswerNotes {
     extensions: AtomicBool,
     automations: AtomicBool,
     account: AtomicBool,
+    tool_rules: AtomicBool,
+}
+
+impl AnswerNotes {
+    /// Whether the rules of the tools were written since this was asked last.
+    pub(super) fn take_tool_rules(&self) -> bool {
+        self.tool_rules.swap(false, Ordering::SeqCst)
+    }
 }
 
 // ── questions other domains answer ───────────────────────────────────────────────────────────
@@ -383,6 +391,7 @@ pub struct SidecarAnswers {
     automations: Weak<Mutex<AutomationHost>>,
     cloud: Arc<CloudHost>,
     writes: SidecarWrites,
+    projects: WorkspaceRoots,
     language: &'static str,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
@@ -419,6 +428,11 @@ impl SidecarAnswers {
     /// wait for anything.
     pub fn watch_package_credentials(&self, moved: impl Fn() + Send + Sync + 'static) {
         self.credentials.watch(moved);
+    }
+
+    /// The folders the user has open.
+    pub fn projects(&self) -> Vec<CanonicalDirectory> {
+        self.projects.directories()
     }
 
     /// Opens the ledger of the packages for an engine that starts before the host needed it. Reads the
@@ -541,7 +555,9 @@ impl SidecarAnswers {
         if !admitted.is_current() {
             return ToolPolicyWriteReply::failed("the data of this application was reset meanwhile");
         }
-        write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening)
+        let written = write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening);
+        self.notes.tool_rules.store(true, Ordering::SeqCst);
+        written
     }
 
     /// The engine of `generation` ended without being asked to. What it had loaded of the packages
@@ -642,6 +658,7 @@ impl HostCore {
             automations: Arc::downgrade(self.automation.shared()),
             cloud: Arc::clone(self.cloud.host()),
             writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
+            projects: self.workspace.roots().clone(),
             language: customization::language(self.kernel.locale),
             ids: Arc::clone(&self.kernel.ids),
             clock: Arc::clone(&self.kernel.clock),

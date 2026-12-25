@@ -65,6 +65,11 @@ impl WorkspaceRoots {
         *roots = open.into_iter().collect();
     }
 
+    /// The folders the user has open.
+    pub fn directories(&self) -> Vec<CanonicalDirectory> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()
+    }
+
     pub fn directory(&self, workspace: &WorkspaceId) -> Option<CanonicalDirectory> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).get(workspace).cloned()
     }
@@ -212,6 +217,21 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
 }
 
+/// What is protected in the data root `layout`, whose real folder is `data_root`, from what works for the user
+/// whose home is `home`, an engine that keeps its data in `engine_data` among it.
+pub(super) fn protected_in(
+    layout: &ResolvedDataLayout,
+    data_root: &CanonicalDirectory,
+    home: Option<&Path>,
+    engine_data: Option<&CanonicalDirectory>,
+) -> Option<ProtectedRoots> {
+    // A data root that is spelled another way still is this one.
+    let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
+    let roots = [Some(data_root.clone()), spelled.filter(|spelled| spelled != data_root)];
+    let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
+    Some(protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW))
+}
+
 /// How long a fence waits for the folders the user granted.
 pub(super) const FOLDERS_ANSWER: Duration = Duration::from_secs(2);
 
@@ -254,11 +274,7 @@ pub(super) fn data_root_fence_of(
     home: Option<&Path>,
     engine_data: Option<&CanonicalDirectory>,
 ) -> Option<FencePolicySpec> {
-    // A data root that is spelled another way still is this one.
-    let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
-    let roots = [Some(data_root.clone()), spelled.filter(|spelled| *spelled != data_root)];
-    let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
-    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW);
+    let listed = protected_in(layout, &data_root, home, engine_data)?;
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
     // Both looks begin here, so that no drive is waited for longer than once.

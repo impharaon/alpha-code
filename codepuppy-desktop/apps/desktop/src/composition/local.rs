@@ -31,12 +31,12 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::{is_there, real_path};
+use codepuppy_platform::fence::{is_there, led_through, real_path};
 use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
-    own_folder, plan_directory, restat_directory, restat_within, user_home,
+    own_folder, plan_directory, restat_directory, restat_within, user_folders, user_home,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
@@ -208,6 +208,8 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
     let policy = format!("{}/data/opencode/{TOOL_POLICY_FOLDER}", relative_path(LayoutKey::Opencode));
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
+    let config = home.and(user_folders().config).and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
+    let protected = config.iter().fold(protected, ProtectedRoots::with_config);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
     let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
         listed.with_home(home).with_own_files(home, &jobs_in_home(), |folder| Path::new(folder).is_dir())
@@ -217,7 +219,7 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
         None => listed,
     });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
-    pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
+    pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(led_through)
 }
 
 /// What is protected in a fence of the data root of `layout`, whose real folder is `data_root`, for the user whose

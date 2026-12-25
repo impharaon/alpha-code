@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -57,6 +57,37 @@ pub fn real_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix(known).ok()?;
     let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
     real.to_str().map(str::to_owned)
+}
+
+/// Every path a fence comes by on the way to `path`: at each link that leads there, which another could be put in the
+/// place of, and last where it really is ([`real_path`]).
+pub fn led_through(path: &str) -> Vec<String> {
+    /// As many as the system follows.
+    const LINKS: usize = 32;
+    // The names still to go, the next one last.
+    let names = |path: &Path| -> Vec<OsString> {
+        let named = path.components().filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir));
+        named.rev().map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let (mut led, mut at, mut rest) = (Vec::new(), PathBuf::from("/"), names(Path::new(path)));
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        let Some(target) = std::fs::read_link(&at).ok().filter(|_| led.len() < LINKS) else { continue };
+        let is_plain = rest.iter().all(|name| name != "..");
+        let through = if is_plain { rest.iter().rev().fold(at.clone(), |at, name| at.join(name)) } else { at.clone() };
+        led.extend(through.into_os_string().into_string());
+        at.pop();
+        if target.is_absolute() {
+            at = PathBuf::from("/");
+        }
+        rest.extend(names(&target));
+    }
+    led.extend(real_path(path));
+    led
 }
 
 /// Whether anything goes by the name `path` now, a link that leads nowhere included.

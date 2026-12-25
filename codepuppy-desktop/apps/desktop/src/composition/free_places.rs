@@ -242,6 +242,7 @@ mod tests {
     use std::io::Read;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+    use codepuppy_platform::fence::led_through;
     use codepuppy_platform::{
         FenceTarget, HostTarget, ManagedChild, ProcessSpec, compile_seatbelt_profile, host_target,
     };
@@ -301,7 +302,7 @@ mod tests {
             let there = codepuppy_platform::fence::is_there;
             let listed = ProtectedRoots::new(vec![dir("data")]);
             let listed = listed.with_homebrew(brew, &real_path(&format!("{brew}/bin/brew")).unwrap(), there);
-            let listed = listed.followed(real_path);
+            let listed = listed.followed(led_through);
             let open = ToolPlaces::seek(self.homes.clone()).open_in(&self.layout, &listed, FOLDERS_ANSWER);
             spec.free_places.extend(open.places);
             spec.writable_roots.extend(open.caches);
@@ -446,6 +447,26 @@ mod tests {
         let names: Vec<_> = open.into_iter().chain(closed).collect();
         assert_eq!(bench.written(&profile, &names), open);
         assert_eq!(sh("tail -n 1 \"$1/home/dotfiles/zshrc\"", Path::new(&bench.base)).trim_end(), "keptx");
+    }
+
+    /// Settings kept in a repository are often reached by a link that says which of them are in use (4-O5).
+    #[test]
+    fn no_link_on_the_way_to_protected_settings_gives_way_to_another() {
+        if !has_sandboxes() {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        let bench = Bench::new();
+        sh(
+            r#"cd "$1/home" && mkdir -p dotfiles/v1/opencode dotfiles/other/opencode && ln -s v1 dotfiles/active &&
+            ln -s dotfiles/active .config"#,
+            Path::new(&bench.base),
+        );
+        let profile = bench.fence(&["home/dotfiles"]);
+        let replace =
+            "cd home/dotfiles && { ln -sfn other active; mv active gone; rm active; } 2>/dev/null; readlink active";
+        assert_eq!(bench.run(&profile, replace, &[]), "v1\n");
+        let names = ["home/dotfiles/v1/opencode/x", "home/.config/opencode/x", "home/dotfiles/v1/x", "home/dotfiles/x"];
+        assert_eq!(bench.written(&profile, &names), names[2..]);
     }
 
     /// Its command runs outside of every fence, and what it installed is run by everybody.

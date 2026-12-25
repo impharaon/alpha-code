@@ -114,6 +114,14 @@ impl ProtectedRoots {
         self
     }
 
+    /// The same with the settings of an OpenCode the user installed themselves in `config`, the folder they name for
+    /// settings (CF-8).
+    #[must_use]
+    pub fn with_config(mut self, config: &CanonicalDirectory) -> Self {
+        self.configuration.push(ProtectedLocation::Subtree(below(config, "opencode")));
+        self
+    }
+
     /// The same with the files of this application in the user's `home` whose paths below it begin like one of
     /// `own`, where their folder `is_there`: the jobs by which the system starts it outside of every fence. A
     /// fence keeps the folders above what it protects from being made as well, and others keep theirs in it.
@@ -159,12 +167,13 @@ impl ProtectedRoots {
         self
     }
 
-    /// The same with the place each location really is, where `real` knows one: a fence matches real
-    /// paths, and a link stays protected beside what it leads to.
+    /// The same with every place each location is come by, as `led` says them: a fence matches real paths, and a link
+    /// stays protected beside what it leads to, also one that lies between the two.
     #[must_use]
-    pub fn followed(mut self, real: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn followed(mut self, led: impl Fn(&str) -> Vec<String>) -> Self {
         for listed in [&mut self.configuration, &mut self.credentials] {
-            let led: Vec<_> = listed.iter().filter_map(|own| Some(own.at(real(own.path())?))).collect();
+            let led: Vec<_> =
+                listed.iter().flat_map(|own| led(own.path()).into_iter().map(|path| own.at(path))).collect();
             listed.extend(led);
             listed.sort_unstable();
             listed.dedup();

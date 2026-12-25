@@ -149,13 +149,25 @@ fn credentials_outside_of_the_data_root_stay_closed_in_a_home_that_was_opened() 
 
 #[test]
 fn a_location_behind_a_link_is_protected_where_it_really_is_too() {
-    let protected = listed()
-        .followed(|path| path.strip_prefix("/Users/a/.config/").map(|name| format!("/Users/a/dotfiles/{name}")));
+    let protected = listed().followed(|path| {
+        let led = path.strip_prefix("/Users/a/.config/").into_iter();
+        led.flat_map(|name| ["active", "v1"].map(|at| format!("/Users/a/dotfiles/{at}/{name}"))).collect()
+    });
     let home = [dir("/Users/a")];
-    for closed in ["/Users/a/.config/opencode/x", "/Users/a/dotfiles/opencode/x"] {
+    for closed in
+        ["/Users/a/.config/opencode/x", "/Users/a/dotfiles/active/opencode", "/Users/a/dotfiles/v1/opencode/x"]
+    {
         assert_eq!(protected.standing(closed, &home), WriteStanding::Protected, "{closed}");
     }
     assert_eq!(protected.standing("/Users/a/dotfiles/zshrc", &home), WriteStanding::Writable);
+}
+
+#[test]
+fn the_folder_for_settings_the_user_names_holds_protected_ones_too() {
+    let protected = listed().with_config(&dir("/Users/a/settings"));
+    let standing = |path: &str| protected.standing(path, &[dir("/Users/a/settings")]);
+    assert_eq!(standing("/Users/a/settings/opencode/plugins/x.js"), WriteStanding::Protected);
+    assert_eq!(standing("/Users/a/settings/git/config"), WriteStanding::Writable);
 }
 
 #[test]

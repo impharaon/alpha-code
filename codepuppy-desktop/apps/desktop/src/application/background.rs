@@ -197,6 +197,9 @@ impl DesktopHost {
         core.begin_look_ups();
         core.poll_workspaces();
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
+        if !core.data_clear.is_running() {
+            core.follow_plugin_code();
+        }
         changed |= core.show_answered();
         changed |= core.forget_copied();
         changed |= core.follow_engine();

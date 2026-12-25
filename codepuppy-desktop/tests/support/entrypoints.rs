@@ -633,6 +633,12 @@ pub struct EngineState {
     pub local: BTreeSet<String>,
     /// The engine does not come up.
     pub broken: bool,
+    /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
+    pub hung: bool,
+    /// How often it gave one.
+    pub beats: u64,
+    /// The engines the host ended because they gave none any more.
+    pub ended_hung: Vec<EngineGeneration>,
     /// The repositories it knows, as it lists them.
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
@@ -754,6 +760,11 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
+            while state.hung {
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
             let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
             let reply = Self::answer(&mut state, asked);
             drop(state);
@@ -1171,7 +1182,9 @@ impl Engine {
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
-            (EngineInstanceId(at as u64 + 1), start.generation)
+            let ended = (EngineInstanceId(at as u64 + 1), start.generation);
+            state.hung = false;
+            ended
         };
         self.disconnect_engine(instance);
         let watcher = self.watcher.lock().unwrap().clone();
@@ -1265,6 +1278,23 @@ impl EngineActivatorPort for Engine {
         // Closed without the lock: the engine may still have to answer.
         let connections = self.state().open.remove(&instance);
         drop(connections);
+    }
+
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+        let mut state = self.state();
+        state.beats += u64::from(!state.hung);
+        Some(state.beats)
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        let hung = {
+            let mut state = self.state();
+            let generation = state.starts[instance.0 as usize - 1].generation;
+            state.ended_hung.push(generation);
+            state.starts.len() as u64 == instance.0
+        };
+        assert!(hung, "only the last one can hang");
+        self.crash();
     }
 
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {

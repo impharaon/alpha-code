@@ -1402,7 +1402,14 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "assert_eq!(begin(12), HostCodeBeginReply::Refused(HostCodeError::Quarantined));",
       ],
     },
-    seen: ["allow_consent", "begin_host_code", "customization/quarantined", "SupervisorEvent"],
+    seen: [
+      "allow_consent",
+      "begin_host_code",
+      "customization/quarantined",
+      "SupervisorEvent",
+      "hangs_and_is_ended",
+      "heartbeats",
+    ],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [

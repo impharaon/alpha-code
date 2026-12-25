@@ -3276,19 +3276,28 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/host_code.rs",
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs"
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
-      "requiredSymbols": ["HostCodeSupervisor", "reset_quarantine", "HostCode", "prepare_runtime"],
+      "requiredSymbols": [
+        "HostCodeSupervisor",
+        "reset_quarantine",
+        "HostCode",
+        "prepare_runtime",
+        "follow_plugin_code"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_until_let_back_in",
+        "codepuppy-desktop/tests/scenarios/plugin_code.rs::plugin_code_that_does_not_return_ends_its_engine_and_is_held_back_the_second_time",
+        "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_goes_on_in_another",
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor/tests.rs::repeated_crashes_inside_the_window_trip_and_only_the_user_can_reset"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "崩溃由测试引擎报告。没有让真实的第三方插件在原生启动的引擎里崩溃过。插件代码卡住、引擎不再有心跳时没有人发现，正式版会重启引擎。"
+      "gap": "崩溃和卡住都由测试造出来：卡住的是一个真实的引擎进程，里面跑的不是第三方插件。没有让真实的第三方插件在原生启动的引擎里崩溃或卡住过。"
     },
     {
       "id": "session-history-persistence",

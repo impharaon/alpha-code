@@ -118,6 +118,10 @@ name = "kept_chats"
 path = "../../tests/scenarios/kept_chats.rs"
 
 [[test]]
+name = "plugin_code"
+path = "../../tests/scenarios/plugin_code.rs"
+
+[[test]]
 name = "own_notices"
 path = "../../tests/scenarios/own_notices.rs"
 

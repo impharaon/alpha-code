@@ -130,8 +130,9 @@ fn going(props: &ViewProps, rows: &[TimelineRowView]) -> Option<Going> {
     let goes_on = match props.execution {
         ExecutionView::Running | ExecutionView::Stopping => true,
         // Nothing arrives for a moment. What did not say that it is done goes on.
-        ExecutionView::Disconnected { .. } => rows.iter().any(is_unfinished),
-        ExecutionView::Idle => false,
+        ExecutionView::Disconnected { pending_reconcile: true } => rows.iter().any(is_unfinished),
+        // Nobody works on it any more, whatever it was at.
+        ExecutionView::Disconnected { pending_reconcile: false } | ExecutionView::CutOff | ExecutionView::Idle => false,
     };
     goes_on.then(|| at(props))
 }

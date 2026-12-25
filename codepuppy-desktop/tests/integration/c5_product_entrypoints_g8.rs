@@ -1122,8 +1122,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);
     assert_eq!(world.platform.state().dispatched.len(), 1);
 
-    // The engine takes the next one, and its answer is lost before the application ends. The next
-    // start finds that very run by its own id and lets it go on; nothing is sent again.
+    // The engine takes the next one, its answer is lost, and the application ends, which ends the engine and the
+    // turn. The next start finds that very run by its own id and says that it was not done; nothing is sent again.
     world.engine.state().lose_next_answer = true;
     press(&mut rt, "automation/run-now");
     until(&mut rt, "the run", |rt| sent() == 3 && runs_of(host_of(rt)).len() == 3);
@@ -1132,15 +1132,14 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     drop((rt, host));
     let host = world.start();
     let mut rt = window(&host, Surface::Automations);
-    let session = lost.staged.session_id.as_str();
-    keep_going(&world, &host, "the run that was found", |_| world.engine.is_running(session));
-    world.engine.end_turn(session);
-    keep_going(&world, &host, "the end of the run", |host| has_ended(host, 2));
+    keep_going(&world, &host, "the end of the run", |host| runs_of(host)[2].phase.is_terminal());
     let runs = runs_of(&host);
     assert_eq!((runs.len(), sent()), (3, 3), "every run was sent once: {runs:?}");
     assert_eq!((&runs[2].run_id, &runs[2].staged), (&lost.run_id, &lost.staged));
     show_automation(&mut rt, "brief");
-    assert_eq!(last_run(&rt), succeeded);
+    assert_eq!(last_run(&rt), Some(said(&rt, Message::AutomationRunFailed)));
+    let result = text_of(&rt, "automation/run-0-result");
+    assert_eq!(result.as_deref(), Some("The engine ended halfway, so this run wasn’t finished"));
     world.nothing_left_this_computer();
 }
 

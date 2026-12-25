@@ -294,6 +294,8 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         waiting_for_approval(),
         ViewProps { execution: ExecutionView::Stopping, ..waiting_for_approval() },
         ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: true }, ..typed("hi") },
+        ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: false }, ..typed("hi") },
+        ViewProps { execution: ExecutionView::CutOff, ..cut_off() },
         ViewProps { submission: SubmissionState::Reconciling, ..typed("hi") },
         ViewProps { submission: SubmissionState::Refused, ..typed("hi") },
         ViewProps { submission: SubmissionState::Held, ..typed("hi") },
@@ -372,6 +374,35 @@ fn a_chat_without_a_message_says_so_or_that_it_is_read_or_could_not_be() {
     // What is there is shown whatever could not be read.
     let known = ViewProps { history: HistoryView::Unread, ..chat(answered()) };
     assert!(find(&runtime(&known), READ_AGAIN).is_none());
+}
+
+/// A turn that was cut off, and an engine that does not come back, are said with what to do next.
+#[test]
+fn a_chat_without_its_engine_says_how_it_goes_on() {
+    let state = |execution| ViewProps { execution, ..typed("hi") };
+    let page = state(ExecutionView::CutOff);
+    let mut rt = runtime(&page);
+    assert!(element(&rt, CUT_OFF).role == "status" && shows(&rt, "这一轮已中断，发条消息就能接着做"));
+    assert_eq!(does(&mut rt, &page, SEND), Some(FeatureAction::Send));
+    assert!(find(&rt, STOP).is_none() && find(&rt, READ_AGAIN).is_none());
+    let next = SendingView { message: message("msg_2"), text: text("接着做"), attachments: Vec::new() };
+    let sent = ViewProps { sending: Some(next), submission: SubmissionState::Sending, ..page };
+    assert!(find(&runtime(&sent), CUT_OFF).is_none(), "the next one is not cut off");
+
+    // While another one is still tried there is nothing to press.
+    let rt = runtime(&state(ExecutionView::Disconnected { pending_reconcile: true }));
+    assert!(find(&rt, "conversation/syncing").is_some() && find(&rt, READ_AGAIN).is_none());
+    let given_up = state(ExecutionView::Disconnected { pending_reconcile: false });
+    let unread = ViewProps { history: HistoryView::Unread, ..chat(Vec::new()) };
+    for page in [&given_up, &ViewProps { execution: given_up.execution, ..unread }] {
+        let mut rt = runtime(page);
+        assert!(element(&rt, OUT_OF_REACH).role == "alert" && shows(&rt, "本地引擎没能恢复，对话都还在，可以再试一次"));
+        assert!(find(&rt, "conversation/syncing").is_none());
+        let is_button = |info: &ElementInfo| info.key.as_deref() == Some(READ_AGAIN);
+        assert_eq!(rt.elements().into_iter().filter(is_button).count(), 1, "the way back stands there once");
+        let again = press(&mut rt, READ_AGAIN).unwrap();
+        assert_eq!(page_action(page, again), Some(PageAction::ReadAgain));
+    }
 }
 
 #[test]
@@ -523,6 +554,36 @@ fn a_turn_says_how_long_it_and_its_steps_took() {
     assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
 }
 
+/// A turn whose engine ended while three calls ran, after one that was done.
+fn cut_off() -> ViewProps {
+    let call = |part: &str, name: &str, about: &str| {
+        let gone = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Unknown);
+        row(part, TimelineItemView::ToolCard(gone))
+    };
+    let rows = vec![
+        asked("msg_1", "构建一下"),
+        used("read_1", "read", "/work/a.md"),
+        call("read_2", "read", "/work/b.md"),
+        call("read_3", "read", "/work/c.md"),
+        call("make", "bash", "make"),
+    ];
+    ViewProps { execution: ExecutionView::CutOff, ..chat(rows) }
+}
+
+/// Nobody says of a call that went with its engine that it failed, nor that it is done.
+#[test]
+fn a_call_nobody_knows_the_end_of_says_so() {
+    let mut rt = runtime(&cut_off());
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&rt, steps), "已处理 4 步", "none of them failed for all that is known");
+    press(&mut rt, steps);
+    let line = |rt: &Runtime<Window>, line: &str| label(rt, &format!("conversation/item-{line}"));
+    let lines = ["read_1", "read_2:group", "make"].map(|part| line(&rt, part));
+    assert_eq!(lines, ["读取 a.md", "读取 2 个文件 结果未知", "运行 make 结果未知"].map(text));
+    press(&mut rt, "conversation/item-read_2:group");
+    assert_eq!(line(&rt, "read_3"), "读取 c.md 结果未知");
+}
+
 #[test]
 fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
     let clock = |rt: &Runtime<Window>, key: &str| find(rt, &format!("{key}:clock")).and_then(|info| info.text);
@@ -546,9 +607,12 @@ fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
     let rt = runtime(&ViewProps { approval: Some(asks), ..props.clone() });
     assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
     // A call that never said that it ended does not run for ever.
-    let mut rt = runtime(&ViewProps { execution: ExecutionView::Idle, ..props });
-    press(&mut rt, steps);
-    assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+    let given_up = ExecutionView::Disconnected { pending_reconcile: false };
+    for execution in [ExecutionView::Idle, ExecutionView::CutOff, given_up] {
+        let mut rt = runtime(&ViewProps { execution, ..props.clone() });
+        press(&mut rt, steps);
+        assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None), "{execution:?}");
+    }
 }
 
 #[test]

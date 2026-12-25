@@ -244,6 +244,8 @@ pub enum RunFailureReason {
     TurnFailed,
     /// The staged item disappeared before its turn ended.
     Interrupted,
+    /// The engine ended before its turn did.
+    EngineGone,
     /// Its turn was at work for as long as the task lets one run, and was stopped.
     TooLong,
     /// The task asks to run without a sandbox, which no automation may. Nothing was sent.
@@ -300,6 +302,7 @@ impl RunPhase {
             TurnOutcome::Failed => Self::Failed { reason: RunFailureReason::TurnFailed },
             TurnOutcome::BlockedByModeration => Self::Failed { reason: RunFailureReason::BlockedByModeration },
             TurnOutcome::Cancelled => Self::Cancelled,
+            TurnOutcome::CutOff => Self::Failed { reason: RunFailureReason::EngineGone },
         }
     }
 }

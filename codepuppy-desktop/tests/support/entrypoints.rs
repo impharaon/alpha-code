@@ -829,6 +829,9 @@ pub struct Chat {
     pub inbox: Vec<Value>,
     pub messages: Vec<Value>,
     pub running: bool,
+    /// When its last turn began, and when the last one ended that came to an end.
+    pub busy: Option<u64>,
+    pub idle: Option<u64>,
     /// Its name, once somebody gave it one, its project and when something last happened there.
     pub title: Option<String>,
     pub project: Option<String>,
@@ -932,6 +935,8 @@ pub struct EngineState {
     pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// How often it did not.
+    pub failed_starts: usize,
     /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
     pub hung: bool,
     /// How often it gave one.
@@ -999,7 +1004,7 @@ impl EngineState {
             "id": item["id"], "type": "user", "time": { "created": NOW }, "text": payload["text"],
             "metadata": payload["metadata"], "files": payload["files"],
         }));
-        chat.running = true;
+        (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
         chat.changed.clear();
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
@@ -1050,7 +1055,7 @@ impl EngineState {
             json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
         let chat = self.chats.get_mut(session).unwrap();
         chat.messages.push(idle);
-        chat.running = false;
+        (chat.running, chat.idle) = (false, Some(NOW as u64 + self.minted as u64));
         self.asking.retain(|asked| asked["sessionID"] != session);
         self.publish(&format!("session.execution.{outcome}"), &json!({ "sessionID": session }), session);
     }
@@ -1239,7 +1244,14 @@ impl Engine {
         let chat = state.chats.get_mut(id).unwrap();
         match (method, rest) {
             ("GET", []) => {
-                let mut info = json!({ "id": id, "location": chat.location });
+                // As `packages/schema/src/session.ts` has it: a turn an engine was gone before the end of has none.
+                let mut time = json!({ "created": NOW, "updated": NOW });
+                for (moment, at) in [("busy", chat.busy), ("idle", chat.idle)] {
+                    if let Some(at) = at {
+                        time[moment] = json!(at);
+                    }
+                }
+                let mut info = json!({ "id": id, "location": chat.location, "time": time });
                 for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
                     if !value.is_null() {
                         info[name] = value.clone();
@@ -1453,11 +1465,20 @@ impl Engine {
 
     /// The assistant of `session` says `text`.
     pub fn say(&self, session: &str, text: &str) -> String {
+        self.write(session, text, true)
+    }
+
+    /// The assistant of `session` has said `text` so far. The engine stores a text as it is done with it.
+    pub fn begin_to_say(&self, session: &str, text: &str) -> String {
+        self.write(session, text, false)
+    }
+
+    fn write(&self, session: &str, text: &str, is_whole: bool) -> String {
         let mut state = self.state();
         let message = state.mint("msg_answer");
         let said = json!({
             "id": message, "type": "assistant", "time": { "created": NOW },
-            "content": [{ "type": "text", "text": text }],
+            "content": [{ "type": "text", "text": if is_whole { text } else { "" } }],
         });
         state.chats.get_mut(session).unwrap().messages.push(said);
         let of = |more: Value| {
@@ -1467,7 +1488,9 @@ impl Engine {
         };
         state.publish("session.step.started", &of(json!({})), session);
         state.publish("session.text.delta", &of(json!({ "delta": text })), session);
-        state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        if is_whole {
+            state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        }
         message
     }
 
@@ -1524,14 +1547,12 @@ impl Engine {
     pub fn crash(&self) {
         let (instance, generation) = {
             let mut state = self.state();
-            state.asking.clear();
-            state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
             let ended = (EngineInstanceId(at as u64 + 1), start.generation);
             state.hung = false;
             ended
         };
-        self.disconnect_engine(instance);
+        self.deactivate_engine(instance, 0);
         let watcher = self.watcher.lock().unwrap().clone();
         watcher.unwrap().engine_lost(generation);
     }
@@ -1577,8 +1598,12 @@ impl EngineActivatorPort for Engine {
             generation: start.generation,
         };
         let identity = ConnectionIdentity { key, account_epoch: start.account_epoch, purpose: start.purpose };
-        if self.state().broken {
-            return Err(StartFailure::clean("engine-exited"));
+        {
+            let mut state = self.state();
+            if state.broken {
+                state.failed_starts += 1;
+                return Err(StartFailure::clean("engine-exited"));
+            }
         }
         let refused = |_| StartFailure::clean("engine-connection-refused");
         let egress = self.egress.lock().unwrap().clone();
@@ -1614,7 +1639,15 @@ impl EngineActivatorPort for Engine {
         })
     }
 
+    /// However it ends, what it ran and asked ends with it.
     fn deactivate_engine(&self, instance: EngineInstanceId, _: u32) -> StopReport {
+        {
+            let mut state = self.state();
+            if state.open.contains_key(&instance) {
+                state.asking.clear();
+                state.chats.values_mut().for_each(|chat| chat.running = false);
+            }
+        }
         self.disconnect_engine(instance);
         StopReport::Released
     }

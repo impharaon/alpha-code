@@ -158,6 +158,10 @@ name = "engine_on_demand"
 path = "../../tests/scenarios/engine_on_demand.rs"
 
 [[test]]
+name = "engine_lost"
+path = "../../tests/scenarios/engine_lost.rs"
+
+[[test]]
 name = "conversation_page"
 path = "../../tests/scenarios/conversation_page.rs"
 

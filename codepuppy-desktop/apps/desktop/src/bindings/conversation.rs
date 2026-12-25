@@ -76,6 +76,7 @@ const fn tool_status(status: ToolCallStatus) -> ToolStatusView {
         ToolCallStatus::Pending | ToolCallStatus::Running => ToolStatusView::Running,
         ToolCallStatus::Completed => ToolStatusView::Done,
         ToolCallStatus::Error => ToolStatusView::Error,
+        ToolCallStatus::Unknown => ToolStatusView::Unknown,
     }
 }
 
@@ -628,7 +629,9 @@ pub fn props(
     props.sending = key.and_then(|key| on_its_way(session, key, timeline));
     if let Some(timeline) = timeline {
         props.execution = match timeline.status() {
-            ExecutionStatus::Idle => ExecutionView::Idle,
+            // A chat that was taken back says itself how it goes on.
+            ExecutionStatus::CutOff if timeline.checkpoint().is_none() => ExecutionView::CutOff,
+            ExecutionStatus::Idle | ExecutionStatus::CutOff => ExecutionView::Idle,
             ExecutionStatus::Running { .. } => ExecutionView::Running,
             ExecutionStatus::Stopping => ExecutionView::Stopping,
             ExecutionStatus::Disconnected { pending_reconcile } => {

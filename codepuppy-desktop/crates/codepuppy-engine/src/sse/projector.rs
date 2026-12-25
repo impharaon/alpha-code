@@ -24,8 +24,8 @@ use crate::connection::history::is_of_a_run;
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
     ToolDisplay, ToolDisplays, ToolReport, TurnTracker, answer_facts, checkpoint, delivered_message, delivery_of,
-    error_part_id, error_payload, message_id_of_event, moment, project_message, queued_prompt, reasoning_payload, text,
-    text_payload, tool_part_id, tool_payload,
+    error_part_id, error_payload, failed, message_id_of_event, moment, project_message, queued_prompt,
+    reasoning_payload, text, text_payload, tool_part_id, tool_payload,
 };
 
 /// Most approvals whose session is remembered while they wait, and as many questions with their folder.
@@ -439,14 +439,12 @@ impl SessionState {
                 Some(events)
             }
             "execution.interrupted" => {
-                // After a shutdown the engine resumes the same turn.
-                let mut events = Vec::new();
-                if text(data, "reason") != Some("shutdown") {
-                    self.turns.idle();
-                    events.extend(self.settled(at));
+                // The turn is not over for an engine that is shut down: whoever goes on with it goes on with the same.
+                if text(data, "reason") == Some("shutdown") {
+                    return Some(vec![TimelineEvent::ExecutionCutOff]);
                 }
-                events.push(TimelineEvent::ExecutionInterrupted);
-                Some(events)
+                self.turns.idle();
+                Some(self.settled(at).into_iter().chain([TimelineEvent::ExecutionInterrupted]).collect())
             }
 
             "revert.staged" => {
@@ -547,7 +545,12 @@ impl SessionState {
                 {
                     self.displays.remember(call, display);
                 }
-                let status = if kind == "tool.success" { ToolCallStatus::Completed } else { ToolCallStatus::Error };
+                let status = if kind == "tool.success" {
+                    ToolCallStatus::Completed
+                } else {
+                    // One that is still written has no input yet.
+                    failed(self.tools.get(call).is_some_and(|tool| !tool.input.is_null()), data.get("error"))
+                };
                 let card = self.tool(data, call, (status, at));
                 self.tools.remove(call);
                 self.displays.forget(call);

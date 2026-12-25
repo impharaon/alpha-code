@@ -2103,8 +2103,9 @@ impl EngineLivePort for LiveConnection {
     }
 }
 
-/// Sends the prompts of the user, those that waited included, and knows by the time the engine has one whether the
-/// chat works outside the fence.
+/// Sends the prompts of the user, those that waited included, and what else brings a chat on, and knows by the time the
+/// engine has it whether the chat works outside the fence. An engine that took the place of another one was told
+/// nothing of that yet.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
@@ -2115,6 +2116,21 @@ impl WatchedPrompts {
         if let Some(session) = &submission.session_id {
             lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
         }
+    }
+}
+
+impl EngineControlPort for WatchedPrompts {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        if let EngineControl::Compact { session, tier: Some(tier) }
+        | EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request
+        {
+            lock(&self.known.sessions).prompted(session, tier.agent_name());
+        }
+        self.connection.control(request)
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        self.connection.settle_elicitation(reply)
     }
 }
 
@@ -2136,19 +2152,6 @@ impl PromptTransportPort for WatchedPrompts {
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
         self.prompted(submission);
         self.connection.call(submission, call)
-    }
-}
-
-impl EngineControlPort for WatchedPrompts {
-    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        if let EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request {
-            lock(&self.known.sessions).prompted(session, tier.agent_name());
-        }
-        self.connection.control(request)
-    }
-
-    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
-        self.connection.settle_elicitation(reply)
     }
 }
 

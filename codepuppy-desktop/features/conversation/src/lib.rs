@@ -91,6 +91,10 @@ pub const RECONCILING: &str = "conversation/reconciling";
 pub const REJECTED: &str = "conversation/rejected";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
+/// Says that the last turn was cut off.
+pub const CUT_OFF: &str = "conversation/cut-off";
+/// Says that the engine did not come back, with [`READ_AGAIN`] beside it.
+pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 /// Says that the chat goes on from before one of its messages.
 pub const REVERTED: &str = "conversation/reverted";
 /// How much of the chat the next message discards.
@@ -174,10 +178,12 @@ pub enum SubmissionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionView {
     Idle,
+    /// The last turn was not done when its engine was gone. Nothing goes on with it by itself.
+    CutOff,
     Running,
     /// A stop was requested and the turn has not ended yet.
     Stopping,
-    /// The event stream is down; `pending_reconcile` while its history is being read again.
+    /// The event stream is down; `pending_reconcile` while its history is read again without a press.
     Disconnected {
         pending_reconcile: bool,
     },
@@ -204,6 +210,8 @@ pub enum ToolStatusView {
     Running,
     Done,
     Error,
+    /// The engine ended while it ran, and it may have done its work all the same.
+    Unknown,
 }
 
 /// When something was.
@@ -897,11 +905,14 @@ fn notice(props: &ViewProps) -> Option<ChatNotice> {
         HistoryView::Known if props.newest.is_some() && props.checkpoint.is_none() => return None,
         HistoryView::Known => ChatNotice::new("conversation/begins", name).hint(Message::ConversationEmptyHint),
         HistoryView::Reading => ChatNotice::new("conversation/reading", Message::ConversationReading).busy(),
-        HistoryView::Unread => ChatNotice::new("conversation/unread", Message::ConversationUnread).retry(
-            READ_AGAIN,
-            Message::ShellRetry,
-            READ_AGAIN_COMMAND,
-        ),
+        HistoryView::Unread => {
+            let unread = ChatNotice::new("conversation/unread", Message::ConversationUnread);
+            match props.execution {
+                // The composer says why, and has the button.
+                ExecutionView::Disconnected { pending_reconcile: false } => unread,
+                _ => unread.retry(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND),
+            }
+        }
     })
 }
 

@@ -98,7 +98,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   other.made?.(bundle)
   const sourceCommit = git("rev-parse", "HEAD").trim()
   const source = (path: string) => git("show", `${sourceCommit}:${path}`)
-  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION }, source)
+  const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION, repaired: [] }, source)
   const runtime = (other.manifest?.(made) ?? made) as RuntimeManifest
   write(engine(RUNTIME_MANIFEST), JSON.stringify(runtime))
   const timestamp = new Date(git("show", "-s", "--format=%cI", sourceCommit).trim()).toISOString()

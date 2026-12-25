@@ -43,6 +43,7 @@ use crate::sse::EngineEventStream;
 
 mod environment;
 mod link;
+mod restarts;
 mod tool_policy;
 
 pub use self::environment::{OutsideVariables, outside_variables};
@@ -51,6 +52,7 @@ pub use self::link::{
     SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
+pub use self::restarts::Restarts;
 pub use self::tool_policy::write_tool_policy;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
@@ -340,6 +342,7 @@ impl Running {
         let connection = self.connections.open(spec)?;
         let _ = self.connection.set(connection.clone());
         let info = connection.handshake()?;
+        connection.look_for_left_work();
         let events = connection.subscribe();
         if !connection.subscription().wait_connected(self.left(deadline)) {
             return Err(StartError::NoEvents);

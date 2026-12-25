@@ -230,6 +230,11 @@ impl ConversationScope {
         DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
     }
 
+    /// Whether an engine is taken to run a turn of any chat.
+    pub(super) fn runs_a_turn(&self) -> bool {
+        self.session.snapshot().timelines.values().any(SessionTimeline::is_at_work)
+    }
+
     /// Whether the chat `session` began here and the engine did not get it yet: it does with the first message it
     /// takes there.
     fn is_yet_to_begin(&self, session: &SessionId) -> bool {
@@ -659,7 +664,13 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
-        let ended_by_itself = matches!(event.event, TimelineEvent::ExecutionIdle);
+        let timeline = self.conversation.snapshot().timeline(&session);
+        // A history that was read meanwhile may have told of the end before.
+        let is_news = match event.event {
+            TimelineEvent::ExecutionIdle => timeline.is_some_and(SessionTimeline::is_at_work),
+            TimelineEvent::ExecutionCutOff => timeline.is_some_and(SessionTimeline::is_running),
+            _ => false,
+        };
         let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         self.show_new_name(&session, name.as_deref());
@@ -676,7 +687,7 @@ impl HostCore {
                 self.usage_due(&session);
                 self.server.requests_are_due(&session, self.approvals.view());
             }
-            if ended_by_itself {
+            if is_news {
                 self.turn_over(&session);
             }
         }
@@ -708,13 +719,18 @@ impl HostCore {
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => {
+            Some(ExecutionStatus::Idle | ExecutionStatus::CutOff) => {
                 self.follow_turn(&session, TurnChange::Ended(generation));
                 self.archive_turns(&session);
             }
             _ => {}
         }
         self.usage_due(&session);
+        if report.has_ended {
+            // As much news as the event would have been that nobody heard.
+            self.read_account(AccountRead::Overview);
+            self.turn_over(&session);
+        }
         self.drain_session_effects(None).ok();
         Ok(report)
     }
@@ -988,6 +1004,9 @@ impl HostCore {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
             None => {}
+        }
+        if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
+            *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;

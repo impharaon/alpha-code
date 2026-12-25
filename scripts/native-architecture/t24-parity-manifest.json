@@ -405,7 +405,8 @@
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_goes_on_failing_leaves_a_way_out",
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_rail_that_fails_leaves_the_page_beside_it_alone",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
-        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before"
+        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
       "evidenceLevel": "③",
@@ -2840,6 +2841,8 @@
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_turn_its_engine_ended_in_is_named_without_a_press_and_the_next_message_goes_on",
         "codepuppy-desktop/crates/codepuppy-engine/src/managed/tests.rs::an_engine_that_crashes_is_reported_and_its_connection_closed"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
@@ -2879,6 +2882,8 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/own_notices.rs::an_answer_a_failure_and_an_approval_are_told_as_the_switches_say",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_the_user_sees_or_did_themselves_is_not_told",
+        "codepuppy-desktop/tests/scenarios/own_notices.rs::a_turn_that_is_cut_off_is_told_once_as_one_that_failed",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_turn_that_is_cut_off_behind_the_users_back_is_told_once",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_a_chat_comes_to_is_told_while_a_window_without_it_is_in_front",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_ends_without_a_chat_is_always_told_and_sounds_as_the_user_chose",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::a_click_opens_what_the_notice_is_about",

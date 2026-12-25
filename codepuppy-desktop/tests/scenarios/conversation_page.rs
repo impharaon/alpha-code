@@ -24,11 +24,13 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_session::EngineControl;
 use codepuppy_ui::components::{menu_item_key, offer_row_key, palette_row_key, queued_menu_key};
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
@@ -1365,7 +1367,8 @@ fn context(measured: u64) -> Value {
 }
 
 /// How full a chat is shows once it was answered, also after a restart. Opened, it says with what, and has the
-/// chat summed up; when the engine does not, that is said and it can be tried again.
+/// chat summed up, in the tier it was sent in and not in the one picked since (`restore`); when the engine does not,
+/// that is said and it can be tried again.
 #[test]
 fn a_chat_says_how_full_it_is_and_is_summed_up() {
     let world = World::new("chat-context");
@@ -1378,7 +1381,9 @@ fn a_chat_says_how_full_it_is_and_is_summed_up() {
     let shown = |rt: &Runtime<WindowShell>, said: &str| label_of(rt, CONTEXT_BUTTON).as_deref() == Some(said);
     until(&mut rt, "how full it is", |rt| shown(rt, "Context usage 13%"));
     world.engine.state().context = context(4_000);
+    choose_tier(&mut rt, PermissionTier::FullUnsandboxed);
     sent(&world, &mut rt, "the second message");
+    choose_tier(&mut rt, PermissionTier::ReadOnly);
     until(&mut rt, "how full it is now", |rt| shown(rt, "Context usage 50%"));
 
     press(&mut rt, CONTEXT_BUTTON);
@@ -1396,6 +1401,11 @@ fn a_chat_says_how_full_it_is_and_is_summed_up() {
     press(&mut rt, CONTEXT_BUTTON);
     press(&mut rt, COMPACT);
     until(&mut rt, "the request", |_| world.engine.state().compacted == [session.clone()]);
+    let compact = EngineControl::Compact {
+        session: SessionId::new(session.as_str()).unwrap(),
+        tier: Some(PermissionTier::FullUnsandboxed),
+    };
+    poll_until(&host, "its answer", |host| host.engine_controls().last() == Some(&(compact.clone(), Ok(()))));
     assert!(node(&rt, CONTEXT_GROUPS).is_none(), "it closed");
     quit(host, vec![rt]);
 

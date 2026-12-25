@@ -1880,6 +1880,14 @@ messages! {
         zh: "这个会话已不存在，草稿已保留，可在新会话中发送",
         en: "This session no longer exists. Your draft is kept; send it in a new session."
     }
+    ConversationCutOff = "conversation.cut-off" {
+        zh: "这一轮已中断，发条消息就能接着做",
+        en: "This turn was cut off. Send a message to go on."
+    }
+    ConversationOutOfReach = "conversation.out-of-reach" {
+        zh: "本地引擎没能恢复，对话都还在，可以再试一次",
+        en: "The local engine didn’t come back. Your chats are still there; try again."
+    }
     ConversationSessionsUnread = "conversation.sessions.unread" {
         zh: "历史对话读取失败，重新打开列表会再读一次",
         en: "Couldn’t load your past chats. Open the list again to read them once more."
@@ -2314,6 +2322,7 @@ messages! {
         zh: "文字稿没有生成，将直接发送原文件",
         en: "Couldn’t make a transcript. The file is sent as it is."
     }
+    ConversationToolUnknown = "conversation.tool.unknown" { zh: "结果未知", en: "Outcome unknown" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }

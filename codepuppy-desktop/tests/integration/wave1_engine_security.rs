@@ -2192,6 +2192,7 @@ mod launch_inputs {
         use std::cell::Cell;
 
         use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
+        use codepuppy_contracts::permissions::PermissionTier;
         use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
         use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
         use codepuppy_desktop::composition::engine::{
@@ -2203,6 +2204,7 @@ mod launch_inputs {
         use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, FenceGrantFailure};
         use codepuppy_permissions::tool_policy::ToolPolicyPartition;
         use codepuppy_permissions::unfence::UNSANDBOXED_AGENT;
+        use codepuppy_session::EngineControl;
         use codepuppy_storage::PolicyDocument;
         #[cfg(target_os = "macos")]
         use {
@@ -2390,8 +2392,9 @@ mod launch_inputs {
             for (session, agent) in [("ses_open", Some(UNSANDBOXED_AGENT)), ("ses_fenced", Some("codepuppy-ask"))] {
                 assert_eq!(engine.prompts.submit(&prompt(session, agent)), PromptAdmission::Admitted);
             }
+            let at_work = json!({ "directory": "/work/repo" });
             for (child, parent) in [("ses_child", "ses_open"), ("ses_other", "ses_fenced"), ("ses_lost", "ses_gone")] {
-                let body = json!({ "id": child, "parentID": parent, "location": { "directory": "/work/repo" } });
+                let body = json!({ "id": child, "parentID": parent, "location": at_work });
                 extension.request("POST", "/api/session", body);
             }
             let now = engine.generation.get();
@@ -2415,6 +2418,19 @@ mod launch_inputs {
                 assert_eq!(refused, no("unknown-session"), "no engine of generation {generation} asks");
             }
             assert_eq!(extension.unfence(now, "ses_open", "/work/other", "shell"), no("unknown-session"));
+
+            // `restore` (AC-12): this engine took the place of another one, and what waits in a chat goes out without
+            // a prompt of the user once it is summed up. The tier it was sent in is told before that.
+            for (session, tier, answer) in [
+                ("ses_waiting", PermissionTier::FullUnsandboxed, YES),
+                ("ses_asking", PermissionTier::Ask, no("undeclared")),
+            ] {
+                extension.request("POST", "/api/session", json!({ "id": session, "location": at_work }));
+                assert_eq!(asks(session, "shell"), no("undeclared"), "{session}: nobody said anything of it");
+                let compact = EngineControl::Compact { session: SessionId::new(session).unwrap(), tier: Some(tier) };
+                assert_eq!(engine.control.control(&compact), Ok(()));
+                assert_eq!(asks(session, "shell"), answer, "{session}");
+            }
 
             // The same chat once nobody watches it, and once somebody does again.
             let publish = |sessions| engine.live.publish_unattended(sessions, SOON);

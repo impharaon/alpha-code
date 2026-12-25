@@ -265,10 +265,21 @@ pub(crate) struct ToolReport<'a> {
     pub error: Option<&'a Value>,
 }
 
+/// What became of a call that has `error`. One that `had_begun` as its engine ended was only given up by the next one
+/// (`settleStaleToolCalls`, `packages/core/src/session/runner/llm.ts`): nobody looked what it did.
+pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
+    let is_given_up = error.is_some_and(|error| {
+        let said = text(error, "message").unwrap_or_default();
+        text(error, "type") == Some("aborted") && said.starts_with("Tool execution interrupted: ")
+    });
+    if had_begun && is_given_up { ToolCallStatus::Unknown } else { ToolCallStatus::Error }
+}
+
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
     let ToolReport { name, display, input, status, time, error } = report;
+    let error = error.filter(|_| status != ToolCallStatus::Unknown);
     let error = error.and_then(|error| text(error, "message")).map(str::to_owned);
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
@@ -322,6 +333,8 @@ enum StoredToolStatus {
     Running,
     Completed,
     Error,
+    /// No word of the engine's: [`end_calls`] says so.
+    Unknown,
 }
 
 /// A stored tool call. One that still runs and whose provenance is not known yet is left out: the
@@ -332,7 +345,8 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
         StoredToolStatus::Streaming => ToolCallStatus::Pending,
         StoredToolStatus::Running => ToolCallStatus::Running,
         StoredToolStatus::Completed => ToolCallStatus::Completed,
-        StoredToolStatus::Error => ToolCallStatus::Error,
+        StoredToolStatus::Error => failed(time.get("ran").is_some(), state.error.as_ref()),
+        StoredToolStatus::Unknown => ToolCallStatus::Unknown,
     };
     let stored = ToolDisplay::of_metadata(Some(&state.metadata));
     let display = stored.as_ref().or_else(|| displays.get(&id));
@@ -344,6 +358,19 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     let time = Span { began, ended: moment(&time, "completed") };
     let (input, error) = (Some(&state.input), state.error.as_ref());
     part(tool_part_id(&id), tool_payload(ToolReport { name: &name, display, input, status, time, error })?)
+}
+
+/// Nobody works on the calls in `messages` any more. What became of one that had begun is unknown, and one that was
+/// still being written never began. The engine itself gives them up only as the next turn begins ([`failed`]).
+pub(crate) fn end_calls(messages: &mut [Value]) {
+    let content = messages.iter_mut().filter_map(|message| message.get_mut("content")?.as_array_mut());
+    for status in content.flatten().filter_map(|item| item.pointer_mut("/state/status")) {
+        match status.as_str() {
+            Some("running") => *status = Value::from("unknown"),
+            Some("streaming") => *status = Value::from("error"),
+            _ => {}
+        }
+    }
 }
 
 fn assistant_parts(id: &str, message: &Value, displays: &ToolDisplays) -> Vec<HistoryPart> {

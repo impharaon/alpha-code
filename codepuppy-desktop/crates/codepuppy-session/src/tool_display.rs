@@ -31,12 +31,14 @@ pub enum ToolCallStatus {
     Running,
     Completed,
     Error,
+    /// The engine ended while it ran. What it started may have gone on without it, so nobody knows what became of it.
+    Unknown,
 }
 
 impl ToolCallStatus {
     /// A finished call does not go back to running.
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Error)
+        matches!(self, Self::Completed | Self::Error | Self::Unknown)
     }
 }
 

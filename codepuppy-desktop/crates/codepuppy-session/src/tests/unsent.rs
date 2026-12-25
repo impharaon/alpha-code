@@ -9,7 +9,7 @@ use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
 use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
-use crate::service::{PromptReceipt, SessionService};
+use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{AttachmentRef, Command, DraftKey, ReconcileOutcome, UnsentTexts};
 
 fn write(sessions: &mut SessionService, key: &DraftKey, text: &str) {
@@ -159,6 +159,47 @@ fn what_becomes_of_a_message_ends_no_newer_text() {
     write(&mut sessions, &key(2, None), "another idea");
     sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
     assert_eq!(kept(&sessions).of(None), Some("another idea"));
+}
+
+/// The same words typed again where they were sent from, before they left as well as while they were on their way,
+/// are another text: it stays in the draft and on the disk, and is a message of its own.
+#[test]
+fn the_same_words_typed_again_outlive_the_message_that_had_them() {
+    let ids = SequentialIdMint::default();
+    let prepare = |sessions: &SessionService, chat: &DraftKey| {
+        sessions.prepare_prompt_submission(chat, dir(), PromptOrigin::Composer, &ids).unwrap()
+    };
+    let type_again = |sessions: &mut SessionService, chat: &DraftKey| {
+        write(sessions, chat, "");
+        write(sessions, chat, "go on");
+    };
+    for (slot, before_it_is_sent) in [(Some("ses_1"), true), (Some("ses_1"), false), (None, true), (None, false)] {
+        let mut sessions = run_with(UnsentTexts::default());
+        let chat = key(1, slot);
+        write(&mut sessions, &chat, "go on");
+        let sent = prepare(&sessions, &chat);
+        let submission = sent.submission().clone();
+        if before_it_is_sent {
+            type_again(&mut sessions, &chat);
+        }
+        sessions.begin_prompt_submission(sent);
+        if !before_it_is_sent {
+            type_again(&mut sessions, &chat);
+        }
+        assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("go on"), "a restart now would lose it");
+        let outcome = sessions.settle_prompt_submission(&submission.message_id, PromptAdmission::Admitted.into());
+        assert!(matches!(outcome, Ok(SubmitOutcome::Admitted { draft_cleared: false, .. })), "{outcome:?}");
+
+        let chat = DraftKey { session: submission.session_id.clone(), ..chat };
+        assert_eq!(sessions.snapshot().drafts[&chat].text, "go on");
+        assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("go on"));
+        let next = prepare(&sessions, &chat);
+        let message = next.submission().message_id.clone();
+        assert_ne!(message, submission.message_id);
+        sessions.begin_prompt_submission(next);
+        sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
+        assert_eq!((sessions.snapshot().drafts.get(&chat), &kept(&sessions)), (None, &UnsentTexts::default()));
+    }
 }
 
 /// A text a window was given is the one that was typed: sent from there it does not come back.

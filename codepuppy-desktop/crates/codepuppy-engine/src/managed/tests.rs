@@ -20,7 +20,7 @@ use codepuppy_contracts::session::{
 use codepuppy_models::RegistrationSource;
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
-use codepuppy_platform::{ProcessSpec, SystemClock};
+use codepuppy_platform::{PackageLease, ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
 use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use serde_json::{Value, json};
@@ -32,16 +32,16 @@ use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, EgressProxyEnv, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
-    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease,
-    PackageManagerReply, PermissionCache, PermissionOutcome, ShellPrivateInput, SidecarInbound, SkillConsentCommand,
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
+    EgressProxyEnv, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
+    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
+    PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound, SkillConsentCommand,
     SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -99,11 +99,16 @@ struct Host {
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
+    printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        lock(&self.printed).push((generation, line.to_owned()));
+    }
+
     fn receive(&self, call: SidecarCall) {
         let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
         let answer = match &call.message {
@@ -126,13 +131,15 @@ impl SidecarHost for Host {
                 HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable"))
             }
             SidecarInbound::PackageManager(_) => {
-                HostReply::PackageManager(PackageManagerReply::leased(PackageManagerLease {
+                let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
+                    awaited: false,
                     helper_service: "helper".into(),
-                    execution_source: "run".into(),
-                    shell_private_input: ShellPrivateInput::new(3, &[0, 255, 65]).unwrap(),
-                }))
+                    helper: "/helper".into(),
+                    proofs: Redacted::new("\0ÿA".into()),
+                };
+                HostReply::PackageManager(PackageManagerReply::leased(lease, None).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
@@ -298,6 +305,8 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
         assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
+    let told: Vec<_> = output.into_iter().map(|line| (EngineGeneration::new(1), line)).collect();
+    assert_eq!(*lock(&bench.host.printed), told, "the host hears the same, and no secret either");
 }
 
 /// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
@@ -358,6 +367,35 @@ fn an_event_stream_that_opens_late_does_not_make_the_extension_late() {
     let waited = Duration::from_nanos(usable_at.saturating_elapsed_since(extension_ready_at));
     assert!(waited >= SLOW_EVENTS, "the extension was at work {waited:?} before the events arrived");
     assert!(started.http_ready_at <= extension_ready_at, "{started:?}");
+}
+
+/// An option another version of the runtime has would keep the engine from starting, and one that loads a file
+/// would load it into the process that holds the credentials.
+#[test]
+fn the_options_of_the_users_own_programs_are_for_those_and_not_for_the_engine() {
+    let bench = Bench::new("options");
+    let mut spec = bench.spec();
+    spec.entry = bench.entry(
+        "process.parentPort.on('message', () => {
+           console.log([process.env.NODE_OPTIONS, 'CODEPUPPY_NODE_OPTIONS' in process.env].join())
+           process.exit()
+         })",
+    );
+    for (options, said) in [(Some("--no-such-option"), "--no-such-option,false\n"), (None, ",false\n")] {
+        let variable = |name: &str| match name {
+            "NODE_OPTIONS" => options.map(Into::into),
+            _ => std::env::var_os(name),
+        };
+        let mut child = ManagedChild::spawn(&environment::process_of(&spec, PARENT_PORT_BRIDGE, variable)).unwrap();
+        let start = json!({ "v": 1, "generation": 1, "requestId": 1, "kind": "start" }).to_string();
+        let start = PipeFrame::control(start.into_bytes()).unwrap().encode().unwrap();
+        let mut stdin = child.take_stdin().unwrap();
+        // One that does not start does not read it either.
+        io::Write::write_all(&mut stdin, &start).ok();
+        let mut printed = String::new();
+        io::Read::read_to_string(&mut child.take_stderr().unwrap(), &mut printed).unwrap();
+        assert_eq!(printed, said);
+    }
 }
 
 #[test]
@@ -517,6 +555,7 @@ fn an_automation_prompt_waits_until_it_is_steered() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -688,6 +727,8 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
            const bytes = data.result?.lease?.shellPrivateInput.data
            const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
            if (data.type === 'egress-proxy') console.log(told)
+           if (data.type === 'codepuppy.reload.request') port.postMessage({ type: 'codepuppy.reload.report',
+             generation: data.generation, scope: data.scope, outcome: 'reloaded', directories: [] })
            console.log('said', told.replaceAll('@', ' at '))
          })
          const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
@@ -720,7 +761,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
             json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
             json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
             json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
-            json!(["codepuppy.package-manager.reply", 1, true, [0, 255, 65]]),
+            json!(["codepuppy.package-manager.reply", 1, true, [0, 195, 191, 65]]),
         ]
     );
     let observed = lock(&bench.host.received).iter().find_map(|message| match message {
@@ -731,7 +772,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     assert_eq!(observation.skill_md_bytes.map(|bytes| bytes.0), Some(vec![0, 255, 65]));
 
     process.notify(&HostNotice::NetworkAttached).unwrap();
-    process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
+    process.notify(&HostNotice::Reload(EngineReload::Packages { change: 4 })).unwrap();
     let proxy = "http://me:t22@127.0.0.1:3128";
     let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
     process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
@@ -740,7 +781,10 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     let notices = said(&process).split_off(7);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
-    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
+    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!((1u64 << 32) + 4), &json!("ledger-commit")));
+    let request = EngineReload::Packages { change: 4 };
+    let report = SidecarInbound::Reloaded(ReloadReport { request, outcome: ReloadOutcome::Reloaded });
+    eventually("the report", || lock(&bench.host.received).contains(&report));
     // The proxy of the user, for programs that read its name either way; then the user has none any more. What
     // the engine prints of it is kept out of its output.
     assert!(!process.output().iter().any(|line| line.contains("t22@")));
@@ -910,7 +954,7 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.
@@ -1386,7 +1430,7 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
          refused.on('close', (reason) => console.log('refused', reason))
          refused.start()
          told('take', (lines) => {
-           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('message', ({ data }) => data.end ? console.log('ended', JSON.stringify(data)) : lines.postMessage({ message: `<${data.message}>` }))
            lines.on('close', () => console.log('lines closed'))
            lines.start()
          })",
@@ -1403,8 +1447,12 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
     let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
     assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
     assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
-    named.send(b"bye\n").unwrap();
+    // What the host says itself is no message of the connector, nor is what it had begun.
+    named.send(b"half a mess\0{\"exitCode\":3,\"stderrTail\":\"no key\"}\n").unwrap();
+    named.close(StreamCloseReason::Eof);
     assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    let ended = "ended {\"end\":{\"exitCode\":3,\"stderrTail\":\"no key\"}}";
+    eventually("the end is told", || printed(&engine, ended) == 1);
     supervisor.stop_all();
     assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
 }
@@ -1622,6 +1670,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };

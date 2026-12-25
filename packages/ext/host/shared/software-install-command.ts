@@ -66,6 +66,15 @@ export function approvesCommand(approved: readonly string[], runs: readonly stri
   return approved.length - at === runs.length && runs.every((word, offset) => approved[at + offset] === word)
 }
 
+/**
+ * Whether a planned command may leave the fence with what this call's approval covers (the card, or a saved 「始终允许」). A software
+ * install — brew's included — and a declared add-on command need it word for word; with none — an unattended run (automations run in
+ * 自动, where nobody answers a card), a tier that never asks — they keep the fence. brew's other package work asks no card.
+ */
+export function mayLeaveFence(plan: { kind: "homebrew" | "addon" | "install"; program: string; argv: readonly string[] }, approvedCommands: readonly (readonly string[])[]): boolean {
+  return (plan.kind === "homebrew" && !isGlobalPackageInstall(["brew", ...plan.argv])) || approvedCommands.some((words) => approvesCommand(words, [plan.program, ...plan.argv]))
+}
+
 /** The manager a global install runs with (`pip` for pip, pip3 and `python -m pip`), or undefined when the words are not one. */
 export function globalInstallManager([name = "", ...args]: readonly string[]): string | undefined {
   const manager = name === "pip3" ? "pip" : name
@@ -103,6 +112,26 @@ export function globalInstallManager([name = "", ...args]: readonly string[]): s
 
 export function isGlobalPackageInstall(words: readonly string[]): boolean {
   return globalInstallManager(words) !== undefined
+}
+
+/**
+ * Whether two commands are the same install, spelled another way: npm, pnpm and bun each have several names for the verb and for
+ * "for the whole computer". Every other word counts, in its order.
+ */
+export function isSameInstall(one: readonly string[], other: readonly string[]): boolean {
+  const spelled = (words: readonly string[]) => {
+    const manager = globalInstallManager(words)
+    if (manager === undefined || SHORT_FLAGS[manager] === undefined) return
+    const args = words.slice(1)
+    const verb = positionals(manager, args)[0]!
+    const global = (word: string, index: number) =>
+      word === "-g" || word === "--global" || word === "--global=true" || word === "--location=global" || (word === "--location" && args[index + 1] === "global") || (word === "global" && args[index - 1] === "--location")
+    const rest = args.filter((word, index) => !global(word, index))
+    rest.splice(rest.indexOf(verb), 1)
+    return JSON.stringify([manager, ...rest])
+  }
+  const words = spelled(one)
+  return words !== undefined && words === spelled(other)
 }
 
 /**

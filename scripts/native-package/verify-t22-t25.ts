@@ -15,8 +15,9 @@ import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { carriedProblems, subjectOf, type Report } from "./benchmarks"
 import { buildReleaseTest } from "./build-candidate"
-import { detachedEnvironment, detachedFolder, developerFolders, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
-import { expect, foreign, problems, watch } from "./verify-candidate"
+import { detachedFolder, machineFacts, madeFrom, openCandidate, sourceProblems, unpack } from "./detached"
+import { player } from "./play"
+import { expect, problems } from "./verify-candidate"
 
 const JOURNEY = "candidate_core_journey"
 /** What is saved in the settings, and a prompt whose answer never arrived. Each is a test of its own. */
@@ -111,22 +112,7 @@ async function main() {
   const folder = detachedFolder("native-journey")
   try {
     const app = unpack(opened, join(folder, "Applications"))
-    const work = join(folder, "elsewhere")
-    mkdirSync(work)
-    const environment = { ...detachedEnvironment(folder), CODEPUPPY_CANDIDATE_APP: app }
-    /** Runs the test program `built` in that folder, all of it or `only` what is named. That has to pass, which are `tests`. */
-    const play = async (what: string, name: string, built: string, tests: number, ...only: string[]) => {
-      const program = place(built, join(folder, "runner", name))
-      const watched = watch(folder)
-      const began = performance.now()
-      const child = Bun.spawn([program.path, ...only, "--nocapture"], { cwd: work, env: environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
-      const [out, err, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
-      const seconds = Math.round((performance.now() - began) / 100) / 10
-      const seen = foreign(what, await watched.end(), folder, developerFolders())
-      // All it said: a run that went wrong is told by the order of what happened in it, and not tried again.
-      expect(exit === 0 && out.includes(`test result: ok. ${tests} passed; 0 failed`), `${what} ended with ${exit}:\n${out}${err}`)
-      return { out, pid: child.pid, facts: { test: `codepuppy-desktop/tests/scenarios/${name}.rs`, testProgramSha256: program.sha256, exit, seconds, environment: Object.keys(environment).sort(), ...seen } }
-    }
+    const play = player(folder, app)
     const { out, pid, facts: played } = await play("the journey", JOURNEY, journey, 1, WALK, "--exact")
     const trace = out.split("\n").flatMap((line) => (line.includes(TRACE) ? [JSON.parse(line.slice(line.indexOf(TRACE) + TRACE.length)) as Step] : []))
     const started = followed(trace)

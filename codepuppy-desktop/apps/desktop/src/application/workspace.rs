@@ -330,6 +330,11 @@ pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateComma
 }
 
 impl WorkspaceScope {
+    /// What hands files to other applications, if anything here can.
+    pub(super) fn system_files(&self) -> Option<Arc<dyn codepuppy_platform::system::files::SystemFilesPort>> {
+        self.folders.system()
+    }
+
     /// The data root was emptied, and which folder the windows went to last goes with it, as do the projects.
     pub(super) fn forget_last_folder(&self) {
         self.service.take_unstored_folder();
@@ -993,8 +998,15 @@ impl HostCore {
             let Some(next) = state.opening.front() else { return };
             let projects = next.is_by_user().then(|| self.workspace.projects.clone());
             let Some(directory) = next.folder().filter(|_| staged) else {
-                if let Some(Opening::Link { route, by_user }) = state.opening.pop_front() {
-                    self.land(window, &route, by_user);
+                match state.opening.pop_front() {
+                    Some(Opening::Link { route, by_user }) => {
+                        self.land(window, &route, by_user);
+                    }
+                    Some(Opening::File { folder, path }) => {
+                        let found = self.attach(&folder, window, true);
+                        self.file_folder_found(window, path, found);
+                    }
+                    Some(Opening::Folder { .. }) | None => {}
                 }
                 continue;
             };
@@ -1043,6 +1055,7 @@ impl HostCore {
             (Some(Opening::Link { route, .. }), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
             }
+            (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link { .. }), Err(error)) => {
                 self.windows.tell(window, error);
@@ -2108,13 +2121,14 @@ impl Opening {
     const fn is_by_user(&self) -> bool {
         match self {
             Self::Folder { by_user, .. } | Self::Link { by_user, .. } => *by_user,
+            Self::File { .. } => true,
         }
     }
 
     /// The folder that has to be looked up before this can be opened.
     pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
         match self {
-            Self::Folder { directory, .. } => Some(directory.clone()),
+            Self::Folder { directory, .. } | Self::File { folder: directory, .. } => Some(directory.clone()),
             Self::Link { route: DeepLinkRoute::OpenChat { directory, .. }, .. } => {
                 CanonicalDirectory::new(directory.as_deref()?).ok()
             }

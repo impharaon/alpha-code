@@ -72,7 +72,7 @@ impl AccountScope {
 
 impl HostCore {
     /// Opens `page` of the signed-in account's website, for a press of `window`.
-    pub(super) fn open_web(&mut self, window: WindowId, page: WebPage) -> Result<(), HostError> {
+    pub(in crate::application) fn open_web(&mut self, window: WindowId, page: WebPage) -> Result<(), HostError> {
         let own = self.account.wallet_in(window).map(|wallet| wallet.locale);
         let locale = self.windows.get(&window).map(|state| state.summary.locale).or(own);
         self.open_page(page, locale.unwrap_or(self.kernel.locale))
@@ -192,7 +192,7 @@ impl DesktopHost {
     pub(crate) fn present_wallet(&self, window: WindowId) -> WalletFrame {
         let mut core = self.core.borrow_mut();
         let look = ui_value(&core.settings.shared_snapshot()).appearance;
-        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, look.font_size).with_fonts(&look);
+        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, look.font_size);
         let mut locale = core.kernel.locale;
         if let Some(wallet) = core.account.wallet_in(window) {
             wallet.is_changed = false;

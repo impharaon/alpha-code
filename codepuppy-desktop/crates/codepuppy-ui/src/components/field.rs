@@ -429,6 +429,7 @@ pub struct SearchField {
     pub preedit: Option<String>,
     pub placeholder: Option<ChoiceLabel>,
     pub keys: Option<String>,
+    pub width: Option<u16>,
     pub is_pill: bool,
     pub clear: Option<UiIntent>,
     pub submit: Option<UiIntent>,
@@ -445,6 +446,7 @@ impl SearchField {
             preedit: None,
             placeholder: None,
             keys: None,
+            width: None,
             is_pill: false,
             clear: None,
             submit: None,
@@ -455,6 +457,8 @@ impl SearchField {
     with! {
         /// Shown while there is no text.
         fn placeholder(words: impl Into<OptionalLabel>) => placeholder = words.into().0;
+        /// How wide it is; without it, what its neighbours leave.
+        fn width(points: u16) => width = Some(points);
         /// The shortcut that brings the keyboard here (`"Mod+K"`), shown while there is no text.
         fn keys(combo: impl Into<String>) => keys = Some(combo.into());
         /// Round at both ends.
@@ -488,7 +492,7 @@ impl Part for SearchField {
     }
 
     fn width(&self) -> Width {
-        Width::Rest
+        if self.width.is_some() { Width::Own } else { Width::Rest }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
@@ -534,7 +538,11 @@ impl Part for SearchField {
             is_invalid: false,
         };
         let lead = row().pl(10.0).child(icon(IconName::Search, 14.0, palette.text_muted));
-        frame.drawn(palette, &self.key, [lead, text.grow(1.0).shrink()].into_iter().chain(end).collect())
+        let field = frame.drawn(palette, &self.key, [lead, text.grow(1.0).shrink()].into_iter().chain(end).collect());
+        match self.width {
+            Some(width) => field.w(f32::from(width)),
+            None => field,
+        }
     }
 }
 

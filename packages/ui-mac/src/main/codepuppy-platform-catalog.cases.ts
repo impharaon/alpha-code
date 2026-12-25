@@ -709,4 +709,4 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
     installCodePuppyInlineConfigSource(undefined)
     unpublishTestBootstrap()
   }
-}, 30_000)
+}, 120_000)

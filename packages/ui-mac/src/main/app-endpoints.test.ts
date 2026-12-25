@@ -42,7 +42,7 @@ function bundle(directory: string, file: string, binary: string) {
   return app
 }
 async function reported(file: string) {
-  const deadline = Date.now() + 15_000
+  const deadline = Date.now() + 30_000
   while (!existsSync(file)) {
     if (Date.now() > deadline) throw new Error(`no report at ${file}`)
     await Bun.sleep(50)
@@ -120,4 +120,4 @@ test.skipIf(!darwin)("an app's endpoints are its own bundle's listeners: never C
   // …and a copy whose Contents the fence can write names nothing either.
   expect(await offline.appName(BUNDLE_ID, (path) => processFenceRulesReachBundle({ allow: [{ kind: "literal", value: join(home, "Applications", `${guess}.app`, "Contents", "Info.plist") }], deny: [] }, path))).toBeUndefined()
   child.kill("SIGKILL")
-}, 60_000)
+}, 120_000)

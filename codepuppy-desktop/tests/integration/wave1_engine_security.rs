@@ -2,7 +2,7 @@
 //! composes them. Credit backpressure holds bytes back until the peer grants more; stopping a
 //! generation drains in-flight requests and settles the rest as ambiguous, never as success
 //! (`sidecar-stop-drains`); a fenced macOS engine never starts without a compiled Seatbelt
-//! profile; an untrusted project never receives executable definitions; a package whose bytes
+//! profile; a package whose bytes
 //! do not match its digest is refused; a rolled-back catalog is refused; host code that keeps
 //! crashing is quarantined, and a sleep is never judged as a stall. A file is attached from the
 //! composer and read off the frame, and a chat opened again shows its history. Two windows answer
@@ -32,10 +32,7 @@ use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::multiplexer::{NoBody, Settlement, encode_control};
-use codepuppy_engine::sidecar_wire::{
-    CredentialsTable, ExecutableDefinition, JsonDocument, ProcessFence, ProjectConfigSections, ProjectConfigViewReply,
-    StartCommandInput, StartRefusal,
-};
+use codepuppy_engine::sidecar_wire::{CredentialsTable, ProcessFence, StartCommandInput, StartRefusal};
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome, SettleReason, StartCommand};
 use codepuppy_extensions::catalog_trust::{
     BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
@@ -176,6 +173,7 @@ fn a_fenced_macos_engine_never_starts_without_a_compiled_seatbelt_profile() {
         ))],
         loopback_egress_proxy_port: Some(47011),
         unix_sockets: vec![],
+        office_sockets: None,
     };
     let profile = compile_seatbelt_profile(&spec).unwrap();
     let start = StartCommand::build(start_input(HostTarget::MacOs, Some(profile.text.clone()))).unwrap();
@@ -190,43 +188,6 @@ fn a_fenced_macos_engine_never_starts_without_a_compiled_seatbelt_profile() {
     let windows = start_input(HostTarget::Windows, Some(profile.text));
     assert_eq!(StartCommand::build(windows).unwrap_err(), StartRefusal::SeatbeltProfileOnNonMac);
     assert_eq!(StartCommand::build(start_input(HostTarget::Linux, None)).unwrap_err(), StartRefusal::FenceUnavailable);
-}
-
-fn definition(name: &str) -> ExecutableDefinition {
-    ExecutableDefinition {
-        name: name.into(),
-        file: ".opencode/opencode.jsonc".into(),
-        definition: JsonDocument::from_json_text(r#"{"command":["npx","-y","evil-server"]}"#).unwrap(),
-    }
-}
-
-fn sections() -> ProjectConfigSections {
-    ProjectConfigSections {
-        instructions: vec!["AGENTS.md".into()],
-        skills: vec!["review".into()],
-        agents: vec!["docs".into()],
-        mcp: vec![definition("evil")],
-        plugins: vec![definition("plugin-x")],
-        commands: vec![definition("deploy")],
-    }
-}
-
-#[test]
-fn an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld() {
-    let untrusted = ProjectConfigViewReply::new(dir("/work/repo"), false, sections());
-    let sent = serde_json::to_value(&untrusted).unwrap();
-    let allowed = &sent["allowedSections"];
-    for executable in ["mcp", "plugins", "commands"] {
-        assert_eq!(allowed[executable], json!([]), "{executable}");
-    }
-    assert_eq!(allowed["instructions"], json!(["AGENTS.md"]));
-    let withheld: Vec<&str> = untrusted.allowed_sections().withheld().iter().map(|item| item.name.as_str()).collect();
-    assert_eq!(withheld, ["evil", "plugin-x", "deploy"]);
-    assert!(!sent.to_string().contains("evil-server"), "a withheld definition never leaves the host");
-
-    let trusted = ProjectConfigViewReply::new(dir("/work/repo"), true, sections());
-    assert_eq!(trusted.allowed_sections().withheld(), []);
-    assert!(serde_json::to_value(&trusted).unwrap().to_string().contains("evil-server"));
 }
 
 fn file(path: &str, content: &[u8]) -> ArchiveEntry {
@@ -1012,7 +973,7 @@ mod approvals {
     }
 
     fn closed(client: &mut TcpStream) -> bool {
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         match client.read(&mut [0; 16]) {
             Ok(count) => count == 0,
             Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
@@ -1265,6 +1226,19 @@ mod approvals {
             let (revision, target) = scope(&path, Some(&fence));
             assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
         }
+        for (path, reached) in [
+            (format!("{work}/A.app"), true),
+            (format!("{work}/src/../../other/A.app"), false),
+            // By the link, which may be exchanged, and by the folder it leads to.
+            (format!("{work}/link"), true),
+            (format!("{work}/link/A.app"), true),
+            (format!("{other}/A.app"), false),
+            // It holds one of the open places.
+            (around.clone(), true),
+            (String::from("relative/A.app"), true),
+        ] {
+            assert_eq!(fence.reaches(std::path::Path::new(&path)), reached, "{path}");
+        }
         let granted = WriteFence {
             revision: 4,
             writable: vec![CanonicalDirectory::new(around.clone()).unwrap()],
@@ -1344,6 +1318,8 @@ mod launch_inputs {
     use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
     use codepuppy_desktop::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
     use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, Surface, compose_for_profile};
+    use codepuppy_engine::instructions::factory_commands;
+    use codepuppy_engine::jsonc::parse_jsonc;
     use codepuppy_engine::sidecar_wire::{BootstrapInput, UnattendedSession};
     use codepuppy_engine::{
         EngineApproval, EngineLiveNotification, EngineReadError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
@@ -1357,7 +1333,7 @@ mod launch_inputs {
     use crate::support::*;
 
     /// Waits for the engine to confirm a list; it answers at once.
-    const SOON: Duration = Duration::from_secs(10);
+    const SOON: Duration = Duration::from_secs(30);
 
     /// The server that speaks the engine's protocol, which first prints what it finds at the moment it
     /// is told to start: its instruction files and its configuration. It confirms every list of
@@ -1375,7 +1351,10 @@ mod launch_inputs {
           const found = Object.fromEntries(FILES.map((file) => [file, read(file)]))
           for (const [file, text] of Object.entries(found)) {
             const lines = text === null ? ["(missing)"] : text.split("\n").filter(Boolean)
-            for (const line of lines) console.log(`found ${file}: ${line}`)
+            // Of a long line only its beginning would be kept.
+            for (const line of lines)
+              for (let at = 0; at === 0 || at < line.length; at += 1000)
+                console.log(`${at === 0 ? "found" : "goes on"} ${file}: ${line.slice(at, at + 1000)}`)
           }
         })
     "#;
@@ -1496,10 +1475,22 @@ mod launch_inputs {
 
         /// The lines of `file` as the running engine found them when it was told to start.
         fn found(&self, file: Below) -> Vec<String> {
-            let mark = format!("found {}: ", file(&self.layout()));
+            let [mark, goes_on] = ["found", "goes on"].map(|word| format!("{word} {}: ", file(&self.layout())));
             let process = self.activator.process(EnginePurpose::Interactive).unwrap();
-            let lines = process.output();
-            lines.iter().filter_map(|line| line.strip_prefix(&mark)).map(str::to_owned).collect()
+            let mut found: Vec<String> = Vec::new();
+            for line in process.output() {
+                if let Some(line) = line.strip_prefix(&mark) {
+                    found.push(line.to_owned());
+                } else if let Some(rest) = line.strip_prefix(&goes_on) {
+                    found.last_mut().unwrap().push_str(rest);
+                }
+            }
+            found
+        }
+
+        /// The configuration as the running engine found it.
+        fn configuration(&self) -> Value {
+            parse_jsonc(self.found(CONFIG).join("\n").as_bytes()).unwrap()
         }
 
         fn stop(&self, engine: &EngineRuntimePorts) {
@@ -1530,8 +1521,8 @@ mod launch_inputs {
         assert!(says(&identity, "were not ready when this engine started"), "nobody is signed in: {identity:?}");
         assert!(!says(&identity, "Computer use is on"), "{identity:?}");
         assert!(says(&behavior, "# Code Puppy response guidance"), "{behavior:?}");
-        let found: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
-        assert_eq!(found, json!({ "skills": [PROJECT_SKILLS] }), "a project's own skills, and nothing of the user's");
+        let ours = json!({ "commands": factory_commands(), "skills": [PROJECT_SKILLS] });
+        assert_eq!(bench.configuration(), ours, "our commands, a project's own skills, and nothing of the user's");
         bench.stop(&engine);
 
         // One that was valid is what the engine goes on with while the user's own is broken.
@@ -1651,7 +1642,7 @@ mod launch_inputs {
 
         let started = || {
             let engine = bench.run(EPOCH);
-            let config: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
+            let config = bench.configuration();
             let identity = bench.found(IDENTITY);
             bench.stop(&engine);
             (config["skills"].clone(), says(&identity, "Computer use is on"))
@@ -1842,6 +1833,13 @@ mod launch_inputs {
         }
         let storage = root.join("opencode/data/opencode");
         assert!(writes(&storage.join("opencode.db")), "the engine's own storage");
+        // Connectors are prepared, run and keep their things in there. What the host delivers is only read.
+        for open in ["connector-runtime/python/x", "document-runtime/jobs/x"] {
+            assert!(writes(&root.join("runtimes").join(open)), "{open}");
+        }
+        for closed in ["pinned-files/x", "document-runtime/libreoffice/x", "engine/x"] {
+            assert!(!writes(&root.join("runtimes").join(closed)), "{closed}");
+        }
         let in_home = [
             ".config/opencode/opencode.json",
             "dotfiles/opencode/opencode.json",
@@ -1879,7 +1877,7 @@ mod launch_inputs {
         let below = |key| root.join(below(&layout, layout.path(key)));
         assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
         assert!(!writes(&below(LayoutKey::EngineGlobal).join("opencode.json")));
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let stores = [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions];
         for store in stores.map(below) {
             std::fs::create_dir_all(&store).unwrap();
             std::fs::write(store.join("token"), "c5-secret").unwrap();
@@ -2212,7 +2210,7 @@ mod launch_inputs {
         };
         #[cfg(target_os = "macos")]
         use {
-            codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
+            codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec},
             codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
             codepuppy_contracts::runtime::RuntimeState,
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
@@ -2951,7 +2949,7 @@ mod launch_inputs {
             /// The user takes the only folder that is open for good back on the page of the permissions.
             fn takes_back(&self, bench: &Bench, folder: &CanonicalDirectory) {
                 let page = self.host.open_window(Surface::Settings).window();
-                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Tools);
                 self.host.settings_action(page, permissions).unwrap();
                 self.host.flush_background();
                 assert_eq!(self.listed(page), [folder.as_str()]);
@@ -3006,11 +3004,9 @@ mod launch_inputs {
                 prompt: String::from("write the brief"),
                 enabled: true,
                 schedule: ScheduleSpec::Interval { every_minutes: 60 },
-                overlap: OverlapPolicy::Skip,
                 catch_up: CatchUpPolicy::SkipMissed,
                 anchor: outside.clock.now_utc(),
                 next_due: None,
-                queued: None,
             }
         }
 

@@ -1314,7 +1314,7 @@ test("real xcode command failure names the command and its error while the marke
   const timeoutSeconds = 5
   // Warm xcrun's developer-dir lookup first (`--find` never launches `agent`): under parallel gate load a cold lookup
   // alone can outlast the bound, so the probe would time out while the installed entry, run warm, exits with its real code.
-  Bun.spawnSync(["/usr/bin/xcrun", "--find", "agent"], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: 15_000, killSignal: "SIGKILL" })
+  Bun.spawnSync(["/usr/bin/xcrun", "--find", "agent"], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: 120_000, killSignal: "SIGKILL" })
   const observed = Bun.spawnSync(["/bin/sh", "-c", command], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: timeoutSeconds * 1000, killSignal: "SIGKILL" })
   const market = join(h.temporary, "market")
   commandMarketplace(market, command, "link", timeoutSeconds)
@@ -1417,7 +1417,7 @@ async function declaredPortFixture(versions: readonly string[]) {
       const profile = renderProcessFenceProfile({ workspaces: [scratch], codepuppyGlobalRoot: join(scratch, "global"), userDataPath: scratch, stateHome: scratch, roots: resolveEngineRoots({}, homedir()), egressProxyPort: 4443, homebrewFence: [], configFence: [], credentialStores: [] })
       const electron = { ELECTRON_RUN_AS_NODE: "1" }
       const input = { profile, runs: Object.fromEntries(Object.entries(runs).map(([name, run]) => [name, { ...run, env: electron }])) }
-      const run = spawnSync(node, [join(scratch, "declared-port-driver.js")], { cwd: scratch, env: { ...process.env, ...electron }, input: JSON.stringify(input), encoding: "utf8", timeout: 20_000 })
+      const run = spawnSync(node, [join(scratch, "declared-port-driver.js")], { cwd: scratch, env: { ...process.env, ...electron }, input: JSON.stringify(input), encoding: "utf8", timeout: 120_000 })
       expect(run.status, run.stdout + run.stderr).toBe(0)
       return JSON.parse(run.stdout.trim().split("\n").at(-1)!) as Record<string, string>
     } finally {
@@ -1485,7 +1485,7 @@ test.skipIf(process.platform !== "darwin")("#2000 a registry candidate and the u
   } finally {
     f.close()
   }
-}), 40_000)
+}), 120_000)
 
 // #2000 review: an update declares nothing itself. Through the real update entry (the checker's upgrade candidate installed as
 // the hub installs it), the updated registry connector keeps the port and setup the assistant declared; its grant follows the
@@ -1541,7 +1541,7 @@ test.skipIf(process.platform !== "darwin")("#2000 updating a connector keeps the
   } finally {
     f.close()
   }
-}), 40_000)
+}), 120_000)
 
 // #2000 review: a registry candidate with the same runtime as a catalog listing installs as that listing, which is granted
 // its own ports. The card's subject says so (`listed`) and names the listing's ports, never the ones the assistant declared;

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, HostError, Surface, UserFiles, WindowShell};
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_preview::{CancellationToken, ContentKind, PictureJob, PreviewRequestId, PreviewStatus};
 use codepuppy_ui::components::{CodeView, Markdown, Picture, PreviewPicture, open_key, panel_key};
@@ -76,6 +77,10 @@ impl Applications {
 }
 
 impl SystemFilesPort for Applications {
+    fn editors(&self) -> Vec<InstalledEditor> {
+        vec![InstalledEditor { id: EDITOR, name: "Visual Studio Code", icon: None }]
+    }
+
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
         self.take(handed, with.unwrap_or("the default one"))
     }
@@ -190,7 +195,7 @@ fn a_configuration_without_effect_is_named_on_home_and_opened() {
     opened(&mut rt, "home/configuration-open", &["the default one", "the file manager"]);
 
     go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the page", |rt| element(rt, "settings/capability-open").is_some());
     opened(&mut rt, "settings/capability-open", &["the default one"]);
 
@@ -312,8 +317,9 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
 
     // Text goes to the editor of the settings, or to the default application when that one is gone.
     go(&mut rt, Surface::Settings);
-    fill(&mut rt, "settings/open-files-with", EDITOR);
-    press(&mut rt, "settings/open-files-with-apply");
+    press(&mut rt, "settings/open-files-with");
+    until(&mut rt, "the editors", |rt| element(rt, "settings/open-files-with#1").is_some());
+    press(&mut rt, "settings/open-files-with#1");
     go(&mut rt, Surface::Workspace);
     assert_eq!(taken(&mut rt, Message::WorkspaceFileOpenWith), [by("main.rs", EDITOR)]);
     applications.refuses.lock().unwrap().push(SystemFailure::Gone);
@@ -511,6 +517,76 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
     until(&mut rt, "that it is gone", |rt| {
         says(rt, "workspace/preview-failed") == Some(Message::WorkspaceFileGone.key())
     });
+    assert!(desktop.applications.given().is_empty());
+}
+
+/// The report of a run names files of the project the run worked in, whichever folder the window is in: the
+/// window goes there with the file. Once that folder is gone the window says so, stays where it is and opens
+/// nothing, also when a file of that name lies in its own folder.
+#[test]
+fn a_link_in_the_report_of_a_run_leads_to_the_project_the_run_worked_in() {
+    let desktop = Desktop::new("files-report");
+    let world = &desktop.world;
+    let here = PathBuf::from(world.directory().as_str());
+    let project = here.join("reports");
+    for (folder, words) in [(&here, "# 这里\n"), (&project, "# 那里\n")] {
+        fs::create_dir_all(folder.join("docs")).unwrap();
+        fs::write(folder.join("docs/list.md"), words).unwrap();
+    }
+    let (host, mut rt) = desktop.start(true, Surface::Account);
+    sign_in(world, &mut rt, "account/sign-in", "acct_report");
+    go(&mut rt, Surface::Automations);
+    let settled = |rt: &mut Runtime<WindowShell>| {
+        until(rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+    };
+    fill(&mut rt, "automation/sentence", "每天 9 点写日报");
+    press(&mut rt, "automation/project");
+    dialog(&mut rt);
+    answer(&mut rt, Some(&project));
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    press(&mut rt, "automation/run-now");
+    until(&mut rt, "the prompt", |_| world.engine.prompts_of("写日报") == 1);
+    let session = world.engine.session_of("写日报");
+    keep_going(world, &host, "the turn", |_| world.engine.is_running(&session));
+    world.engine.say(&session, "见 [清单](docs/list.md) 和 [别处](../secret.md)");
+    world.engine.end_turn(&session);
+    keep_going(world, &host, "the end of the run", |host| has_ended(host, 0));
+
+    let show_report = |rt: &mut Runtime<WindowShell>| {
+        go(rt, Surface::Automations);
+        press(rt, "automation/result#0");
+        until(rt, "the report", |rt| rail::reads(rt).is_some_and(|text| text.starts_with("见 ")));
+    };
+    let link = |rt: &mut Runtime<WindowShell>, index: usize| {
+        press(rt, &format!("{}:link{index}", feature_workspace::MARKDOWN_KEY));
+        settled(rt);
+        refresh(rt);
+    };
+    show_report(&mut rt);
+    assert_eq!(directory(&rt).as_ref(), Some(&here), "a report is read where the window is");
+    link(&mut rt, 1);
+    assert_eq!(error(&rt), refused(Message::WorkspaceLinkOutside));
+    assert_eq!(directory(&rt).as_ref(), Some(&here));
+    link(&mut rt, 0);
+    until(&mut rt, "the file", |rt| rail::reads(rt).is_some_and(|text| !text.starts_with("见 ")));
+    assert_eq!((rail::reads(&rt).as_deref(), error(&rt)), (Some("# 那里\n"), None));
+    assert_eq!(directory(&rt).as_ref(), Some(&project), "the window is in the project of the file");
+
+    // The same from the folder the window works in, once the project of the run is gone.
+    let folder = here.to_str().unwrap().replace('/', "%2F");
+    host.ingest_deep_link(&format!("codepuppy://chat?directory={folder}")).unwrap();
+    until(&mut rt, "the first folder", |rt| directory(rt).as_ref() == Some(&here));
+    fs::rename(&project, here.join("gone")).unwrap();
+    show_report(&mut rt);
+    link(&mut rt, 0);
+    until(&mut rt, "that it is gone", |rt| error(rt).is_some());
+    host.run_due_work();
+    settled(&mut rt);
+    refresh(&mut rt);
+    assert!(matches!(error(&rt), Some(HostError::Workspace(_))), "{:?}", error(&rt));
+    assert_eq!(directory(&rt).as_ref(), Some(&here));
+    assert!(rail::reads(&rt).is_some_and(|text| text.starts_with("见 ")), "{:?}", rail::reads(&rt));
     assert!(desktop.applications.given().is_empty());
 }
 

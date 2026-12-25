@@ -3,9 +3,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod activity;
+mod delivery;
 mod envelope;
 mod jobs;
 mod limits;
+mod schedules;
+mod tasks;
 mod tools;
 mod video_archive;
 mod video_request;

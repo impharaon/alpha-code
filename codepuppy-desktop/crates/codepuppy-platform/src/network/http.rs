@@ -22,14 +22,16 @@ pub const DEFAULT_RESPONSE_CAP: usize = 64 * 1024 * 1024;
 /// Largest request body `curl` receives inline in its stdin configuration; a larger one travels in a
 /// [`BodyFile`].
 const CURL_INLINE_BODY_MAX: usize = 4 * 1024 * 1024;
-/// Largest response head the loopback client parses.
-const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Largest response head a client of this computer's own services parses.
+pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// Request method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HttpVerb {
     Get,
     Post,
+    Patch,
+    Delete,
 }
 
 impl HttpVerb {
@@ -37,6 +39,8 @@ impl HttpVerb {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
         }
     }
 }
@@ -166,26 +170,30 @@ fn split_authority(authority: &str) -> Result<(&str, Option<u16>), RequestError>
     Ok((host, port))
 }
 
-/// One HTTP request. Headers carry no secret; the bearer token travels separately.
+/// The header a service of the Anthropic kind reads its key from.
+const API_KEY_HEADER: &str = "x-api-key";
+
+/// One HTTP request. Headers carry no secret; the bearer token and the key travel separately.
 #[derive(Clone)]
 pub struct HttpRequest {
     verb: HttpVerb,
     url: HttpUrl,
     headers: Vec<(String, String)>,
     bearer: Option<Redacted<String>>,
+    api_key: Option<Redacted<String>>,
     body: Vec<u8>,
     timeout: Duration,
 }
 
 impl HttpRequest {
     pub fn new(verb: HttpVerb, url: HttpUrl, timeout: Duration) -> Self {
-        Self { verb, url, headers: Vec::new(), bearer: None, body: Vec::new(), timeout }
+        Self { verb, url, headers: Vec::new(), bearer: None, api_key: None, body: Vec::new(), timeout }
     }
 
-    /// Adds a header. `Authorization`, `Host`, `Content-Length`, `Connection` and
+    /// Adds a header. `Authorization`, `x-api-key`, `Host`, `Content-Length`, `Connection` and
     /// `Transfer-Encoding` are owned by the client and refused here.
     pub fn header(mut self, name: &str, value: &str) -> Result<Self, RequestError> {
-        let reserved = ["authorization", "host", "content-length", "connection", "transfer-encoding"]
+        let reserved = ["authorization", API_KEY_HEADER, "host", "content-length", "connection", "transfer-encoding"]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved));
         let name_ok = !name.is_empty()
@@ -200,16 +208,31 @@ impl HttpRequest {
 
     /// Sends `Authorization: Bearer <token>`; the token is exposed only when it is written out.
     pub fn bearer(mut self, token: Redacted<String>) -> Result<Self, RequestError> {
-        if token.expose_secret().bytes().any(|byte| byte < 0x21 || byte == 0x7f) {
-            return Err(RequestError::InvalidHeader);
-        }
-        self.bearer = Some(token);
+        self.bearer = Some(credential(token)?);
         Ok(self)
+    }
+
+    /// Sends `x-api-key: <key>`, on the terms of [`Self::bearer`].
+    pub fn api_key(mut self, key: Redacted<String>) -> Result<Self, RequestError> {
+        self.api_key = Some(credential(key)?);
+        Ok(self)
+    }
+
+    /// The header lines that carry a secret, as they are written out.
+    fn credential_lines(&self) -> impl Iterator<Item = String> + '_ {
+        let bearer = self.bearer.iter().map(|token| format!("Authorization: Bearer {}", token.expose_secret()));
+        bearer.chain(self.api_key.iter().map(|key| format!("{API_KEY_HEADER}: {}", key.expose_secret())))
     }
 
     pub fn body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self
+    }
+
+    /// The same request for `url` in its place: for a network that answers for an address itself.
+    #[must_use]
+    pub fn answered_at(&self, url: HttpUrl) -> Self {
+        Self { url, ..self.clone() }
     }
 
     pub const fn verb(&self) -> HttpVerb {
@@ -237,6 +260,12 @@ impl HttpRequest {
     }
 }
 
+/// `secret` when it can stand in a header.
+fn credential(secret: Redacted<String>) -> Result<Redacted<String>, RequestError> {
+    let fits = secret.expose_secret().bytes().all(|byte| byte >= 0x21 && byte != 0x7f);
+    if fits { Ok(secret) } else { Err(RequestError::InvalidHeader) }
+}
+
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
@@ -244,6 +273,7 @@ impl fmt::Debug for HttpRequest {
             .field("url", &self.url)
             .field("headers", &self.headers)
             .field("bearer", &self.bearer)
+            .field("api_key", &self.api_key)
             .field("body_bytes", &self.body.len())
             .field("timeout", &self.timeout)
             .finish()
@@ -351,9 +381,8 @@ impl HttpExchangePort for LoopbackHttpClient {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         let mut wire = head.into_bytes();
-        if let Some(token) = &request.bearer {
-            wire.extend_from_slice(b"Authorization: Bearer ");
-            wire.extend_from_slice(token.expose_secret().as_bytes());
+        for line in request.credential_lines() {
+            wire.extend_from_slice(line.as_bytes());
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"\r\n");
@@ -394,14 +423,25 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A response's status line and headers, and where its body starts.
-struct ResponseHead {
-    status: u16,
+pub(crate) struct ResponseHead {
+    pub status: u16,
     headers: Vec<(String, String)>,
-    body_start: usize,
+    pub body_start: usize,
+}
+
+impl ResponseHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// Its body comes in parts, and nobody knows how long it is before the last of them.
+    pub fn is_in_parts(&self) -> bool {
+        self.header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    }
 }
 
 /// Parses one response head: status and headers. `None` when the head is not complete yet.
-fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
+pub(crate) fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
     let Some(end) = find(bytes, b"\r\n\r\n") else {
         return if bytes.len() > MAX_HEAD_BYTES { Err(TransportFailure::TlsOrProtocol) } else { Ok(None) };
     };
@@ -428,19 +468,18 @@ fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
 
 /// Parses a whole response once its body is complete. `at_eof` accepts a body delimited by the
 /// connection close. `None` while more bytes are needed.
-fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, TransportFailure> {
-    let Some(ResponseHead { status, headers, body_start }) = parse_head(bytes)? else {
+pub(crate) fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, TransportFailure> {
+    let Some(head) = parse_head(bytes)? else {
         return if at_eof { Err(TransportFailure::ConnectionLost) } else { Ok(None) };
     };
-    let rest = &bytes[body_start..];
-    let header = |name: &str| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-    let body = if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
+    let (status, rest) = (head.status, &bytes[head.body_start..]);
+    let body = if head.is_in_parts() {
         match decode_chunked(rest)? {
             Some(body) => body,
             None if at_eof => return Err(TransportFailure::ConnectionLost),
             None => return Ok(None),
         }
-    } else if let Some(length) = header("content-length") {
+    } else if let Some(length) = head.header("content-length") {
         let length: usize = length.parse().map_err(|_| TransportFailure::TlsOrProtocol)?;
         if rest.len() < length {
             return if at_eof { Err(TransportFailure::ConnectionLost) } else { Ok(None) };
@@ -453,7 +492,7 @@ fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, Tr
     } else {
         return Ok(None);
     };
-    Ok(Some(HttpResponse { status, headers, body }))
+    Ok(Some(HttpResponse { status, headers: head.headers, body }))
 }
 
 /// Decodes a chunked body; `None` while incomplete.
@@ -582,8 +621,8 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
     for (name, header) in &request.headers {
         config.push_str(&format!("header = {}\n", value(&format!("{name}: {header}"))?));
     }
-    if let Some(token) = &request.bearer {
-        config.push_str(&format!("header = {}\n", value(&format!("Authorization: Bearer {}", token.expose_secret()))?));
+    for line in request.credential_lines() {
+        config.push_str(&format!("header = {}\n", value(&line)?));
     }
     if let Some(BodyFile(path)) = file {
         config.push_str(&format!("data-binary = {}\n", value(&format!("@{}", path.display()))?));

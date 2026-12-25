@@ -1,11 +1,11 @@
 //! The desktop over a real engine: the one packaged in the application [`CANDIDATE_APP`] names, or the
 //! engine of this repository when the variable is not set. The packaged one runs in its fence, which
 //! leaves it a single port of this computer. [`Gateway`] serves that port: the platform's model proxy
-//! answers there at no cost, and a request for a tunnel is handed on to the application's own egress
-//! proxy. Each test binary uses part of it.
+//! answers there at no cost, and a request for a tunnel, or for a package manager outside of the fence, is
+//! handed on to the application's own egress proxy. Each test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use codepuppy_account::ProcessEndpointOverrides;
 use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
@@ -27,6 +28,7 @@ use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
 use codepuppy_ui::Locale;
+use codepuppy_ui::system::ScreenAccess;
 use serde_json::{Value, json};
 
 use crate::entrypoints::{Asked, NOW, Platform, PlatformState, Reply, World, exchange, serve};
@@ -132,6 +134,8 @@ struct Serving {
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
+    /// What servers at the far end of a tunnel have, by their name and the path.
+    stock: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
     accepted: AtomicU64,
     requests: AtomicU64,
     tunnels: AtomicU64,
@@ -163,6 +167,9 @@ impl Reach {
     }
 }
 
+/// How a request begins that has a package manager run outside of the fence.
+const PACKAGE_MANAGER: &[u8] = b"POST /codepuppy/package-manager/process ";
+
 /// The port an engine reaches in its fence.
 pub struct Gateway {
     port: u16,
@@ -186,9 +193,10 @@ impl GatewayTraffic {
 
 impl Serving {
     fn serve(&self, stream: &TcpStream) -> std::io::Result<()> {
-        let mut verb = [0; 7];
-        let known = stream.peek(&mut verb)?;
-        if verb[..known] != *b"CONNECT" {
+        // The application's helper writes the head of its request at once, as every client here does.
+        let mut head = [0; PACKAGE_MANAGER.len()];
+        let known = stream.peek(&mut head)?;
+        if !head[..known].starts_with(b"CONNECT") && head[..known] != *PACKAGE_MANAGER {
             return exchange(stream, &|asked| self.answer(asked));
         }
         self.tunnels.fetch_add(1, Ordering::SeqCst);
@@ -212,7 +220,12 @@ impl Serving {
     fn answer(&self, asked: &Asked) -> Reply {
         self.requests.fetch_add(1, Ordering::SeqCst);
         if asked.line != "POST /v1/chat/completions" {
-            return Platform::answer(&self.platform, asked);
+            let (host, path) = (asked.headers.get("host"), asked.line.split_once(' ').unwrap().1);
+            let kept = host.and_then(|host| self.stock.lock().unwrap().get(&format!("{host}{path}")).cloned());
+            return match kept {
+                Some((kind, bytes)) => Reply::Raw(200, vec![("Content-Type", kind.to_owned())], bytes),
+                None => Platform::answer(&self.platform, asked),
+            };
         }
         let call = ModelCall {
             host: asked.headers.get("host").cloned().unwrap_or_default(),
@@ -300,6 +313,7 @@ impl Gateway {
             held: Mutex::default(),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
+            stock: Mutex::default(),
             accepted: AtomicU64::default(),
             requests: AtomicU64::default(),
             tunnels: AtomicU64::default(),
@@ -342,6 +356,12 @@ impl Gateway {
     pub fn says_next(&self, text: &str) {
         let events: Vec<_> = [says(text)].into_iter().chain(ends("stop")).collect();
         self.reach.ask("answer", json!({ "events": events }));
+    }
+
+    /// The server at the far end of a tunnel to `address` has `bytes` there, which are of the type `kind`.
+    pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
+        let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
+        serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
     }
 
     /// The model says `text`, and that what it was asked with came to `tokens`.
@@ -506,6 +526,9 @@ impl EgressListener for BehindGateway {
     }
 }
 
+/// Hears what the user has to switch on for the driver of the computer.
+pub type HearsAccess = Arc<dyn Fn(ScreenAccess) + Send + Sync>;
+
 /// One data root with a real engine beside it, and everything outside it. It outlives a restart of
 /// the host.
 pub struct Machine {
@@ -514,11 +537,29 @@ pub struct Machine {
     pub install: EngineInstall,
     /// `candidate` for the engine of a packaged application, `repository` for the one of the sources.
     pub source: &'static str,
+    /// Where this computer has a Homebrew: nowhere, until a test puts one there. Never the one of whoever runs it.
+    pub homebrew: Vec<PathBuf>,
+    /// Whether the application asks the login shell of the user, as it does. What that says counts for the whole
+    /// process, so only one that is this application says yes.
+    pub asks_login_shell: bool,
     home: PathBuf,
     clock: Arc<dyn ClockPort>,
     starts: AtomicU64,
     /// What every engine on this data root carries on its command line, once the application was started.
     mark: OnceLock<String>,
+    /// What takes the place of the installation's computer driver, and who hears what the user has to switch on
+    /// for it. Unset: its own driver, and nobody.
+    pub driver: OnceLock<(PathBuf, HearsAccess)>,
+    /// The Docker and the applications of this computer. Unset: neither.
+    pub around: OnceLock<Around>,
+}
+
+/// What the connectors of the application find on a computer beside it.
+pub struct Around {
+    pub docker: PathBuf,
+    /// Opens Docker, and says whether that began.
+    pub opens: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub applications: PathBuf,
 }
 
 impl Machine {
@@ -539,7 +580,21 @@ impl Machine {
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
         let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
-        Self { gateway, install, source, home, clock, starts, mark, world }
+        let (homebrew, asks_login_shell) = (Vec::new(), false);
+        Self {
+            gateway,
+            install,
+            source,
+            homebrew,
+            asks_login_shell,
+            home,
+            clock,
+            starts,
+            mark,
+            world,
+            driver: OnceLock::new(),
+            around: OnceLock::new(),
+        }
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -563,12 +618,26 @@ impl Machine {
         let layout = world.root.layout();
         let instance = world.root.claim();
         self.mark.get_or_init(|| instance.ownership().mark());
-        let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap());
+        let activator = ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap();
+        let activator = activator.with_homebrew(self.homebrew.clone());
+        let activator = if self.asks_login_shell { activator.asking_the_login_shell() } else { activator };
+        let activator = match self.driver.get() {
+            Some((program, shows)) => activator.driving_with(Some(program.clone()), Arc::clone(shows)),
+            None => activator,
+        };
+        let activator = Arc::new(match self.around.get() {
+            Some(Around { docker, opens, applications }) => {
+                let opens = Arc::clone(opens);
+                activator.containing_with(vec![docker.clone()], Box::new(move || opens()), applications.clone())
+            }
+            None => activator,
+        });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock: Arc::clone(&self.clock),
             // The engine takes the ids as they are.
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),
@@ -589,6 +658,7 @@ impl Machine {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
@@ -691,12 +761,25 @@ pub fn runtime_of(install: &EngineInstall) -> &Path {
 /// appends its name to the file `started` as soon as it runs. Only the packages of this application may
 /// name its own runtime (`bundledNode`), so this one is started by the path.
 pub fn connector_package(layout: &ResolvedDataLayout, runtime: &Path, name: &str, started: &Path) -> PackageInstall {
+    connector_package_with(layout, runtime, name, started, json!({}))
+}
+
+/// The same, whose connector has the entries of `more` as well.
+pub fn connector_package_with(
+    layout: &ResolvedDataLayout,
+    runtime: &Path,
+    name: &str,
+    started: &Path,
+    more: Value,
+) -> PackageInstall {
     let program = connector_program(name, started);
     let mut definition = bare(name);
     definition["entries"] = json!([{
         "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": "server.mjs", "sourceName": name,
         "transport": "stdio", "command": [[runtime], [{ "binding": "pluginRoot" }, "/server.mjs"]], "environment": {},
     }]);
+    let entry = definition["entries"][0].as_object_mut().unwrap();
+    entry.extend(more.as_object().unwrap().clone());
     definition["tree"] = json!([file_node("server.mjs", program.as_bytes())]);
     reseal(&mut definition);
     let content = layout.path(LayoutKey::Packages).join(unprefixed(&definition["treeDigest"]).to_hex());

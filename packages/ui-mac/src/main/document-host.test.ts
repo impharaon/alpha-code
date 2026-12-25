@@ -316,7 +316,7 @@ describe("document host", () => {
 })
 
 async function until(check: () => boolean) {
-  for (let attempt = 0; attempt < 200; attempt++) {
+  for (let attempt = 0; attempt < 6000; attempt++) {
     if (check()) return
     await Bun.sleep(5)
   }

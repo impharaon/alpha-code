@@ -18,18 +18,28 @@
 //! ports the composition root supplies; the storage adapter decides where the state lives.
 #![forbid(unsafe_code)]
 
+pub mod cron;
+pub mod local_time;
+pub mod plan;
 pub mod runner;
 pub mod schedule;
+pub mod words;
 
+pub use cron::{Cron, CronDays, CronLimits};
+pub use local_time::{LocalTime, LocalZone};
+pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob,
-    RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudOwner, CloudPass,
+    CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun,
+    RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
-pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
+pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
+pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
@@ -41,6 +51,8 @@ pub struct Snapshot {
     pub tasks: Vec<AutomationTask>,
     /// Every recorded run, newest last.
     pub runs: Vec<RunRecord>,
+    /// Whether the user paused all of them: none is due until they go on.
+    pub paused: bool,
     /// True when the last change is not yet known to be on disk.
     pub unsaved: bool,
 }
@@ -58,6 +70,10 @@ pub enum Command {
     SetEnabled {
         id: AutomationId,
         enabled: bool,
+    },
+    /// The user paused all tasks, or lets them go on.
+    SetPaused {
+        paused: bool,
     },
     /// The user changed a task.
     UpdateTask {
@@ -99,6 +115,9 @@ pub enum DomainError {
     InvalidState,
     #[error("the run has no report")]
     NoReport,
+    /// Only the account called so can change it in the cloud.
+    #[error("the automation is in the cloud of another account")]
+    OfAnotherAccount(String),
     #[error("the automation state could not be stored")]
     Storage(StorageFailure),
     #[error("the automation state may not have been stored")]
@@ -162,8 +181,19 @@ pub struct StageRequest {
     /// The project the run works in; `None` for the engine's own folder.
     pub workspace_directory: Option<CanonicalDirectory>,
     pub prompt: String,
+    /// The model it is for; `None` for the engine's own choice.
+    pub model: Option<EngineModelRef>,
     pub delivery: PromptDelivery,
     pub resume: bool,
+}
+
+/// Something the desktop itself asks a model, in a session of its own that is gone once it is answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub staged: StagedPromptRef,
+    /// The project it is about; `None` for the engine's own folder.
+    pub workspace_directory: Option<CanonicalDirectory>,
+    pub text: String,
 }
 
 /// What a read-only probe of a staged item found.
@@ -191,6 +221,18 @@ pub trait AutomationEnginePort: Send + Sync {
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>>;
     /// Read-only state of the item.
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe;
+    /// Asks `question`, whose turn starts at once. What becomes of it is looked up as that of a run.
+    fn ask(&self, _question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        Err(MutationFailure::definite(EngineRefusal::InvalidRequest))
+    }
+    /// Removes the session of a question with everything in it. Whether it is gone.
+    fn remove(&self, _staged: &StagedPromptRef) -> bool {
+        false
+    }
+    /// The text of the report a turn of the item ended with; `None` when it is no message or nobody can tell.
+    fn report_text(&self, _staged: &StagedPromptRef, _report: &PreviewResourceRef) -> Option<String> {
+        None
+    }
 }
 
 /// A run nobody attends, as its engine has to know it.
@@ -240,6 +282,10 @@ pub struct AutomationContext<'a> {
     pub storage: &'a dyn AutomationStoragePort,
     pub ids: &'a dyn IdMintPort,
     pub clock: &'a dyn ClockPort,
+    /// The clock on the user's wall, by which times of the day are meant.
+    pub zone: &'a LocalZone,
+    /// Nobody is signed in, because what is stored of the sign-in cannot be read.
+    pub is_sign_in_unreadable: bool,
 }
 
 #[cfg(test)]

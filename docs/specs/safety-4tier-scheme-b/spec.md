@@ -4,11 +4,11 @@ title: 会话四档权限与无沙盒执行
 summary: 用户按会话选择只读、请求审批、自动或无沙盒执行，无需重启；自动化与扩展保持沙盒边界，密钥输出继续遮盖。
 kind: spec
 status: approved
-version: 2
+version: 3
 approved_by: owner
-approved_at: 2026-12-09
+approved_at: 2026-12-25
 owners: [owner]
-last_reviewed: 2026-12-09
+last_reviewed: 2026-12-25
 ---
 
 # SPEC-safety-4tier-scheme-b｜会话四档权限与无沙盒执行
@@ -16,6 +16,8 @@ last_reviewed: 2026-12-09
 让用户区分「少打断但仍受项目范围保护」与「允许助手直接操作本机」；每个对话可以选择自己的权限，无需重启应用或引擎。
 
 ## 来源
+
+- v3 增量依据 [INT-safety I-95 的 U-61](https://github.com/impharaon/alpha-work/blob/main/docs/intents/originals/INT-safety.chat.md#u-61)，与原生升级 I-39 共用 [#366](https://github.com/impharaon/alpha-work/issues/366)。本次确认专项方向与既有授权边界，逐项验收另记。历史批准、实现与审查结论只证明当时版本。
 
 - impharaon/alpha-work:INT-safety I-71，owner [U-49、U-50](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/originals/INT-safety.chat.md#u-49)：批准四档、默认自动、保留凭据保管与遮盖、自动化只用自动档，并选择会话级零重启切换。
 - [DESIGN-safety-4tier-scheme-b](../../design/safety-4tier-scheme-b.md) §1、§4、§10：两轮技术审查及 owner 2026-11-30 原话「全部按照你的推荐。」授权立规格、改写六份规格、接管范围与 AC-05(a)。技术决定登记于 [ADR-051](../../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)。
@@ -47,6 +49,8 @@ last_reviewed: 2026-12-09
 - **BR-05 密钥**：四档均保留主进程凭据保管与工具输出遮盖；不因无沙盒把密钥原值提供给模型。采集范围、原样匹配与已有缺口沿用 [密钥规格](../secrets-usable-not-visible/spec.md)，不承诺阻止程序自行向网络发送密钥 —— I-71。
 - **BR-06 平台**：非 macOS 不新增系统沙盒或策略代理，如实披露；四档的工具权限规则仍生效 —— 设计 §4.13。
 
+- **BR-07 授权的生效与失效**　区分步骤档位、单次执行许可和可记住的规则。提交升降档后，新开始的步骤按该会话最新有效档位执行，已开始步骤和它驱动的子代理按 BR-02。单次放行只供原调用使用。撤销即失效，下一次使用必须重核，切账号不继承别人的授权。换项目只沿用原本跨项目有效的规则。恢复会话、重连或引擎重启时，重建已确认的档位与有效规则，不能靠旧回执、缓存或存活进程恢复额外权限。规则按各自寿命处理，切档不等于删除用户记忆。
+
 ## 用户会碰到的限制
 
 | 用户碰到什么 | 多做、多懂什么 | 用户能接受吗 | 换来什么 | 出处 |
@@ -69,6 +73,9 @@ last_reviewed: 2026-12-09
 | AC-07 | Given 无人值守任务；When 请求无沙盒执行；Then 主进程拒绝解除并说明原因；自动档任务照常运行。 | BR-04 |
 | AC-08 | Given 应用登记的测试凭据；When 在四档通过允许的工具输出该值；Then 模型结果、对话记录与工具卡片收到遮盖值，正常模型或连接器调用仍能使用真实凭据。 | BR-05 |
 | AC-09 | Given 非 macOS；When 用户查看权限并运行任务；Then 界面说明未启用文件与网络沙盒，审批行为按所选档位执行，不宣称有系统沙盒。 | BR-06 |
+| AC-10 | Given 两个会话、同会话两个窗口和在途子代理，When 逐对提交四档切换并分别触发在途、排队未起及新步骤，Then 在途及其驱动的子代理不变，其余按启动时已提交档位。尤其从无沙盒回到前三档后，新的内置调用实际恢复相应约束，另一会话照旧，既有进程不被终止。以实际命令和文件结果验证。 | BR-02、BR-07 |
+| AC-11 | Given 已申请或已用一次的许可，When 取消、撤销、超时、换号、切项目或重启后迟到及重复应答，Then 过期决定不写回、不解围、不重复执行。独立新请求能照常处理。账号及项目规则按原范围隔离，用户级站点按联网规格跨项目。 | BR-07 |
+| AC-12 | Given 已提交档位与未提交选择不同，When 断连重接、重开会话或应用，Then 按最后有效提交恢复，重核原有授权寿命，重启不重放单次许可。独立命令子任务、扩展子进程、终端和无人值守任务不继承交互解围。密钥遮盖与平台说明仍有效。 | BR-03～07 |
 
 ## 待决
 
@@ -81,3 +88,4 @@ last_reviewed: 2026-12-09
 | 0 | 2026-11-30 | Codex（GPT-6）：按 I-71 与设计核对范围、用户路径和必要 AC | — | owner「全部按照你的推荐。」授权起草，不是本稿批准 | UX 与规格交 owner 一并批准；实测剩余项归设计 §2 |
 | 1 | 2026-11-30 | Codex（GPT-6）起草 + Claude Opus 独立审计闭环 | owner | 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） | 进入 Wave 2 实施 |
 | 2 | 2026-12-09 | `alpha-code#2000` 实现车道(Claude Opus 5.5)自查:只改 BR-04 括注 | owner | 「定时任务全部按照 自动 档。」(2026-12-09,经 `#2000` 编排会话转达) | 实现随 `#2000`;同改 [SPEC-unattended-run-permissions](../unattended-run-permissions/spec.md) v4 |
+| 3 | 2026-12-25 | Codex 核对 BR-07 与 AC-10～12 | owner | [U-61](https://github.com/impharaon/alpha-work/blob/main/docs/intents/originals/INT-safety.chat.md#u-61) 要求落实权限体系收敛 | 原生分平台取证归 #366。保留 I-71 对旧版的原有交付边界。 |

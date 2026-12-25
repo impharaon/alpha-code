@@ -25,8 +25,9 @@ use codepuppy_contracts::entities::InstallScope;
 use codepuppy_desktop::application::extensions_host::CustomizationServices;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_platform::network::http::{HttpExchangePort, HttpRequest, HttpResponse, TransportFailure};
+use codepuppy_ui::Message;
+use codepuppy_ui::components::{Button, StatusMark};
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
 use feature_account::FeatureAction as AccountAction;
 use feature_customization::FeatureAction as CustomizationAction;
@@ -81,11 +82,22 @@ fn window(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
 }
 
 /// Shows the catalog in the window and returns the key that installs [`VIDEO`].
-fn offered(rt: &mut Runtime<WindowShell>) -> String {
-    press(rt, "customization/tab-connectors");
-    press(rt, "customization/refresh");
-    let at = entries(rt, "customization/catalog").iter().position(|offer| offer == "Audio and video").unwrap();
-    action_list_key("customization/catalog", at, "install")
+fn video_offered(rt: &mut Runtime<WindowShell>) -> String {
+    show_catalog(rt);
+    install_key(rt, "Audio and video")
+}
+
+/// Whether the card of `install` says that it is being installed.
+fn is_installing(rt: &Runtime<WindowShell>, install: &str) -> bool {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    page.component::<StatusMark>(install).is_some()
+}
+
+/// Whether the page says that it looks for what is new. It has a word for that once something is installed.
+fn is_checking(rt: &Runtime<WindowShell>) -> bool {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let check = page.component::<Button>("customization/refresh");
+    check.is_some_and(|check| check.label == Message::CustomizationChecking.into())
 }
 
 fn is_installed(host: &DesktopHost) -> bool {
@@ -100,28 +112,28 @@ fn an_answer_ends_what_it_was_asked_for_and_not_what_the_window_waits_for_since(
         let world = World::new("superseded-notice");
         let (host, network, package) = start(&world);
         let mut rt = window(&host, Surface::Customization);
-        let install = offered(&mut rt);
+        let install = video_offered(&mut rt);
         let (download, refresh_of) = (network.hold(&package), network.hold(METADATA));
         press_only(&mut rt, &install);
         until(&mut rt, "the download", |_| download.entered() == 1);
         host.customization_action(id_of(&rt), CustomizationAction::RefreshCatalog).unwrap();
         until(&mut rt, "the refresh", |_| refresh_of.entered() == 1);
-        let waits = Some(Message::CommonLoading.key());
-        assert_eq!(says(&rt, "customization/notice"), waits);
+        assert!(is_installing(&rt, &install));
 
         if download_first {
             download.open();
             until(&mut rt, "the package", |rt| is_installed(host_of(rt)));
+            assert!(is_checking(&rt), "the catalog was not read yet");
         } else {
             let idle = || host.runtime_diagnostics().lane_loads()["cloud"].held() == 0;
             refresh_of.open();
             until(&mut rt, "the catalog", |_| idle());
+            assert!(is_installing(&rt, &install), "the package is not there yet");
         }
-        assert_eq!(says(&rt, "customization/notice"), waits, "download first: {download_first}");
         download.open();
         refresh_of.open();
         refresh(&mut rt);
-        assert!(is_installed(&host) && says(&rt, "customization/notice") != waits);
+        assert!(is_installed(&host) && !is_installing(&rt, &install) && !is_checking(&rt));
         assert_eq!((download.overstayed(), refresh_of.overstayed()), (0, 0));
     }
 }
@@ -135,7 +147,7 @@ fn an_install_does_not_go_on_for_nobody_or_for_the_next_account() {
         let mut rt = window(&host, Surface::Account);
         sign_in(&world, &mut rt, "account/sign-in", "acct_a");
         go(&mut rt, Surface::Customization);
-        let install = offered(&mut rt);
+        let install = video_offered(&mut rt);
         let download = network.hold(&package);
         press_only(&mut rt, &install);
         until(&mut rt, "the download", |_| download.entered() == 1);
@@ -155,7 +167,7 @@ fn an_install_does_not_go_on_for_nobody_or_for_the_next_account() {
         download.open();
         refresh(&mut rt);
         assert!(!is_installed(&host), "the next account ({next:?}) asked for nothing");
-        assert_eq!((says(&rt, "customization/notice"), host.job_error(id_of(&rt))), (None, None));
+        assert_eq!((page_says(&rt), host.job_error(id_of(&rt))), (None, None));
         assert_eq!(download.overstayed(), 0);
 
         // Who is there now installs it as before.

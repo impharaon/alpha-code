@@ -31,7 +31,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHED_FILES, ATTACHMENT_INPUT, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON,
@@ -39,7 +39,6 @@ use feature_conversation::{
     OFFERS, OFFERS_MARKED, OFFERS_NONE, REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page,
     offer_lines,
 };
-use feature_settings::FeatureAction as SettingsAction;
 use production::poll_until;
 use serde_json::{Value, json};
 use support::*;
@@ -239,7 +238,7 @@ fn damaged_and_cleared_texts_are_none() {
     let rt = window(&host);
     assert_eq!(value(&rt, COMPOSER), "a new idea");
     assert!(kept.is_file());
-    host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     quit(host, vec![rt]);
     assert!(!kept.exists(), "the clear leaves nothing behind");
@@ -643,8 +642,6 @@ fn a_command_whose_answer_is_lost_runs_once() {
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
-    // Nor does it say that the message is there, which would be as good as its answer.
-    world.engine.cut_streams();
     give(&mut rt, "to production");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
     assert_eq!(
@@ -789,7 +786,7 @@ fn a_command_at_work_holds_up_neither_the_end_nor_a_clear() {
         until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
         let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
         if is_cleared {
-            host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+            host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
             poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
         }
         let report = host.shutdown(PATIENCE);
@@ -855,7 +852,6 @@ fn a_command_goes_by_its_own_answer_and_not_by_what_else_the_chat_gets() {
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
-    world.engine.cut_streams();
     fill(&mut rt, COMPOSER, "/deploy to production");
     press(&mut rt, "conversation/send");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());

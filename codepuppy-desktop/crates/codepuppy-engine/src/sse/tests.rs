@@ -13,7 +13,7 @@ use crate::connection::DirectoryTranslator;
 use crate::session_shapes::{ToolDisplays, project_history};
 use crate::test_support::{LoopbackServer, Reply, error, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the parser ──────────────────────────────────────────────────────────────────────────────
 

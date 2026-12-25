@@ -65,12 +65,13 @@ export function packageManagerShellSource(code: string, file: string): string | 
   replace("type SpawnExtra = {", "type SpawnExtra = {\n  readonly delegate: PreparedShellDelegate | undefined")
   replace("      if (input.target.local) {\n        const handle = ", `      if (input.target.local) {
         const delegate = input.delegate
+        if (delegate?.fence !== undefined && input.executionScope) executionHost()?.within(input.executionScope.origin, delegate.fence)
         const finished = delegate ? Effect.promise(() => delegate.finish()) : Effect.void
         // The lease ends on every outcome: a failed spawn, a removal and a closing Location only close this scope.
         yield* Effect.addFinalizer(() => finished)
         const handle = `)
   replace('              stdin: "ignore",\n', `              stdin: "ignore",
-              ...(delegate ? { additionalFds: { ["fd" + delegate.privateInput.fd]: { type: "input" as const, stream: Stream.make(delegate.privateInput.data) } } } : {}),
+              ...(delegate?.privateInput ? { additionalFds: { ["fd" + delegate.privateInput.fd]: { type: "input" as const, stream: Stream.make(delegate.privateInput.data) } } } : {}),
 `)
   replace("            Effect.mapError(asProcessError),\n            Effect.tapError(", `            Effect.mapError(asProcessError),
             Effect.tap((spawned) => delegate ? Effect.tryPromise({ try: () => delegate.bindProcess({ pid: spawned.pid }), catch: asProcessError }) : Effect.void),

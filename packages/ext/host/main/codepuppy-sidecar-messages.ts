@@ -17,7 +17,7 @@ import type { PackageAuthorizationResultV1, DockerStateV1, SourceSearchResultV1,
 import { parseImageReference, validConnectorApp, validConnectorSetup } from "@codepuppy/kernel"
 import type { ToolPolicyPartition, ToolPolicyRecord } from "../../../schema/src/codepuppy-tool-policy"
 import { NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource, type NativeFileState } from "../../../schema/src/codepuppy-project-config"
-import type { PackageManagerAuthorization, PackageManagerExecutionLease } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageInstallOutcome, PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease } from "@opencode/plugin/codepuppy-package-manager"
 
 export const PACKAGE_MANAGER_CANCEL_REASONS = ["cancelled", "timeout", "engine-disconnected", "app-quitting"] as const
 export type PackageManagerCancelReason = typeof PACKAGE_MANAGER_CANCEL_REASONS[number]
@@ -27,8 +27,9 @@ export type PackageManagerControl =
   | { op: "finish"; executionID: string }
   | { op: "cancel"; executionID: string; reason: PackageManagerCancelReason }
 export type PackageManagerControlRequest = { type: "codepuppy.package-manager.request"; id: number; request: PackageManagerControl }
-export type PackageManagerControlReply = { type: "codepuppy.package-manager.reply"; id: number; result: { ok: true; lease?: PackageManagerExecutionLease } | { ok: false; error: "unavailable" } }
-export type PackageManagerControlHandler = (request: PackageManagerControl) => Promise<PackageManagerControlReply["result"]>
+export type PackageManagerControlReply = { type: "codepuppy.package-manager.reply"; id: number; result: { ok: true; lease?: PackageManagerExecutionLease | PackageManagerHelperLease; installs?: readonly PackageInstallOutcome[] } | { ok: false; error: "unavailable" } }
+/** The Electron host, which plans the command and writes its source itself. */
+export type PackageManagerControlHandler = (request: PackageManagerControl) => Promise<{ ok: true; lease?: PackageManagerExecutionLease } | { ok: false; error: "unavailable" }>
 import { documentRecord, isDocumentRuntimeState, isDocumentRuntimeVerifyRef, isDocumentRuntimeVerifyTask, isDocumentRuntimeVerifyReceipt, type DocumentRuntimeState, type DocumentRuntimeVerifyRef, type DocumentRuntimeVerifyTask, type DocumentRuntimeVerifyReceipt } from "../../../util/src/codepuppy-document"
 
 export type DocumentRuntimeMessage =
@@ -1158,9 +1159,10 @@ export function parsePackageManagerControlRequest(value: unknown): PackageManage
   if (request.op === "authorize") {
     const input = request.input
     const keys = ["shellID", "sessionID", "messageID", "callID", "command", "cwd", "shell"] as const
-    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced", "approvedCommands"]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
+    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced", "approvedCommands", ...(input.plan === undefined ? [] : ["plan"])]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
     const approved = input.approvedCommands
     if (!Array.isArray(approved) || !approved.every((words) => Array.isArray(words) && words.length > 0 && words.every((word) => typeof word === "string"))) return
+    if (input.plan !== undefined && !(Array.isArray(input.plan) && input.plan.every(isPlannedNode))) return
     return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PackageManagerAuthorization })
   }
   if (!isText(request.executionID)) return
@@ -1172,13 +1174,32 @@ export function parsePackageManagerControlReply(value: unknown): PackageManagerC
   if (!isRecord(value) || value.type !== "codepuppy.package-manager.reply" || !isId(value.id) || !closedKeys(value, ["type", "id", "result"]) || !isRecord(value.result)) return
   const result = value.result
   if (result.ok === false && result.error === "unavailable" && closedKeys(result, ["ok", "error"])) return buildPackageManagerControlReply(value.id, { ok: false, error: "unavailable" })
+  if (result.ok === true && result.installs !== undefined) {
+    if (!closedKeys(result, ["ok", "installs"]) || !Array.isArray(result.installs) || !result.installs.every(isInstallOutcome)) return
+    return buildPackageManagerControlReply(value.id, { ok: true, installs: result.installs as PackageInstallOutcome[] })
+  }
   if (result.ok !== true || !closedKeys(result, result.lease === undefined ? ["ok"] : ["ok", "lease"])) return
   if (result.lease === undefined) return buildPackageManagerControlReply(value.id, { ok: true })
   const lease = result.lease
-  if (!isRecord(lease) || !closedKeys(lease, ["executionID", "nodes", "helperService", "executionSource", "shellPrivateInput"]) || !isText(lease.executionID) || typeof lease.executionSource !== "string" || typeof lease.helperService !== "string" || !Array.isArray(lease.nodes) || !lease.nodes.every((node) => isRecord(node) && closedKeys(node, ["nodeID"]) && isText(node.nodeID))) return
+  const own = isRecord(lease) && lease.helper !== undefined ? "helper" : "executionSource"
+  const more = isRecord(lease) && own === "helper" ? ["awaited", "fence"].filter((key) => lease[key] !== undefined) : []
+  if (isRecord(lease) && ((lease.awaited !== undefined && lease.awaited !== true) || (lease.fence !== undefined && (typeof lease.fence !== "string" || !lease.fence)))) return
+  if (!isRecord(lease) || !closedKeys(lease, ["executionID", "nodes", "helperService", own, "shellPrivateInput", ...more]) || !isText(lease.executionID) || typeof lease[own] !== "string" || lease.helper === "" || typeof lease.helperService !== "string" || !Array.isArray(lease.nodes) || !lease.nodes.every((node) => isRecord(node) && closedKeys(node, ["nodeID"]) && isText(node.nodeID))) return
   const input = lease.shellPrivateInput
   if (!isRecord(input) || !closedKeys(input, ["fd", "data"]) || typeof input.fd !== "number" || !Number.isSafeInteger(input.fd) || input.fd < 3 || input.fd > 9 || !(input.data instanceof Uint8Array)) return
-  return buildPackageManagerControlReply(value.id, { ok: true, lease: lease as PackageManagerExecutionLease })
+  return buildPackageManagerControlReply(value.id, { ok: true, lease: lease as PackageManagerExecutionLease | PackageManagerHelperLease })
+}
+function isInstallOutcome(value: unknown) {
+  const names = (list: unknown) => Array.isArray(list) && list.every((name) => isText(name))
+  const shadows = (item: unknown) => isRecord(item) && closedKeys(item, ["name", "by"]) && isText(item.name) && isText(item.by)
+  return isRecord(value) && closedKeys(value, ["manager", "folder", "isTheirs", "found", "hidden", "shadowed", ...(value.fenced === true ? ["fenced"] : [])]) && isText(value.manager) && isText(value.folder) && typeof value.isTheirs === "boolean" && names(value.found) && names(value.hidden) && Array.isArray(value.shadowed) && value.shadowed.every(shadows)
+}
+const PLANNED_KINDS = ["homebrew", "addon", "install"]
+function isPlannedNode(node: unknown) {
+  if (!isRecord(node) || !closedKeys(node, ["nodeID", "kind", "program", "argv", "cwd", "assignments", "unset"])) return false
+  const words = (value: unknown) => Array.isArray(value) && value.every((word) => typeof word === "string")
+  const assigns = (value: unknown) => isRecord(value) && closedKeys(value, ["name", "value"]) && isText(value.name) && typeof value.value === "string"
+  return isText(node.nodeID) && isText(node.program) && isText(node.cwd) && PLANNED_KINDS.includes(node.kind as string) && words(node.argv) && words(node.unset) && Array.isArray(node.assignments) && node.assignments.every(assigns)
 }
 function closedKeys(value: Record<string, unknown>, keys: readonly string[]) {
   return Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))

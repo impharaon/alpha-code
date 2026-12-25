@@ -93,8 +93,8 @@ export function createMenu(deps: Deps) {
 
 function noticePath() {
   // 打包态:extraResources 落 <resources>/NOTICE.txt(electron-builder.config.ts,B15);
-  // dev:包根 resources/NOTICE.txt。
-  return app.isPackaged ? join(process.resourcesPath, "NOTICE.txt") : join(app.getAppPath(), "resources", "NOTICE.txt")
+  // dev:packages/ext/resources/NOTICE.txt。
+  return app.isPackaged ? join(process.resourcesPath, "NOTICE.txt") : join(app.getAppPath(), "../ext/resources/NOTICE.txt")
 }
 
 function showAboutDialog() {

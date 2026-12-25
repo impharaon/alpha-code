@@ -1,12 +1,13 @@
 //! `Badge` and `RiskTag`: a word or a number beside a name.
 
 use codepuppy_contracts::entities::RiskClassification;
-use rune::{El, el, row};
+use rune::{El, el, icon, row};
 
 use super::draw::{Draw, outlined};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, NodeKey, OptionalLabel, Part, Role, Width};
 use crate::i18n::Message;
+use crate::icons::IconName;
 use crate::theme::Tone;
 use crate::tokens::radius;
 
@@ -28,15 +29,25 @@ pub enum BadgeLook {
 pub struct Badge {
     pub key: NodeKey,
     pub label: ChoiceLabel,
+    pub icon: Option<IconName>,
     pub look: BadgeLook,
     pub is_count: bool,
     pub is_square: bool,
+    pub is_control: bool,
 }
 
 impl Badge {
     pub fn new(key: impl Into<NodeKey>, label: impl Into<ChoiceLabel>) -> Badge {
         let look = BadgeLook::Tone(Tone::Neutral);
-        Badge { key: key.into(), label: label.into(), look, is_count: false, is_square: false }
+        Badge {
+            key: key.into(),
+            label: label.into(),
+            icon: None,
+            look,
+            is_count: false,
+            is_square: false,
+            is_control: false,
+        }
     }
 
     /// How many there are.
@@ -47,13 +58,24 @@ impl Badge {
     with! {
         fn look(look: BadgeLook) => look = look;
         fn tone(tone: Tone) => look = BadgeLook::Tone(tone);
+        /// A small icon before the words.
+        fn icon(name: IconName) => icon = Some(name);
         /// Square corners instead of round ends.
         fn square() => is_square = true;
+        /// As high as a small button, for a badge that is what a control shows.
+        fn control() => is_control = true;
     }
 }
 
-/// A badge that says `words`.
-pub(crate) fn drawn_badge(draw: &Draw<'_>, words: &str, look: BadgeLook, is_count: bool, is_square: bool) -> El {
+/// A badge that says `words`, with `mark` before them.
+pub(crate) fn drawn_badge(
+    draw: &Draw<'_>,
+    words: &str,
+    mark: Option<IconName>,
+    look: BadgeLook,
+    is_count: bool,
+    is_square: bool,
+) -> El {
     let palette = draw.palette();
     let (fill, ink) = match look {
         BadgeLook::Tone(Tone::Neutral) => (Some(palette.muted_background), palette.text_secondary),
@@ -75,6 +97,8 @@ pub(crate) fn drawn_badge(draw: &Draw<'_>, words: &str, look: BadgeLook, is_coun
         .py(draw.inset(height, TextSize::Caption))
         .radius(if is_square || is_source { radius::XS } else { radius::FULL })
         .max_w_full()
+        .gap(4.0)
+        .children(mark.map(|name| icon(name.drawing(12.0), 12.0).color(ink.color())))
         .child(draw.label(words, TextSize::Caption, weight, ink));
     let badge = if is_count { badge.min_w(18.0) } else { badge };
     match fill {
@@ -102,7 +126,8 @@ impl Part for Badge {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let words = draw.say(&self.label);
-        let badge = drawn_badge(draw, &words, self.look, self.is_count, self.is_square);
+        let badge = drawn_badge(draw, &words, self.icon, self.look, self.is_count, self.is_square);
+        let badge = if self.is_control { badge.py(draw.inset(24.0, TextSize::Caption)) } else { badge };
         badge.key(&*self.key).role(Role::Text.aria()).label(words)
     }
 }

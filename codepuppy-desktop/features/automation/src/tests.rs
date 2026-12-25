@@ -1,9 +1,13 @@
-//! Automation page states rendered headlessly, and their intents.
+//! The pages of the automations rendered headlessly, and what their presses mean.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
-use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
-use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, Tone, UiIntent, render_node};
+use codepuppy_ui::components::{SaveStatus, menu_item_key};
+use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{
+    ChoiceLabel, DesktopTheme, I18nCatalog, IconName, Locale, Node, RenderContext, ThemeChoice, Tone, UiIntent,
+    render_node,
+};
 
 use super::*;
 
@@ -11,76 +15,100 @@ fn id(value: &str) -> AutomationId {
     AutomationId::new(value).unwrap()
 }
 
-fn run(value: &str, badge: RunBadge) -> RunView {
-    RunView { run_id: AutomationRunId::new(value).unwrap(), badge, note: None }
+fn run_id(value: &str) -> AutomationRunId {
+    AutomationRunId::new(value).unwrap()
 }
 
-fn task(name: &str, enabled: bool, last_run: Option<RunView>) -> AutomationRowView {
-    AutomationRowView {
-        id: id(&format!("auto_{name}")),
-        name: name.to_owned(),
-        enabled,
-        schedule: String::from("每天 09:00（UTC+8）"),
-        last_run,
+fn choice(offered: &[&str], chosen: usize) -> ChoiceView {
+    ChoiceView { offered: offered.iter().map(|words| (*words).to_owned()).collect(), chosen: Some(chosen) }
+}
+
+fn settings() -> SettingsView {
+    SettingsView {
+        plan: PlanView {
+            repeat: choice(&["每天", "每周", "每月", "每隔一段时间"], 1),
+            weekday: Some(choice(&["周一", "周二"], 0)),
+            day: Some(choice(&["1 日", "2 日"], 1)),
+            every: Some(choice(&["15 分钟", "1 小时"], 1)),
+            clock: Some(choice(&["09:00", "09:30"], 0)),
+        },
+        in_cloud: false,
+        is_signed_in: true,
+        project: Some(String::from("shop")),
+        notify: true,
+        limit: Some(choice(&["5 分钟", "10 分钟"], 1)),
+        rows: Vec::new(),
     }
 }
 
-fn history_row(value: &str, badge: RunBadge, label: &str) -> RunHistoryRowView {
-    RunHistoryRowView { run: run(value, badge), label: label.to_owned() }
-}
-
-/// One run of every state, newest first.
-fn every_state_history() -> Vec<RunHistoryRowView> {
-    vec![
-        history_row("run_6", RunBadge::Pending, "12-21 09:00"),
-        history_row("run_5", RunBadge::Running, "12-20 09:00"),
-        history_row("run_4", RunBadge::Succeeded, "12-19 09:00"),
-        history_row("run_3", RunBadge::Cancelled, "12-18 09:00"),
-        history_row("run_2", RunBadge::BlockedByModeration, "12-17 09:00"),
-        history_row("run_1", RunBadge::Failed, "12-16 09:00"),
-    ]
-}
-
-fn props(last_run: Option<RunView>) -> ViewProps {
-    ViewProps {
-        automations: vec![task("每日简报", true, last_run), task("周报", false, None)],
-        selected: None,
-        history: every_state_history(),
+fn run(value: &str, status: Status, word: Message) -> RunView {
+    let is_running = status == Status::Running;
+    RunView {
+        run: Some(RunRef::Here(run_id(value))),
+        started: String::from("今天 09:00"),
+        time: String::from("02:14"),
+        result: String::from("合并了三个请求"),
         cloud_jobs: Vec::new(),
-        new_task: Some(new_task("", "")),
-        changed_task: None,
+        is_running,
+        has_result: status == Status::Success,
+        has_chat: !is_running,
+        fetches: None,
+        standing: Standing { status, word },
     }
 }
 
-fn new_task(typed: &str, message: &str) -> NewTaskView {
-    let schedules = vec![String::from("每小时"), String::from("每天")];
-    NewTaskView { typed: typed.to_owned(), message: message.to_owned(), schedules, schedule: 0 }
+/// The state of a task whose run `value` goes on.
+fn goes_on(value: &str, words: &str) -> TaskState {
+    TaskState::Running { run: run_id(value), status: Status::Running, words: words.to_owned(), is_stopping: false }
 }
 
-fn cloud_job(value: &str, steps: Option<(u32, u32)>, badge: Option<RunBadge>) -> CloudJobRowView {
-    CloudJobRowView { job: CloudJobId::new(value).unwrap(), steps, badge }
-}
-
-fn empty() -> ViewProps {
-    ViewProps {
-        automations: Vec::new(),
-        selected: None,
-        history: Vec::new(),
-        cloud_jobs: Vec::new(),
-        new_task: Some(new_task("", "")),
-        changed_task: None,
+fn task(tab: DetailTab) -> TaskView {
+    TaskView {
+        id: id("daily"),
+        name: String::from("每日站会摘要"),
+        is_in_cloud: false,
+        state: TaskState::Waiting,
+        schedule: String::from("每天 09:00"),
+        enabled: Toggle { is_on: true, is_busy: false },
+        is_starting: false,
+        remark: None,
+        next_run: String::from("明天 09:00"),
+        succeeded: Some(String::from("1 / 2")),
+        average: Some(String::from("2 分 14 秒")),
+        tab,
+        runs: RunsView {
+            rows: vec![
+                run("run_2", Status::Success, Message::AutomationRunSucceeded),
+                run("run_1", Status::Error, Message::AutomationRunFailed),
+            ],
+            counts: Some(String::from("已结束 2 次")),
+            is_cut: true,
+        },
+        content: ContentView { name: String::from("每日站会摘要"), prompt: String::from("汇总") },
+        settings: settings(),
     }
 }
 
-fn changed(field: TaskField) -> ChangedTaskView {
-    ChangedTaskView {
-        id: id("auto_每日简报"),
-        name: String::from("每日简报"),
-        instructions: String::from("写一份简报"),
-        field,
-        schedules: vec![String::from("每天 09:00（UTC+8）"), String::from("每小时")],
-        schedule: 0,
+fn new(reading: Reading) -> NewView {
+    NewView {
+        sentence: String::from("每天早上 9 点，汇总"),
+        reading,
+        templates: vec![(String::from("每日站会摘要"), IconName::Message), (String::from("周报"), IconName::Globe)],
+        template: Some(0),
+        settings: SettingsView { limit: None, ..settings() },
+        upcoming: vec![String::from("12 月 23 日 周三 09:00")],
+        asks_clock: false,
+        failure: None,
+        is_busy: false,
     }
+}
+
+fn on(page: PageView) -> ViewProps {
+    ViewProps { page }
+}
+
+fn shows(task: TaskView) -> ViewProps {
+    on(PageView::Task(Box::new(task)))
 }
 
 struct Window {
@@ -97,410 +125,318 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     })
 }
 
-fn runtime(props: &ViewProps, locale: Locale) -> Runtime<Window> {
-    let window = Window { node: view(props), locale, intents: Vec::new() };
-    let mut rt = Runtime::new(window, window_view, (720.0, 4000.0), Env::new(false, 2.0));
+fn runtime(node: Node) -> Runtime<Window> {
+    runtime_in(Locale::ZhCn, node)
+}
+
+fn runtime_in(locale: Locale, node: Node) -> Runtime<Window> {
+    let window = Window { node, locale, intents: Vec::new() };
+    let mut rt = Runtime::new(window, window_view, (900.0, 1600.0), Env::new(false, 2.0));
     rt.frame(0.0);
     rt
 }
 
-fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
-    rt.elements()
-        .into_iter()
-        .find(|info| info.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("no element {key}"))
+fn element(rt: &Runtime<Window>, key: &str) -> Option<ElementInfo> {
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key))
 }
 
-fn press(rt: &mut Runtime<Window>, key: &str) -> Option<UiIntent> {
-    let before = rt.state.intents.len();
-    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+fn text(rt: &Runtime<Window>, key: &str) -> Option<String> {
+    element(rt, key).and_then(|info| info.text)
+}
+
+fn press(rt: &mut Runtime<Window>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
-    (rt.state.intents.len() > before).then(|| rt.state.intents.last().copied()).flatten()
+    rt.settle_all();
+    rt.frame(0.0);
 }
 
-fn tone_of(tree: &Node, key: &str) -> Tone {
-    match tree.find(key) {
-        Some(Node::Badge { tone, .. }) => *tone,
-        other => panic!("{key} is not a badge: {other:?}"),
-    }
+/// What the presses so far mean on the page of `props`.
+fn meant(rt: &mut Runtime<Window>, props: &ViewProps) -> Vec<FeatureAction> {
+    std::mem::take(&mut rt.state.intents)
+        .into_iter()
+        .map(|intent| intent_action(props, intent).unwrap_or_else(|| panic!("{intent:?} means nothing")))
+        .collect()
+}
+
+/// What a press of `key` means on the page of `props`.
+fn pressed(props: &ViewProps, key: &str) -> Vec<FeatureAction> {
+    let mut rt = runtime(view(props));
+    press(&mut rt, key);
+    meant(&mut rt, props)
 }
 
 #[test]
-fn every_state_validates_and_resolves_in_both_locales() {
-    let mut many = props(None);
-    many.history = (0..HISTORY_ROWS + 5)
-        .map(|index| history_row(&format!("run_{index}"), RunBadge::Failed, &format!("#{index}")))
-        .collect();
-    many.cloud_jobs = (0..CLOUD_ROWS + 5)
-        .map(|index| cloud_job(&format!("job_{index}"), Some((index as u32, 200)), Some(RunBadge::Running)))
-        .collect();
-    let mut cases = vec![empty(), many];
-    cases.extend(RunBadge::ALL.into_iter().map(|badge| props(Some(run("run_last", badge)))));
-    cases.push(ViewProps { history: Vec::new(), ..props(None) });
-    cases.extend(TaskField::ALL.map(|field| ViewProps { changed_task: Some(changed(field)), ..props(None) }));
-    for props in cases {
-        let tree = view(&props);
-        assert_eq!(tree.validate(), Ok(()), "{props:?}");
+fn every_state_is_well_formed_and_has_words_in_both_languages() {
+    let cloud = SettingsView { in_cloud: true, is_signed_in: false, project: None, ..settings() };
+    let failed = |row| RowState { row, status: SaveStatus::Error, why: Some(Message::AutomationNameBlank.into()) };
+    let mut pages = vec![PageView::Loading, PageView::Unreadable, PageView::New(Box::default())];
+    pages.extend(TaskFilter::ALL.map(PageView::NoneHere));
+    let readings = [
+        Reading::Nothing,
+        Reading::Heard(String::from("已识别为 每天 09:00")),
+        Reading::NoSuchTime(String::from("未识别的时刻")),
+        Reading::NoTime { is_asked: false },
+        Reading::NoTime { is_asked: true },
+    ];
+    pages.extend(readings.map(|reading| PageView::New(Box::new(new(reading)))));
+    pages.push(PageView::New(Box::new(NewView {
+        asks_clock: true,
+        failure: Some(Message::AutomationPromptBlank.into()),
+        settings: cloud.clone(),
+        ..new(Reading::Nothing)
+    })));
+    let running = |is_stopping| TaskState::Running {
+        run: run_id("run_2"),
+        status: Status::Running,
+        words: String::from("运行中 02:14"),
+        is_stopping,
+    };
+    for tab in DetailTab::ALL {
+        for state in [TaskState::Waiting, TaskState::Paused, running(false), running(true)] {
+            let settings = SettingsView {
+                rows: [Row::When, Row::Place, Row::Name, Row::Prompt].map(failed).to_vec(),
+                ..if tab == DetailTab::Runs { cloud.clone() } else { settings() }
+            };
+            let remark = Some(Remark { tone: Tone::Warning, words: Message::AutomationWakesRefused.into() });
+            let job = CloudJobView {
+                words: String::from("job_1 · 3/5"),
+                standing: Some(Standing { status: Status::Running, word: Message::AutomationRunRunning }),
+            };
+            let mut task = TaskView { state, settings, remark, is_in_cloud: tab == DetailTab::Runs, ..task(tab) };
+            task.runs.rows[0].cloud_jobs = vec![job.clone(), CloudJobView { standing: None, ..job }];
+            pages.push(PageView::Task(Box::new(task)));
+        }
+        let never = TaskView { succeeded: None, average: None, runs: RunsView::default(), ..task(tab) };
+        pages.push(PageView::Task(Box::new(never)));
+    }
+    for tree in pages.into_iter().map(|page| view(&on(page))) {
+        assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
         }
+        runtime(tree);
     }
 }
 
 #[test]
-fn an_empty_page_says_so() {
-    let props = empty();
-    let rt = runtime(&props, Locale::ZhCn);
-    assert_eq!(element(&rt, "automation/title").text.as_deref(), Some("自动化"));
-    let empty = element(&rt, "automation/empty");
-    assert_eq!((empty.role, empty.label.as_deref()), ("status", Some("还没有自动化任务")));
+fn a_page_with_none_leads_to_a_new_one_and_to_all_there_are() {
+    let props = on(PageView::NoneHere(TaskFilter::Cloud));
+    assert_eq!(pressed(&props, "automation/none-all"), [FeatureAction::Filter(TaskFilter::All)]);
+    assert_eq!(pressed(&props, "automation/none-new"), [FeatureAction::StartNew]);
+}
+
+#[test]
+fn a_control_whose_press_is_on_its_way_takes_no_second_one() {
+    let busy = Toggle { is_on: true, is_busy: true };
+    let task = TaskView { enabled: busy, is_starting: true, ..task(DetailTab::Runs) };
+    let props = shows(task);
+    for key in ["automation/enabled", "automation/run-now"] {
+        assert_eq!(pressed(&props, key), [], "{key}");
+    }
+    let props = on(PageView::New(Box::new(NewView { is_busy: true, ..new(Reading::Nothing) })));
+    assert_eq!(pressed(&props, "automation/new-create"), []);
+}
+
+#[test]
+fn the_page_of_an_automation_switches_runs_and_removes_it() {
+    let props = shows(task(DetailTab::Runs));
+    let daily = || id("daily");
+    let off = FeatureAction::SetEnabled { id: daily(), enabled: false };
+    assert_eq!(pressed(&props, "automation/enabled"), [off]);
+    assert_eq!(pressed(&props, "automation/run-now"), [FeatureAction::RunNow(daily())]);
+    assert_eq!(pressed(&props, "automation/tab#2"), [FeatureAction::ShowTab(DetailTab::Settings)]);
+    assert_eq!(pressed(&props, "automation/all-runs"), [FeatureAction::ShowAllRuns]);
+    let command = UiIntent::Command("automation.run-now");
+    assert_eq!(intent_action(&props, command), Some(FeatureAction::RunNow(daily())), "from the menu bar too");
+    assert_eq!(intent_action(&on(PageView::Loading), command), None);
+
+    let mut rt = runtime(view(&props));
+    press(&mut rt, "automation/more");
+    press(&mut rt, &menu_item_key("automation/more", 0));
+    assert_eq!(meant(&mut rt, &props), [FeatureAction::Delete(daily())]);
+
+    // While it runs there is a way to stop it where there was one to start it.
+    let props = shows(TaskView { state: goes_on("run_3", "运行中 00:04"), ..task(DetailTab::Runs) });
+    let rt = runtime(view(&props));
+    assert_eq!(text(&rt, "automation/state").as_deref(), Some("运行中 00:04"));
     assert!(rt.find("automation/run-now").is_none());
-    assert_eq!(intent_action(&props, UiIntent::Command("automation.run-now")), None);
+    assert_eq!(pressed(&props, "automation/stop-run"), [FeatureAction::CancelRun(run_id("run_3"))]);
 }
 
 #[test]
-fn a_new_task_takes_what_is_typed_or_the_message_and_a_schedule_and_is_only_made_with_both() {
-    // Without any instructions there is nothing to make, only a way to write them.
-    let blank = ViewProps { new_task: Some(new_task("  ", " ")), ..empty() };
-    let mut rt = runtime(&blank, Locale::ZhCn);
-    assert!(element(&rt, "automation/new-create").disabled);
-    assert_eq!(press(&mut rt, "automation/new-create"), None);
-    assert_eq!(intent_action(&blank, UiIntent::Command(CREATE_COMMAND)), None);
-    let write = press(&mut rt, "automation/new-write").unwrap();
-    assert_eq!(intent_action(&blank, write), Some(FeatureAction::WriteInstructions));
+fn a_run_of_the_table_offers_what_can_be_done_with_it() {
+    let mut shown = task(DetailTab::Runs);
+    shown.runs.rows.insert(0, run("run_3", Status::Running, Message::AutomationRunRunning));
+    shown.state = goes_on("run_3", "运行中 00:04");
+    let cloud = RunView {
+        run: Some(RunRef::InCloud(CloudJobId::new("job_1").unwrap())),
+        has_chat: false,
+        fetches: Some(false),
+        ..run("run_0", Status::Success, Message::AutomationRunSucceeded)
+    };
+    shown.runs.rows.push(cloud);
+    let props = shows(shown);
+    let from_menu = |row: usize, entry: usize| {
+        let mut rt = runtime(view(&props));
+        let menu = format!("automation/run-{row}-menu");
+        press(&mut rt, &menu);
+        press(&mut rt, &menu_item_key(&menu, entry));
+        meant(&mut rt, &props)
+    };
+    assert_eq!(from_menu(0, 0), [FeatureAction::CancelRun(run_id("run_3"))]);
+    assert_eq!(from_menu(1, 0), [FeatureAction::OpenRunChat(run_id("run_2"))]);
+    assert_eq!(pressed(&props, "automation/result#1"), [FeatureAction::ShowResult(RunRef::Here(run_id("run_2")))]);
+    let made = RunRef::InCloud(CloudJobId::new("job_1").unwrap());
+    assert_eq!(pressed(&props, "automation/result#3"), [FeatureAction::ShowResult(made)]);
+    assert_eq!(pressed(&props, "automation/fetch#3"), [FeatureAction::FetchFiles]);
+    let rt = runtime(view(&props));
+    assert!(rt.find("automation/result#0").is_none() && rt.find("automation/result#2").is_none());
+    assert!(rt.find("automation/fetch#1").is_none());
+    assert_eq!(from_menu(1, 2), [], "one run at a time");
 
-    // What is typed here comes before the message of the chat, which shows while it is what counts.
-    let running = props(Some(run("run_last", RunBadge::Running)));
-    for (page, typed, message, shown) in
-        [(running, "写一份晨报", "别的话", None), (empty(), " ", "写一份晨报", Some("写一份晨报"))]
-    {
-        let written = ViewProps { new_task: Some(new_task(typed, message)), ..page };
-        assert!(matches!(
-            view(&written).find(INSTRUCTIONS_INPUT_KEY),
-            Some(Node::TextInput { value, editable: true, .. }) if value == typed
-        ));
-        let mut rt = runtime(&written, Locale::ZhCn);
-        let message = rt.find("automation/new-message").and_then(|_| element(&rt, "automation/new-message").text);
-        assert_eq!(message.as_deref(), shown);
-        let list = element(&rt, "automation/new-schedule");
-        assert_eq!((list.role, list.label.as_deref()), ("listbox", Some("运行时间")));
-        let daily = press(&mut rt, "automation/new-schedule-choice#1").unwrap();
-        assert_eq!(intent_action(&written, daily), Some(FeatureAction::ChooseSchedule(1)));
-        let create = press(&mut rt, "automation/new-create").unwrap();
-        let made = FeatureAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
-        assert_eq!(intent_action(&written, create), Some(made));
-    }
-
-    // While the tasks cannot be read, none can be added to them.
-    let unread = ViewProps { new_task: None, ..empty() };
-    assert!(runtime(&unread, Locale::ZhCn).find("automation/new-create").is_none());
-    assert_eq!(intent_action(&unread, UiIntent::Command(CREATE_COMMAND)), None);
-    assert_eq!(intent_action(&unread, UiIntent::Choose { listbox: "automation/new-schedule", index: 0 }), None);
+    // The list that stayed open is that of the next page too.
+    let props = shows(task(DetailTab::Runs));
+    let mut rt = runtime(view(&props));
+    press(&mut rt, &menu_item_key("automation/run-1-menu", 2));
+    assert_eq!(meant(&mut rt, &props), [FeatureAction::RunNow(id("daily"))]);
 }
 
+/// The columns are as wide as in the released client, and what stands in them has its room in both languages. Only
+/// what a run answered is as long as it is, and is cut off.
 #[test]
-fn the_selected_task_is_opened_for_changes_and_removed() {
-    // Also while a run of it goes on.
-    let props = props(Some(run("run_last", RunBadge::Running)));
-    let mut rt = runtime(&props, Locale::ZhCn);
-    for (key, label, action) in [
-        ("automation/edit", "编辑", FeatureAction::Change(id("auto_每日简报"))),
-        ("automation/delete", "删除", FeatureAction::Delete(id("auto_每日简报"))),
-    ] {
-        let button = element(&rt, key);
-        assert_eq!((button.role, button.label.as_deref(), button.disabled), ("button", Some(label), false));
-        let intent = press(&mut rt, key).unwrap();
-        assert_eq!(intent_action(&props, intent), Some(action));
-    }
-    for command in [EDIT_COMMAND, DELETE_COMMAND] {
-        assert_eq!(intent_action(&empty(), UiIntent::Command(command)), None, "there is no task");
-    }
-}
-
-#[test]
-fn a_changed_task_shows_one_text_at_a_time_and_is_saved_whole_or_left_as_it_was() {
-    let chooses = |listbox, index| UiIntent::Choose { listbox, index };
-    for (field, label, text) in
-        [(TaskField::Name, "显示名称", "每日简报"), (TaskField::Instructions, "输入消息", "写一份简报")]
-    {
-        let props = ViewProps { changed_task: Some(changed(field)), ..props(None) };
-        let tree = view(&props);
-        assert!(matches!(
-            tree.find(INSTRUCTIONS_INPUT_KEY),
-            Some(Node::TextInput { value, editable: true, .. }) if value == text
-        ));
-        assert!(tree.find("automation/new-create").is_none(), "the one text field is taken");
-        assert_eq!(intent_action(&props, UiIntent::Command(CREATE_COMMAND)), None);
-        assert_eq!(intent_action(&props, chooses("automation/new-schedule", 0)), None);
-
-        let mut rt = runtime(&props, Locale::ZhCn);
-        assert_eq!(element(&rt, INSTRUCTIONS_INPUT_KEY).label.as_deref(), Some(label));
-        for (key, action) in [
-            ("automation/change-field-choice#0", FeatureAction::WriteField(TaskField::Name)),
-            ("automation/change-field-choice#1", FeatureAction::WriteField(TaskField::Instructions)),
-            ("automation/change-schedule-choice#1", FeatureAction::ChooseChangedSchedule(1)),
-            ("automation/change-discard", FeatureAction::DiscardChange),
-            (
-                "automation/change-save",
-                FeatureAction::Update {
-                    id: id("auto_每日简报"),
-                    name: String::from("每日简报"),
-                    instructions: String::from("写一份简报"),
-                    schedule: 0,
-                },
-            ),
-        ] {
-            let intent = press(&mut rt, key).unwrap_or_else(|| panic!("{key} does nothing"));
-            assert_eq!(intent_action(&props, intent), Some(action));
+fn the_columns_of_the_runs_have_room_for_what_stands_in_them() {
+    let words = [
+        Message::AutomationRunPending,
+        Message::AutomationRunRunning,
+        Message::AutomationRunSucceeded,
+        Message::AutomationRunFailed,
+        Message::AutomationRunStopped,
+        Message::AutomationRunTimedOut,
+        Message::AutomationRunBlocked,
+    ];
+    for locale in Locale::ALL {
+        let mut shown = task(DetailTab::Runs);
+        let started = if locale == Locale::ZhCn { "昨天 09:00" } else { "Yesterday 09:00" };
+        let row = |word| RunView {
+            started: started.to_owned(),
+            time: String::from("02:14"),
+            result: "合并了三个请求".repeat(20),
+            has_result: true,
+            ..run("run_1", Status::Success, word)
+        };
+        shown.runs.rows = words.map(row).into();
+        let rt = runtime_in(locale, view(&shows(shown)));
+        let rect = |key: String| element(&rt, &key).unwrap_or_else(|| panic!("{key} is not drawn")).rect;
+        for (at, word) in words.iter().enumerate() {
+            let cells = [0, 1, 2, 3, 4].map(|column| rect(format!("automation/runs#{at}:cell{column}")));
+            if locale == Locale::ZhCn {
+                assert_eq!([0, 1, 2, 4].map(|column| cells[column][2]), [112.0, 124.0, 68.0, 124.0]);
+            }
+            let parts = [
+                (0, format!("automation/run-{at}-started")),
+                (1, format!("automation/run-{at}-status")),
+                (2, format!("automation/run-{at}-time")),
+                (3, format!("automation/run-{at}-result")),
+                (4, format!("automation/result#{at}")),
+                (4, format!("automation/run-{at}-menu")),
+            ];
+            for (column, key) in parts {
+                let ([x, _, width, _], [from, _, room, _]) = (rect(key.clone()), cells[column]);
+                let is_in = x >= from - 0.5 && x + width <= from + room + 0.5;
+                assert!(is_in, "{locale:?}: {key} ({word:?}) is at {x} + {width} in {from} + {room}");
+            }
+            let [_, _, _, height] = rect(format!("automation/runs#{at}"));
+            assert!(height < 42.0, "{locale:?}: {word:?} takes a second line: {height}");
         }
-        assert_eq!(intent_action(&props, chooses("automation/change-schedule", 2)), None, "it is not on offer");
-        assert_eq!(intent_action(&props, chooses("automation/change-field", 2)), None);
-    }
-
-    // Without a name or anything to do it is no task.
-    let whole = changed(TaskField::Name);
-    for blank in [
-        ChangedTaskView { name: String::from(" "), ..whole.clone() },
-        ChangedTaskView { instructions: String::new(), ..whole },
-    ] {
-        let props = ViewProps { changed_task: Some(blank), ..props(None) };
-        let mut rt = runtime(&props, Locale::ZhCn);
-        assert!(element(&rt, "automation/change-save").disabled);
-        assert_eq!(press(&mut rt, "automation/change-save"), None);
-        assert_eq!(intent_action(&props, UiIntent::Command(SAVE_COMMAND)), None);
-    }
-    for command in [SAVE_COMMAND, DISCARD_COMMAND] {
-        assert_eq!(intent_action(&props(None), UiIntent::Command(command)), None, "nothing is being changed");
     }
 }
 
 #[test]
-fn a_run_says_why_it_did_not_start() {
-    let note = String::from("自动化任务不能以无沙盒方式运行");
-    let refused = RunView { note: Some(note.clone()), ..run("run_last", RunBadge::Failed) };
-    let rt = runtime(&props(Some(refused)), Locale::ZhCn);
-    assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some("失败"));
-    assert_eq!(element(&rt, "automation/last-run-note").text, Some(note));
-    let failed = runtime(&props(Some(run("run_last", RunBadge::Failed))), Locale::ZhCn);
-    assert!(failed.find("automation/last-run-note").is_none());
+fn the_texts_are_saved_when_the_keyboard_leaves_them_and_the_name_by_return_too() {
+    let props = shows(task(DetailTab::Content));
+    let mut rt = runtime(view(&props));
+    press(&mut rt, TextInput::Prompt.key());
+    press(&mut rt, TextInput::Name.key());
+    assert_eq!(meant(&mut rt, &props), [FeatureAction::SavePrompt(id("daily"))]);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(meant(&mut rt, &props), [FeatureAction::SaveName(id("daily"))]);
+    assert_eq!(TextInput::ALL.map(TextInput::is_multiline), [true, false, true]);
+    assert_eq!(TextInput::ALL.map(|input| TextInput::from_key(input.key())), TextInput::ALL.map(Some));
 }
 
 #[test]
-fn the_list_names_every_task_and_choosing_selects_it() {
-    let props = props(None);
-    let mut rt = runtime(&props, Locale::ZhCn);
-    let list = element(&rt, "automation/tasks");
-    assert_eq!((list.role, list.label.as_deref()), ("listbox", Some("自动化任务")));
-    let second = element(&rt, "automation/task#1");
-    assert_eq!((second.role, second.label.as_deref()), ("option", Some("周报")));
-    let intent = press(&mut rt, "automation/task#1").unwrap();
-    assert_eq!(intent, UiIntent::Choose { listbox: "automation/tasks", index: 1 });
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::Select(id("auto_周报"))));
-
-    // The selected task is shown in detail; an unknown selection falls back to the first.
-    let chosen = ViewProps { selected: Some(id("auto_周报")), ..props.clone() };
-    let rt = runtime(&chosen, Locale::ZhCn);
-    assert_eq!(element(&rt, "automation/name").text.as_deref(), Some("周报"));
-    assert!(rt.find("automation/last-run").is_none(), "a task that never ran has no last-run badge");
-    let stale = ViewProps { selected: Some(id("auto_gone")), ..props };
-    assert!(matches!(view(&stale).find("automation/name"), Some(Node::Text { text, .. }) if text == "每日简报"));
-}
-
-#[test]
-fn the_detail_shows_the_schedule_switch_and_last_run() {
-    let props = props(Some(run("run_last", RunBadge::Succeeded)));
-    let mut rt = runtime(&props, Locale::ZhCn);
-    let schedule = element(&rt, "automation/schedule");
-    assert_eq!((schedule.role, schedule.label.as_deref()), ("textbox", Some("运行时间")));
-    assert_eq!(
-        element(&rt, &codepuppy_ui::widgets::preview_text_key("automation/schedule")).text.as_deref(),
-        Some("每天 09:00（UTC+8）")
-    );
-    let switch = element(&rt, "automation/enabled");
-    assert_eq!((switch.role, switch.label.as_deref()), ("switch", Some("启用任务")));
-    assert!(matches!(view(&props).find("automation/enabled"), Some(Node::Switch { on: true, .. })));
-    let last = element(&rt, "automation/last-run");
-    assert_eq!((last.role, last.label.as_deref()), ("status", Some("已完成")));
-
-    let intent = press(&mut rt, "automation/enabled").unwrap();
-    assert_eq!(
-        intent_action(&props, intent),
-        Some(FeatureAction::SetEnabled { id: id("auto_每日简报"), enabled: false })
-    );
-    let off = ViewProps { selected: Some(id("auto_周报")), ..props };
-    assert_eq!(
-        intent_action(&off, UiIntent::Command(ENABLED_COMMAND)),
-        Some(FeatureAction::SetEnabled { id: id("auto_周报"), enabled: true })
-    );
-}
-
-#[test]
-fn the_last_run_badge_follows_every_state() {
-    for (badge, label, tone) in [
-        (RunBadge::Pending, "等待运行", Tone::Neutral),
-        (RunBadge::Running, "运行中", Tone::Info),
-        (RunBadge::Succeeded, "已完成", Tone::Success),
-        (RunBadge::Cancelled, "已取消", Tone::Neutral),
-        (RunBadge::BlockedByModeration, "未通过审核", Tone::Warning),
-        (RunBadge::Failed, "失败", Tone::Danger),
-    ] {
-        let props = props(Some(run("run_last", badge)));
-        let rt = runtime(&props, Locale::ZhCn);
-        assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some(label), "{badge:?}");
-        assert_eq!(tone_of(&view(&props), "automation/last-run"), tone, "{badge:?}");
+fn a_setting_is_chosen_the_same_way_for_a_new_automation_and_for_one_there_is() {
+    let made = shows(task(DetailTab::Settings));
+    let fresh = on(PageView::New(Box::new(new(Reading::Nothing))));
+    let presses = [
+        ("automation/repeat", Some(3), Setting::When(PlanPart::Repeat, 3)),
+        ("automation/weekday", Some(1), Setting::When(PlanPart::Weekday, 1)),
+        ("automation/month-day", Some(0), Setting::When(PlanPart::Day, 0)),
+        ("automation/every", Some(0), Setting::When(PlanPart::Every, 0)),
+        ("automation/clock", Some(1), Setting::When(PlanPart::Clock, 1)),
+        ("automation/place#1", None, Setting::InCloud(true)),
+        ("automation/project", None, Setting::Project),
+        ("automation/notify", None, Setting::Notify(false)),
+    ];
+    for (props, id) in [(&made, Some(id("daily"))), (&fresh, None)] {
+        for (key, option, setting) in presses {
+            let mut rt = runtime(view(props));
+            press(&mut rt, key);
+            if let Some(option) = option {
+                press(&mut rt, &format!("{key}#{option}"));
+            }
+            assert_eq!(meant(&mut rt, props), [FeatureAction::Set { id: id.clone(), setting }], "{key}");
+        }
     }
+    assert!(runtime(view(&fresh)).find("automation/limit").is_none(), "a new one is not asked that");
+    let mut rt = runtime(view(&made));
+    press(&mut rt, "automation/limit");
+    press(&mut rt, "automation/limit#0");
+    let setting = Setting::Limit(0);
+    assert_eq!(meant(&mut rt, &made), [FeatureAction::Set { id: Some(id("daily")), setting }]);
 }
 
 #[test]
-fn run_now_and_cancel_follow_whether_a_run_is_active() {
-    let idle = props(Some(run("run_last", RunBadge::Failed)));
-    let mut rt = runtime(&idle, Locale::ZhCn);
-    let run_now = element(&rt, "automation/run-now");
-    assert_eq!((run_now.role, run_now.label.as_deref(), run_now.disabled), ("button", Some("立即运行"), false));
-    assert!(element(&rt, "automation/cancel-run").disabled);
-    let intent = press(&mut rt, "automation/run-now").unwrap();
-    assert_eq!(intent, UiIntent::Command("automation.run-now"));
-    assert_eq!(intent_action(&idle, intent), Some(FeatureAction::RunNow(id("auto_每日简报"))));
-    assert_eq!(press(&mut rt, "automation/cancel-run"), None, "nothing to cancel");
-    assert_eq!(intent_action(&idle, UiIntent::Command(CANCEL_RUN_COMMAND)), None);
-
-    for badge in [RunBadge::Pending, RunBadge::Running] {
-        let active = props(Some(run("run_live", badge)));
-        let mut rt = runtime(&active, Locale::ZhCn);
-        assert!(element(&rt, "automation/run-now").disabled, "{badge:?}");
-        let cancel = element(&rt, "automation/cancel-run");
-        assert_eq!((cancel.label.as_deref(), cancel.disabled), (Some("取消运行"), false));
-        let intent = press(&mut rt, "automation/cancel-run").unwrap();
-        assert_eq!(
-            intent_action(&active, intent),
-            Some(FeatureAction::CancelRun(AutomationRunId::new("run_live").unwrap()))
-        );
-        assert_eq!(intent_action(&active, UiIntent::Command("automation.run-now")), None, "no second start");
-    }
+fn a_row_says_why_it_was_not_saved_and_tries_again() {
+    let why: ChoiceLabel = Message::AutomationCloudTooTight.into();
+    let rows = vec![RowState { row: Row::When, status: SaveStatus::Error, why: Some(why) }];
+    let props = shows(TaskView { settings: SettingsView { rows, ..settings() }, ..task(DetailTab::Settings) });
+    let rt = runtime(view(&props));
+    let why = I18nCatalog::new(Locale::ZhCn).text(Message::AutomationCloudTooTight);
+    assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(why)));
+    let again = UiIntent::Choose { listbox: "automation/save-again", index: Row::When as usize };
+    let action = FeatureAction::SaveAgain { id: id("daily"), row: Row::When };
+    assert_eq!(intent_action(&props, again), Some(action));
 }
 
 #[test]
-fn the_report_opens_only_for_a_finished_run_and_reruns_nothing() {
-    let done = props(Some(run("run_last", RunBadge::Succeeded)));
-    let mut rt = runtime(&done, Locale::ZhCn);
-    let report = element(&rt, "automation/view-report");
-    assert_eq!((report.label.as_deref(), report.disabled), (Some("查看报告"), false));
-    let intent = press(&mut rt, "automation/view-report").unwrap();
-    let action = intent_action(&done, intent).unwrap();
-    assert_eq!(action, FeatureAction::OpenRunReport(AutomationRunId::new("run_last").unwrap()));
-    assert!(!matches!(action, FeatureAction::RunNow(_)));
-    let note = element(&rt, "automation/report-note");
-    assert_eq!((note.role, note.label.as_deref()), ("status", Some("查看报告不会重新运行任务")));
-
-    for badge in
-        [RunBadge::Pending, RunBadge::Running, RunBadge::Cancelled, RunBadge::BlockedByModeration, RunBadge::Failed]
-    {
-        let unfinished = props(Some(run("run_last", badge)));
-        let mut rt = runtime(&unfinished, Locale::ZhCn);
-        assert!(element(&rt, "automation/view-report").disabled, "{badge:?}");
-        assert_eq!(press(&mut rt, "automation/view-report"), None, "{badge:?}");
-        assert_eq!(intent_action(&unfinished, UiIntent::Command(VIEW_REPORT_COMMAND)), None, "{badge:?}");
-    }
+fn what_runs_in_the_cloud_needs_an_account_and_notifies_nobody_here() {
+    let cloud = SettingsView { in_cloud: true, is_signed_in: false, ..settings() };
+    let props = shows(TaskView { settings: cloud.clone(), ..task(DetailTab::Settings) });
+    assert_eq!(pressed(&props, "automation/sign-in"), [FeatureAction::SignIn]);
+    let rt = runtime(view(&props));
+    assert!(rt.find("automation/notify").is_none() && rt.find("automation/limit").is_none());
+    let settings = SettingsView { is_signed_in: true, ..cloud };
+    let rt = runtime(view(&shows(TaskView { settings, ..task(DetailTab::Settings) })));
+    assert!(rt.find("automation/sign-in").is_none());
 }
 
 #[test]
-fn the_history_shows_every_run_state() {
-    let props = props(None);
-    let mut rt = runtime(&props, Locale::ZhCn);
-    let list = element(&rt, "automation/history");
-    assert_eq!((list.role, list.label.as_deref()), ("list", Some("运行记录")));
-    let tree = view(&props);
-    for (index, (label, status, tone)) in [
-        ("12-21 09:00", "等待运行", Tone::Neutral),
-        ("12-20 09:00", "运行中", Tone::Info),
-        ("12-19 09:00", "已完成", Tone::Success),
-        ("12-18 09:00", "已取消", Tone::Neutral),
-        ("12-17 09:00", "未通过审核", Tone::Warning),
-        ("12-16 09:00", "失败", Tone::Danger),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(element(&rt, &format!("automation/run-{index}-label")).text.as_deref(), Some(label));
-        let badge = element(&rt, &format!("automation/run-{index}-status"));
-        assert_eq!((badge.role, badge.label.as_deref()), ("status", Some(status)), "row {index}");
-        assert_eq!(tone_of(&tree, &format!("automation/run-{index}-status")), tone, "row {index}");
-        let report = element(&rt, &format!("automation/run-{index}-report"));
-        assert_eq!(report.disabled, status != "已完成", "row {index}");
-    }
+fn a_new_automation_waits_for_a_time_of_the_day_and_a_model_is_only_asked_by_a_press() {
+    let waits = on(PageView::New(Box::new(NewView { asks_clock: true, ..new(Reading::Nothing) })));
+    assert_eq!(pressed(&waits, "automation/new-create"), []);
+    assert_eq!(pressed(&waits, "automation/new-cancel"), [FeatureAction::CancelNew]);
+    assert_eq!(pressed(&waits, "automation/template#1"), [FeatureAction::UseTemplate(1)]);
 
-    let intent = press(&mut rt, "automation/run-2-report").unwrap();
-    assert_eq!(intent, UiIntent::Command("automation.run-2.view-report"));
-    assert_eq!(
-        intent_action(&props, intent),
-        Some(FeatureAction::OpenRunReport(AutomationRunId::new("run_4").unwrap()))
-    );
-    assert_eq!(press(&mut rt, "automation/run-5-report"), None, "a failed run has no report");
-    assert_eq!(intent_action(&props, UiIntent::Command("automation.run-5.view-report")), None);
-    assert_eq!(intent_action(&props, UiIntent::Command("automation.run-9.view-report")), None, "no such row");
-}
-
-#[test]
-fn the_history_draws_every_run_the_domain_keeps() {
-    let mut props = props(None);
-    props.history = (0..HISTORY_ROWS)
-        .map(|index| history_row(&format!("run_{index}"), RunBadge::Succeeded, &format!("#{index}")))
-        .collect();
-    let tree = view(&props);
-    let Some(Node::VirtualList { items, total_count, .. }) = tree.find("automation/history") else { panic!() };
-    assert_eq!((items.len(), *total_count), (HISTORY_ROWS, HISTORY_ROWS));
-    let last = HISTORY_ROWS - 1;
-    assert_eq!(
-        intent_action(&props, UiIntent::Command("automation.run-99.view-report")),
-        Some(FeatureAction::OpenRunReport(AutomationRunId::new(format!("run_{last}")).unwrap()))
-    );
-}
-
-#[test]
-fn the_cloud_jobs_of_the_last_run_show_their_progress_and_their_end() {
-    let last = |badge| props(Some(run("run_last", badge)));
-    assert!(runtime(&last(RunBadge::Succeeded), Locale::ZhCn).find("automation/cloud").is_none(), "none was started");
-
-    for (state, label, tone) in [
-        (RunBadge::Pending, "等待运行", Tone::Neutral),
-        (RunBadge::Running, "运行中", Tone::Info),
-        (RunBadge::Succeeded, "已完成", Tone::Success),
-        (RunBadge::Failed, "失败", Tone::Danger),
-        (RunBadge::Cancelled, "已取消", Tone::Neutral),
-    ] {
-        let jobs = vec![cloud_job("job_8", Some((3, 5)), Some(state)), cloud_job("job_7", None, None)];
-        let props = ViewProps { cloud_jobs: jobs, ..last(RunBadge::Running) };
-        let rt = runtime(&props, Locale::ZhCn);
-        let group = element(&rt, "automation/cloud");
-        assert_eq!((group.role, group.label.as_deref()), ("group", Some("云端执行进度")));
-        assert_eq!(element(&rt, "automation/cloud-0-job").text.as_deref(), Some("job_8 · 3/5"));
-        let status = element(&rt, "automation/cloud-0-status");
-        assert_eq!((status.role, status.label.as_deref()), ("status", Some(label)));
-        assert_eq!(tone_of(&view(&props), "automation/cloud-0-status"), tone, "{state:?}");
-        // The run's own state is not the job's.
-        assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some("运行中"));
-        // A job nothing is known of any more is named without a state.
-        assert_eq!(element(&rt, "automation/cloud-1-job").text.as_deref(), Some("job_7"));
-        assert!(rt.find("automation/cloud-1-status").is_none());
-    }
-}
-
-#[test]
-fn english_labels_resolve() {
-    let props = props(Some(run("run_last", RunBadge::Running)));
-    let rt = runtime(&props, Locale::EnUs);
-    assert_eq!(element(&rt, "automation/run-now").label.as_deref(), Some("Run now"));
-    assert_eq!(element(&rt, "automation/cancel-run").label.as_deref(), Some("Cancel run"));
-    assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some("Running"));
-    assert_eq!(element(&rt, "automation/history").label.as_deref(), Some("Run history"));
-}
-
-#[test]
-fn intents_from_elsewhere_do_nothing() {
-    let props = props(Some(run("run_last", RunBadge::Succeeded)));
-    assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "account/edition", index: 0 }), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "automation/tasks", index: 7 }), None);
+    let props = on(PageView::New(Box::new(new(Reading::NoTime { is_asked: false }))));
+    assert_eq!(pressed(&props, "automation/ask-model"), [FeatureAction::AskModel]);
+    assert_eq!(pressed(&props, "automation/new-create"), [FeatureAction::Create], "every day at nine then");
+    let props = on(PageView::New(Box::new(new(Reading::NoTime { is_asked: true }))));
+    assert_eq!(pressed(&props, "automation/ask-model"), [], "it is being asked");
+    let props = on(PageView::New(Box::new(new(Reading::Heard(String::from("已识别为 每天 09:00"))))));
+    assert!(runtime(view(&props)).find("automation/ask-model").is_none());
 }

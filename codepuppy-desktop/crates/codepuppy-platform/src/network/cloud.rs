@@ -21,6 +21,7 @@
 pub mod attachment;
 pub mod clip;
 pub mod output;
+pub mod runs;
 
 use std::fmt;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ use codepuppy_cloud::{
     ArtifactRef, CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod,
     ReconcileFinding,
 };
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, RequestId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
 use serde_json::Value;
 
@@ -53,6 +54,8 @@ enum PathSegment {
     Fixed(String),
     /// The addressed job (`{job}`).
     Job,
+    /// The addressed schedule (`{schedule}`).
+    Schedule,
     /// The request id of a reconciliation (`{request_id}`).
     RequestId,
 }
@@ -77,6 +80,7 @@ impl CloudPath {
             .split('/')
             .map(|segment| match segment {
                 "{job}" => Ok(PathSegment::Job),
+                "{schedule}" => Ok(PathSegment::Schedule),
                 "{request_id}" => Ok(PathSegment::RequestId),
                 fixed
                     if !fixed.is_empty()
@@ -92,13 +96,19 @@ impl CloudPath {
         Ok(Self { segments })
     }
 
-    fn render(&self, job: Option<&CloudJobId>, request: Option<&RequestId>) -> Option<String> {
+    fn render(
+        &self,
+        job: Option<&CloudJobId>,
+        schedule: Option<&CloudScheduleId>,
+        request: Option<&RequestId>,
+    ) -> Option<String> {
         let mut out = String::new();
         for segment in &self.segments {
             out.push('/');
             match segment {
                 PathSegment::Fixed(text) => out.push_str(text),
                 PathSegment::Job => out.push_str(&percent_encode(job?.as_str())),
+                PathSegment::Schedule => out.push_str(&percent_encode(schedule?.as_str())),
                 PathSegment::RequestId => out.push_str(&percent_encode(request?.as_str())),
             }
         }
@@ -145,7 +155,7 @@ impl CloudRouteTable {
     /// an address it does not know would pass for one that says nothing was received.
     pub fn desktop_baseline() -> Self {
         let mut table = Self::new();
-        let entries: [(CloudRoute, EndpointKey, &str); 14] = [
+        let entries: [(CloudRoute, EndpointKey, &str); 21] = [
             (CloudRoute::WebSearch, EndpointKey::Platform, "/v1/tools/web_search"),
             (CloudRoute::WebFetch, EndpointKey::Platform, "/v1/tools/web_fetch"),
             (CloudRoute::Vision, EndpointKey::Platform, "/v1/tools/vision"),
@@ -156,6 +166,13 @@ impl CloudRouteTable {
             (CloudRoute::JobStatus, EndpointKey::Cloud, "/v1/cloud/jobs/{job}"),
             (CloudRoute::JobCancel, EndpointKey::Cloud, "/v1/cloud/jobs/{job}/cancel"),
             (CloudRoute::VideoUnderstand, EndpointKey::Cloud, "/v1/cloud/jobs"),
+            (CloudRoute::JobFiles, EndpointKey::Cloud, "/v1/cloud/jobs/{job}/artifacts"),
+            (CloudRoute::FiredJobs, EndpointKey::Cloud, "/v1/cloud/jobs"),
+            (CloudRoute::Schedules, EndpointKey::Cloud, "/v1/cloud/schedules"),
+            (CloudRoute::ScheduleMake, EndpointKey::Cloud, "/v1/cloud/schedules"),
+            (CloudRoute::ScheduleChange, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
+            (CloudRoute::ScheduleEnd, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
+            (CloudRoute::ScheduleRuns, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}/runs"),
             (CloudRoute::AccountOverview, EndpointKey::Account, "/v1/account/summary"),
             (CloudRoute::LedgerPage, EndpointKey::Account, "/v1/billing/transactions"),
             (CloudRoute::ArchiveTurn, EndpointKey::Web, "/api/chat-archive/turns"),
@@ -212,11 +229,12 @@ impl fmt::Debug for PlatformCloudTransport {
 
 /// A route that reads, a credential, a URL: what [`PlatformCloudTransport::build`] needs.
 struct Target<'a> {
-    epoch: AccountEpoch,
-    auth: CloudAuthMode,
+    /// The credential it is sent with.
+    bearer: Option<Redacted<String>>,
     route: CloudRoute,
     endpoint: &'a CloudEndpoint,
     job: Option<&'a CloudJobId>,
+    schedule: Option<&'a CloudScheduleId>,
     request_id: &'a RequestId,
 }
 
@@ -237,7 +255,7 @@ impl PlatformCloudTransport {
     }
 
     /// The URL and authenticated request of `target`, with the credential it carries. Without endpoints or a valid URL the route
-    /// does not match its contract; without a credential of the request's epoch it is unauthorised.
+    /// does not match its contract; without a credential it is unauthorised.
     fn build(
         &self,
         target: &Target<'_>,
@@ -248,7 +266,7 @@ impl PlatformCloudTransport {
         let path = target
             .endpoint
             .path
-            .render(target.job, Some(target.request_id))
+            .render(target.job, target.schedule, Some(target.request_id))
             .ok_or(CloudFailure::ContractIncompatible)?;
         let mut text = format!("{}{path}", endpoints.get(target.endpoint.base).as_str());
         if !query.is_empty() {
@@ -260,8 +278,7 @@ impl PlatformCloudTransport {
             text.push_str(&pairs.join("&"));
         }
         let url = HttpUrl::parse(&text).map_err(|_| CloudFailure::ContractIncompatible)?;
-        let bearer =
-            self.credentials.bearer(target.epoch, target.auth, target.route).ok_or(CloudFailure::Unauthorized)?;
+        let bearer = target.bearer.clone().ok_or(CloudFailure::Unauthorized)?;
         let timeout = match target.route {
             CloudRoute::AccountOverview | CloudRoute::LedgerPage => self.timeout.min(DISPLAY_READ_TIMEOUT),
             _ => self.timeout,
@@ -272,6 +289,54 @@ impl PlatformCloudTransport {
             .and_then(|request| request.bearer(bearer.clone()))
             .map(|request| (request, bearer))
             .map_err(|_| CloudFailure::ContractIncompatible)
+    }
+
+    /// Sends `request` once with `bearer`.
+    fn exchange(
+        &self,
+        request: &DirectCloudHttpRequest,
+        bearer: Option<Redacted<String>>,
+    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        let correlation = request.request_id().as_str();
+        // Nothing has left the machine on any of these refusals.
+        let endpoint = self
+            .routes
+            .endpoint(request.route())
+            .ok_or(MutationFailure::definite(CloudFailure::ContractIncompatible))?;
+        let verb = match request.method() {
+            HttpMethod::Get => HttpVerb::Get,
+            HttpMethod::Post => HttpVerb::Post,
+            HttpMethod::Patch => HttpVerb::Patch,
+            HttpMethod::Delete => HttpVerb::Delete,
+        };
+        let target = Target {
+            bearer,
+            route: request.route(),
+            endpoint,
+            job: request.job(),
+            schedule: request.schedule(),
+            request_id: request.request_id(),
+        };
+        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
+        let (mut http, bearer) = self.build(&target, verb, request.query()).map_err(MutationFailure::definite)?;
+        if let Some(key) = request.idempotency_key() {
+            http = http.header("Idempotency-Key", key.as_str()).map_err(|_| incompatible())?;
+        }
+        if matches!(verb, HttpVerb::Post | HttpVerb::Patch) {
+            let body = if upload::uploads(request.route()) {
+                upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
+            } else {
+                UploadBody { content_type: String::from("application/json"), bytes: request.body().to_vec() }
+            };
+            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?.body(body.bytes);
+        }
+        match self.http.exchange(&http) {
+            Ok(response) => classify(request.route(), &response, correlation),
+            Err(TransportFailure::NotPermitted) => Err(MutationFailure::definite(CloudFailure::ContractIncompatible)),
+            Err(failure) => {
+                Err(MutationFailure::Ambiguous { correlation_id: correlation.to_owned(), cause: ambiguity(failure) })
+            }
+        }
     }
 }
 
@@ -310,7 +375,7 @@ fn classify(
             .ok_or_else(|| ambiguous(AmbiguousCause::ServerError)),
         200..=299 => Ok(CloudAnswer::Body(response.body.clone())),
         401 => Err(MutationFailure::definite(CloudFailure::Unauthorized)),
-        402 => Err(MutationFailure::definite(CloudFailure::PaymentRequired)),
+        402 => Err(MutationFailure::definite(CloudFailure::PaymentRequired { code: error_code(&response.body) })),
         403 => Err(MutationFailure::definite(CloudFailure::Forbidden)),
         404 => Err(MutationFailure::definite(CloudFailure::NotFound)),
         408 => Err(ambiguous(AmbiguousCause::Timeout)),
@@ -323,44 +388,19 @@ fn classify(
 
 impl CloudTransportPort for PlatformCloudTransport {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        let correlation = request.request_id().as_str();
-        // Nothing has left the machine on any of these refusals.
-        let endpoint = self
-            .routes
-            .endpoint(request.route())
-            .ok_or(MutationFailure::definite(CloudFailure::ContractIncompatible))?;
-        let verb = match request.method() {
-            HttpMethod::Get => HttpVerb::Get,
-            HttpMethod::Post => HttpVerb::Post,
-        };
-        let target = Target {
-            epoch: request.epoch(),
-            auth: request.auth(),
-            route: request.route(),
-            endpoint,
-            job: request.job(),
-            request_id: request.request_id(),
-        };
-        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
-        let (mut http, bearer) = self.build(&target, verb, request.query()).map_err(MutationFailure::definite)?;
-        if let Some(key) = request.idempotency_key() {
-            http = http.header("Idempotency-Key", key.as_str()).map_err(|_| incompatible())?;
-        }
-        if verb == HttpVerb::Post {
-            let body = if upload::uploads(request.route()) {
-                upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
-            } else {
-                UploadBody { content_type: String::from("application/json"), bytes: request.body().to_vec() }
-            };
-            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?.body(body.bytes);
-        }
-        match self.http.exchange(&http) {
-            Ok(response) => classify(request.route(), &response, correlation),
-            Err(TransportFailure::NotPermitted) => Err(MutationFailure::definite(CloudFailure::ContractIncompatible)),
-            Err(failure) => {
-                Err(MutationFailure::Ambiguous { correlation_id: correlation.to_owned(), cause: ambiguity(failure) })
-            }
-        }
+        self.exchange(request, self.credentials.bearer(request.epoch(), request.auth(), request.route()))
+    }
+
+    fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+        self.credentials.bearer(epoch, route.required_auth(), route)
+    }
+
+    fn send_with(
+        &self,
+        request: &DirectCloudHttpRequest,
+        bearer: Redacted<String>,
+    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        self.exchange(request, Some(bearer))
     }
 
     fn looks_up_requests(&self) -> bool {
@@ -371,11 +411,11 @@ impl CloudTransportPort for PlatformCloudTransport {
         let unreachable = ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
         let Some(reconcile) = &self.routes.reconcile else { return unreachable };
         let target = Target {
-            epoch,
-            auth: reconcile.credential_of.required_auth(),
+            bearer: self.credential(epoch, reconcile.credential_of),
             route: reconcile.credential_of,
             endpoint: &reconcile.endpoint,
             job: None,
+            schedule: None,
             request_id: request,
         };
         let Ok((http, _)) = self.build(&target, HttpVerb::Get, &[]) else { return unreachable };

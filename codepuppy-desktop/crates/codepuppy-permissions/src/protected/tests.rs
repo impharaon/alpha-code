@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::support::{dir, target};
 
 const DATA: &str = "/Users/a/Library/Application Support/U";
-const CREDENTIALS: [&str; 3] = ["credentials", "runtimes/connector-runtime", "Crashpad"];
+const CREDENTIALS: [&str; 3] = ["credentials", "Crashpad", "Partitions"];
 
 fn listed() -> ProtectedRoots {
     let configuration = ["state/engine/engine-global", "opencode/data/opencode/codepuppy-tool-policy"];
@@ -72,6 +72,24 @@ fn a_folder_around_a_protected_location_opens_without_it() {
         let inside = [dir(closed)];
         let lifted = protected.standing(closed, &inside) == WriteStanding::Writable;
         assert_eq!(lifted, closed.starts_with(DATA), "{closed}: only the data root has storage of its own");
+    }
+}
+
+#[test]
+fn of_a_folder_of_jobs_only_those_of_the_application_are_protected() {
+    let own = [String::from("Library/LaunchAgents/com.tide.codepuppy.wake.")];
+    for there in [true, false] {
+        let protected = ProtectedRoots::default().with_own_files(&dir("/Users/a"), &own, |folder| {
+            assert_eq!(folder, "/Users/a/Library/LaunchAgents");
+            there
+        });
+        let folder = "/Users/a/Library/LaunchAgents";
+        let standing = |name: &str| protected.standing(&format!("{folder}/{name}"), &[dir(folder)]);
+        assert_eq!(standing("com.tide.codepuppy.wake.automations.plist") == WriteStanding::Protected, there);
+        for another in ["com.example.sync.plist", "com.tide.codepuppy.plist", "com.tide.codepuppy.wakeful.plist"] {
+            assert_eq!(standing(another), WriteStanding::Writable, "{another}");
+        }
+        assert!(protected.may_open(folder), "the folder itself is granted like any other");
     }
 }
 

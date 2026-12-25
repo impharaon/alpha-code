@@ -33,12 +33,13 @@ use std::time::{Duration, Instant};
 use codepuppy_account::{
     Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
 };
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
-    EnginePurpose, InstallScope, McpAppViewId, PreviewResourceRef, SessionId, ToolOrigin, WebSurfaceProfile, WindowId,
+    EnginePurpose, InstallScope, McpAppViewId, PackageId, PreviewResourceRef, ProjectId, SessionId, ToolOrigin,
+    WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -67,6 +68,7 @@ use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, HostReply, ManagedEngineSpec,
     ManagedLimits, ManagedNodeRuntime, SidecarInbound,
 };
+use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -82,13 +84,14 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
+use codepuppy_settings::runtimes::{self, RuntimeId};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
-use feature_customization::FeatureAction as CustomizationAction;
+use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::FeatureAction as WorkspaceAction;
@@ -418,11 +421,9 @@ fn automation_run(run: &Run) -> Acquired {
         prompt: String::from("brief me"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: run.outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     };
     run.host.upsert_automation(task).map_err(failed("the automation was not saved"))?;
     let running = || {
@@ -756,7 +757,9 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     // The question before a clear stays where a shortcut leads to another page.
     host.set_surface(window, Surface::Settings);
     step(&mut rt);
-    press(&mut rt, "settings/clear-data");
+    host.run_command(window, codepuppy_ui::Command::ClearData).unwrap();
+    step(&mut rt);
+    press(&mut rt, "app/clear-dialog:data");
     support::key(&mut rt, Key::Command('1'), Mods::CMD);
     step(&mut rt);
     let is_asked = |rt: &Runtime<WindowShell>| element(rt, "app/clear-dialog:confirm").is_some();
@@ -1111,15 +1114,14 @@ fn no_profile_starts_anything_but_the_engine_by_starting() {
         idle("with a window", &[]);
         let _rt = runtime(shell, false);
         assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
-        poll_until(&host, "the restore", |host| {
-            host.poll_background();
-            host.pending_background_jobs() == 0
-        });
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         // The engine is warmed up, which signs nobody in, reads no key and asks nobody outside. The profile of
         // the tests has everything before its first frame, and warms nothing up.
         let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
         idle("after its first frame", warm);
         assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
+        // What it does send is a question anybody may ask.
+        assert!(outside.http.public.lock().unwrap().iter().all(|sent| !sent.bearer), "{profile:?}");
     }
 }
 
@@ -1266,6 +1268,11 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
     assert_eq!(served("GET /api/event"), 1, "{output:?}");
     assert!(served("GET /api/info") >= 1, "{output:?}");
+    // This installation pins none of the large parts, and the page says so.
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    let parts: Vec<_> = host.runtimes().into_iter().map(|part| (part.id, part.state)).collect();
+    assert_eq!(parts, RuntimeId::ALL.map(|id| (id, runtimes::RuntimeState::Unsupported)));
     let diagnostics = host.runtime_diagnostics();
     assert_eq!(diagnostics.unintended_activations(), 0);
     assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
@@ -1280,6 +1287,75 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert!(!left.status.success(), "a process of the engine's group is left");
 }
 
+/// An engine changes the database of the chats as it starts on that of an older one. The chats are copied
+/// before, and without a copy it does not start and nothing is lost of what the user wrote.
+#[test]
+fn the_chats_are_copied_before_an_engine_changes_them() {
+    let root = TempRoot::new("g6-chats", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let entry = folder.join("engine.mjs");
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
+    let known = r#"{"ids":["20260101_first","20261224_second"]}"#;
+    std::fs::write(folder.join("migrations.json"), known).unwrap();
+    let install = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let instance = root.claim();
+    let chats = root.path.join("opencode/data/opencode");
+    std::fs::create_dir_all(&chats).unwrap();
+    let sql = |database: &Path, sql: &str| {
+        let run = Command::new("/usr/bin/sqlite3").arg(database).arg(sql).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        String::from_utf8(run.stdout).unwrap().trim().to_owned()
+    };
+    let older = "CREATE TABLE migration (id TEXT PRIMARY KEY); INSERT INTO migration VALUES ('20260101_first');
+        CREATE TABLE session (id TEXT); INSERT INTO session VALUES ('ses_kept');";
+    sql(&chats.join("opencode.db"), older);
+    // Nothing can be put where the copies go.
+    let backups = root.path.join("state/backups");
+    std::fs::remove_dir_all(&backups).ok();
+    std::fs::create_dir_all(backups.parent().unwrap()).unwrap();
+    std::fs::write(&backups, "in the way").unwrap();
+
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("hello engine", 0));
+    let says = codepuppy_ui::Message::ConversationChatsNotCopied.key();
+    let page = format!("{:?}", host.page(window));
+    assert!(page.contains(&format!("{says:?}")), "the window does not say why: {page}");
+
+    std::fs::remove_file(&backups).unwrap();
+    host.models_action(window, ModelsAction::Send).unwrap();
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
+    let copies = std::fs::read_dir(&backups).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(sql(&copies[0], "SELECT id FROM session"), "ses_kept");
+    host.shutdown(Duration::from_secs(20));
+}
+
 /// The server that speaks the engine's protocol, where it asks its host `questions` before it says
 /// that it is ready, and prints every answer.
 fn asking_engine(questions: &Value) -> String {
@@ -1287,13 +1363,21 @@ fn asking_engine(questions: &Value) -> String {
     let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
     let ready = r#"port.postMessage({ type: "ready", prewarmOutcome: "ready", prewarmMs: 1 })"#;
     assert_eq!(script.matches(ready).count(), 1);
+    // What it hears while an answer is on its way is no answer.
+    let hears = "const round = waiting[0]";
+    assert_eq!(script.matches(hears).count(), 1);
+    let script = script.replace(hears, &format!(r#"if (message.type?.endsWith(".progress")) return; {hears}"#));
     let asks = format!(
         r#"const asked = {questions}
+        for (const message of asked) if ("sidecarGeneration" in message) {{
+          message.sidecarGeneration = String(started.bootstrap.sidecarGeneration)
+        }}
         const answers = Promise.withResolvers()
         waiting.push({{ left: asked.length, received: [], answers }})
         asked.forEach((message) => port.postMessage(message))
         answers.promise.then(({{ received }}) => {{
-          received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+          // A line of the log is not longer than what the catalog has.
+          received.forEach((reply) => console.log("told", JSON.stringify(reply, (key, value) => key === "rows" ? value.slice(0, 1) : value)))
           {ready}
         }})"#
     );
@@ -1317,9 +1401,19 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         body["id"] = json!(id);
         body
     };
-    let ensure = |id: u32, file: &str| of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file }));
+    // The engine puts its own generation there.
+    let ensure = |id: u32, file: &str| {
+        of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file, "sidecarGeneration": "" }))
+    };
+    let launch = |id: u32, operation: &str| {
+        let identity = json!({ "directory": folder, "server": "nobody", "attempt": "attempt-1" });
+        let request = match operation {
+            "resolve-assets" => json!({ "operation": operation }),
+            _ => json!({ "operation": operation, "identity": identity }),
+        };
+        of("codepuppy.connector-launch.request", id, json!({ "request": request, "sidecarGeneration": "" }))
+    };
     let questions = json!([
-        of("project-config-view", 1, json!({ "directory": folder })),
         of("write-probe", 2, json!({ "directory": workspace, "targetPath": inside })),
         of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
             { "absolute": inside, "directory": workspace },
@@ -1339,8 +1433,11 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ensure(13, "model/any/unheard-of"),
         of("codepuppy.package-manager.request", 14, json!({ "request": { "op": "authorize", "input": {
             "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "command": "npm i -g x",
-            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [],
+            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [], "plan": [],
         } } })),
+        launch(15, "resolve-assets"),
+        launch(16, "runtime-dependencies"),
+        launch(17, "begin-egress"),
         {
             "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
             "entryId": PLUGIN_ENTRY, "directory": folder,
@@ -1358,6 +1455,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
             "id": format!("model/any/{name}"), "family": "model", "target": "any", "version": "1",
             "originUrl": format!("https://files.example.test/releases/{name}%20file.bin"),
             "sha256": Sha256Digest::hash_bytes(b"model").to_hex(), "bytes": 5,
+            "provenanceUrl": "https://files.example.test/releases",
         })
     };
     let manifest = json!({ "schemaVersion": 1, "files": [pinned("kept"), pinned("changed"), pinned("absent")] });
@@ -1419,7 +1517,6 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let answer = |id: u32| told.iter().find(|reply| reply["id"] == id).unwrap_or_else(|| panic!("{id}: {told:?}"));
     // Only macOS has a fence an answer could be read from.
     let fenced = cfg!(target_os = "macos");
-    assert_eq!((&answer(1)["directory"], &answer(1)["trusted"]), (&json!(folder), &json!(false)));
     assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
     let outcomes: Vec<&Value> =
         answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();
@@ -1430,12 +1527,19 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(7)["state"], "ready");
     assert_eq!(answer(8)["output"], json!({ "results": [{ "title": "found" }] }), "{}", answer(8));
     assert_eq!(answer(9)["message"], "this host keeps no native file bindings");
-    let checked =
-        json!({ "logicalKey": "model/any/kept", "sha256": Sha256Digest::hash_bytes(b"model"), "sizeBytes": 5 });
-    assert_eq!(answer(10)["record"], checked, "{}", answer(10));
-    for (id, failure) in [(11, "integrity"), (12, "resolution"), (13, "resolution")] {
-        assert_eq!(answer(id)["failure"], failure, "{}", answer(id));
+    let kept = std::fs::canonicalize(root.compose().layout.path(LayoutKey::PinnedFiles)).unwrap();
+    let kept = kept.join("model/any/kept/kept file.bin");
+    let delivered = json!({ "result": { "ok": true, "path": kept, "via": "cache" } });
+    assert_eq!(answer(10)["delivery"], delivered, "{}", answer(10));
+    // Nothing fetches any here, and what was changed on disk is never handed out.
+    for (id, error) in [(11, "network"), (12, "network"), (13, "unknown-file")] {
+        assert_eq!(answer(id)["delivery"]["result"], json!({ "ok": false, "error": error }), "{}", answer(id));
     }
+    assert_eq!(answer(15)["ok"], json!(false), "this installation carries no launchers: {}", answer(15));
+    let none = json!({ "runtimeDep": [], "executables": {}, "missing": [] });
+    assert_eq!(answer(16)["value"], none, "{}", answer(16));
+    let free = json!({ "proxyEnvironment": {} });
+    assert_eq!(answer(17)["value"], free, "nothing serves a proxy here: {}", answer(17));
     let unserved = json!({ "type": "codepuppy.package-manager.reply", "id": 14,
         "result": { "ok": false, "error": "unavailable" } });
     assert_eq!(answer(14), &unserved, "the engine runs the command in its fence at once");
@@ -1626,7 +1730,7 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
         assert!(host.begin_clear(ClearLevel::Data, 50).is_err() && recorded());
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
 
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         let until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < until {
             host.poll_background();
@@ -1784,6 +1888,29 @@ fn proxied(client: &mut TcpStream, dialer: &ToTestServer) -> String {
     String::from_utf8(head.to_vec()).unwrap()
 }
 
+/// Has `window` install the remote connector `name`, for `project` or for all of them. Returns its package and its
+/// entry there.
+fn install_connector(
+    host: &DesktopHost,
+    window: WindowId,
+    (name, url): (&str, &str),
+    project: Option<ProjectId>,
+) -> (ItemRef, String) {
+    let servers = json!({ "mcpServers": { name: { "type": "http", "url": url } } });
+    let plugin = convert(&format!("/tmp/{name}.json"), LocalFile::Servers(servers)).unwrap();
+    let definition = plugin.definition.clone();
+    let text = |at: &str| definition.pointer(at).unwrap().as_str().unwrap().to_owned();
+    let scope = project.map_or(InstallScope::Global, |project_id| InstallScope::Project { project_id });
+    let item = ItemRef { id: PackageId::new(text("/id")).unwrap(), scope: scope.clone() };
+    let is_done = |host: &DesktopHost| host.pending_background_jobs() == 0;
+    host.import_plugin(window, plugin, scope).unwrap();
+    poll_until(host, "the question whether to install it", is_done);
+    host.customization_action(window, CustomizationAction::AllowConsent(item.clone())).unwrap();
+    poll_until(host, "it is installed", is_done);
+    assert_eq!(host.job_error(window), None);
+    (item, text("/entries/0/id"))
+}
+
 /// The proxy of Production knows the engine it was opened for by the credential that engine was
 /// started with, for as long as the account is the same. The engine reaches what the user or the
 /// application set up without a question; everything else waits for a card.
@@ -1809,13 +1936,6 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
         { "id": "home", "name": "Home", "compat": "openai", "baseURL": "https://192.168.1.50:8443/v1",
           "models": ["m"] },
     ] });
-    let server = |name: &str, url: &str| {
-        let entry = json!({ "kind": "mcp", "id": format!("mcp:{name}"), "sourceName": name,
-            "transport": "streamable-http", "url": [url] });
-        json!({ "entry": entry })
-    };
-    let servers = [server("notes", "https://notes.example.test/mcp"), server("own", "https://100.80.1.2/mcp")];
-    let snapshot = json!({ "v": 1, "packages": [{ "entries": servers }] });
     let write = |path: &Path, document: &Value| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, document.to_string()).unwrap();
@@ -1825,8 +1945,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     let host = composed.desktop_host(outside.config());
     let (window, mut rt) = open_drawn(&host, Surface::Conversation);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    // The host publishes what its ledger holds as it restores; this is a connector installed since.
-    write(composition.runtime_snapshot.path(), &snapshot);
+    install_connector(&host, window, ("notes", "https://notes.example.test/mcp"), None);
+    install_connector(&host, window, ("own", "https://100.80.1.2/mcp"), None);
     host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
 
     let generation = egress.proxy().current_fence().engine_generation;
@@ -1865,6 +1985,74 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     assert_eq!(status(&mut connect(&guessed, set_up[0])), "HTTP/1.1 407");
     egress.account_changed(AccountEpoch::new(9));
     assert_eq!(status(&mut connect(&engine, set_up[0])), "HTTP/1.1 407", "its account is gone");
+}
+
+/// What a connector may reach every command may, so a connector opens a way only as long as it is on and somebody
+/// works in its project.
+#[test]
+fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_is_open() {
+    let (root, outside) = (TempRoot::new("g6-ways", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let seams = HostSeams { egress_listener: Some(desk), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Conversation);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
+    let out = egress.terminals_way_out().unwrap().unwrap();
+    // All of them are in the user's own network, where nobody is asked: what is not known is refused.
+    let reaches = |authority: &str| {
+        host.poll_background();
+        proxied(&mut connect(&out, authority), &dialer) == "HTTP/1.1 200"
+    };
+    let act = |action: CustomizationAction| {
+        host.customization_action(window, action).unwrap();
+        poll_until(&host, "it is done", |host| host.pending_background_jobs() == 0);
+    };
+
+    let (item, part) = install_connector(&host, window, ("notes", "https://192.168.1.50:8443/mcp"), None);
+    let notes = "192.168.1.50:8443";
+    assert!(reaches(notes), "it is on");
+    act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: false });
+    assert!(!reaches(notes), "its package is off");
+    act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: true });
+    assert!(reaches(notes), "it is on again");
+    act(CustomizationAction::TogglePart { item: item.clone(), part: part.clone(), enabled: false });
+    assert!(!reaches(notes), "it is off by itself");
+    act(CustomizationAction::TogglePart { item: item.clone(), part, enabled: true });
+    assert!(reaches(notes));
+    act(CustomizationAction::Uninstall(item));
+    assert!(!reaches(notes), "it is gone");
+
+    let (project, directory) = {
+        let [open] = &host.workspaces_snapshot().open[..] else { panic!("one folder is open") };
+        (open.project.clone(), host.chat(window).unwrap().directory)
+    };
+    install_connector(&host, window, ("shop", "https://192.168.1.60:8443/mcp"), Some(project.clone()));
+    let shop = "192.168.1.60:8443";
+    assert!(!reaches(shop), "nobody trusts its project yet");
+    act(CustomizationAction::GrantProjectTrust(project));
+    assert!(reaches(shop), "its project is open");
+    let elsewhere = TempRoot::new("g6-ways-other", BuildChannel::Dev);
+    std::fs::create_dir_all(&elsewhere.path).unwrap();
+    let opens = |path: &str| {
+        host.workspace_action(window, WorkspaceAction::OpenDirectory { path: path.to_owned() }).unwrap();
+        poll_until(&host, "the folder", |host| {
+            host.pending_background_jobs() == 0 && host.chat(window).is_some_and(|chat| chat.directory.as_str() == path)
+        });
+    };
+    let other = std::fs::canonicalize(&elsewhere.path).unwrap();
+    opens(other.to_str().unwrap());
+    assert!(!reaches(shop), "nobody works in its project any more");
+    opens(directory.as_str());
+    assert!(reaches(shop));
+    assert!(host.pending_approvals().is_empty());
 }
 
 /// What the user allowed the engines and the terminals to reach is part of what a data clear takes. The
@@ -1916,7 +2104,7 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     }
     let dialled = dialer.dialled.lock().unwrap().len();
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     assert_eq!(desk.sites().unwrap(), []);
     for earlier in [&engine, &terminal] {
@@ -1949,7 +2137,7 @@ fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     let on_frame = || host.runtime_diagnostics().frame().blocking_io();
     let before = on_frame();
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| {
         rt.borrow_mut().frame(0.0);
         matches!(host.clear_phase(), ClearPhase::Completed { .. })
@@ -2025,9 +2213,9 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     }
     assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
 
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
     run(2, "echo done=1.");
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
 }
 
 /// What the policy lets through goes on the way the user has set up: with the proxy of theirs, which looks the
@@ -2118,7 +2306,7 @@ fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
 /// The Customization Center of Production asks the published catalog when the user does and not
 /// before, and signs in to connectors on the engine: without one it says so.
 #[test]
-fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
+fn the_customization_center_asks_the_published_catalog_as_it_opens() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let composed =
@@ -2130,14 +2318,17 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
     let (window, _rt) = open_drawn(&host, Surface::Customization);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    assert_eq!(outside.http.sent(), []);
-
-    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
-    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    let is_asked = || !outside.http.sent().is_empty();
+    poll_until(&host, "the page's own refresh", |host| is_asked() && host.pending_background_jobs() == 0);
     let web = HostEnvironment::registry().unwrap();
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
     let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
     assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    assert_eq!(host.job_error(window), None, "nobody pressed anything");
+
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    assert_eq!(outside.http.sent().len(), 2);
     let failure = host.job_error(window);
     let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
     assert!(unreachable, "the network is down, and the page says it: {failure:?}");

@@ -36,6 +36,37 @@ pub fn restrict_file_to_owner(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether the file `metadata` is of can be run. Windows goes by its name instead.
+pub(crate) fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Lets a file be run by whoever may read it.
+pub fn make_executable(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        let mode = permissions.mode();
+        permissions.set_mode(mode | (mode & 0o444) >> 2);
+        std::fs::set_permissions(path, permissions)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Restricts a directory to the current user (`0700` on Unix, owner-only DACL on Windows).
 pub fn restrict_directory_to_owner(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]

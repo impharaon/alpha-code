@@ -13,6 +13,7 @@ use codepuppy_permissions::directory_fence::DirectoryTargets;
 use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
+use codepuppy_platform::package_managers::Destination;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
 use codepuppy_session::{ChatListing, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
@@ -142,10 +143,13 @@ enum ApprovalNews {
 }
 
 /// What the disk and the engine say about a request, before the desk has it.
+#[derive(Clone)]
 pub(super) struct LookedUp {
     /// The folders it is to write, as they really were then, for the card to be decided about.
     target_identity: Option<DirectoryTargets>,
     origin: Option<ApprovalOrigin>,
+    /// Where what it installs goes.
+    installs: Vec<Destination>,
 }
 
 impl EngineNews {
@@ -360,8 +364,8 @@ impl HostCore {
 
     /// Follows the engine without waiting: the milestones it reached join the timeline, prompts it
     /// became ready for go out, a new generation is taken over with what it registered, what it
-    /// reported is applied, and what is idle for long enough is stopped. Returns whether anything
-    /// shown changed.
+    /// reported is applied, what is idle for long enough is stopped and what runs earlier code of the packages
+    /// makes room for the next. Returns whether anything shown changed.
     pub(super) fn follow_engine(&mut self) -> bool {
         let before = (self.kernel.generation, self.windows.changes());
         let Some(engine) = self.server.engine.clone() else {
@@ -369,6 +373,9 @@ impl HostCore {
             return (self.kernel.generation, self.windows.changes()) != before;
         };
         engine.registry().tick();
+        if engine.end_with_earlier_code() {
+            self.start_next_engine();
+        }
         for (milestone, at) in self.kernel.diagnostics.milestones() {
             // One the timeline has already stays as it is.
             self.kernel.timeline.mark(milestone, at, None).ok();
@@ -502,7 +509,7 @@ impl HostCore {
     }
 
     /// The folders of the chats the windows show.
-    fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
+    pub(super) fn open_folders(&self) -> impl Iterator<Item = CanonicalDirectory> + '_ {
         self.windows.values().filter_map(|state| Some(state.chat.as_ref()?.directory.clone()))
     }
 
@@ -843,19 +850,23 @@ impl HostCore {
         self.chat_has_begun(&asked.session);
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
         let of = LookUpOf::origin_or(origin.as_ref(), &asked.session);
-        let unseen = (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone() });
-        let projects = EngineProjects::new(self.server.engine.clone());
+        let unseen =
+            (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone(), installs: Vec::new() });
+        let (engine, projects) = (self.server.engine.clone(), EngineProjects::new(self.server.engine.clone()));
         let (asked, protected) = (Box::new(asked), Arc::clone(self.approvals.protected()));
         let look_at = Arc::clone(self.approvals.look_at());
         let look = move || -> Settle<ServerScope> {
             // The engine first: it has been let go by the time a folder does not answer.
             let origin = origin.map(|origin| ApprovalOrigin { engines: projects.name(&origin.directory), ..origin });
+            // It seldom says where its shell starts: in the project the request came from.
+            let cwd = asked.directory.as_ref().ok().or(origin.as_ref().map(|origin| &origin.directory));
+            let installs = engine.zip(cwd).map(|(engine, cwd)| engine.destinations(&asked, cwd)).unwrap_or_default();
             let target_identity = folders_to_write(&asked).and_then(|folders| {
                 DirectoryTargets::identify(&folders, &protected_for_user(protected()), |path| look_at(path))
             });
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
-                effects.raise(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin }));
+                effects.raise(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin, installs }));
                 None
             })
         };
@@ -872,19 +883,21 @@ impl HostCore {
 
     /// The desk's part of taking `asked`; `None` for a request that is over, or that no window here can decide
     /// any more.
-    fn ask_desk(&self, asked: &EngineApproval, LookedUp { target_identity, origin }: &LookedUp) -> Option<DeskWork> {
+    fn ask_desk(&self, asked: &EngineApproval, looked_up: &LookedUp) -> Option<DeskWork> {
+        let LookedUp { target_identity, origin, installs } = looked_up.clone();
         if self.server.news.settled.contains(&asked.request) {
             return None;
         }
         let (facts, title) = self.facts_of(asked)?;
-        let facts = ApprovalFacts { target_identity: target_identity.clone(), ..facts };
-        let (request, session, origin) = (asked.request.clone(), asked.session.clone(), origin.clone());
+        let facts = ApprovalFacts { target_identity, ..facts };
+        let (request, session) = (asked.request.clone(), asked.session.clone());
         let (fence, clock) = (self.fence(), Arc::clone(&self.kernel.clock));
         let account = self.account.signed_in();
         let policy = self.approvals.policy().clone();
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
+            desk.bind_installs(&request, installs);
             desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
         }))
@@ -1733,7 +1746,7 @@ mod tests {
         host.scroll_conversation(window, TimelineScroll::Older).unwrap();
         let anchor = |host: &DesktopHost| {
             let core = host.core.borrow();
-            core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).anchor
+            core.conversation_props(window, core.windows.get(&window).unwrap()).anchor
         };
         let scrolled = anchor(&host);
         assert_ne!(scrolled, feature_conversation::TimelineAnchor::FollowTail);
@@ -1756,8 +1769,7 @@ mod tests {
         assert_eq!(host.chat(window).unwrap().session, Some(first.clone()));
         assert_eq!((anchor(&host), host.draft(window).as_str()), (scrolled, "还有"));
         let core = host.core.borrow();
-        let page =
-            core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot());
+        let page = core.conversation_props(window, core.windows.get(&window).unwrap());
         assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
         assert_eq!((page.total_rows, page.timeline.len()), (41, feature_conversation::VIEWPORT_ROWS));
         drop(core);
@@ -2193,7 +2205,7 @@ mod tests {
     // ── tool cards ──────────────────────────────────────────────────────────────────────────
 
     #[test]
-    fn commands_and_edits_open_as_the_settings_say_and_each_card_can_be_turned_over() {
+    fn a_card_of_a_command_or_an_edit_is_folded_until_it_is_turned_over_in_its_window() {
         let (host, engine, window) = chat("tool-cards");
         for (seq, call, tool) in [
             (2, "call_1", "builtin:opencode:shell"),
@@ -2209,7 +2221,7 @@ mod tests {
         let open = |window: WindowId| -> Vec<Option<bool>> {
             let core = host.core.borrow();
             let state = core.windows.get(&window).unwrap();
-            let cards = core.conversation_props(window, state, &core.settings.shared_snapshot()).timeline;
+            let cards = core.conversation_props(window, state).timeline;
             let card = |item| match item {
                 feature_conversation::TimelineItemView::ToolCard(card) => Some(card.expanded),
                 _ => None,
@@ -2222,14 +2234,9 @@ mod tests {
         let other = host.open_window(Surface::Conversation).window();
         host.open_chat_session(other, Some(session("ses_1"))).unwrap();
         assert_eq!(open(other), [Some(false), Some(false), None], "each window turns its own");
-
-        let on = SettingsAction::SetGeneral(feature_settings::GeneralToggle::EditToolPartsExpanded, true);
-        host.settings_action(window, on).unwrap();
-        settle(&host);
-        assert_eq!(open(window), [Some(true), Some(true), None]);
         turn_over("call_1");
         turn_over("call_2");
-        assert_eq!(open(window), [Some(false), Some(false), None]);
+        assert_eq!(open(window), [Some(false), Some(true), None]);
         assert!(engine.answers.lock().unwrap().is_empty());
     }
 
@@ -2676,7 +2683,7 @@ mod tests {
         let answers = silence(&host, &[&gone]);
         ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_1", &gone);
         until(&host, "nobody looks", || looks(&host) == 1);
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, crate::application::ClearLevel::Data).unwrap();
         let is_running = || matches!(host.clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. });
         until(&host, "it waits for the folder", || !is_running());
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
@@ -2911,19 +2918,6 @@ mod tests {
 
     // ── who answers ─────────────────────────────────────────────────────────────────────────
 
-    /// Settings of an earlier version, with permissions approved automatically.
-    fn approve_automatically(host: &DesktopHost) {
-        let current = host.settings_snapshot().ui;
-        let service = host.settings_service();
-        let on = |ui: &mut codepuppy_contracts::settings::CodePuppySettings| {
-            ui.permissions.auto_approve = true;
-            true
-        };
-        service.edit_ui(current.as_ref(), on).unwrap();
-        settle(host);
-        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(true));
-    }
-
     /// The requests the engine got an answer to, and those that wait for the user.
     fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
         let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
@@ -2933,9 +2927,8 @@ mod tests {
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all
     /// (EP-08): what reaches this host is the user's to answer.
     #[test]
-    fn what_an_earlier_version_approved_automatically_waits_for_the_user() {
-        let (host, engine, window) = chat("auto-approve");
-        approve_automatically(&host);
+    fn whatever_the_engine_asks_waits_for_the_user() {
+        let (host, engine, window) = chat("who-answers");
         call_tool(&host, 2, "call_cloud", "plugin:codepuppy-cloud:cloud_dispatch", ToolOrigin::Plugin);
         let asks: [(&str, &[&str], Option<&str>); 8] = [
             ("shell", &["cargo build"], None),
@@ -2955,7 +2948,5 @@ mod tests {
             settle(&host);
             engine.answers.lock().unwrap().clear();
         }
-        let kept = host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve);
-        assert_eq!(kept, Some(true), "the document stays as it was written");
     }
 }

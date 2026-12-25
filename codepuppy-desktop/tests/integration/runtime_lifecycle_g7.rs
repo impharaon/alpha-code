@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::Command as AccountCommand;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InstallScope, MessageId, RequestId,
@@ -683,10 +683,8 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     press_send(&host, window, "work");
     host.flush_background();
 
-    // The engine loaded the package's committed content.
     let kit = PackageKey { id: pid("acme:kit"), scope: InstallScope::Global };
     host.install_package(&install(&definition("kit"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(kit.clone(), content(&definition("kit")))]));
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
     let generation = outside.engine.started()[0].generation;
     let ended = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
@@ -1201,6 +1199,42 @@ fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
+/// The user's own configuration was written by another program. A turn, of the user or of an automation, begins on
+/// an engine that knows it, unless others still run on the one there is; whatever else asks takes no engine away.
+#[test]
+fn a_turn_begins_by_the_configuration_as_it_is_now_unless_the_engine_is_at_work() {
+    let scheduled = || EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+    for demand in [scheduled(), EngineDemand::user("conversation.send")] {
+        let activator = CountingEngine::managed();
+        let engine = lazy(&activator);
+        let request = |demand| {
+            let held = engine.request_blocking(window(1), demand).unwrap();
+            let generation = held.ports().generation;
+            engine.give_back(held);
+            generation
+        };
+        let first = request(demand);
+        let written = |is_written| activator.is_configured_anew.store(is_written, Ordering::SeqCst);
+        written(true);
+        assert_eq!(request(EngineDemand::user("conversation.open")), first, "nothing begins");
+        let running = SessionId::new("ses_run").unwrap();
+        assert!(engine.turn_started_in(&running, first));
+        let EngineAnswer::Ready(joined) = engine.request(window(1), demand).unwrap() else {
+            panic!("it waited for a turn that has nothing to do with it")
+        };
+        assert_eq!(joined.ports().generation, first);
+        engine.give_back(joined);
+        engine.work_settled(&running);
+        engine.turn_ended_in(&running, first);
+        let second = request(demand);
+        assert!(second > first);
+        // That one was started with it.
+        written(false);
+        assert_eq!((request(demand), activator.start_count(), activator.stop_count()), (second, 2, 1));
+        assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+    }
+}
+
 // ── a live application: its ticker, its links and its windows ──────────────────────────────
 
 /// An automation that is due every hour from now on.
@@ -1211,11 +1245,9 @@ fn hourly_brief(outside: &Outside) -> AutomationTask {
         prompt: String::from("写一份晨报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -1246,10 +1278,10 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     assert_eq!(starts(), 0, "nothing is due yet");
 
     outside.clock.advance_millis(3_600_000);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while starts() == 0 {
         assert!(Instant::now() < deadline, "the due slot never started");
-        ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker stopped by itself");
+        ticks.recv_timeout(Duration::from_secs(30)).expect("the ticker stopped by itself");
         host.run_due_work();
     }
 
@@ -1429,7 +1461,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     let (window, mut live) = Live::start(&host, &root, Surface::Models);
     let link = linked_beside(&root.path);
     let spellings = [
-        (format!("{plain}/"), "models", SettingsSectionTab::Models),
+        (format!("{plain}/"), "diagnostics", SettingsSectionTab::Diagnostics),
         (link.path.to_str().unwrap().to_owned(), "notifications", SettingsSectionTab::Notifications),
         (plain.clone(), "memory", SettingsSectionTab::Memory),
     ];

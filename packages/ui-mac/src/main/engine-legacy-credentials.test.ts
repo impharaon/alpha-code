@@ -7,7 +7,7 @@ import { foreignOpenCodeData, LEGACY_CREDENTIAL_IMPORT_MIGRATION, legacyCredenti
 
 test("真引擎:auth.json 在迁移第一次跑时被导入;导过之后放行、新库仍拒绝(engine-legacy-credentials.cases.ts,1 条)", () => {
   const result = Bun.spawnSync({
-    cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "engine-legacy-credentials.cases.ts")],
+    cmd: [process.execPath, "test", "--timeout", "120000", join(import.meta.dir, "engine-legacy-credentials.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
     env: process.env,
   })

@@ -110,6 +110,22 @@ impl ProtectedRoots {
         self
     }
 
+    /// The same with the files of this application in the user's `home` whose paths below it begin like one of
+    /// `own`, where their folder `is_there`: the jobs by which the system starts it outside of every fence. A
+    /// fence keeps the folders above what it protects from being made as well, and others keep theirs in it.
+    #[must_use]
+    pub fn with_own_files(
+        mut self,
+        home: &CanonicalDirectory,
+        own: &[String],
+        is_there: impl Fn(&str) -> bool,
+    ) -> Self {
+        let files = own.iter().map(|name| below(home, name));
+        let kept = files.filter(|file| file.rsplit_once('/').is_some_and(|(folder, _)| is_there(folder)));
+        self.configuration.extend(kept.map(ProtectedLocation::NamePrefix));
+        self
+    }
+
     /// The same with `folder`, which keeps credentials outside of every data root.
     #[must_use]
     pub fn with_credentials(mut self, folder: &CanonicalDirectory) -> Self {

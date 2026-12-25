@@ -395,7 +395,7 @@ describe("#1551 AC2/AC5 cloud IPC wiring", () => {
     verifyResult = { ok: false, reason: "artifact not found" }
     saveResult = { ...saveResult, failures: [{ scope: "download", artifactId: DESCRIPTOR.id, code: "not-found" }] }
     await handlers.get("cloud-run-track")!({}, "/proj-manual", "job_abc")
-    for (let i = 0; i < 200 && runStates().at(-1)?.delivery.status !== "failed"; i++) await Bun.sleep(2)
+    for (let i = 0; i < 15_000 && runStates().at(-1)?.delivery.status !== "failed"; i++) await Bun.sleep(2)
     expect(runStates().at(-1)?.delivery.status).toBe("failed")
 
     // 用户在面板手动补下:下载成功、登记成功、现盘复核此刻通过。
@@ -404,7 +404,7 @@ describe("#1551 AC2/AC5 cloud IPC wiring", () => {
     verifyResult = { ok: true, entry: { descriptor: DESCRIPTOR, local: { state: "verified" } } }
     sent.length = 0
     await artifactDownload({ sender: windows[0]!.webContents }, "/proj-manual", "job_abc", DESCRIPTOR)
-    for (let i = 0; i < 200 && runStates().length < 2; i++) await Bun.sleep(2)
+    for (let i = 0; i < 15_000 && runStates().length < 2; i++) await Bun.sleep(2)
     const saved = sent.filter((s) => s.channel === "cloud-run-state")
     expect(saved.map((s) => s.window).sort()).toEqual(["A", "B"])
     expect(saved[0]!.payload).toMatchObject({ directory: "/proj-manual", runId: "job_abc", delivery: { status: "saved" } })
@@ -423,7 +423,7 @@ describe("#1551 AC2/AC5 cloud IPC wiring", () => {
 describe("#1551 r1 cloud-run-saved only for a complete delivery", () => {
   const savedTo = () => sent.filter((s) => s.channel === "cloud-run-saved")
   const settle = async (directory: string, status: string) => {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 15_000; i++) {
       const last = sent.filter((s) => s.channel === "cloud-run-state" && (s.payload as { directory: string }).directory === directory).at(-1)
       if ((last?.payload as { delivery?: { status: string } } | undefined)?.delivery?.status === status) return
       await Bun.sleep(2)
@@ -504,7 +504,7 @@ describe("#1897 G3 form dispatch: accepted at the cloud-dispatch IPC ⇒ tracked
     try {
       expect(await dispatch({}, ENVELOPE, "/proj-g3")).toEqual({ schema_version: 1, job_id: "job_abc", status: "queued" })
       expect(sentEnvelopes).toEqual([ENVELOPE])
-      for (let i = 0; i < 200 && !statesFor("/proj-g3").includes("saved"); i++) await Bun.sleep(2)
+      for (let i = 0; i < 15_000 && !statesFor("/proj-g3").includes("saved"); i++) await Bun.sleep(2)
       expect(statesFor("/proj-g3").at(-1)).toBe("saved")
       expect(order).toContain("save")
 

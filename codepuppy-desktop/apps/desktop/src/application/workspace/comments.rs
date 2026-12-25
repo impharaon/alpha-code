@@ -213,22 +213,12 @@ impl HostCore {
 }
 
 impl DesktopHost {
-    /// A key in the comment that is being written: Escape gives it up, Return with ⌘ or Ctrl ends it, and Return
-    /// alone begins a line.
+    /// A key in the comment that is being written: Escape gives it up, and Return with ⌘ or Ctrl ends it. Alone it
+    /// begins a line, as in every text that has some.
     pub(crate) fn comment_key(&self, window: WindowId, event: &KeyEvent) -> bool {
         let action = match event.key {
             Key::Escape if event.mods == Mods::NONE => TurnAction::CancelComment,
             Key::Enter if event.mods.cmd || event.mods.ctrl => TurnAction::SaveComment,
-            Key::Enter => {
-                let mut core = self.core.borrow_mut();
-                let state = core.windows.get(&window);
-                let text =
-                    state.and_then(|state| state.parts.workspace().comment_text()).map(|text| format!("{text}\n"));
-                if let Some(text) = text {
-                    core.type_comment(window, text);
-                }
-                return true;
-            }
             _ => return false,
         };
         let taken = self.workspace_action(window, WorkspaceAction::Review(action));

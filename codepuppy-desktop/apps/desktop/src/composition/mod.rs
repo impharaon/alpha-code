@@ -8,7 +8,7 @@
 //! the data root.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
@@ -17,7 +17,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
     EngineConfigFiles, EngineConfigPathError, FileRegistrationSource, PerceptionFiles, ProjectionReport,
@@ -32,6 +32,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
@@ -47,20 +48,32 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
+use crate::application::system::SystemPorts;
 use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod chats;
+mod computer;
 pub mod connectors;
+mod containers;
+mod documents;
 pub mod egress;
 pub mod engine;
 mod free_places;
+mod launches;
 pub mod local;
+mod local_reach;
+mod login_shell;
 pub mod managed_engine;
+mod package_commands;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
 pub mod projects;
+mod runtimes;
+mod services;
+pub(crate) mod system;
 mod terminals;
 pub mod uploads;
 
@@ -235,6 +248,11 @@ pub fn compose_with_sealer(
 }
 
 impl Composition {
+    /// Where the extensions ledger of this data root opens from.
+    pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
+        PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() }
+    }
+
     /// Projects the user capability config into the last-good input of the engine, which a broken
     /// config leaves as it was.
     pub fn project_engine_config(&self) -> ProjectionReport {
@@ -266,7 +284,7 @@ impl Composition {
     /// changing them. The binary and every test build their host here: there is no second way to
     /// assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
-        let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
+        let packages_source = self.packages_source();
         // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
         // gets its ledger from the first install.
         let (report, packages) = match environment.start {
@@ -299,11 +317,13 @@ impl Composition {
             workspace_fs,
             workspace_disk,
             user_files,
+            system,
             pty,
             customization,
             preview_reader,
             preview_views,
             account_link,
+            runtimes,
             diagnostics,
             start,
         } = environment;
@@ -332,6 +352,7 @@ impl Composition {
             memory: Box::new(self.memory.clone()),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
+            engine_database: self.engine_storage.database.clone(),
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -351,8 +372,10 @@ impl Composition {
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(system_disk),
             user_files,
+            system,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start,
             runtime_snapshot: self.runtime_snapshot.clone(),
@@ -512,6 +535,8 @@ pub struct HostEnvironment {
     pub workspace_disk: Option<FolderDisk>,
     /// What opens the user's files and where they work without a project; nothing unless given.
     pub user_files: UserFiles,
+    /// The release that runs, and what the application does for itself; nothing of it unless given.
+    pub system: SystemPorts,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -524,6 +549,8 @@ pub struct HostEnvironment {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
+    /// The large parts of the application that are fetched; `None` where nothing fetches them.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
 }
@@ -532,7 +559,8 @@ impl HostEnvironment {
     /// The environment of this build: the system clock and random source, no engine and no
     /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
     pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         HostEnvironment {
             clock: Arc::clone(&clock),
             ids: Arc::new(boot_id_mint(clock.as_ref())),
@@ -558,11 +586,13 @@ impl HostEnvironment {
             workspace_fs: None,
             workspace_disk: None,
             user_files: UserFiles::default(),
+            system: SystemPorts::default(),
             pty: None,
             customization: None,
             preview_reader: None,
             preview_views: None,
             account_link: None,
+            runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
             start: StartOrder::BeforeFirstFrame,
         }
@@ -605,6 +635,8 @@ pub(crate) struct HostParts {
     pub memory: Box<dyn MemoryPorts>,
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
+    /// What engines keep, once one ran on the data root.
+    pub engine_database: PathBuf,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub wallet_page: Option<Arc<dyn WalletPagePort>>,
     pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
@@ -628,8 +660,10 @@ pub(crate) struct HostParts {
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,
     pub user_files: UserFiles,
+    pub system: SystemPorts,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
@@ -717,6 +751,7 @@ pub struct HostConfig {
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,
+    /// The language while the user picked none.
     pub locale: Locale,
 }
 
@@ -742,11 +777,4 @@ impl codepuppy_settings::Ports for SettingsPortsBox {
     fn quarantine_corrupt(&self, raw: &[u8]) -> Result<(), StorageFailure> {
         self.0.quarantine_corrupt(raw)
     }
-}
-
-/// Short, display-only form of a revision token.
-pub fn short_revision(revision: &RevisionToken) -> String {
-    let text = revision.encode();
-    let digest = text.rsplit(':').next().unwrap_or(&text);
-    digest.chars().take(12).collect()
 }

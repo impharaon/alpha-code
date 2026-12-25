@@ -1,18 +1,19 @@
-//! What only the window toolkit has of the operating system: starting at login, keeping the computer awake,
-//! sleep and lock, a picture on the clipboard, and what a refused dialog or share sheet means.
+//! What only the window toolkit has of the operating system: starting at login, the sleep of
+//! the computer, a picture on the clipboard, and what a refused dialog or share sheet means.
 //!
 //! The dialogs for files and folders and the share sheet belong to a handler's [`Tx`]: `open_files`,
 //! `open_folder`, `save_file`, `share`. Everything that needs no window is in `codepuppy_platform::system`,
-//! with the same kinds of failure. [`LoginItemPort`] and [`KeptAwake`] are used on a lane.
+//! with the same kinds of failure. [`LoginItemPort`] is used on a lane.
 
 use std::path::PathBuf;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
+use rune::privacy::{self, Permission};
 use rune::{
-    ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogOptions, KeepAwakeError, KeepAwakeGuard,
-    LocalTime, PowerEvent, ShareError, Tx,
+    ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogOptions, LocalTime, PowerEvent, ShareError,
+    Tx,
 };
 
 /// The kind of what the window toolkit refused.
@@ -26,15 +27,6 @@ impl FailureKind for LoginItemError {
             Self::Denied(_) => SystemFailure::NotPermitted,
             Self::Unsupported(_) => SystemFailure::Unsupported,
             Self::Invalid(_) | Self::Failed(_) => SystemFailure::Unknown,
-        }
-    }
-}
-
-impl FailureKind for KeepAwakeError {
-    fn kind(&self) -> SystemFailure {
-        match self {
-            Self::Unsupported(_) => SystemFailure::Unsupported,
-            _ => SystemFailure::Unknown,
         }
     }
 }
@@ -54,6 +46,12 @@ impl FailureKind for FileDialogError {
     fn kind(&self) -> SystemFailure {
         SystemFailure::Unknown
     }
+}
+
+/// How many seconds the clock on the user's wall was, is or will be ahead of UTC at `at`, daylight saving
+/// included. The system is asked for its time zone: never on the thread that draws.
+pub fn local_offset_seconds(at: UtcTimestamp) -> i32 {
+    LocalTime::at(at.epoch_millis()).offset
 }
 
 /// Shows the dialog of the system that chooses files. `on_answer` gets none when it is closed without a choice.
@@ -87,6 +85,30 @@ pub fn choose_place<S: 'static>(
 pub fn open_page(tx: &mut Tx, address: &str) -> bool {
     let begins = |scheme: &&str| address.get(..scheme.len()).is_some_and(|begin| begin.eq_ignore_ascii_case(scheme));
     ["https://", "http://", "mailto:"].iter().any(begins) && tx.open_url(address).is_ok()
+}
+
+/// What a program does with the screen only once the user switched it on for this application in the settings of the
+/// system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ScreenAccess {
+    /// Reads the windows of others and acts in them.
+    Accessibility,
+    Recording,
+}
+
+/// Opens the page of the settings where the user switches `access` on. For the first of them the application is put on
+/// the list of that page as well, by which the system asks the user itself. Does nothing in a window that is not
+/// drawn on the screen.
+pub fn show_screen_access(access: ScreenAccess) {
+    let permission = match access {
+        ScreenAccess::Accessibility => Permission::Accessibility,
+        ScreenAccess::Recording => Permission::ScreenRecording,
+    };
+    if access == ScreenAccess::Accessibility {
+        privacy::request(permission, drop);
+    }
+    // Without the page the answer of the driver still says where it is.
+    privacy::open_privacy_settings(permission).ok();
 }
 
 /// The date and time the clock of the user showed at `at`. The system is asked for its time zone: never on the
@@ -142,19 +164,7 @@ impl LoginItemPort for SystemLoginItem {
     }
 }
 
-/// While one is held the computer does not go to sleep by itself. The screen may, and it locks as always.
-#[derive(Debug)]
-#[must_use = "the computer may sleep again as soon as this is dropped"]
-pub struct KeptAwake(#[allow(dead_code, reason = "held for its drop")] KeepAwakeGuard);
-
-impl KeptAwake {
-    /// `why` is what the system shows a user who asks what keeps the computer awake.
-    pub fn hold(why: &str) -> Result<Self, SystemFailure> {
-        KeepAwakeGuard::system(why).map(Self).map_err(|refused| refused.kind())
-    }
-}
-
-/// What happened to the computer or to who sits at it.
+/// What the computer does about its sleep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PowerChange {
     WillSleep,
@@ -162,18 +172,13 @@ pub enum PowerChange {
     Woke {
         for_user: bool,
     },
-    /// The screen was locked, or another user took over.
-    UserLeft,
-    UserIsBack,
 }
 
-/// What `App::on_power` hears, in the words of the application.
+/// What `App::on_power` hears of the sleep, in the words of the application.
 pub fn power_change(event: PowerEvent) -> Option<PowerChange> {
     match event {
         PowerEvent::WillSleep => Some(PowerChange::WillSleep),
         PowerEvent::DidWake { user } => Some(PowerChange::Woke { for_user: user }),
-        PowerEvent::ScreenLocked | PowerEvent::SessionInactive => Some(PowerChange::UserLeft),
-        PowerEvent::ScreenUnlocked | PowerEvent::SessionActive => Some(PowerChange::UserIsBack),
         _ => None,
     }
 }

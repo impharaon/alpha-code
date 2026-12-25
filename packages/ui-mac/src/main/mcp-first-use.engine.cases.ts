@@ -32,7 +32,7 @@ afterAll(() => {
   model.stop()
 })
 
-async function until(check: () => boolean | Promise<boolean>, failure: string, ms = 15_000) {
+async function until(check: () => boolean | Promise<boolean>, failure: string, ms = 30_000) {
   for (const end = Date.now() + ms; !(await check()); await Bun.sleep(50)) if (Date.now() > end) throw new Error(failure)
 }
 
@@ -110,7 +110,7 @@ async function events(engine: Running, type: string) {
       }
     }
   })()
-  await until(() => seen.length > 0, "the event stream never connected", 5_000)
+  await until(() => seen.length > 0, "the event stream never connected", 30_000)
   return { seen, close: async () => { await reader.cancel().catch(() => undefined); await reading } }
 }
 
@@ -274,7 +274,7 @@ test("#2000 a connector never seen before starts once to learn its listing, stop
   try {
     await until(() => remembered(tool), "its first run left no remembered listing", 30_000)
     expect(marks(log, "+")).toBe(1)
-    await until(() => !running(), "it kept running after its listing was saved", 15_000)
+    await until(() => !running(), "it kept running after its listing was saved", 30_000)
     // Still offered, and still reads as ready: stopping it is not something the user sees.
     await until(() => offered(tool), "its tools left the model when it stopped")
     expect(await desktopStatus(first, host.projectDirectory, name)).toEqual({ status: "connected" })

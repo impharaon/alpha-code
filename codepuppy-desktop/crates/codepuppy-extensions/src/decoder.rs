@@ -18,8 +18,8 @@ use crate::admission::{PACKAGE_SCHEMA, archive_tree};
 use crate::package_validator::{
     KERNEL_REVISION, extension_name, package_content_digest, package_id_form, symlink_fault, unresolved_tree_order,
 };
-pub(crate) use shape::integer;
 use shape::{Ecosystem, Object, UnknownField, names, optional_string, pointer, relative};
+pub(crate) use shape::{integer, pinned_image};
 
 mod host;
 mod shape;

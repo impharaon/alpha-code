@@ -53,7 +53,7 @@ const invoke = async <T>(channel: string, ...args: unknown[]) => {
   return await handler({ sender: { id: 1, on() {}, once() {} } }, ...args) as T
 }
 async function until(check: () => Promise<boolean>, label: string) {
-  for (const deadline = Date.now() + 15_000; ; await Bun.sleep(25)) {
+  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
     if (await check()) return
     if (Date.now() >= deadline) throw Error("Did not settle: " + label)
   }

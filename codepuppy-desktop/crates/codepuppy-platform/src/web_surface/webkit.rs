@@ -1,7 +1,7 @@
 //! The web views of macOS (`WKWebView`) behind the backend. It carries out the orders it is given and
 //! decides nothing: what a page may do is in its [`SurfacePolicy`] and in [`judge`].
 //!
-//! This is the only module of the crate that uses `unsafe`: the system's web view has no other interface.
+//! This module uses `unsafe`, as two others of the crate do: the system's web view has no other interface.
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
 //!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],

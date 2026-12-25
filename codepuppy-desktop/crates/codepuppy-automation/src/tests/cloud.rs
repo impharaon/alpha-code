@@ -1,0 +1,232 @@
+//! Tasks the cloud starts by itself.
+
+use codepuppy_contracts::entities::{AccountId, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
+use codepuppy_contracts::storage::StorageFailure;
+
+use super::{Harness, at, automation};
+use crate::runner::{
+    AutomationTask, CloudJobState, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, GONE, TaskEdit,
+};
+use crate::schedule::{CatchUpPolicy, ScheduleSpec};
+use crate::{AutomationService, DomainError};
+
+const HOUR: u32 = 3_600_000;
+const START: i64 = 1_797_814_800_000;
+
+fn account(id: &str) -> AccountId {
+    AccountId::new(id).unwrap()
+}
+
+fn place(id: &str) -> CloudPlace {
+    CloudPlace {
+        schedule: CloudScheduleId::new(id).unwrap(),
+        owner: CloudOwner { account: account("acct_a"), name: String::from("a@example.test") },
+        enabled: true,
+        next_due: Some(at(START + 60_000)),
+        stopped_by: None,
+        was_due: false,
+    }
+}
+
+fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
+    CloudRun {
+        job: CloudJobId::new(job).unwrap(),
+        automation: automation("auto_1"),
+        at: at(millis),
+        state,
+        project: None,
+        answer: None,
+        files: Vec::new(),
+        missing: 0,
+        awaits_files: false,
+    }
+}
+
+fn hourly_in_the_cloud(harness: &Harness) -> AutomationService {
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    let task = AutomationTask {
+        id: automation("auto_1"),
+        name: String::from("每小时整理"),
+        prompt: String::from("整理"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        catch_up: CatchUpPolicy::default(),
+        anchor: at(START),
+        next_due: None,
+    };
+    service.upsert_task(task, &harness.ctx()).unwrap();
+    service.move_task(&automation("auto_1"), Some(place("sch_1")), &harness.ctx()).unwrap();
+    service
+}
+
+/// It would run twice each time, and be paid for twice.
+#[test]
+fn what_the_cloud_starts_is_never_due_here() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    let is_quiet = |service: &mut AutomationService| {
+        assert_eq!(service.task(&id).unwrap().next_due, None);
+        harness.clock.advance_millis(3 * HOUR);
+        assert_eq!(service.due_at(harness.clock.now_utc(), &service_zone()), DueWork::Nothing);
+        assert!(service.tick(&harness.ctx()).unwrap().started.is_empty());
+    };
+    is_quiet(&mut service);
+    // Whatever else is changed about it.
+    service.set_enabled(&id, false, &harness.ctx()).unwrap();
+    service.set_enabled(&id, true, &harness.ctx()).unwrap();
+    is_quiet(&mut service);
+    service.set_paused(true, &harness.ctx()).unwrap();
+    service.set_paused(false, &harness.ctx()).unwrap();
+    is_quiet(&mut service);
+    let daily = TaskEdit { schedule: Some(ScheduleSpec::cron("0 9 * * *").unwrap()), ..TaskEdit::default() };
+    service.update_task(&id, daily, &harness.ctx()).unwrap();
+    is_quiet(&mut service);
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(service.cloud_place(&id), Some(&place("sch_1")), "it is there after a restart");
+    is_quiet(&mut service);
+    // The user can start it here by hand all the same.
+    service.run_now(&id, &harness.ctx()).unwrap();
+
+    service.move_task(&id, None, &harness.ctx()).unwrap();
+    assert!(service.task(&id).unwrap().next_due.is_some(), "it is started here again");
+}
+
+fn service_zone() -> crate::LocalZone {
+    crate::LocalZone::default()
+}
+
+#[test]
+fn a_task_that_cannot_be_moved_stays_where_it_was() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    assert!(service.move_task(&automation("auto_1"), None, &harness.ctx()).is_err());
+    assert_eq!(service.cloud_place(&automation("auto_1")), Some(&place("sch_1")));
+    assert_eq!(service.task(&automation("auto_1")).unwrap().next_due, None);
+    let unknown = service.move_task(&automation("auto_2"), None, &harness.ctx());
+    assert_eq!(unknown, Err(DomainError::UnknownAutomation));
+}
+
+#[test]
+fn a_schedule_the_cloud_stopped_or_lost_says_so() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    assert!(
+        !service.cloud_has(&account("acct_a"), &[place("sch_2"), place("sch_1")], &harness.ctx()),
+        "nothing is new"
+    );
+    let stopped =
+        CloudPlace { enabled: false, stopped_by: Some(String::from("consecutive_failures")), ..place("sch_1") };
+    assert!(service.cloud_has(&account("acct_a"), std::slice::from_ref(&stopped), &harness.ctx()));
+    assert_eq!(service.cloud_place(&id), Some(&stopped));
+    assert!(service.cloud_has(&account("acct_a"), &[place("sch_2")], &harness.ctx()));
+    let gone = service.cloud_place(&id).unwrap();
+    assert_eq!((gone.enabled, gone.stopped_by.as_deref(), gone.next_due), (false, Some(GONE), None));
+}
+
+/// To another account the cloud says that there is no such schedule, which is no end of it.
+#[test]
+fn only_the_account_of_a_schedule_changes_it_or_says_what_became_of_it() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let (id, other) = (automation("auto_1"), account("acct_b"));
+    assert!(!service.cloud_has(&other, &[], &harness.ctx()));
+    let refused = Err(DomainError::OfAnotherAccount(String::from("a@example.test")));
+    for nobody_of_it in [Some(&other), None] {
+        assert_eq!(service.cloud_place_for(&id, nobody_of_it), refused);
+        let stays = Some(String::from("a@example.test"));
+        assert_eq!(service.turns_in_cloud(true, nobody_of_it), (Vec::new(), stays));
+    }
+    assert_eq!((service.in_cloud_of(&other).count(), service.in_cloud_of(&account("acct_a")).count()), (0, 1));
+    let turn = CloudTurn { id: id.clone(), schedule: CloudScheduleId::new("sch_1").unwrap(), on: false };
+    assert_eq!(service.turns_in_cloud(true, Some(&account("acct_a"))), (vec![turn], None));
+    // Whatever was paused here, it goes on there.
+    service.set_paused(true, &harness.ctx()).unwrap();
+    assert!(!service.is_paused(&id));
+
+    // What ran for one of them says nothing about how far back the other one has to look.
+    let ran = run("job_1", START - 1, CloudJobState::Completed);
+    service.record_cloud_runs(vec![ran], &harness.ctx()).unwrap();
+    let week = at(START - 7 * 24 * 3_600_000);
+    assert_eq!(service.cloud_runs_since(&other, at(START)), week);
+    assert_eq!(service.cloud_runs_since(&account("acct_a"), at(START)), at(START - 1));
+
+    // Once its account heard that it is gone there is nothing left to protect.
+    assert!(service.cloud_has(&account("acct_a"), &[], &harness.ctx()));
+    assert!(service.cloud_place_for(&id, Some(&other)).unwrap().is_some_and(CloudPlace::is_gone));
+}
+
+/// A time that was due is asked about until the cloud answers, whatever else is heard of the schedule meanwhile.
+#[test]
+fn what_the_cloud_passed_over_is_asked_for_once_it_was_due_and_kept_once() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let (id, account) = (automation("auto_1"), account("acct_a"));
+    let is_asked_about =
+        |service: &AutomationService| service.cloud_place(&id).unwrap().was_due_by(harness.clock.now_utc());
+    assert!(!is_asked_about(&service), "it was never due");
+    harness.clock.advance_millis(60_000);
+    assert!(is_asked_about(&service));
+    // It was switched off since, and the cloud names no next time.
+    let off = CloudPlace { enabled: false, next_due: None, ..place("sch_1") };
+    service.move_task(&id, Some(off.clone()), &harness.ctx()).unwrap();
+    service.cloud_has(&account, std::slice::from_ref(&off), &harness.ctx());
+    assert!(is_asked_about(&service));
+
+    let pass = |millis: i64, reason: &str| CloudPass { at: at(millis), reason: reason.to_owned() };
+    let (first, second) = (pass(START + 60_000, "skipped_quota"), pass(START + 70_000, "skipped_overlap"));
+    for heard in [vec![first.clone()], vec![second.clone(), first.clone()]] {
+        service.record_cloud_passes(vec![(id.clone(), heard)], &harness.ctx()).unwrap();
+        assert!(!is_asked_about(&service));
+    }
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(service.cloud_passes(&id), [first, second]);
+    let many = (0..150).map(|minute| pass(START + 100_000 + minute, "skipped_quota")).collect();
+    service.record_cloud_passes(vec![(id.clone(), many)], &harness.ctx()).unwrap();
+    assert_eq!((service.cloud_passes(&id).len(), service.cloud_passes(&id)[99].at), (100, at(START + 100_149)));
+}
+
+#[test]
+fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
+    let harness = Harness::at(START);
+    let mut service = hourly_in_the_cloud(&harness);
+    let id = automation("auto_1");
+    let now = harness.clock.now_utc();
+    let week = UtcTimestamp::from_epoch_millis(now.epoch_millis() - 7 * 24 * 3_600_000);
+    assert_eq!(service.cloud_runs_since(&account("acct_a"), now), week, "nothing is known yet");
+    let (first, second) =
+        (run("job_1", START, CloudJobState::Completed), run("job_2", START + 1, CloudJobState::Running));
+    let of_nobody = CloudRun { automation: automation("auto_gone"), ..run("job_3", START, CloudJobState::Completed) };
+    service.record_cloud_runs(vec![second.clone(), first.clone(), of_nobody], &harness.ctx()).unwrap();
+    assert_eq!(service.cloud_history(&id).collect::<Vec<_>>(), [&first, &second]);
+    assert_eq!(service.cloud_runs_since(&account("acct_a"), now), at(START + 1), "that one goes on");
+
+    // One whose files are not here yet is asked for again, for as long as the cloud may still have them.
+    let ended = CloudRun { awaits_files: true, ..run("job_2", START + 1, CloudJobState::Completed) };
+    service.record_cloud_runs(vec![run("job_4", START + 2, CloudJobState::Failed), ended], &harness.ctx()).unwrap();
+    assert_eq!(service.cloud_runs_since(&account("acct_a"), now), at(START + 1));
+    let later = at(START + 1 + 7 * 24 * 3_600_000 + 1);
+    assert_eq!(
+        service.cloud_runs_since(&account("acct_a"), later),
+        at(START + 2),
+        "it does not hold up the later ones for ever"
+    );
+
+    // One that ended stays as it ended.
+    let late = run("job_1", START, CloudJobState::Running);
+    let done = CloudRun {
+        files: vec![String::from(".codepuppy/runs/job_2/report.md")],
+        ..run("job_2", START + 1, CloudJobState::Completed)
+    };
+    service.record_cloud_runs(vec![late, done.clone()], &harness.ctx()).unwrap();
+    let service_again = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(service_again.cloud_history(&id).take(2).collect::<Vec<_>>(), [&first, &done]);
+    assert_eq!(service_again.cloud_run(&done.job), Some(&done));
+
+    service.delete_task(&id, &harness.ctx()).unwrap();
+    assert_eq!(service.cloud_run(&done.job), None);
+}

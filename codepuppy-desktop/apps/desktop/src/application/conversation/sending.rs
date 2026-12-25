@@ -21,8 +21,8 @@ use super::*;
 use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
 use crate::application::receipts::nothing;
-use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
-use crate::composition::managed_engine::{MissingEngine, predecessor_may_run};
+use crate::composition::engine::{CONVERSATION_SEND, EngineAnswer, EnginePoll, StartingEngine};
+use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
 
 /// A message that waits. It goes out as it was when send was pressed, whatever the window shows by then.
@@ -460,7 +460,7 @@ impl HostCore {
                 });
             };
             self.retire_outdated_engine();
-            let demand = EngineDemand::user("conversation.send");
+            let demand = EngineDemand::user(CONVERSATION_SEND);
             // Before it is known what the message goes out on, the engine is asked for that first.
             let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
             match engine.request(LeaseOwner::Window { id: send.window }, demand) {
@@ -628,6 +628,7 @@ fn engine_notice(error: &AcquireError) -> SendNotice {
         (None, AcquireError::Quarantined | AcquireError::StopTimedOut) => SendNotice::EngineStuck,
         (None, AcquireError::StartFailed(failure)) if !failure.cleaned_up => SendNotice::EngineStuck,
         (None, _) if predecessor_may_run(error) => SendNotice::EngineUnconfirmed,
+        (None, _) if chats_were_not_copied(error) => SendNotice::ChatsNotCopied,
         (None, _) => SendNotice::EngineOffline,
     }
 }

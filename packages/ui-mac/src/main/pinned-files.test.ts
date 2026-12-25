@@ -3,17 +3,18 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import pins from "../../resources/pinned-files.json"
+import pins from "../../../ext/resources/pinned-files.json"
 import type { PinnedFiles, PinnedFileId } from "../../../util/src/codepuppy-pinned-files"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../../../ext/host/shared/codepuppy-config"
-import { createPinnedFileAuthority, parsePinnedFiles, readPinnedFiles } from "./pinned-files"
+import { parsePinnedFiles } from "../../../ext/host/shared/pinned-files"
+import { createPinnedFileAuthority, readPinnedFiles } from "./pinned-files"
 import { createPinnedFileRequester, type PinnedFileRequest } from "../../../util/src/codepuppy-connector-launch"
 import { createPinnedFileMainBridge } from "./connector-launch-host"
 import { EventEmitter } from "node:events"
 import { electronMainOutboundFetch } from "./main-outbound"
 
 // Opaque transport bytes from the actual shipped manifest, not a stand-in archive format.
-const payload = readFileSync(new URL("../../resources/pinned-files.json", import.meta.url))
+const payload = readFileSync(new URL("../../../ext/resources/pinned-files.json", import.meta.url))
 const sample = pins.files.find((file) => file.id === "python/darwin-arm64/3.12.16-20261124")!
 const file = { ...sample, id: sample.id as PinnedFileId, bytes: payload.length, sha256: createHash("sha256").update(payload).digest("hex") }
 const manifest: PinnedFiles = { schemaVersion: 1, files: [file] }

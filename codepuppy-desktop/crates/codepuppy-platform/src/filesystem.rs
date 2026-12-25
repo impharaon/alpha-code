@@ -33,7 +33,7 @@ use crate::fs_identity::{
     ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
     resolve_contained_file,
 };
-use crate::hardening::exchange;
+use crate::hardening::{exchange, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
 use crate::system::new_file::with_own_name;
 use crate::{HostTarget, host_target};
@@ -159,7 +159,7 @@ mod looks;
 mod places;
 
 pub use looks::restat_within;
-pub use places::{FoundPlace, PlacesSought, own_folder};
+pub use places::{FoundPlace, PlacesSought, find_place, own_folder};
 
 /// Reads granted workspace files in chunks, never more than its ceiling.
 #[derive(Clone, Copy, Debug)]
@@ -396,10 +396,15 @@ fn pinned_file(root: &CanonicalDirectory, relative: &str) -> Result<ContainedFil
 }
 
 fn read_up_to(contained: &ContainedFile, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
-    let (file, _) = open_contained_file(contained)?;
+    read_with_mode(contained, ceiling).map(|(bytes, _)| bytes)
+}
+
+/// The bytes of a file and whether it can be run.
+fn read_with_mode(contained: &ContainedFile, ceiling: u64) -> Result<(Vec<u8>, bool), PreviewReadError> {
+    let (file, metadata) = open_contained_file(contained)?;
     let mut bytes = Vec::new();
     file.take(ceiling.saturating_add(1)).read_to_end(&mut bytes).map_err(unread)?;
-    if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok(bytes) }
+    if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok((bytes, is_executable(&metadata))) }
 }
 
 /// The real path of the regular file the user named with `path`, wherever its links lead, and its bytes.
@@ -412,13 +417,20 @@ pub fn read_named_file(path: &Path, ceiling: u64) -> Result<(PathBuf, Vec<u8>), 
     Ok((contained.file, bytes))
 }
 
-/// The bytes of every file below `folder`, by its path in it with `/` between names. A folder with more
-/// than `entries` files and folders or `ceiling` bytes, or with one that cannot be read, is refused as a
-/// whole.
-pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<BTreeMap<String, Vec<u8>>, PreviewReadError> {
+/// What a folder holds, each file by its path in it with `/` between names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderFiles {
+    pub files: BTreeMap<String, Vec<u8>>,
+    /// Those of them that can be run.
+    pub programs: BTreeSet<String>,
+}
+
+/// The files below `folder`. One with more than `entries` files and folders or `ceiling` bytes, or with one that
+/// cannot be read, is refused as a whole.
+pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<FolderFiles, PreviewReadError> {
     let root = directory_identity(folder).map_err(unread)?.canonical;
     let root = canonical_directory(&root).ok_or(PreviewReadError::NotContained)?;
-    let (mut files, mut unread) = (BTreeMap::new(), vec![String::new()]);
+    let (mut found_files, mut unread) = (FolderFiles::default(), vec![String::new()]);
     let (mut entries, mut ceiling) = (entries, ceiling);
     while let Some(folder) = unread.pop() {
         let found = folder_entries(&root, &folder, entries)?;
@@ -431,13 +443,16 @@ pub fn read_folder(folder: &Path, entries: usize, ceiling: u64) -> Result<BTreeM
             if kind == TreeRowKind::Folder {
                 unread.push(path);
             } else {
-                let bytes = read_pinned_file(&root, &path, ceiling)?;
+                let (bytes, is_program) = read_with_mode(&pinned_file(&root, &path)?, ceiling)?;
                 ceiling -= bytes.len() as u64;
-                files.insert(path, bytes);
+                if is_program {
+                    found_files.programs.insert(path.clone());
+                }
+                found_files.files.insert(path, bytes);
             }
         }
     }
-    Ok(files)
+    Ok(found_files)
 }
 
 const GIT_READ_TIMEOUT: Duration = Duration::from_secs(20);
@@ -571,7 +586,7 @@ impl WorkspaceGit {
         let staged = format!(":./{path}");
         let done = self.write_out(&["cat-file", "--filters", &staged], file).and_then(|()| {
             if runs {
-                let_run(&beside).map_err(failed)?;
+                make_executable(&beside).map_err(failed)?;
             }
             // Unlike a rename, neither of these ends a file nobody has looked at.
             let placed = if seen.is_some() {
@@ -756,19 +771,6 @@ impl WorkspaceGit {
         }
         Ok((status, answer.and_then(|answer| answer.join().ok())))
     }
-}
-
-/// Whoever may read `file` may run it, as with the files git makes.
-fn let_run(file: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(file)?.permissions().mode();
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))?;
-    }
-    #[cfg(not(unix))]
-    let _ = file;
-    Ok(())
 }
 
 /// The git the user installed, run in the folder it is asked about.

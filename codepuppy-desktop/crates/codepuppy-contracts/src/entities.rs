@@ -428,6 +428,7 @@ pub enum ComponentKind {
     Monitor,
     Lsp,
     OutputStyle,
+    Cloud,
 }
 
 digest_id! {
@@ -453,6 +454,7 @@ pub struct StagedPromptRef {
 // ── cloud-artifact ───────────────────────────────────────────────────────────────────────
 string_id! {
     CloudJobId;
+    CloudScheduleId;
     RequestId;
     ArtifactId;
 }

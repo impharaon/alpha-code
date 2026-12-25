@@ -10,6 +10,7 @@
 
 mod records;
 mod schema;
+mod skills;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::facts::PackageFacts;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -393,9 +395,9 @@ fn new_tx_id(transaction: &Transaction<'_>) -> Result<TxId, PackagesDbError> {
     TxId::parse(transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
 }
 
-fn package_row(transaction: &Transaction<'_>, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
+fn package_row(connection: &Connection, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
     let (scope, scope_key) = scope_columns(&key.scope);
-    Ok(transaction
+    Ok(connection
         .query_row(
             "SELECT pkg, preinstalled FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
             params![key.id.as_str(), scope, scope_key],
@@ -956,6 +958,35 @@ impl PackagesDb {
         })
     }
 
+    /// Turns the component `entry` of a package on or off, and the package as `package_enabled` says. Host code
+    /// follows its consent and its crashes: it goes on here only with both in order.
+    pub fn set_component_enabled_tx(
+        &self,
+        package: &PackageKey,
+        entry: &str,
+        enabled: bool,
+        package_enabled: bool,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
+            let (pkg, _) = package_row(transaction, package)?.ok_or(PackagesDbError::NotInstalled)?;
+            let changed = transaction.execute(
+                "UPDATE components SET enabled = ?3 WHERE pkg = ?1 AND entry_id = ?2
+                 AND (?3 = 0 OR tripped_at IS NULL)
+                 AND (?3 = 0 OR kind <> 'opencode-plugin' OR EXISTS (
+                   SELECT 1 FROM grants WHERE grants.pkg = ?1 AND capability = 'host-code'))",
+                params![pkg, entry, i64::from(enabled)],
+            )?;
+            if changed == 0 {
+                return Err(PackagesDbError::NotInstalled);
+            }
+            let state = DesiredState::from_enabled(package_enabled).column();
+            let set = "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1 AND desired_state <> ?2";
+            transaction.execute(set, params![pkg, state, iso_utc(at)])?;
+            Ok(())
+        })
+    }
+
     /// Removes a package with its components, grants, options, secret references and attempts. A
     /// preinstalled package leaves a tombstone so a later seed or upgrade does not install it again.
     pub fn uninstall_package_tx(&self, package: &PackageKey, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
@@ -1029,6 +1060,30 @@ impl PackagesDb {
                 "INSERT INTO connections (connection_id, pkg, record_json) VALUES (?1, ?2, ?3)
                  ON CONFLICT (connection_id) DO UPDATE SET pkg = excluded.pkg, record_json = excluded.record_json",
                 params![record.connection_id, pkg, record.record_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Takes back every credential the packages were given and every authorization of their connectors. The
+    /// packages and what else is set for them stay. The files of the credentials go when it is
+    /// [finished](Self::finish).
+    pub fn forget_credentials_tx(&self, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SaveConfig, AfterCommit::PACKAGE_CHANGE, at, |transaction| {
+            transaction.execute("DELETE FROM package_secrets", [])?;
+            transaction.execute("DELETE FROM connections", [])?;
+            Ok(())
+        })
+    }
+
+    /// Saves what the user changed about the abilities of the engine, a JSON document of the extensions domain.
+    pub fn save_builtin_policy_tx(&self, policy_json: &str, at: UtcTimestamp) -> Result<(), PackagesDbError> {
+        require_json(policy_json)?;
+        self.commit_done(TxOp::SaveConfig, at, |transaction| {
+            transaction.execute(
+                "INSERT INTO builtin_governance (id, policy_json, updated_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET policy_json = excluded.policy_json, updated_at = excluded.updated_at",
+                params![policy_json, iso_utc(at)],
             )?;
             Ok(())
         })
@@ -1234,6 +1289,27 @@ impl PackagesDb {
         tombstoned(&self.lock(), id)
     }
 
+    /// The version of the installed `package`, which is empty for one that names none. `None` for one that is not
+    /// installed.
+    pub fn installed_version(&self, package: &PackageKey) -> Result<Option<String>, PackagesDbError> {
+        Ok(self.definition_text(package, "$.version")?.map(Option::unwrap_or_default))
+    }
+
+    /// The text at `path` in the definition of the installed `package`, if it is installed and has one there.
+    fn definition_text(&self, package: &PackageKey, path: &str) -> Result<Option<Option<String>>, PackagesDbError> {
+        let connection = self.lock();
+        let Some((pkg, _)) = package_row(&connection, package)? else { return Ok(None) };
+        let text = "SELECT json_extract(manifest_json, ?2) FROM packages WHERE pkg = ?1";
+        Ok(Some(connection.query_row(text, params![pkg, path], |row| row.get(0))?))
+    }
+
+    /// The programs of the user the installed `package` says it needs. None for one that is not installed.
+    pub fn programs_needed_by(&self, package: &PackageKey) -> Result<Vec<String>, PackagesDbError> {
+        let named = self.definition_text(package, "$.presentation.runtimeDep")?.flatten().unwrap_or_default();
+        let programs = named.split(|c: char| c == ',' || c.is_whitespace()).filter(|program| !program.is_empty());
+        Ok(programs.map(str::to_owned).collect())
+    }
+
     /// The recorded decision about a project's own extensions.
     pub fn project_trust(&self, project: &ProjectId) -> Result<Option<ProjectTrustRecord>, PackagesDbError> {
         let connection = self.lock();
@@ -1254,6 +1330,14 @@ impl PackagesDb {
             })
         })
         .transpose()
+    }
+
+    /// What was saved last with [`Self::save_builtin_policy_tx`].
+    pub fn builtin_policy(&self) -> Result<Option<String>, PackagesDbError> {
+        let connection = self.lock();
+        let read =
+            connection.query_row("SELECT policy_json FROM builtin_governance WHERE id = 1", [], |row| row.get(0));
+        Ok(read.optional()?)
     }
 
     /// The content digest the user consented to for a remote skill.
@@ -1452,6 +1536,21 @@ impl codepuppy_extensions::Ports for PackagesDb {
             .map(|_owed| ())
             .map_err(|error| MutationFailure::definite(error.storage_failure()))
     }
+
+    /// [`set_component_enabled_tx`](PackagesDb::set_component_enabled_tx), as [`Self::commit_enabled`] is of its.
+    fn commit_component_enabled(
+        &self,
+        id: &PackageId,
+        scope: &InstallScope,
+        entry: &str,
+        enabled: bool,
+        package_enabled: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let package = PackageKey { id: id.clone(), scope: scope.clone() };
+        self.set_component_enabled_tx(&package, entry, enabled, package_enabled, now())
+            .map(|_owed| ())
+            .map_err(|error| MutationFailure::definite(error.storage_failure()))
+    }
 }
 
 /// The wall clock, for a port that carries no time; one set before the epoch reads as the epoch.
@@ -1586,10 +1685,11 @@ fn install_scope(scope: &str, scope_key: String) -> Result<InstallScope, Package
 
 fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, PackagesDbError> {
     type Digests = (String, Option<String>, Option<String>);
-    type Row = (i64, String, String, String, Option<String>, Digests, i64, String, i64, String);
+    type Texts = (String, Option<String>);
+    type Row = (i64, String, String, String, Option<String>, Digests, i64, String, i64, Texts);
     let mut statement = connection.prepare(
         "SELECT pkg, package_id, scope, scope_key, project_path, manifest_digest, content_digest, previous_digest,
-           generation, desired_state, preinstalled, manifest_json
+           generation, desired_state, preinstalled, manifest_json, install_metadata_json
          FROM packages ORDER BY pkg",
     )?;
     let rows: Vec<Row> = statement
@@ -1604,15 +1704,17 @@ fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, Packages
                 row.get(8)?,
                 row.get(9)?,
                 row.get(10)?,
-                row.get(11)?,
+                (row.get(11)?, row.get(12)?),
             ))
         })?
         .collect::<Result<_, _>>()?;
     let mut components = connection
         .prepare("SELECT kind, name, entry_id, enabled FROM components WHERE pkg = ?1 ORDER BY kind, name, entry_id")?;
     rows.into_iter()
-        .map(|(pkg, id, scope, scope_key, path, digests, generation, state, preinstalled, definition)| {
+        .map(|(pkg, id, scope, scope_key, path, digests, generation, state, preinstalled, (definition, metadata))| {
             let (manifest, content, previous) = digests;
+            let read = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
+            let (definition, metadata) = (read(&definition), read(&metadata.unwrap_or_default()));
             let parts: Vec<(String, String, String, i64)> = components
                 .query_map(params![pkg], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect::<Result<_, _>>()?;
@@ -1630,7 +1732,9 @@ fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, Packages
                 previous_digest: previous.map(|text| parse_digest(&text)).transpose()?,
                 enabled: state == DesiredState::Enabled.column(),
                 preinstalled: preinstalled == 1,
-                texts: serde_json::from_str(&definition).ok().as_ref().and_then(PackageTexts::of),
+                texts: PackageTexts::of(&definition),
+                facts: Arc::new(PackageFacts::of(&definition)),
+                is_from_catalog: preinstalled == 1 || metadata["installChannel"]["kind"] == "catalog",
                 components: parts
                     .into_iter()
                     .map(|(kind, name, entry_id, enabled)| {

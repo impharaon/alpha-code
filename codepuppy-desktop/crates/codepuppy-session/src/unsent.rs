@@ -136,12 +136,12 @@ impl TypedTexts {
 impl Snapshot {
     /// Keeps what is typed and not on its way in the draft of `key` as the unsent text of its chat.
     pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
-        let draft = self.drafts.get(key).cloned().unwrap_or_default();
+        let number = typed.of(key);
         let is_sending = self
             .latest_submission(key)
-            .is_some_and(|sent| sent.state == SubmissionState::Sending && sent.confirmed.text == draft.text);
-        let kept = if is_sending { Draft::default() } else { draft };
-        self.keep_text(&key.session, typed.of(key), &kept, typed);
+            .is_some_and(|sent| sent.state == SubmissionState::Sending && sent.typed == number);
+        let draft = self.drafts.get(key).filter(|_| !is_sending).cloned().unwrap_or_default();
+        self.keep_text(&key.session, number, &draft, typed);
     }
 
     /// The text `number` of `chat` is that of `draft` now, unless a newer one is kept there. A chat that is gone gets none.

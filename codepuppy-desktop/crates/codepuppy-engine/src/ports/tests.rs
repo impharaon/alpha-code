@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
+use codepuppy_automation::{AutomationEnginePort, EngineRefusal, Question, StageRequest, StagedProbe, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, AutomationRunId, EngineGeneration, EnginePurpose, PartId, PreviewResourceRef,
     ServerConnectionKey, ServerEndpoint, ServerOwner, StagedPromptRef, TurnId, WorkspaceId, WslPathMapping,
@@ -1023,6 +1023,7 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
         automation: AutomationId::new("daily").unwrap(),
         workspace_directory: None,
         prompt: String::from("summarise"),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -1043,12 +1044,18 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
 
     // One that was made in a project works there, wherever the engine starts its own sessions.
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    let model =
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("pro").unwrap() };
+    let in_project = StageRequest { workspace_directory: Some(project), model: Some(model), ..request.clone() };
     assert_eq!(connect(spec).stage(&in_project), Ok(()));
     let created = server.requests()[2].json();
     assert_eq!(
-        (&created["location"], &created["agent"]),
-        (&json!({ "directory": "/work/project-b" }), &json!("build"))
+        (&created["location"], &created["agent"], &created["model"]),
+        (
+            &json!({ "directory": "/work/project-b" }),
+            &json!("build"),
+            &json!({ "id": "pro", "providerID": "codepuppy" })
+        )
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {
@@ -1064,6 +1071,44 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     let refused = Err(MutationFailure::definite(EngineRefusal::Conflict));
     assert_eq!(external(&refusing).stage(&request), refused, "without a session no prompt was sent");
     assert_eq!(refusing.lines(), ["POST /api/session"]);
+}
+
+/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which can do
+/// nothing, is no conversation and is taken away again.
+#[test]
+fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        "DELETE /api/session/ses_1" => no_content(),
+        _ => admitted(request),
+    });
+    let project = CanonicalDirectory::new("/work/project-b").unwrap();
+    let question =
+        Question { staged: staged(), workspace_directory: Some(project), text: String::from("when is that?") };
+    let engine = external(&server);
+    assert_eq!(engine.ask(&question), Ok(()));
+    assert!(engine.remove(&question.staged));
+    assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt", "DELETE /api/session/ses_1"]);
+    let requests = server.requests();
+    let run = json!({ "codepuppyAutomationRunId": "run_1" });
+    assert_eq!(
+        requests[0].json(),
+        json!({
+            "id": "ses_1", "location": { "directory": "/work/project-b" }, "metadata": run, "agent": "build",
+            "title": "自动化解析（临时）",
+            "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
+        })
+    );
+    // It starts at once, as what a person sends does.
+    assert_eq!(
+        requests[1].json(),
+        json!({ "id": "msg_1", "text": "when is that?", "metadata": run, "agent": "build" })
+    );
+
+    let without = LoopbackServer::start(|_| error(404, "SessionNotFoundError"));
+    assert!(external(&without).remove(&question.staged), "one that is not there is gone");
+    let silent = LoopbackServer::start(|_| Reply::Drop);
+    assert!(!external(&silent).remove(&question.staged));
 }
 
 /// What the engine still runs of `ses_1`: the session, and the background jobs it lists for it and its
@@ -1155,8 +1200,20 @@ fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
     let filtered = idle("failed", json!({ "type": "provider.content-filter" }));
     assert_eq!(finished(vec![filtered]), TurnOutcome::BlockedByModeration);
 
-    let unreachable = external(&LoopbackServer::start(|_| Reply::Drop)).probe(&staged());
-    assert_eq!(unreachable, StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+    // The report says what the turn answered last.
+    let said = |engine: &EngineConnectionHandle, message: &str| {
+        let TurnOutcome::Completed { report } = report(message, &format!("{message}:text:1")) else { return None };
+        engine.report_text(&staged(), &report)
+    };
+    let messages = vec![prompt_message(), answer("msg_3", 2), idle("succeeded", Value::Null)];
+    let server = LoopbackServer::start(holding(None, messages, StillRuns::default()));
+    let ended = external(&server);
+    assert_eq!((said(&ended, "msg_3").as_deref(), said(&ended, "msg_7")), (Some("1"), None));
+
+    let server = LoopbackServer::start(|_| Reply::Drop);
+    let gone = external(&server);
+    assert_eq!(gone.probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+    assert_eq!(said(&gone, "msg_3"), None);
 }
 
 #[test]

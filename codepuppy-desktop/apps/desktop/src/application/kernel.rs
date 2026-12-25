@@ -1,10 +1,13 @@
 //! The kernel of the host: its lanes, clock, ids and what counts for every use case alike. A use case
 //! keeps its own state in its own file; nothing here knows any of them.
 
+use codepuppy_platform::RootOwnership;
+
 use super::look_ups::LookUps;
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
 use super::*;
+use crate::bootstrap::LaterLaunch;
 
 /// How many folders are looked at beside each other for the requests of the engine. As many may never answer
 /// before another one has to wait for them.
@@ -48,12 +51,18 @@ pub(super) enum LaneName {
     /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
     /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
+    /// The list of the providers a user can bring a key of is fetched here, and a provider is asked whether it
+    /// answers: neither waits for the platform, nor keeps an engine from starting.
+    Models,
+    /// A newer release of the application is looked for, fetched and laid out here, which takes minutes. It
+    /// lies outside the data root, and quitting does not wait for it: the next start goes on with it.
+    Update,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 13 + COMMANDS + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 15 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
@@ -71,6 +80,8 @@ impl LaneName {
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
+        Self::Models,
+        Self::Update,
         Self::Request(0),
         Self::Request(1),
         Self::Request(2),
@@ -83,11 +94,22 @@ impl LaneName {
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
-    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page
-    /// or draws a screen does not, nor does a look-up, which a drive that is gone may keep for ever: no clear
-    /// waits for that. On the engine lane a clear itself is done, so nothing else is there meanwhile.
+    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page,
+    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for
+    /// ever: no clear waits for that. On the engine lane a clear itself is done, so nothing else is there
+    /// meanwhile.
     const fn may_write(self) -> bool {
-        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Request(_))
+        !matches!(
+            self,
+            Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_) | Self::Update
+        )
+    }
+
+    /// Whether a clear waits until nothing is on it: on those that [may write](Self::may_write), and on those that
+    /// read files, folders and the engine. A look-up may take however long, what draws the screens of the terminals
+    /// or asks a provider of models writes nothing, and an update nowhere near the data root.
+    const fn holds_up_a_clear(self) -> bool {
+        self.may_write() || matches!(self, Self::Files | Self::Folder | Self::Engine)
     }
 
     /// What the lane is called where its load is reported.
@@ -114,6 +136,8 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
+            Self::Models => "models",
+            Self::Update => "update",
         }
     }
 
@@ -168,6 +192,10 @@ pub(super) struct Lanes {
     pub(super) connector_sign_in: HostLane,
     /// The files of the packages that are being installed, and what else a plugin needs of the outside.
     pub(super) extension_io: HostLane,
+    /// The questions to the providers of models.
+    pub(super) models: HostLane,
+    /// The updates of the application.
+    pub(super) update: HostLane,
 }
 
 /// Work a lane did not begin, because its account had gone, comes back without a receipt.
@@ -191,6 +219,8 @@ impl Lanes {
             engine: LaneName::Engine.start(diagnostics, writes, waker),
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
+            models: LaneName::Models.start(diagnostics, writes, waker),
+            update: LaneName::Update.start(diagnostics, writes, waker),
         }
     }
 }
@@ -211,6 +241,8 @@ pub(super) struct Kernel {
     pub(super) ticker: Option<ScheduleTicker>,
     /// This process as the one of its data root: where later launches arrive.
     pub(super) instance: Option<RunningInstance>,
+    /// Later launches that arrived while there was no window to take them.
+    pub(super) kept_launches: Vec<LaterLaunch>,
     pub(super) diagnostics: Arc<RuntimeDiagnostics>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) ids: Arc<dyn IdMintPort>,
@@ -248,6 +280,7 @@ impl Kernel {
             submitted: 0,
             ticker: None,
             instance: None,
+            kept_launches: Vec::new(),
             diagnostics,
             clock,
             ids,
@@ -259,6 +292,43 @@ impl Kernel {
             has_ended: false,
             asked: BTreeMap::new(),
         }
+    }
+
+    pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
+        match name {
+            LaneName::Host => &mut self.lanes.host,
+            LaneName::Request(at) => &mut self.lanes.request[at as usize],
+            LaneName::Decision => &mut self.lanes.decision,
+            LaneName::Automation => &mut self.lanes.automation,
+            LaneName::Prompt => &mut self.lanes.prompt,
+            LaneName::Command(at) => &mut self.lanes.command[at as usize],
+            LaneName::Control => &mut self.lanes.control,
+            LaneName::Account => &mut self.lanes.account,
+            LaneName::Cloud => &mut self.lanes.cloud,
+            LaneName::Files => &mut self.lanes.files,
+            LaneName::Folder => &mut self.lanes.folder,
+            LaneName::Terminal => &mut self.lanes.terminal,
+            LaneName::Engine => &mut self.lanes.engine,
+            LaneName::ConnectorSignIn => &mut self.lanes.connector_sign_in,
+            LaneName::ExtensionIo => &mut self.lanes.extension_io,
+            LaneName::Models => &mut self.lanes.models,
+            LaneName::Update => &mut self.lanes.update,
+        }
+    }
+
+    /// Whether anything of the account is on its way, or what came of it is not kept yet.
+    pub(super) fn is_fetching(&self) -> bool {
+        [&self.lanes.account, &self.lanes.cloud, &self.lanes.host].into_iter().any(|lane| lane.pending() > 0)
+    }
+
+    /// Whether anything is on its way that a clear waits for.
+    pub(super) fn holds_up_a_clear(&mut self) -> bool {
+        LaneName::ALL.into_iter().filter(|lane| lane.holds_up_a_clear()).any(|lane| self.lane(lane).pending() > 0)
+    }
+
+    /// The proof that this process is the one of the data root; `None` for a host that only looks at it.
+    pub(super) fn root_ownership(&self) -> Option<RootOwnership> {
+        self.instance.as_ref().map(|instance| instance.ownership().clone())
     }
 
     /// Something was handed to a lane, whichever kind of lane it is.

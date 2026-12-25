@@ -9,7 +9,7 @@ import { planPackageManagerExecution, packageManagerExecutionSource, type Packag
 import type { PackageManagerAuthorization, PackageManagerExecutionLease } from "@opencode/plugin/codepuppy-package-manager"
 import { resolveHomebrewExecutable, type HomebrewInstallation } from "./homebrew-installation"
 import { resolveInstallerLaunch } from "./package-installer"
-import { approvesCommand, isGlobalPackageInstall } from "../../../ext/host/shared/software-install-command"
+import { mayLeaveFence } from "../../../ext/host/shared/software-install-command"
 import { loadPackageManagerNative, packageManagerHelperPath, type BoundShellProcess, type PackageManagerNative, type NativeHelperPeer, type PackageManagerNodeClaim, type PackageManagerNodeGrant } from "./package-manager-helper"
 import type { PackageManagerCancelReason, PackageManagerControlHandler } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
@@ -92,12 +92,8 @@ function authorizePackageManagerExecution(input: PackageManagerAuthorization, ge
   const executionID = randomUUID()
   const env = Object.freeze({ ...generation.env })
   const userEnv = Object.freeze({ ...generation.userEnv })
-  // #2000 C1 review: a software install — brew's included — or a declared add-on command leaves the fence only when this call's
-  // approval (the card, or a saved 「始终允许」) covers it word for word; with none — an unattended run (automations run in 自动, where
-  // nobody answers a card), a tier that never asks — it keeps the fence. brew's other package work asks no card and is delegated as before.
-  const approved = (plan: PackageManagerCommand) => (plan.kind === "homebrew" && !isGlobalPackageInstall(["brew", ...plan.argv])) || input.approvedCommands.some((words) => approvesCommand(words, [plan.program, ...plan.argv]))
   // The shell starts with its physical working directory as PWD (design §10 C-2).
-  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => approved(plan) && runnable(plan, nodeEnvironment(baseEnvironment({ env, userEnv }, plan), plan), generation.installations))
+  const nodes = planPackageManagerExecution({ manager: "homebrew", ...input, cwd: physicalDirectory(input.cwd), env, addons: generation.addons() }).filter((plan) => mayLeaveFence(plan, input.approvedCommands) && runnable(plan, nodeEnvironment(baseEnvironment({ env, userEnv }, plan), plan), generation.installations))
   if (nodes.length && generation.service === undefined) generation.service = generation.native.startPackageManagerService(generation.serviceName, generation.helper, (claim, peer, reply) => {
     claimPackageManagerNode(claim, peer, generation).then(reply, () => reply({ kind: "error", error: "unauthorized" }))
   })

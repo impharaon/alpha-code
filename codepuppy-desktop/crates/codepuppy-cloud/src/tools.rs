@@ -7,12 +7,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, ProjectId, RequestId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId, IdError, ProjectId, RequestId,
+};
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::envelope;
 use crate::limits::CheckedLimits;
+use crate::tasks::TaskOrder;
 use crate::video_archive::{ClipRequest, VideoSource};
 use crate::{DomainError, limits::PayloadRejection};
 
@@ -119,6 +122,8 @@ impl FirstPartyCloudTool {
 pub enum HttpMethod {
     Get,
     Post,
+    Patch,
+    Delete,
 }
 
 /// Which locked size limit a request body is held to.
@@ -153,6 +158,17 @@ pub enum CloudRoute {
     LedgerPage,
     /// What the account has, for display.
     AccountOverview,
+    /// The schedules the cloud keeps for the account.
+    Schedules,
+    ScheduleMake,
+    ScheduleChange,
+    ScheduleEnd,
+    /// The jobs those schedules started.
+    FiredJobs,
+    /// What became of every time one of them was due.
+    ScheduleRuns,
+    /// What a job made.
+    JobFiles,
 }
 
 impl CloudRoute {
@@ -162,7 +178,13 @@ impl CloudRoute {
             | Self::JobStatus
             | Self::ArchiveKeywords
             | Self::LedgerPage
-            | Self::AccountOverview => HttpMethod::Get,
+            | Self::AccountOverview
+            | Self::Schedules
+            | Self::FiredJobs
+            | Self::ScheduleRuns
+            | Self::JobFiles => HttpMethod::Get,
+            Self::ScheduleChange => HttpMethod::Patch,
+            Self::ScheduleEnd => HttpMethod::Delete,
             _ => HttpMethod::Post,
         }
     }
@@ -182,7 +204,7 @@ impl CloudRoute {
                 PayloadClass::NonStreaming
             }
             Self::VideoUnderstand => PayloadClass::NonStreaming,
-            Self::JobDispatch => PayloadClass::ServiceEnvelope,
+            Self::JobDispatch | Self::ScheduleMake | Self::ScheduleChange => PayloadClass::ServiceEnvelope,
             Self::ArchiveTurn => PayloadClass::ArchiveTurn,
             Self::AccountStatus
             | Self::JobStatus
@@ -190,13 +212,18 @@ impl CloudRoute {
             | Self::ArchiveKeywords
             | Self::WalletTicket
             | Self::LedgerPage
-            | Self::AccountOverview => PayloadClass::Control,
+            | Self::AccountOverview
+            | Self::Schedules
+            | Self::ScheduleEnd
+            | Self::FiredJobs
+            | Self::ScheduleRuns
+            | Self::JobFiles => PayloadClass::Control,
         }
     }
 
     /// True when sending has an effect on the server; such requests carry an idempotency key.
     pub const fn mutating(self) -> bool {
-        matches!(self.method(), HttpMethod::Post)
+        !matches!(self.method(), HttpMethod::Get)
     }
 }
 
@@ -209,7 +236,16 @@ pub struct IdempotencyKey(String);
 impl IdempotencyKey {
     /// The key of `request`.
     pub fn for_request(request: &RequestId) -> Self {
-        Self(format!("cp-{}", Sha256Digest::hash_bytes(request.as_str().as_bytes()).to_hex()))
+        Self::of(request.as_str())
+    }
+
+    /// The key every attempt to have the cloud start `automation` goes under.
+    pub fn for_automation(automation: &AutomationId) -> Self {
+        Self::of(automation.as_str())
+    }
+
+    fn of(id: &str) -> Self {
+        Self(format!("cp-{}", Sha256Digest::hash_bytes(id.as_bytes()).to_hex()))
     }
 
     /// Accepts the `[A-Za-z0-9._-]{8,128}` form the platform requires.
@@ -331,6 +367,8 @@ pub struct CloudToolCall {
     /// Where in the session's project the caller wants the generated image. It is not sent: the host
     /// checks it before the call leaves, and writes the file.
     pub save_to: Option<String>,
+    /// Where what a dispatched task makes belongs. It is not sent: the ledger keeps it with the run.
+    pub order: Option<TaskOrder>,
 }
 
 impl CloudToolCall {
@@ -347,6 +385,7 @@ impl CloudToolCall {
             project: None,
             task: None,
             save_to: None,
+            order: None,
         }
     }
 
@@ -361,7 +400,7 @@ impl CloudToolCall {
             (None, _) => true,
         };
         let dispatches = self.tool == FirstPartyCloudTool::Dispatch;
-        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
+        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none() && self.order.is_none());
         let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
         let save_ok = self.save_to.is_none() || self.tool == FirstPartyCloudTool::ImageGenerate;
         job_ok && video_ok && dispatch_ok && task_ok && save_ok
@@ -379,12 +418,18 @@ pub struct DirectCloudHttpRequest {
     route: CloudRoute,
     tool: Option<FirstPartyCloudTool>,
     job: Option<CloudJobId>,
+    schedule: Option<CloudScheduleId>,
     query: Vec<(&'static str, String)>,
     body: Vec<u8>,
     uploads: Vec<UploadIntent>,
 }
 
 impl DirectCloudHttpRequest {
+    /// The same for `schedule`, on a route that is about one.
+    pub(crate) fn about(self, schedule: CloudScheduleId) -> Self {
+        Self { schedule: Some(schedule), ..self }
+    }
+
     pub const fn epoch(&self) -> AccountEpoch {
         self.epoch
     }
@@ -417,6 +462,10 @@ impl DirectCloudHttpRequest {
         self.job.as_ref()
     }
 
+    pub const fn schedule(&self) -> Option<&CloudScheduleId> {
+        self.schedule.as_ref()
+    }
+
     pub fn query(&self) -> &[(&'static str, String)] {
         &self.query
     }
@@ -440,6 +489,7 @@ impl fmt::Debug for DirectCloudHttpRequest {
             .field("route", &self.route)
             .field("tool", &self.tool)
             .field("job", &self.job)
+            .field("schedule", &self.schedule)
             .field("query", &self.query)
             .field("body_bytes", &self.body.len())
             .field("uploads", &self.uploads.len())
@@ -553,6 +603,7 @@ impl<'a> CloudRequestPlanner<'a> {
             route: spec.route,
             tool: spec.tool,
             job: spec.job,
+            schedule: None,
             query: spec.query,
             body: spec.body,
             uploads: spec.uploads,

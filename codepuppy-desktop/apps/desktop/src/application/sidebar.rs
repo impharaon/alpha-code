@@ -26,7 +26,11 @@ impl HostCore {
             SurfaceMode::Automations => {
                 sidebar_binding::automations(&self.automation_side(state), self.kernel.clock.now_utc())
             }
-            SurfaceMode::Settings => sidebar_binding::settings(surface, state.parts.settings().section()),
+            SurfaceMode::Settings => {
+                let (section, problems) = (state.parts.settings().section(), self.problems(state).len());
+                let catalog = I18nCatalog::new(state.summary.locale);
+                sidebar_binding::settings(surface, section, problems, &catalog)
+            }
         };
         sidebar.with_search(keys)
     }
@@ -85,7 +89,7 @@ impl DesktopHost {
     /// Does what `target` names.
     pub(super) fn go_to_target(&self, window: WindowId, target: SidebarTarget) -> Result<(), HostError> {
         match target {
-            SidebarTarget::Page(surface) => self.set_surface(window, surface),
+            SidebarTarget::Page(surface) => self.core.borrow_mut().enter_page(window, surface),
             SidebarTarget::Section(section) => {
                 self.set_surface(window, Surface::Settings);
                 return self.settings_intent(window, section.intent());
@@ -113,14 +117,20 @@ impl DesktopHost {
             }
             SidebarTarget::Package(package) => self.core.borrow_mut().open_package(window, package),
             SidebarTarget::RereadPackages => return self.core.borrow_mut().retry_extensions(),
-            SidebarTarget::Automation(id) => {
-                return self.automation_action(window, AutomationAction::Select(id));
-            }
+            SidebarTarget::Automation(id) => self.core.borrow_mut().select_automation(window, Some(id)),
             SidebarTarget::NewAutomation => {
-                let ask = SystemAsk::Focus(feature_automation::INSTRUCTIONS_INPUT_KEY);
+                self.automation_action(window, AutomationAction::StartNew)?;
+                let ask = SystemAsk::Focus(feature_automation::TextInput::Sentence.key());
                 self.core.borrow_mut().windows.ask_system(window, ask);
             }
-            SidebarTarget::Automations(filter) => self.core.borrow_mut().filter_automations(window, filter),
+            SidebarTarget::Automations(filter) => {
+                return self.automation_action(window, AutomationAction::Filter(filter));
+            }
+            SidebarTarget::PauseAutomations(rest) => {
+                return self.core.borrow_mut().pause_automations(window, rest);
+            }
+            SidebarTarget::StartAtLogin(starts) => return self.core.borrow_mut().start_at_login(window, starts),
+            SidebarTarget::AllowLogin => return self.core.borrow_mut().allow_start_at_login(window),
         }
         Ok(())
     }

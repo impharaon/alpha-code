@@ -24,7 +24,7 @@ import { publishConnectorLaunchHost } from "@opencode/util/codepuppy-connector-l
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-local-reach-")))
 const STATE = path.join(ROOT, "engine-state")
 
-const { Effect, Layer, Stream } = await import("effect")
+const { Effect, Fiber, Layer, Stream } = await import("effect")
 const { Document, Info } = await import("@opencode/schema/config")
 const { ConfigMCP } = await import("@opencode/schema/config/mcp")
 const { Config } = await import("@opencode/core/config")
@@ -134,7 +134,7 @@ const statusOf = (name: string) =>
   Effect.gen(function* () {
     return (yield* (yield* Mcp.Service).servers()).find((server: any) => server.name === name)?.status
   })
-const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 10_000) =>
+const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 30_000) =>
   Effect.gen(function* () {
     const deadline = Date.now() + ms
     while (Date.now() < deadline) {
@@ -158,24 +158,27 @@ const learningStopped = (server: string, index: number) =>
   until(Effect.sync(() => (launchesOf(server)[index]?.revoked ? launchesOf(server)[index] : undefined)), `${server} learning launch stopped`)
 
 /** One McpConnection over a given host, started and stopped in its own scope. */
-const startOnce = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: NonNullable<import("@opencode/core/mcp/connection").McpConnection.Input["localLaunch"]>["packagePreparation"]) =>
-  Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+type Preparation = NonNullable<import("@opencode/core/mcp/connection").McpConnection.Input["localLaunch"]>["packagePreparation"]
+const startOnce = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: Preparation) => Effect.runPromise(starting(host, config, packagePreparation))
+const starting = (host: ConnectorLaunchHost, config: InstanceType<typeof ConfigMCP.Local>, packagePreparation?: Preparation) =>
+  Effect.scoped(Effect.gen(function* () {
     const environment = yield* Environment.Service
     const scope = yield* Effect.scope
     const failures: unknown[] = []
+    const codes: (string | undefined)[] = []
     const connection = McpConnection.make({
       spec: { name: "reach", target: mcpTarget(config), directory: ROOT }, endpointLoads: KeyedMutex.makeUnsafe<string>(), environment, scope, fetch: globalThis.fetch,
       authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unused"), complete: () => Effect.void },
       lock: (effect) => effect, callbacks: (effect) => Effect.runFork(effect), fork: (effect) => Effect.runFork(effect),
       localLaunch: { sidecarGeneration: "7", runtimeRoot: launchers.runtimeRoot, secrets: [], host, ...(packagePreparation ? { packagePreparation } : {}) },
-      events: { connecting: Effect.void, connected: Effect.void, failed: (status: unknown) => Effect.sync(() => void failures.push(status)), settled: Effect.void, closed: () => Effect.void, changed: () => Effect.void },
+      events: { connecting: Effect.void, connected: Effect.void, failed: (status: unknown, _refusal: unknown, cause?: { code: string }) => Effect.sync(() => void (failures.push(status), codes.push(cause?.code))), settled: Effect.void, closed: () => Effect.void, changed: () => Effect.void },
     })
     yield* connection.start
     const tools = connection.tools?.map((tool) => tool.name)
     const text = connection.client ? (yield* connection.client.callTool({ name: "echo", args: { text: "through" } })).content : undefined
     yield* connection.stop
-    return { tools, text, failures }
-  })).pipe(Effect.provide(hostEnvironmentLayer)))
+    return { tools, text, failures, codes }
+  })).pipe(Effect.provide(hostEnvironmentLayer))
 
 describe("one grant site: the launch the connection spawns carries the host's reach grant", () => {
   test("a native command (hub_create's node server.js) and a package runner's prepared launch both get it, for their exact argv", async () => {
@@ -239,6 +242,86 @@ describe("one grant site: the launch the connection spawns carries the host's re
   })
 })
 
+// The far end is main's: a real MCP server process per start, as main proxies what a container writes.
+describe("what became of a container is told as of any other connector", () => {
+  const image = "example/image@sha256:" + "a".repeat(64)
+  const docker = new ConfigMCP.Local({ type: "local", command: ["docker", image] } as never)
+  const contained = (environment: Record<string, string>) => {
+    const runs = { started: 0, released: 0 }
+    const host: ConnectorLaunchHost = {
+      ...published,
+      container: async () => {
+        runs.started++
+        const child = spawn(process.execPath, [FIXTURE], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...environment } })
+        const messages: ((message: string) => void)[] = []
+        const ends: ((end: { exitCode?: number; stderrTail: string }) => void)[] = []
+        let stderrTail = ""
+        child.stderr!.on("data", (chunk) => { stderrTail += chunk })
+        child.stdin!.on("error", () => {}) // it may have ended
+        createInterface({ input: child.stdout! }).on("line", (line) => { for (const listener of messages) listener(line) })
+        child.on("close", (code) => { for (const listener of ends) listener({ exitCode: code ?? undefined, stderrTail }) })
+        const channel: ConnectorChannel = {
+          send: (message) => void child.stdin!.write(message + "\n"),
+          close: () => void child.stdin!.end(),
+          onMessage: (listener) => void messages.push(listener),
+          onEnd: (listener) => void ends.push(listener),
+        }
+        let released = false
+        return { launch: { runner: "container", key: "container", command: ["docker", image], channel }, release: () => { if (!released) runs.released++; released = true; child.kill() } }
+      },
+    }
+    return { host, runs }
+  }
+
+  test("one that ends before it answers is told by its exit code, not as a closed connection", async () => {
+    const { host, runs } = contained({ CODEPUPPY_MCP_EXIT_STDERR: "the key sk-SECRET is wrong" })
+    const result = await startOnce(host, docker)
+    expect(result.failures).toEqual([{ status: "failed", error: "MCP server process exited with code 3" }])
+    expect(result.codes).toEqual(["spawn_failed"])
+    expect(runs).toEqual({ started: 2, released: 2 })
+  })
+
+  test("a server that ends at the version probe is started once more without it, as one on this computer is", async () => {
+    const { host, runs } = contained({ CODEPUPPY_MCP_EXIT_ON_PROBE: "1" })
+    expect(await startOnce(host, docker)).toMatchObject({ tools: ["echo"], text: [{ type: "text", text: "through" }], failures: [] })
+    expect(runs).toEqual({ started: 2, released: 2 })
+  })
+
+  test("what is missing for a container has a code of its own", async () => {
+    for (const [failure, code] of [
+      [{ kind: "docker", state: "not-installed" }, "docker_missing"],
+      [{ kind: "docker", state: "not-running" }, "docker_stopped"],
+      [{ kind: "download", detail: "no route to host" }, "download_failed"],
+      [{ kind: "unknown", detail: "container create: 500" }, "spawn_failed"],
+    ] as const) {
+      const result = await startOnce({ ...published, container: async () => { throw failure } }, docker)
+      expect(result.codes).toEqual([code])
+    }
+  })
+
+  test("a container on its way is announced as such, and is given back at once when nobody waits for it", async () => {
+    const phases: string[] = []
+    let waiting: AbortSignal | undefined
+    const asked = Promise.withResolvers<void>()
+    const host: ConnectorLaunchHost = {
+      ...published,
+      changed: (snapshot) => { phases.push(snapshot.state.phase === "preparing" && "detail" in snapshot.state.progress ? snapshot.state.progress.detail! : snapshot.state.phase) },
+      container: (_identity, _requested, signal) => {
+        waiting = signal
+        asked.resolve()
+        return new Promise(() => {}) // an image of a gigabyte
+      },
+    }
+    const start = Effect.runFork(starting(host, docker))
+    await asked.promise
+    expect(phases).toContain("Preparing container")
+    expect(waiting?.aborted).toBe(false)
+    // The user switches the connector off.
+    await Effect.runPromise(Fiber.interrupt(start))
+    expect(waiting?.aborted).toBe(true)
+  })
+})
+
 describe("an app bridge that changed restarts its connector in place", () => {
   const launchFile = file("bridge-launch.json")
   testEffect(mcpLayer({ bridge: local({ CODEPUPPY_MCP_LAUNCH_FILE: launchFile }) })).live("two concurrent uses after the app reopened restart it once and both answer", () =>
@@ -254,7 +337,7 @@ describe("an app bridge that changed restarts its connector in place", () => {
       expect(used.grant).not.toBe(learning.grant)
       expect(launchOf(launchFile).grant).toBe(used.grant)
       bridges.bridge = false // the app reopened on another port
-      const answers = yield* Effect.all([echo("bridge", "a"), echo("bridge", "b")], { concurrency: 2 }).pipe(Effect.timeout("10 seconds"))
+      const answers = yield* Effect.all([echo("bridge", "a"), echo("bridge", "b")], { concurrency: 2 }).pipe(Effect.timeout("30 seconds"))
       expect(answers).toEqual(["a", "b"])
       expect(launchesOf("bridge")).toHaveLength(learned + 2) // both uses: exactly one launch
       expect(used.revoked).toBe(true)

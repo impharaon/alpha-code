@@ -7,6 +7,8 @@
 //! What a signed-in account has in the cloud (membership, balance, bills, tasks: [`overview`]) and its wallet
 //! session are asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 //!
+//! The credentials are renewed there, too, before they end ([`renewal`]).
+//!
 //! The wallet opens in a window of its own ([`wallet`]) with the session the website answers with for this
 //! account, in a partition of that account's own; the user's browser, which may be signed in as somebody
 //! else, takes no part in it.
@@ -32,6 +34,7 @@ use crate::bindings::status;
 
 pub(crate) mod menu;
 pub(crate) mod overview;
+mod renewal;
 pub(crate) mod wallet;
 
 /// The account domain of a host and its sign-in seams.
@@ -57,6 +60,8 @@ pub(super) struct AccountScope {
     restored_epoch: Option<AccountEpoch>,
     /// The epoch whose membership and balance are being read.
     status_due: Option<AccountEpoch>,
+    /// The credentials are being renewed ahead of their end.
+    is_renewing: bool,
     /// What the account service said to the account of `published_epoch`.
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
@@ -143,6 +148,7 @@ impl AccountScope {
             epoch_log: Vec::new(),
             restored_epoch: None,
             status_due: None,
+            is_renewing: false,
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,
@@ -176,6 +182,12 @@ impl AccountScope {
     /// Who is signed in.
     pub(super) fn signed_in(&self) -> Option<AccountId> {
         self.service().and_then(|service| service.snapshot().account.clone())
+    }
+
+    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
+    pub(super) fn is_sign_in_unreadable(&self) -> bool {
+        let is_unread = |account: &AccountHost| account.unreadable.contains(&LayoutKey::Auth);
+        self.host.as_ref().is_some_and(is_unread) && self.signed_in().is_none()
     }
 
     /// The region the next sign-in uses.
@@ -766,9 +778,12 @@ mod tests {
     use codepuppy_account::{
         AccessToken, AccountIdentity, IssuedCredentials, PkceExchange, PlatformPurposeScope, SignInGrant, WalletSession,
     };
-    use codepuppy_contracts::entities::{AccountId, WebSurfaceProfile};
+    use codepuppy_cloud::{
+        CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, ReconcileFinding,
+    };
+    use codepuppy_contracts::entities::{AccountId, RequestId, WebSurfaceProfile};
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
     use codepuppy_contracts::storage::Confidentiality;
     use codepuppy_platform::web_surface::NativeWebViewBackend;
     use codepuppy_platform::{
@@ -816,7 +831,7 @@ mod tests {
             let wallets = self.wallets();
             assert_eq!(wallets.len(), 1, "{wallets:?}");
             let partition = self.partitions().join(&wallets[0]);
-            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap()
+            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap().files
         }
     }
 
@@ -914,8 +929,60 @@ mod tests {
         carrier: Arc<ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>>,
     }
 
+    /// The cloud: it keeps schedules, and hears whose credential each request came with.
+    #[derive(Default)]
+    struct Cloud(Mutex<Vec<(CloudRoute, String)>>);
+
+    impl Cloud {
+        fn answer(&self, route: CloudRoute, by: String) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.0.lock().unwrap().push((route, by));
+            let body = match route {
+                CloudRoute::ScheduleMake => serde_json::json!({
+                    "id": "sch_1", "enabled": true, "next_fire_at": null, "disabled_reason": null, "envelope": null,
+                }),
+                CloudRoute::Schedules => serde_json::json!({ "schedules": [] }),
+                CloudRoute::FiredJobs => serde_json::json!({ "jobs": [] }),
+                CloudRoute::ScheduleEnd => serde_json::json!({ "ok": true }),
+                _ => return Err(MutationFailure::definite(CloudFailure::NotFound)),
+            };
+            Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+        }
+
+        /// Who asked for `route`.
+        fn asked(&self, route: CloudRoute) -> Vec<String> {
+            let asked = self.0.lock().unwrap();
+            asked.iter().filter(|(known, _)| *known == route).map(|(_, by)| by.clone()).collect()
+        }
+    }
+
+    impl CloudTransportPort for Cloud {
+        fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.answer(request.route(), String::from("whoever is signed in"))
+        }
+
+        fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+            Some(Redacted::new(format!("{route:?} of {}", epoch.get())))
+        }
+
+        fn send_with(
+            &self,
+            request: &DirectCloudHttpRequest,
+            bearer: Redacted<String>,
+        ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.answer(request.route(), bearer.expose_secret().clone())
+        }
+
+        fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
+            ReconcileFinding::NotReceived
+        }
+    }
+
     impl Desktop {
         fn on(root: &Root) -> Desktop {
+            Self::with(root, None)
+        }
+
+        fn with(root: &Root, cloud: Option<Arc<dyn CloudTransportPort>>) -> Desktop {
             let (browser, website) = (Arc::new(Browser::default()), Arc::new(Website::default()));
             let system = HostEnvironment::system(|_| None);
             let seams = HostSeams {
@@ -928,7 +995,9 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -939,7 +1008,7 @@ mod tests {
             environment.gateway = website.clone();
             // The network of the catalog and of the account page is not this test's.
             environment.catalog_feed = None;
-            environment.cloud_transport = None;
+            environment.cloud_transport = cloud;
             let account =
                 AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
             let config =
@@ -1102,6 +1171,30 @@ mod tests {
         assert_eq!((root.wallets(), desktop.wallets()), (Vec::new(), Vec::new()));
     }
 
+    /// The dialog of the system asked about what was there. What another program puts there after that is not
+    /// what the user agreed to lose.
+    #[test]
+    fn the_bills_replace_what_the_user_agreed_to_and_nothing_that_came_there_since() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        let place = root.partitions().join("bills.csv");
+        let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap().files;
+        let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
+        let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
+        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());
+        write(&place);
+        drop(busy);
+        desktop.settle();
+        assert_eq!(there(), only("kept"), "and nothing it began is left");
+        let taken = HostError::OperationRefused(Message::WorkspaceFileCopyTaken);
+        assert_eq!(desktop.host.job_error(desktop.window), Some(taken));
+
+        // The same place once more: the dialog has asked about what is there now.
+        desktop.host.save_text(desktop.window, place, "ours".to_owned());
+        desktop.settle();
+        assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
+    }
+
     #[test]
     fn a_wallet_the_website_does_not_vouch_for_opens_nothing() {
         // A renewal does not work here either, so nothing says that the sign-in is over.
@@ -1129,5 +1222,55 @@ mod tests {
         assert_eq!(desktop.pages(), [] as [&str; 0], "the browser may be signed in as somebody else");
         assert!(desktop.wallet_says().is_some_and(|page| page.contains("account.wallet.unavailable")));
         assert_eq!(desktop.wallets(), []);
+    }
+
+    // ── what the cloud keeps for an account ─────────────────────────────────────────────────
+
+    /// The ledger is whoever's is signed in when it is written, and the schedule is whoever's asked for it.
+    #[test]
+    fn a_schedule_made_for_an_account_that_left_before_it_was_on_record_ends_with_its_own_credential() {
+        use feature_automation::{FeatureAction, Setting, TextInput};
+        for signs_out_first in [false, true] {
+            let root = Root::new();
+            let cloud = Arc::new(Cloud::default());
+            let desktop = Desktop::with(&root, Some(cloud.clone()));
+            desktop.sign_in("ada");
+            let asked = desktop.epoch();
+            let ends = |lane| {
+                let mut core = desktop.host.core.borrow_mut();
+                let ended = core.kernel.lane(lane).finish();
+                assert!(core.absorb_jobs(ended), "{lane:?}");
+            };
+            let press = |action| desktop.host.automation_action(desktop.window, action).unwrap();
+            desktop.host.core.borrow_mut().type_automation(
+                desktop.window,
+                TextInput::Sentence,
+                String::from("每天 9 点总结昨天的新闻"),
+            );
+            press(FeatureAction::Set { id: None, setting: Setting::InCloud(true) });
+            let release = desktop.host.core.borrow_mut().hold_lane(LaneName::Automation);
+            press(FeatureAction::Create);
+            {
+                let core = desktop.host.core.borrow();
+                let new = core.windows.get(&desktop.window).unwrap().parts.automation().new_automation().unwrap();
+                assert!(new.failure.is_none(), "{:?} {:?}", new.failure, desktop.host.job_error(desktop.window));
+            }
+            // The answer is there either way, and here it is known only once the lane is looked at.
+            while cloud.asked(CloudRoute::ScheduleMake).is_empty() {
+                std::thread::yield_now();
+            }
+            if !signs_out_first {
+                ends(LaneName::Cloud);
+            }
+            desktop.host.account_action(desktop.window, AccountAction::SignOut { epoch: asked }).unwrap();
+            ends(LaneName::Account);
+            assert_ne!(desktop.epoch(), asked);
+            release.send(()).unwrap();
+            desktop.settle();
+            assert_eq!(cloud.asked(CloudRoute::ScheduleMake).len(), 1);
+            let own = format!("ScheduleEnd of {}", asked.get());
+            assert_eq!(cloud.asked(CloudRoute::ScheduleEnd), [own], "signed out first: {signs_out_first}");
+            assert_eq!(desktop.host.automation_snapshot().unwrap().tasks, []);
+        }
     }
 }

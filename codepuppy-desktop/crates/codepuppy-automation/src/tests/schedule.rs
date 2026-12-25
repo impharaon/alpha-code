@@ -1,8 +1,14 @@
 //! Deterministic slots, time zones, overlap and sleep/wake catch-up.
 
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::ports::MonotonicInstant;
+use codepuppy_contracts::primitives::UtcTimestamp;
+
 use super::{at, automation};
 use crate::DomainError;
-use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
+use crate::cron::{CronDays, CronLimits};
+use crate::local_time::{LocalTime, LocalZone};
+use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};
 
 const HOUR: i64 = 3_600_000;
 const MINUTE: i64 = 60_000;
@@ -19,65 +25,179 @@ const FRI_0100Z: i64 = 1_798_160_400_000;
 /// Monday 2026-12-21 12:00 UTC.
 const MON_1200Z: i64 = 1_797_854_400_000;
 
-#[test]
-fn intervals_stay_on_the_anchor_beat() {
-    let every_hour = ScheduleSpec::Interval { every_minutes: 60 };
-    let anchor = at(MON_0100Z);
-    assert_eq!(every_hour.next_after(at(MON_0100Z - 1), anchor), Some(anchor));
-    assert_eq!(every_hour.next_after(at(MON_0100Z), anchor), Some(at(MON_0100Z + HOUR)));
-    assert_eq!(every_hour.next_after(at(MON_0100Z + 90 * MINUTE), anchor), Some(at(MON_0100Z + 2 * HOUR)));
-    assert_eq!(every_hour.next_after(at(MON_0100Z - 5 * HOUR), anchor), Some(anchor), "before the anchor");
+const SHANGHAI: LocalZone = LocalZone::fixed(480);
+/// Of the schedule every task of [`state`] has.
+const HOURLY: ScheduleSpec = ScheduleSpec::Interval { every_minutes: 60 };
+
+fn cron(expression: &str) -> ScheduleSpec {
+    ScheduleSpec::cron(expression).unwrap()
 }
 
 #[test]
-fn daily_and_weekly_times_follow_the_time_zone_offset() {
-    let nine_in_shanghai = ScheduleSpec::DailyAt { hour: 9, minute: 0, tz_offset_minutes: 480 };
-    let anchor = at(0);
-    assert_eq!(nine_in_shanghai.next_after(at(MON_0030Z), anchor), Some(at(MON_0100Z)));
-    assert_eq!(nine_in_shanghai.next_after(at(MON_0100Z), anchor), Some(at(MON_0100Z + 24 * HOUR)));
-    assert_eq!(nine_in_shanghai.next_after(at(SUN_1600Z), anchor), Some(at(MON_0100Z)), "local midnight");
+fn intervals_stay_on_the_anchor_beat() {
+    let anchor = at(MON_0100Z);
+    let next = |after| HOURLY.next_after(at(after), anchor, &SHANGHAI);
+    assert_eq!(next(MON_0100Z - 1), Some(anchor));
+    assert_eq!(next(MON_0100Z), Some(at(MON_0100Z + HOUR)));
+    assert_eq!(next(MON_0100Z + 90 * MINUTE), Some(at(MON_0100Z + 2 * HOUR)));
+    assert_eq!(next(MON_0100Z - 5 * HOUR), Some(anchor), "before the anchor");
+}
 
-    let nine_in_new_york = ScheduleSpec::DailyAt { hour: 9, minute: 0, tz_offset_minutes: -300 };
-    assert_eq!(nine_in_new_york.next_after(at(MON_1200Z), anchor), Some(at(MON_1200Z + 2 * HOUR)));
-
-    let wed_and_fri = ScheduleSpec::Weekly { weekdays_mask: 0b001_0100, hour: 9, minute: 0, tz_offset_minutes: 480 };
-    assert_eq!(wed_and_fri.next_after(at(MON_0100Z), anchor), Some(at(WED_0100Z)));
-    assert_eq!(wed_and_fri.next_after(at(WED_0100Z), anchor), Some(at(FRI_0100Z)));
-    let monday = ScheduleSpec::Weekly { weekdays_mask: 0b000_0001, hour: 9, minute: 0, tz_offset_minutes: 480 };
-    assert_eq!(monday.next_after(at(MON_0030Z), anchor), Some(at(MON_0100Z)));
-    assert_eq!(monday.next_after(at(MON_0100Z), anchor), Some(at(MON_0100Z + 7 * 24 * HOUR)));
+/// The cases of `packages/ui-mac/src/shared/automation-schedule.ts` and what cron itself says.
+#[test]
+fn a_time_of_the_day_is_one_of_the_clock_on_the_wall() {
+    let next = |expression: &str, after: i64, minutes: i32| {
+        cron(expression).next_after(at(after), at(0), &LocalZone::fixed(minutes)).map(|slot| slot.epoch_millis())
+    };
+    // Every day at nine.
+    assert_eq!(next("0 9 * * *", MON_0030Z, 480), Some(MON_0100Z));
+    assert_eq!(next("0 9 * * *", MON_0100Z, 480), Some(MON_0100Z + 24 * HOUR), "strictly after");
+    assert_eq!(next("0 9 * * *", SUN_1600Z, 480), Some(MON_0100Z), "from midnight on the wall");
+    assert_eq!(next("0 9 * * *", MON_1200Z, -300), Some(MON_1200Z + 2 * HOUR));
+    assert_eq!(next("0 9 * * *", MON_0030Z, 345), Some(MON_0030Z + 2 * HOUR + 45 * MINUTE), "an odd offset");
+    // On days of the week, where Sunday is 0 and 7.
+    assert_eq!(next("0 9 * * 3,5", MON_0100Z, 480), Some(WED_0100Z));
+    assert_eq!(next("0 9 * * 3,5", WED_0100Z, 480), Some(FRI_0100Z));
+    assert_eq!(next("0 9 * * 1", MON_0100Z, 480), Some(MON_0100Z + 7 * 24 * HOUR));
+    assert_eq!(next("0 9 * * 1-5", FRI_0100Z, 480), Some(MON_0100Z + 7 * 24 * HOUR), "over the weekend");
+    assert_eq!(next("0 0 * * 0", MON_0030Z, 480), Some(SUN_1600Z + 6 * 24 * HOUR));
+    assert_eq!(next("0 0 * * 7", MON_0030Z, 480), Some(SUN_1600Z + 6 * 24 * HOUR));
+    // Steps, lists and ranges.
+    assert_eq!(next("*/20 * * * *", MON_0030Z + 1, 480), Some(MON_0030Z + 10 * MINUTE));
+    assert_eq!(next("10/20 * * * *", MON_0030Z, 480), Some(MON_0030Z + 20 * MINUTE), "10, 30 and 50");
+    assert_eq!(next("5,45 9-11/2 * * *", MON_0100Z + 45 * MINUTE, 480), Some(MON_0100Z + 2 * HOUR + 5 * MINUTE));
+    // The first of the month, or a Friday: either is enough.
+    assert_eq!(next("0 9 1 * *", MON_0100Z, 480), Some(MON_0100Z + 11 * 24 * HOUR));
+    assert_eq!(next("0 9 1 * 5", MON_0100Z, 480), Some(FRI_0100Z));
+    assert_eq!(next("0 9 25 12 *", MON_0100Z, 480), Some(FRI_0100Z));
+    assert_eq!(next("0 9 30 2 *", MON_0100Z, 480), None, "a day that never comes");
 
     let once = ScheduleSpec::OnceAt { at: at(MON_0100Z) };
-    assert_eq!(once.next_after(at(MON_0030Z), anchor), Some(at(MON_0100Z)));
-    assert_eq!(once.next_after(at(MON_0100Z), anchor), None);
+    assert_eq!(once.next_after(at(MON_0030Z), at(0), &SHANGHAI), Some(at(MON_0100Z)));
+    assert_eq!(once.next_after(at(MON_0100Z), at(0), &SHANGHAI), None);
+}
+
+/// A clock whose wall hangs in New York, where the offset changes on 8 March and 1 November 2026.
+struct NewYork(i64);
+
+const MARCH_8_0700Z: i64 = 1_772_953_200_000;
+const NOVEMBER_1_0600Z: i64 = 1_793_512_800_000;
+
+impl ClockPort for NewYork {
+    fn now_utc(&self) -> UtcTimestamp {
+        at(self.0)
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        MonotonicInstant::from_nanos(0)
+    }
+
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        let summer = (MARCH_8_0700Z..NOVEMBER_1_0600Z).contains(&at.epoch_millis());
+        if summer { -4 * 3600 } else { -5 * 3600 }
+    }
+}
+
+#[test]
+fn a_time_of_the_day_follows_the_clock_that_is_put_forward_and_back() {
+    let zone = LocalZone::read(&NewYork(MARCH_8_0700Z - 40 * 24 * HOUR));
+    let next = |expression: &str, after: i64| cron(expression).next_after(at(after), at(0), &zone);
+    // Nine o'clock stays nine o'clock: 23 hours lie between the two.
+    let saturday = MARCH_8_0700Z - 17 * HOUR;
+    assert_eq!(next("0 9 * * *", saturday), Some(at(saturday + 23 * HOUR)));
+    assert_eq!(zone.local(at(MARCH_8_0700Z - MINUTE)), wall(2026, 3, 8, 1, 59));
+    assert_eq!(zone.local(at(MARCH_8_0700Z)), wall(2026, 3, 8, 3, 0));
+    // Half past two does not come that day.
+    assert_eq!(next("30 2 * * *", MARCH_8_0700Z - HOUR), Some(at(MARCH_8_0700Z + 23 * HOUR + 30 * MINUTE)));
+    // Half past one comes twice when the clock is put back.
+    assert_eq!(next("30 1 * * *", NOVEMBER_1_0600Z - HOUR), Some(at(NOVEMBER_1_0600Z - 30 * MINUTE)));
+    assert_eq!(next("30 1 * * *", NOVEMBER_1_0600Z - 30 * MINUTE), Some(at(NOVEMBER_1_0600Z + 30 * MINUTE)));
+}
+
+fn wall(year: i64, month: u8, day: u8, hour: u8, minute: u8) -> LocalTime {
+    let weekday = LocalTime { year, month, day, weekday: 0, hour, minute }.day_number();
+    let weekday = u8::try_from((weekday + 4).rem_euclid(7)).unwrap();
+    LocalTime { year, month, day, weekday, hour, minute }
+}
+
+#[test]
+fn a_day_has_the_number_it_is_made_from() {
+    for days in (-200_000..200_000).step_by(37) {
+        let time = LocalZone::default().local(at(days * 24 * HOUR));
+        assert_eq!(time.day_number(), days, "{time:?}");
+    }
+    assert_eq!(SHANGHAI.local(at(MON_0100Z)), wall(2026, 12, 21, 9, 0));
+    assert_eq!(SHANGHAI.local(at(MON_0100Z)).weekday, 1, "a Monday");
 }
 
 #[test]
 fn invalid_schedules_are_refused() {
-    for spec in [
-        ScheduleSpec::Interval { every_minutes: 4 },
-        ScheduleSpec::DailyAt { hour: 24, minute: 0, tz_offset_minutes: 0 },
-        ScheduleSpec::DailyAt { hour: 9, minute: 60, tz_offset_minutes: 0 },
-        ScheduleSpec::DailyAt { hour: 9, minute: 0, tz_offset_minutes: 841 },
-        ScheduleSpec::Weekly { weekdays_mask: 0, hour: 9, minute: 0, tz_offset_minutes: 0 },
-        ScheduleSpec::Weekly { weekdays_mask: 0x80, hour: 9, minute: 0, tz_offset_minutes: 0 },
+    assert_eq!(ScheduleSpec::Interval { every_minutes: 0 }.validate(), Err(DomainError::InvalidSchedule));
+    assert_eq!(ScheduleSpec::Interval { every_minutes: 1 }.validate(), Ok(()));
+    for expression in [
+        "",
+        "0 9 * *",
+        "0 9 * * * *",
+        "60 9 * * *",
+        "0 24 * * *",
+        "0 9 0 * *",
+        "0 9 32 * *",
+        "0 9 * 13 *",
+        "0 9 * * 8",
+        "0 9-7 * * *",
+        "*/0 * * * *",
+        "0 +9 * * *",
+        "0 9 * * mon",
+        "a b c d e",
+        "1,,2 9 * * *",
+        "-1 9 * * *",
     ] {
-        assert_eq!(spec.validate(), Err(DomainError::InvalidSchedule), "{spec:?}");
+        assert_eq!(ScheduleSpec::cron(expression), Err(DomainError::InvalidSchedule), "{expression:?}");
+        let stored = format!(r#"{{"kind":"cron","expr":"{expression}"}}"#);
+        assert!(serde_json::from_str::<ScheduleSpec>(&stored).is_err(), "{expression:?}");
     }
-    assert_eq!(ScheduleSpec::Interval { every_minutes: 5 }.validate(), Ok(()));
-    assert_eq!(ScheduleSpec::DailyAt { hour: 23, minute: 59, tz_offset_minutes: -840 }.validate(), Ok(()));
+    let stored = r#"{"kind":"cron","expr":"0 9 * * 1-5"}"#;
+    assert_eq!(serde_json::to_string(&serde_json::from_str::<ScheduleSpec>(stored).unwrap()).unwrap(), stored);
 }
 
-fn state<'a>(
-    id: &'a codepuppy_contracts::entities::AutomationId,
-    catch_up: CatchUpPolicy,
-    overlap: OverlapPolicy,
-) -> ScheduleState<'a> {
+#[test]
+fn a_cron_expression_names_its_days_and_its_time() {
+    let of = |expression: &str| {
+        let cron = crate::Cron::parse(expression).unwrap();
+        (cron.time(), cron.days())
+    };
+    assert_eq!(of("0 9 * * *"), (Some((9, 0)), CronDays::Every));
+    assert_eq!(of("30 18 * * 1-5"), (Some((18, 30)), CronDays::Weekdays(vec![1, 2, 3, 4, 5])));
+    assert_eq!(of("0 9 * * 7"), (Some((9, 0)), CronDays::Weekdays(vec![0])));
+    assert_eq!(of("0 9 15 * *"), (Some((9, 0)), CronDays::OfMonth(15)));
+    assert_eq!(of("0 9 1,15 * *"), (Some((9, 0)), CronDays::Other));
+    assert_eq!(of("0 9 15 6 *"), (Some((9, 0)), CronDays::Other));
+    assert_eq!(of("*/5 9 * * *").0, None);
+}
+
+#[test]
+fn a_cron_expression_names_what_it_is_limited_to() {
+    let limits = |expression: &str| crate::Cron::parse(expression).unwrap().limits();
+    let open = CronLimits { minutes: None, hours: None, days: None, months: None, weekdays: None };
+    assert_eq!(limits("* * * * *"), open);
+    assert_eq!(limits("0-59 0-23 1-31 1-12 0-6"), open, "it names all there are");
+    assert_eq!(
+        limits("*/30 9 * * 7"),
+        CronLimits { minutes: Some(vec![0, 30]), hours: Some(vec![9]), weekdays: Some(vec![0]), ..open.clone() }
+    );
+    let either = limits("* * 1,15 6 5");
+    assert_eq!((either.days, either.months, either.weekdays), (Some(vec![1, 15]), Some(vec![6]), Some(vec![5])));
+    // One of the two is enough, and one of them is every day.
+    for every_day in ["* * 1-31 * 1", "* * 15 * 0-6"] {
+        assert_eq!(limits(every_day), open, "{every_day}");
+    }
+}
+
+fn state<'a>(id: &'a codepuppy_contracts::entities::AutomationId, catch_up: CatchUpPolicy) -> ScheduleState<'a> {
     ScheduleState {
         automation: id,
         enabled: true,
-        spec: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap,
+        spec: &HOURLY,
         catch_up,
         anchor: at(MON_0100Z),
         next_due: Some(at(MON_0100Z + HOUR)),
@@ -87,9 +207,9 @@ fn state<'a>(
 #[test]
 fn an_on_time_wakeup_fires_its_slot() {
     let id = automation("auto_hourly");
-    let state = state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip);
-    assert_eq!(evaluate(&state, at(MON_0100Z + HOUR - 1), Busy::Idle).action, DueAction::Wait);
-    let decision = evaluate(&state, at(MON_0100Z + HOUR + 30_000), Busy::Idle);
+    let state = state(&id, CatchUpPolicy::SkipMissed);
+    assert_eq!(evaluate(&state, at(MON_0100Z + HOUR - 1), &SHANGHAI).action, DueAction::Wait);
+    let decision = evaluate(&state, at(MON_0100Z + HOUR + 30_000), &SHANGHAI);
     assert_eq!(
         decision.action,
         DueAction::Fire(DueSlot { automation: id.clone(), slot: at(MON_0100Z + HOUR), catch_up: false, coalesced: 1 })
@@ -103,7 +223,7 @@ fn five_hours_of_sleep_fire_once_on_wake_or_not_at_all() {
     // The lid closes just before the 02:00 slot and opens 5 h 10 min later: slots at
     // 02:00, 03:00, 04:00, 05:00 and 06:00 UTC were missed.
     let wake = at(MON_0100Z + HOUR + 5 * HOUR - 50 * MINUTE);
-    let once = evaluate(&state(&id, CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip), wake, Busy::Idle);
+    let once = evaluate(&state(&id, CatchUpPolicy::RunOnceOnWake), wake, &SHANGHAI);
     assert_eq!(
         once.action,
         DueAction::Fire(DueSlot {
@@ -115,38 +235,22 @@ fn five_hours_of_sleep_fire_once_on_wake_or_not_at_all() {
     );
     assert_eq!(once.next_due, Some(at(MON_0100Z + 6 * HOUR)));
 
-    let skipped = evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip), wake, Busy::Idle);
+    let skipped = evaluate(&state(&id, CatchUpPolicy::SkipMissed), wake, &SHANGHAI);
     assert_eq!(skipped.action, DueAction::SkipMissed { missed: 5 });
     assert_eq!(skipped.next_due, Some(at(MON_0100Z + 6 * HOUR)));
 
     // One slot, but woken long after it: catch-up as well, not an on-time fire.
-    let late = evaluate(
-        &state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip),
-        at(MON_0100Z + HOUR + 10 * MINUTE),
-        Busy::Idle,
-    );
+    let late = evaluate(&state(&id, CatchUpPolicy::SkipMissed), at(MON_0100Z + HOUR + 10 * MINUTE), &SHANGHAI);
     assert_eq!(late.action, DueAction::SkipMissed { missed: 1 });
-}
-
-#[test]
-fn overlapping_slots_are_skipped_or_queued_once() {
-    let id = automation("auto_hourly");
-    let now = at(MON_0100Z + HOUR);
-    let skip = evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip), now, Busy::Running);
-    assert_eq!(skip.action, DueAction::SkipOverlap { slot: now });
-    let queue = evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne), now, Busy::Running);
-    assert!(matches!(queue.action, DueAction::Queue(DueSlot { slot, .. }) if slot == now));
-    let full = evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne), now, Busy::RunningWithQueued);
-    assert_eq!(full.action, DueAction::SkipOverlap { slot: now });
 }
 
 #[test]
 fn disabled_or_finished_schedules_never_fire() {
     let id = automation("auto_hourly");
-    let mut disabled = state(&id, CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip);
+    let mut disabled = state(&id, CatchUpPolicy::RunOnceOnWake);
     disabled.enabled = false;
-    assert_eq!(evaluate(&disabled, at(MON_0100Z + 10 * HOUR), Busy::Idle).action, DueAction::Wait);
-    let mut done = state(&id, CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip);
+    assert_eq!(evaluate(&disabled, at(MON_0100Z + 10 * HOUR), &SHANGHAI).action, DueAction::Wait);
+    let mut done = state(&id, CatchUpPolicy::RunOnceOnWake);
     done.next_due = None;
-    assert_eq!(evaluate(&done, at(MON_0100Z + 10 * HOUR), Busy::Idle).action, DueAction::Wait);
+    assert_eq!(evaluate(&done, at(MON_0100Z + 10 * HOUR), &SHANGHAI).action, DueAction::Wait);
 }

@@ -71,6 +71,11 @@ pub enum Mark {
     Picture(Picture),
 }
 
+/// What stands for `name` where it has no picture.
+pub(crate) fn first_letter(name: &str) -> String {
+    name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect()
+}
+
 impl From<IconName> for Mark {
     fn from(name: IconName) -> Mark {
         Mark::Icon(name)
@@ -260,8 +265,7 @@ impl Draw<'_> {
             Mark::Provider(id) => provider_mark(id, size, ink),
             Mark::Letters(name) => {
                 let palette = self.palette();
-                let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
-                let letter = text(first).font(self.theme.typography.strong(size * 0.55));
+                let letter = text(first_letter(name)).font(self.theme.typography.strong(size * 0.55));
                 row()
                     .size(size, size)
                     .items_center()

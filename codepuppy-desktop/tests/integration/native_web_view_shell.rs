@@ -45,14 +45,13 @@ use codepuppy_desktop::{HostError, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::web_surface::web_view_stores;
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
-use codepuppy_preview::{Command as PreviewCommand, PageZoom};
+use codepuppy_preview::{Command as PreviewCommand, PageZoom, PreviewBody, PreviewStatus, ReadyPreview};
 use codepuppy_ui::host::{App, AppHandle, Env};
 use codepuppy_ui::{Message, UiIntent};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
 use feature_account::{FeatureAction, WebPage};
-use feature_settings::FeatureAction as SettingsAction;
 use supervised::is_screen_locked;
 use support::VIEWPORT;
 
@@ -90,7 +89,8 @@ fn main() {
     if host_target() != HostTarget::MacOs {
         return;
     }
-    let (mut chosen, home) = supervised::begin(&[QUITS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET]);
+    let (mut chosen, home) =
+        supervised::begin_as(&[QUITS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET], as_an_application);
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
         Ok(FAILS) => return opens_a_wallet_twice(),
@@ -127,7 +127,7 @@ fn main() {
                 looked.push((PREVIEW, a_preview(&window), "nothing of it"));
             }
             if chosen.contains(&DOCUMENT) {
-                looked.push((DOCUMENT, a_document(&window), "nothing of it"));
+                looked.push((DOCUMENT, a_document(&window), "a view of the system gets the document"));
             }
             if chosen.contains(&WALLET) {
                 let seen = the_wallet(&world, &window, other, &partitions, &home, &ownership);
@@ -274,7 +274,7 @@ fn clears_the_data(home: &Path) {
         let allow = |mode| std::fs::set_permissions(&stores[0], Permissions::from_mode(mode)).unwrap();
         // What became of the clear and what is on the disk at that moment.
         let clear = || {
-            window.ask(|shell| shell.host().settings_action(shell.window(), SettingsAction::ClearData)).unwrap();
+            window.ask(|shell| shell.host().clear_as_asked(shell.window(), ClearLevel::Data)).unwrap();
             let mut ended = None;
             until("the end of the clear", || {
                 let partitions = partitions.clone();
@@ -495,14 +495,20 @@ fn a_preview(window: &Window) -> bool {
     seen
 }
 
-/// Puts the page that lays out documents where a package has it: this program is the application here.
+/// This program as that of an application in `home`: one that is part of none shows no document as it is laid out.
+fn as_an_application(home: &Path) -> Command {
+    let program = home.join("Check.app/Contents/MacOS/Check");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    Command::new(program)
+}
+
+/// Puts the page that lays out documents where a package has it.
 fn package_the_office_page() {
-    let runtimes = std::env::current_exe().unwrap().parent().unwrap().join("runtimes/engine");
-    std::fs::create_dir_all(&runtimes).unwrap();
-    let page = runtimes.join("office-page");
-    // The one of an earlier run leads to where the page lay then.
-    std::fs::remove_file(&page).ok();
-    std::os::unix::fs::symlink(office_page::office_page(), page).unwrap();
+    let contents = std::env::current_exe().unwrap().ancestors().nth(2).unwrap().to_path_buf();
+    let engine = contents.join("Resources/runtimes/engine");
+    std::fs::create_dir_all(&engine).unwrap();
+    std::os::unix::fs::symlink(office_page::office_page(), engine.join("office-page")).unwrap();
 }
 
 /// A Word document of one page and a film, shown by the view. What is no document at all is not, and is said.
@@ -521,6 +527,13 @@ fn a_document(window: &Window) -> bool {
     // How large it stands there, in percent; `None` while it is as wide as its place.
     let size = || window.ask(|shell| Some(shell.host().preview_pane(shell.window())?.zoom));
     open("filled.docx");
+    // Without the page for it its text is read instead, which a locked screen would not tell.
+    until("a view gets the document", || {
+        let pane = window.ask(|shell| shell.host().preview_pane(shell.window()));
+        let has_view =
+            |status| matches!(status, PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { .. }, .. }));
+        pane.is_some_and(|pane| has_view(pane.status))
+    });
     let mut seen = shows("the document is laid out", || {
         window.draws_in(REGION) && size().is_some() && !window.page_has(LAYING_OUT)
     });

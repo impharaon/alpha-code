@@ -31,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, withDisplay, wrapForDisplay } from "./display"
+import { attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, shellSucceeded, withDisplay, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -46,8 +46,8 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicySnapshot, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
-import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
-import { recordInstallApproval } from "./install-approval"
+import { approvedInstallCommands, declaredAddonResources, installsHere, isSoftwareInstall, sameInstall } from "./software-install"
+import { approvedBefore, recordInstallApproval, settleInstall } from "./install-approval"
 import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission"
 import { readRuntimeSnapshot } from "../../host/shared/extension-runtime-snapshot-read"
 import { declaredAddonCommands } from "../../host/shared/extension-runtime-snapshot"
@@ -296,15 +296,19 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const backgroundShells = new Map<string, RefusedWriteCall>()
   const backgroundDecisions = new Map<string, Promise<void>>()
   const backgroundOutcomes = new Map<string, "approved" | "refused">()
+  type RefusedWriteRequest = { id: string; sessionID: string; action: string; source?: { type: string; messageID: string; id: string } }
+  const withdrawnCard = (request: Omit<RefusedWriteRequest, "id">) => request.action === "external_directory" && request.source?.type === "tool"
+    && withdrawnRefusedWrites.has(toolCallKey({ sessionID: request.sessionID, messageID: request.source.messageID, id: request.source.id }))
+  // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
+  const retractCard = (request: RefusedWriteRequest) => context.permission.reply({ sessionID: request.sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+  // One look, no waiting: a card the engine has not listed yet is denied by the evaluate hook, or retracted when the engine announces it
+  // (`permission.asked`, below). The mark goes with the card's decision, which the engine always gives (reply, ask limit or shutdown).
   const withdrawRefusedWriteCard = async (sessionID: string, card: RefusedWriteCard) => {
     for (const key of card.keys) if (refusedWriteCards.get(key) === card) refusedWriteCards.delete(key)
-    const owner = toolCallKey({ sessionID, ...card.owner })
-    withdrawnRefusedWrites.add(owner)
+    withdrawnRefusedWrites.add(toolCallKey({ sessionID, ...card.owner }))
     const listed = await context.permission.list({ sessionID } as never).catch(() => [])
-    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly { id: string; action: string; source?: { type: string; messageID: string; id: string } }[]
-    const request = pending.find((item) => item.action === "external_directory" && item.source?.type === "tool" && item.source.messageID === card.owner.messageID && item.source.id === card.owner.id)
-    // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
-    if (request) await context.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly RefusedWriteRequest[]
+    for (const request of pending) if (withdrawnCard(request)) await retractCard(request)
   }
   /** AB3: offer the card for the folders `output` names; resolves "approved" once main reads every one as writable. */
   const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal): Promise<"approved" | "not-offered"> => {
@@ -506,11 +510,11 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   await context.permission.hook("evaluate", async (event) => {
     const selected = await profile(event.sessionID, event.agent)
     externalRead.evaluate(event)
-    // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
-    if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
     // #2000: a subagent's session takes the tier of the step that started it (execution.ts), as its fence decision does.
     const tier = executionBindings?.get(event.sessionID)?.tier ?? event.agent
     const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope, tier)
+    // v7 BR-11: an after-the-fact card whose calls all stopped by now (main has answered for it) is not shown.
+    if (withdrawnCard(event)) { event.effect = "deny"; return }
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -535,7 +539,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     await requestPackagePermission(event)
     // #2000 (owner 2026-12-08): in 自动 a software install onto this Mac (software-install.ts) asks on the ordinary card, and a saved
     // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
-    if (event.action === "shell" && event.effect === "allow" && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
+    // What asks is the install: the tier allows the other commands of the line by itself, so a saved grant need not name them.
+    const tierAllows = event.action === "shell" && event.effect === "allow"
+    if (tierAllows && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
     // #2000 U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command runs outside the fence
     // (main, package-manager-plan.ts). It asks in every fenced tier on the ordinary card, which shows the command; 「始终允许」 saves
     // that literal command and only that literal command answers it again.
@@ -553,15 +559,21 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
     if (event.effect === "ask" && directoryAsked !== "ask") {
       const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope))
+      const covers = (resource: string) => capabilityRulesAllow(saved, event.action, [resource])
+        || (event.action === "shell" && saved.some((rule) => rule.action === event.action && sameInstall(rule.resource, resource)))
+      // A line whose install is only told by its commands together (a download, then its script) asks as a whole.
+      const installs = tierAllows ? event.resources.filter((resource) => installsHere(resource, addons)) : []
+      const asking = installs.length ? installs : event.resources
       const answered = addons.size
-        ? event.resources.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : capabilityRulesAllow(saved, event.action, [resource]))
-        : capabilityRulesAllow(saved, event.action, event.resources)
-      if (answered) event.effect = "allow"
+        ? asking.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : covers(resource))
+        : asking.length ? asking.every(covers) : capabilityRulesAllow(saved, event.action, event.resources)
+      // An install the user allowed in this chat and that failed is tried again without another card.
+      if (answered || (event.action === "shell" && approvedBefore(event.sessionID, asking))) event.effect = "allow"
     }
     // #2000 C1 review: a fenced shell call that is asked about (it runs only once the user approves) or that a saved grant answered
     // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
     if (event.action === "shell" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT)
-      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [])
+      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [], event.resources, event.resources.filter((resource) => installsHere(resource, addons)))
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (selected !== undefined)
@@ -590,8 +602,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
   const terminalEvents = new AbortController()
   void (async () => {
-    for await (const event of context.event.subscribe({ types: ["session.tool.success", "session.tool.failed"], signal: terminalEvents.signal }))
+    for await (const event of context.event.subscribe({ types: ["session.tool.success", "session.tool.failed", "permission.asked"], signal: terminalEvents.signal }))
       {
+        // v7 BR-11: the calls stopped between the evaluate hook's look and the engine's request.
+        if (event.type === "permission.asked") { if (withdrawnCard(event.data)) void retractCard(event.data); continue }
         const call = { sessionID: event.data.sessionID, messageID: event.data.assistantMessageID, id: event.data.id }
         secrets.release(call)
         externalRead.end(call)
@@ -735,9 +749,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           }
           if (!networkNotice) attachNetFailure(event as never)
           const facts = await factsFor(event.tool)
+          // A tool of the engine asks by itself. What the user says no to there is their stop, as at an ask of the extension.
+          if (event.status === "error" && facts && facts.identity.source !== "plugin") secrets.engineDecline(event.error.error)
           // Design §4.12: one grounding sentence for a call that did not finish; the masking fallback keeps it (S6).
           const grounding = attachFailureGrounding(event as never, approvedRefusedWrites.delete(toolCallKey(event)), facts)
           const notes = grounding === undefined ? [] : [grounding]
+          if (event.tool === "shell") attachInstallOutcome(event as never, settleInstall({ sessionID: event.sessionID, messageID: event.messageID, callID: event.id }, facts && shellSucceeded(event as never, facts)))
           attachDirectoryDisplay(event as never)
           attachTerminal(event as never, displays.get(event.id))
           if (event.status === "completed" && event.tool === "read" && externalRead.file(event)) event.result = await secrets.read({ call: event, file: externalRead.file(event)!, result: event.result })

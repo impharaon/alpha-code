@@ -2,6 +2,8 @@
 //! a receipt or another use case asks for it. Only this list names them all. What they are made of is in
 //! their own files, so changing one of them changes nothing here.
 
+use codepuppy_contracts::settings::SettingsAuthority;
+
 use super::receipts::{Effects, Settle, Standing};
 use super::*;
 use crate::shell::SystemAsk;
@@ -46,7 +48,7 @@ pub(super) trait UseCase: Sized + 'static {
 pub(super) struct OwnOnly(());
 
 /// What a use case has of the host: its state and what it keeps in the windows. Of a window it sees
-/// besides which page, folder and chat it is in.
+/// besides which page, folder and chat it is in and what it showed last, and says how it looks.
 pub(super) struct Own<'a, S: UseCase> {
     state: &'a mut S,
     windows: &'a mut WindowManager,
@@ -94,6 +96,33 @@ impl<S: UseCase> Own<'_, S> {
 
     pub(super) fn chat(&self, window: WindowId) -> Option<&ChatSlot> {
         self.windows.get(&window)?.chat.as_ref()
+    }
+
+    /// What `window` showed in its last frame.
+    pub(super) fn presented(&self, window: WindowId) -> Option<&Presented> {
+        self.windows.get(&window)?.presented.as_deref()
+    }
+
+    /// Something changed that `window` alone shows.
+    pub(super) fn redraw(&mut self, window: WindowId) {
+        self.windows.redraw(window);
+    }
+
+    /// `window` shows the settings `shown`: its next edit is based on them.
+    pub(super) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
+        self.windows.settings_shown(window, shown);
+    }
+
+    /// `window` is in the other of light and dark for now; `saved` is the scheme of the settings.
+    pub(super) fn turn_scheme(&mut self, window: WindowId, saved: Option<ThemeChoice>) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.switch_scheme(saved);
+        }
+    }
+
+    /// `window` is not switched to a scheme of its own any more.
+    pub(super) fn follow_scheme(&mut self, window: WindowId) {
+        self.windows.follow_scheme(window);
     }
 
     /// Something of the chat `session` is new: the windows that are in it are drawn again.
@@ -195,10 +224,12 @@ use_cases! {
     Approvals(ApprovalHost, ApprovalsWindow, ApprovalsEffect): approvals, approvals_effect;
     Extensions(ExtensionsScope, CustomizationWindow, ExtensionsEffect): extensions, extensions_effect;
     Automation(AutomationScope, AutomationWindow, AutomationEffect): automation, automation_effect;
-    Cloud(CloudScope, (), CloudEffect): cloud, cloud_effect;
+    Cloud(CloudScope, CloudWindow, CloudEffect): cloud, cloud_effect;
     Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
     /// Changes a chat of the sidebar, or takes in how the windows were arranged.
     Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
     Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
     DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
+    System(SystemScope, SystemWindow, SystemEffect): system, system_effect;
+    Runtimes(RuntimesScope, (), RuntimesEffect): runtimes, runtimes_effect;
 }

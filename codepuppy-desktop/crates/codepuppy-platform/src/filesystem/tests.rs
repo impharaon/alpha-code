@@ -352,9 +352,12 @@ fn a_folder_is_read_whole_or_not_at_all() {
         put(&scratch, path, content);
     }
     put(&scratch, ".git/HEAD", "ref");
-    let expected = files.map(|(path, content)| (path.to_owned(), content.as_bytes().to_vec()));
+    crate::make_executable(&scratch.path().join("scripts/lib/run.sh")).unwrap();
+    let read = files.map(|(path, content)| (path.to_owned(), content.as_bytes().to_vec()));
+    let programs = if cfg!(unix) { vec![String::from("scripts/lib/run.sh")] } else { Vec::new() };
+    let expected = FolderFiles { files: BTreeMap::from(read), programs: programs.into_iter().collect() };
     // Three files, two folders, six bytes.
-    assert_eq!(read_folder(scratch.path(), 5, 6), Ok(BTreeMap::from(expected)));
+    assert_eq!(read_folder(scratch.path(), 5, 6), Ok(expected));
     assert_eq!(read_folder(scratch.path(), 4, 6), Err(PreviewReadError::TooLarge));
     assert_eq!(read_folder(scratch.path(), 5, 5), Err(PreviewReadError::TooLarge));
     assert_eq!(read_folder(&scratch.path().join("gone"), 5, 6), Err(PreviewReadError::NotFound));

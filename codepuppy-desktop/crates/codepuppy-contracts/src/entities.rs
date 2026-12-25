@@ -428,6 +428,7 @@ pub enum ComponentKind {
     Monitor,
     Lsp,
     OutputStyle,
+    Cloud,
 }
 
 digest_id! {

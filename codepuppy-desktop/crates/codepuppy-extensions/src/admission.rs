@@ -300,8 +300,7 @@ fn sha256_text(text: &str) -> Option<Sha256Digest> {
     text.strip_prefix("sha256:").and_then(|hex| Sha256Digest::parse_hex(hex).ok())
 }
 
-/// The validator's kind and the ledger's kind of a definition entry. A kind the validator has no
-/// model for (`cloud`) cannot be admitted.
+/// The validator's kind and the ledger's kind of a definition entry.
 fn entry_kind(kind: &str) -> Option<(ComponentKind, LedgerEntryKind)> {
     Some(match kind {
         "skill" => (ComponentKind::Skill, LedgerEntryKind::Skill),
@@ -313,13 +312,14 @@ fn entry_kind(kind: &str) -> Option<(ComponentKind, LedgerEntryKind)> {
         "lsp" => (ComponentKind::Lsp, LedgerEntryKind::Lsp),
         "monitor" => (ComponentKind::Monitor, LedgerEntryKind::Monitor),
         "output-style" => (ComponentKind::OutputStyle, LedgerEntryKind::OutputStyle),
+        "cloud" => (ComponentKind::Cloud, LedgerEntryKind::Cloud),
         _ => return None,
     })
 }
 
-/// The ledger's kind of a definition entry, including `cloud`, which only admission refuses.
+/// The ledger's kind of a definition entry.
 pub(crate) fn ledger_entry_kind(kind: &str) -> Option<LedgerEntryKind> {
-    entry_kind(kind).map(|(_, ledger)| ledger).or_else(|| (kind == "cloud").then_some(LedgerEntryKind::Cloud))
+    entry_kind(kind).map(|(_, ledger)| ledger)
 }
 
 /// The archive model of a definition's `tree`.

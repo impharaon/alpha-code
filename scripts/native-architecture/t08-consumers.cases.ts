@@ -109,11 +109,11 @@ test("a receipt of another corpus is refused", () => {
   })
   expect(grown).toContain("the receipt is of another definitions.json")
   expect(grown).toContain('the receipt counts {"definitions":89')
-  // An eleventh difference is a finding and no matter of the receipt alone.
+  // A tenth difference is a finding and no matter of the receipt alone.
   const another = rewritten(DEFINITIONS, (text) => {
     const value = JSON.parse(text)
     Object.assign(value.cases[0], { native: "Unreadable(entries)", why: "nobody knows" })
     return JSON.stringify(value)
   })
-  expect(another).toContain("the corpus names 11 differences of the desktop, and 10 are known")
+  expect(another).toContain("the corpus names 10 differences of the desktop, and 9 are known")
 })

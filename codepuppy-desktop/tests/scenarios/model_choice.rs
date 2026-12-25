@@ -437,8 +437,11 @@ fn an_automation_keeps_the_model_that_was_the_default_as_it_was_made() {
         host.automation_action(id_of(rt), AutomationAction::RunNow(id.clone())).unwrap();
         let of = |host: &DesktopHost| runs_of(host).into_iter().find(|run| run.automation == *id && run.was_sent);
         until(rt, "the run", |_| of(&host).is_some_and(|run| run.phase.is_sent()));
-        let session = of(&host).unwrap().staged.session_id;
-        let state = world.engine.state();
+        let run = of(&host).unwrap();
+        // The next one begins once this one has ended.
+        host.automation_action(id_of(rt), AutomationAction::CancelRun(run.run_id)).unwrap();
+        until(rt, "its end", |_| of(&host).is_some_and(|run| run.phase.is_terminal()));
+        let (session, state) = (run.staged.session_id, world.engine.state());
         assert_eq!(state.served.iter().filter(|line| line.ends_with(&format!("{session}/model"))).count(), 0);
         state.chats[session.as_str()].model.clone()
     };

@@ -334,6 +334,31 @@ impl HostCore {
         Ok(self.submit(Job::on(LaneName::Prompt, check).asked_in(window).within(&[Scope::Account]))?)
     }
 
+    /// Looks for the commands nobody knows the outcome of whose chat has something new. One that is not found is as
+    /// unknown as before: the user asks for the check that settles that.
+    pub(in crate::application) fn look_for_lost(&mut self) {
+        let Some(prompts) = self.server.prompts().cloned() else { return };
+        for message_id in self.conversation.session.take_lost() {
+            let Some(record) = self.conversation.snapshot().submissions.get(&message_id) else { continue };
+            let (submission, command) = (record.submission.clone(), record.command.clone());
+            let prompts = Arc::clone(&prompts);
+            let look = move || -> Settle<ConversationScope> {
+                let found = codepuppy_session::probe_submission(prompts.as_ref(), &submission, command.as_ref());
+                Box::new(move |own, standing, effects| {
+                    if standing.is_current()
+                        && found == ReconcileOutcome::Accepted
+                        && own.session.settle_reconcile_probe(&message_id, found).is_ok()
+                    {
+                        effects.look_again(ConversationEffect::Admitted);
+                    }
+                    None
+                })
+            };
+            // The next news of the chat asks again.
+            self.submit(Job::on(LaneName::Prompt, look).within(&[Scope::Account])).ok();
+        }
+    }
+
     /// Only the window a prompt was sent from can look for it. Once `window` closed, a prompt whose
     /// outcome is unknown keeps no engine any more.
     pub(in crate::application) fn give_up_unconfirmed(&self, window: WindowId) {

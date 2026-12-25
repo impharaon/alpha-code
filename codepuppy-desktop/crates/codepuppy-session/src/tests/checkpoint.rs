@@ -100,6 +100,77 @@ fn the_text_of_an_edited_message_is_in_the_composer_once_the_engine_took_the_cha
     assert_eq!(sessions.edit_message(&first, &mid("msg_3")), Some(revert));
 }
 
+fn answered(sessions: &mut SessionService, result: Result<(), ControlFailure>) {
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result }).unwrap();
+}
+
+/// The composer of `key` holds the text of the message `edited`, as the engine took the chat back to it.
+fn edits(sessions: &mut SessionService, key: &DraftKey, seq: u64, edited: &str) {
+    assert!(sessions.edit_message(key, &mid(edited)).is_some());
+    answered(sessions, Ok(()));
+    event(sessions, seq, moved(Some(edited)));
+}
+
+fn types(sessions: &mut SessionService, key: &DraftKey, text: &str) {
+    sessions.apply(Command::EditDraft { key: key.clone(), text: text.to_owned() }).unwrap();
+}
+
+/// What was in the composer waits while an old message is edited in its place.
+#[test]
+fn an_edit_that_is_taken_back_leaves_the_composer_as_it_was() {
+    let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let had = (String::from("half a thought"), 1);
+    // Nothing was made of the text of the message, also when another one was edited in between.
+    for path in [&["msg_3"][..], &["msg_3", "msg_1"][..]] {
+        let mut sessions = begin(None);
+        compose(&mut sessions, &first);
+        for (seq, message) in (11..).zip(path) {
+            edits(&mut sessions, &first, seq, message);
+        }
+        assert_eq!(draft(&sessions, &first).1, 0);
+        // The way back is there in every window of the chat.
+        assert!(sessions.undo_edit(&second).is_some());
+        answered(&mut sessions, Ok(()));
+        assert_eq!((draft(&sessions, &first), draft(&sessions, &second)), (had.clone(), (String::new(), 0)));
+        event(&mut sessions, 20, moved(None));
+        assert_eq!(draft(&sessions, &first), had, "once");
+    }
+
+    // An empty composer is empty again, and what was written meanwhile is behind what was there.
+    let mut sessions = begin(None);
+    edits(&mut sessions, &first, 11, "msg_3");
+    sessions.undo_edit(&first);
+    answered(&mut sessions, Ok(()));
+    assert_eq!(draft(&sessions, &first), (String::new(), 0));
+    compose(&mut sessions, &first);
+    edits(&mut sessions, &first, 12, "msg_3");
+    types(&mut sessions, &first, "第二个问题, better");
+    sessions.undo_edit(&first);
+    answered(&mut sessions, Ok(()));
+    assert_eq!(draft(&sessions, &first), (String::from("half a thought\n\n第二个问题, better"), 1));
+}
+
+/// Nobody heard what became of taking it back: the chat says it. One the engine refused is still edited.
+#[test]
+fn an_edit_is_over_once_the_chat_is_at_its_end_again() {
+    let key = key(1, Some("ses_1"));
+    let mut sessions = begin(None);
+    compose(&mut sessions, &key);
+    edits(&mut sessions, &key, 11, "msg_3");
+    let edited = (String::from("第二个问题"), 0);
+    for (failure, seq) in [(ControlFailure::Refused, 12), (ControlFailure::EngineOffline, 13)] {
+        assert!(sessions.undo_edit(&key).is_some());
+        answered(&mut sessions, Err(failure));
+        event(&mut sessions, seq, moved(Some("msg_3")));
+        assert_eq!(draft(&sessions, &key), edited, "{failure}");
+    }
+    assert!(sessions.undo_edit(&key).is_some());
+    answered(&mut sessions, Err(ControlFailure::Unconfirmed));
+    assert_eq!(draft(&sessions, &key), edited);
+    event(&mut sessions, 14, moved(None));
+    assert_eq!(draft(&sessions, &key), (String::from("half a thought"), 1));
+}
+
 /// The answer to an edit counts for the composer as it was when the edit was asked for. What was typed or
 /// attached since stays, and the old message can be asked for again.
 #[test]

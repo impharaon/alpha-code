@@ -719,6 +719,7 @@ impl HostCore {
     /// blind.
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         self.follow_started_chats();
+        self.look_for_lost();
         let effects = self.conversation.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)

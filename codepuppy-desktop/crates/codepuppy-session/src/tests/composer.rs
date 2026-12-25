@@ -341,43 +341,45 @@ fn on_its_way(chat: &DraftKey, text: &str) -> (SessionService, MessageId) {
     (sessions, message)
 }
 
-/// The engine takes no id with a command. The message it makes proves that it went out, however long its answer
-/// takes, and one whose answer is lost is found in the chat behind what that had before.
+/// The engine takes no id with a command, and a chat gets messages from others too: a subagent that is done, another
+/// command. None of them says that this one went out. Its answer does, and one without an answer is looked for.
 #[test]
-fn the_message_a_command_makes_settles_it() {
+fn only_its_answer_says_what_became_of_a_command() {
     let chat = key(1, Some("ses_1"));
     let echo = |id: &str| TimelineEvent::MessageStarted { message_id: mid(id), role: MessageRole::User, turn_id: None };
     let user = |id: &str| message(id, MessageRole::User, Vec::new());
-    let ours = "msg_00000000abcd_0000000000000001_000000000001";
+    let read = |sessions: &mut SessionService, ids: &[&str]| {
+        let snapshot = history(1, 1, ids.iter().map(|id| user(id)).collect(), HistoryExecution::Idle);
+        sessions.apply_history(session("ses_1"), snapshot).unwrap();
+    };
     let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
     assert_eq!(sessions.snapshot().call_in(&session("ses_1")).map(|call| &call.submission.message_id), Some(&sent));
-    let before = history(1, 1, vec![user("msg_old")], HistoryExecution::Idle);
-    sessions.apply_history(session("ses_1"), before).unwrap();
-    for id in ["msg_old", ours] {
-        sessions.apply_live_event(session("ses_1"), live(1, 2, echo(id)));
-        assert!(sessions.snapshot().call_in(&session("ses_1")).is_some(), "{id} is not of the command");
-    }
-    sessions.apply_live_event(session("ses_1"), live(1, 3, echo("msg_run")));
-    assert!(sessions.snapshot().submissions.is_empty() && !sessions.snapshot().drafts.contains_key(&chat));
-    let late = sessions.settle_prompt_submission(&sent, ambiguous(AmbiguousCause::Transport).into());
-    assert!(matches!(late, Ok(SubmitOutcome::Admitted { .. })), "{late:?}");
+    read(&mut sessions, &["msg_old"]);
+    sessions.apply_live_event(session("ses_1"), live(1, 2, echo("msg_notice")));
+    assert!(sessions.snapshot().call_in(&session("ses_1")).is_some(), "it is still on its way");
+    assert_eq!(sessions.take_lost(), []);
+    let outcome = sessions.settle_prompt_submission(&sent, definite(DefiniteSendError::InvalidRequest).into());
+    assert!(matches!(outcome, Ok(SubmitOutcome::Rejected { .. })), "{outcome:?}");
+    assert_eq!(sessions.snapshot().drafts[&chat].text, "/deploy now", "it is there to be sent again");
 
-    for (messages, is_found) in
-        [(vec!["msg_old"], false), (vec!["msg_old", ours], false), (vec!["msg_old", ours, "msg_run"], true)]
-    {
-        let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
-        let command =
-            SentCommand { name: String::from("deploy"), messages: ["msg_old".to_owned()].into(), ..Default::default() };
-        let receipt = PromptReceipt {
-            probed: Some(ReconcileOutcome::StillUnknown),
-            command: Some(command),
-            ..ambiguous(AmbiguousCause::Transport).into()
-        };
-        sessions.settle_prompt_submission(&sent, receipt).unwrap();
-        let snapshot = history(1, 1, messages.iter().map(|id| user(id)).collect(), HistoryExecution::Idle);
-        sessions.apply_history(session("ses_1"), snapshot).unwrap();
-        assert_eq!(sessions.snapshot().submissions.is_empty(), is_found, "{messages:?}");
-    }
+    let (mut sessions, sent) = on_its_way(&chat, "/deploy now");
+    let command = SentCommand { name: String::from("deploy"), ..SentCommand::default() };
+    let unheard = PromptReceipt {
+        probed: Some(ReconcileOutcome::StillUnknown),
+        command: Some(command),
+        ..ambiguous(AmbiguousCause::Transport).into()
+    };
+    sessions.settle_prompt_submission(&sent, unheard).unwrap();
+    assert_eq!(sessions.take_lost(), []);
+    read(&mut sessions, &["msg_old"]);
+    assert_eq!((sessions.take_lost(), sessions.take_lost()), (vec![sent.clone()], Vec::new()), "asked for once");
+    sessions.apply_live_event(session("ses_2"), live(1, 2, echo("msg_run")));
+    assert_eq!(sessions.take_lost(), [], "another chat says nothing about it");
+    sessions.apply_live_event(session("ses_1"), live(1, 2, echo("msg_run")));
+    assert_eq!(sessions.take_lost(), [sent.clone()]);
+    assert_eq!(sessions.snapshot().unsettled().count(), 1, "until it is found");
+    sessions.settle_reconcile_probe(&sent, ReconcileOutcome::Accepted).unwrap();
+    assert!(sessions.snapshot().submissions.is_empty() && !sessions.snapshot().drafts.contains_key(&chat));
 }
 
 /// What a command made is what the user sent as that command. What the chat had before it, what another chat has

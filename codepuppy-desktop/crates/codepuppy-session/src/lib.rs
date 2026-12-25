@@ -103,6 +103,26 @@ impl Draft {
         self.mentions.push(mention);
     }
 
+    /// What was written before goes before what is here, once.
+    pub(crate) fn put_before(
+        &mut self,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        mentions: Vec<composer::Mention>,
+    ) {
+        if self.text.trim().is_empty() {
+            self.text = text;
+        } else if !self.text.starts_with(&text) && !self.text.ends_with(&text) {
+            self.text = format!("{text}\n\n{}", self.text);
+        }
+        for file in attachments {
+            if !self.attachments.iter().any(|kept| kept.url == file.url) {
+                self.attachments.push(file);
+            }
+        }
+        mentions.into_iter().for_each(|mention| self.mention(mention));
+    }
+
     /// The attachments as submission file parts, in draft order.
     pub fn parts(&self) -> Vec<PromptPartSnapshotV1> {
         self.attachments

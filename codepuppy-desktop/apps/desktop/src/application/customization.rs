@@ -124,6 +124,8 @@ pub struct CustomizationWindow {
     /// What the window searches for.
     search: String,
     dialog: Option<PageDialog>,
+    /// How many dialogs were opened so far. An answer is for the one its press was made in.
+    opened: u64,
     /// What the window typed for the options of the package that is shown and has not saved, by option.
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
@@ -147,7 +149,7 @@ impl WindowPart for CustomizationWindow {
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
-            (self.dialog, self.option_drafts) = (left.dialog, left.option_drafts);
+            (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
             self.builtin_text = left.builtin_text;
         }
     }
@@ -191,6 +193,23 @@ impl CustomizationWindow {
 
     pub fn search(&self) -> &str {
         &self.search
+    }
+
+    fn open(&mut self, dialog: PageDialog) {
+        self.dialog = Some(dialog);
+        self.opened += 1;
+    }
+
+    /// The dialog that is open, for [`Self::close`]. `None` when none is.
+    fn open_one(&self) -> Option<u64> {
+        self.dialog.map(|_| self.opened)
+    }
+
+    /// Closes the dialog `one`, unless it is no longer the one that is open.
+    fn close(&mut self, one: Option<u64>) {
+        if one == self.open_one() {
+            self.dialog = None;
+        }
     }
 
     /// Shows `shown`. What was typed for the options of another package is gone.
@@ -1230,8 +1249,8 @@ impl HostCore {
     /// has it.
     fn save_options(&mut self, press: Press, item: ItemRef) -> Result<Job<ExtensionsScope>, HostError> {
         let window = press.window;
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.parts.extensions().option_drafts.clone();
+        let page = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.parts.extensions();
+        let (dialog, typed) = (page.open_one(), page.option_drafts.clone());
         let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
@@ -1241,7 +1260,7 @@ impl HostCore {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
                 if page.option_drafts.is_empty() {
-                    page.dialog = None;
+                    page.close(dialog);
                 }
             }
             Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
@@ -1249,7 +1268,7 @@ impl HostCore {
     }
 
     /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
-    /// has it.
+    /// has it, and longer when something else was typed there since.
     fn change_builtin(&mut self, press: Press, change: BuiltinChange) -> Job<ExtensionsScope> {
         let said = match change {
             BuiltinChange::Defaults => Message::CustomizationBuiltinRestored,
@@ -1257,10 +1276,13 @@ impl HostCore {
         };
         let edit = customization_binding::builtin_edit(change);
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.edit_builtin(&edit, clock.now_utc());
-        let asked = |dialog: &PageDialog| !matches!(dialog, PageDialog::Options | PageDialog::Import);
+        let page = self.windows.get(&press.window).map(|state| state.parts.extensions());
+        let asked = page.map(|page| (page.open_one(), page.builtin_text.clone()));
         self.extensions.step(press, save, move |own, (), _| {
-            if let Some(page) = own.window(press.window) {
-                page.dialog = page.dialog.filter(|open| !asked(open));
+            if let (Some(page), Some((dialog, typed))) = (own.window(press.window), asked)
+                && page.builtin_text == typed
+            {
+                page.close(dialog);
             }
             Step::Ends(Some(Said::new(ToastLook::Success, said)))
         })
@@ -1271,7 +1293,8 @@ impl HostCore {
     fn import_file(&mut self, press: Press) -> Result<Job<ExtensionsScope>, HostError> {
         let window = press.window;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.parts.extensions().import_input.clone();
+        let page = state.parts.extensions();
+        let (dialog, typed) = (page.open_one(), page.import_input.clone());
         let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
         let path = Path::new(folder).join(typed.trim());
         if !path.is_absolute() {
@@ -1289,7 +1312,7 @@ impl HostCore {
             }));
             if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
                 page.import_input.clear();
-                page.dialog = page.dialog.filter(|open| *open != PageDialog::Import);
+                page.close(dialog);
             }
             Step::GoesOn
         }))
@@ -1397,7 +1420,7 @@ impl DesktopHost {
             CustomizationAction::ShowTab(tab) => page.tab = tab,
             CustomizationAction::ClearSearch => page.search.clear(),
             CustomizationAction::Open(dialog) => {
-                page.dialog = Some(dialog);
+                page.open(dialog);
                 if let PageDialog::Rewrite(at) = dialog {
                     let own = customization_binding::builtin(&core.extensions.view.builtin).into_iter().nth(at);
                     core.type_builtin(window, own.and_then(|own| own.text).unwrap_or_default());
@@ -1412,7 +1435,7 @@ impl DesktopHost {
                 if page.selected() != Some(&item) {
                     page.show(Shown::Package(item));
                 }
-                page.dialog = Some(PageDialog::Options);
+                page.open(PageDialog::Options);
             }
             CustomizationAction::CloseDialog => {
                 page.dialog = None;
@@ -4297,6 +4320,73 @@ mod tests {
         press(&mut rt, "customization/builtin-defaults:confirm");
         assert_eq!(says(&rt, "agent:plan"), Some(Message::CustomizationAgentPlan.into()));
         assert_eq!(desk.launcher.loads.lock().unwrap().last(), Some(&json!({})));
+    }
+
+    /// What is saved is what the dialog said as it was pressed. What is typed since stays in it, and so does a
+    /// dialog that was opened since, whatever it is for.
+    #[test]
+    fn a_late_answer_closes_only_the_dialog_it_is_for() {
+        let desk = Desk::new("late-answer");
+        let mut offer = Offer::connector(false);
+        let folder =
+            json!({ "type": "string", "title": "Folder", "description": "", "required": false, "sensitive": false });
+        offer.definition["options"] = json!({ "a_folder": folder });
+        let item = ItemRef { id: offer.key().id, scope: offer.key().scope };
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let act = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(window, action).unwrap();
+        // While the change waits, what the user does meanwhile, and then its answer.
+        let answered_after = |rt: &mut Runtime<WindowShell>, change, meanwhile: &dyn Fn(&Runtime<WindowShell>)| {
+            let release = host(rt).core.borrow_mut().hold_lane(LaneName::Host);
+            act(rt, change);
+            meanwhile(rt);
+            release.send(()).unwrap();
+            settle(rt);
+            assert_eq!(error(rt), None);
+        };
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        act(&rt, CustomizationAction::Install(item.clone()));
+        settle(&mut rt);
+
+        let review = "customization/builtin/command:review:menu";
+        let text = |rt: &Runtime<WindowShell>| Some(page(rt).component::<TextArea>(BUILTIN_TEXT_KEY)?.value.clone());
+        let saves = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let props = core.customization_props(window, core.windows.get(&window).unwrap());
+            feature_customization::intent_action(&props, UiIntent::Command("customization.builtin.save")).unwrap()
+        };
+        press(&mut rt, "app/customize-skills");
+        choose_in(&mut rt, review, Message::CustomizationRewrite);
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "先看接口");
+        let change = saves(&rt);
+        answered_after(&mut rt, change, &|rt| {
+            assert!(host(rt).handle_ime(window, &Ime::Commit(String::from("再看测试")), Some(BUILTIN_TEXT_KEY)));
+        });
+        assert_eq!(text(&rt).as_deref(), Some("先看接口再看测试"), "it was not saved yet");
+        press(&mut rt, "customization/builtin-cancel");
+        choose_in(&mut rt, review, Message::CustomizationRewriteAgain);
+        assert_eq!(text(&rt).as_deref(), Some("先看接口"));
+
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "和测试");
+        let change = saves(&rt);
+        answered_after(&mut rt, change, &|rt| {
+            act(rt, CustomizationAction::CloseDialog);
+            act(rt, CustomizationAction::Open(PageDialog::Defaults));
+        });
+        assert!(page(&rt).find("customization/builtin-defaults").is_some(), "nobody answered it");
+        act(&rt, CustomizationAction::CloseDialog);
+
+        act(&rt, CustomizationAction::OpenOptions(item.clone()));
+        settle(&mut rt);
+        type_text(&mut rt, option_input(0), "/tmp");
+        answered_after(&mut rt, CustomizationAction::SaveOptions(item), &|rt| {
+            act(rt, CustomizationAction::CloseDialog);
+            act(rt, CustomizationAction::Open(PageDialog::Import));
+        });
+        assert!(page(&rt).find(IMPORT_INPUT_KEY).is_some(), "the path was not typed yet");
     }
 
     #[test]

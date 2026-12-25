@@ -533,7 +533,7 @@ fn secrets_are_parted_into_redacted_non_serializable_type_and_env_refs_stay_refe
     ));
     let db_secrets: BTreeSet<&str> = local_db.secrets.iter().map(|s| s.value.expose_secret()).collect();
     assert!(db_secrets.contains("CANARY_CLAUDE_ARG_TOKEN_005"));
-    assert!(db_secrets.contains("postgres://app:CANARY_CLAUDE_DB_PASS_006@localhost:5432/sample"));
+    assert!(db_secrets.contains("CANARY_CLAUDE_DB_PASS_006"));
     assert!(local_db.env_references.contains(&EnvReference { name: String::from("DB_MODE"), has_default: false }));
 
     // Codex `openai_docs`: `bearer_token_env_var` and `env_http_headers` stay references; `http_headers` literal parted.
@@ -1177,4 +1177,165 @@ fn counterexample_a_dropped_entry_turns_red() {
             Err(DroppedEntry { tool, scope, kind, name: name.to_owned() })
         );
     }
+}
+
+// ── Parity: same server, agent and command by path and by import ─────────────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParityMismatch {
+    Definition { label: String, field: &'static str },
+    Files { label: String },
+    Secrets { label: String },
+}
+
+fn check_same_package_and_keys(
+    label: &str,
+    by_path: &crate::conversion::local::ConvertedLocal,
+    by_import: &ImportableItem,
+) -> Result<(), ParityMismatch> {
+    for field in [
+        "schema",
+        "ownership",
+        "requires",
+        "risk",
+        "provider",
+        "materialization",
+        "tree",
+        "treeDigest",
+        "entries",
+        "secrets",
+        "options",
+        "defaults",
+        "diagnostics",
+    ] {
+        if canonical_json(&by_path.plugin.definition[field]) != canonical_json(&by_import.plugin.definition[field]) {
+            return Err(ParityMismatch::Definition { label: label.to_owned(), field });
+        }
+    }
+    if by_path.plugin.files != by_import.plugin.files {
+        return Err(ParityMismatch::Files { label: label.to_owned() });
+    }
+    if by_path.secrets != by_import.secrets {
+        return Err(ParityMismatch::Secrets { label: label.to_owned() });
+    }
+    Ok(())
+}
+
+#[test]
+fn same_server_agent_and_command_by_path_and_by_import_give_same_package_and_keys() {
+    use crate::conversion::local::{CommandSyntax, LocalFile, convert_with_secrets};
+
+    let report = scan(&fixture_scan_input());
+
+    // 1. Claude stdio MCP server (`github` from `~/.claude.json`, with env literal, env ref, env fallback).
+    let claude_root: Value = serde_json::from_slice(CLAUDE_USER_JSON).unwrap();
+    let single_gh = json!({ "mcpServers": { "github": claude_root["mcpServers"]["github"] } });
+    let gh_by_path = convert_with_secrets("/home/example/.claude.json", LocalFile::Servers(single_gh)).unwrap();
+    let gh_by_import = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "github",
+    ));
+    assert_eq!(check_same_package_and_keys("claude-server:github", &gh_by_path, gh_by_import), Ok(()));
+
+    // 2. Claude remote HTTP + OAuth server (`docs-remote` from `~/.claude.json`).
+    let single_docs = json!({ "mcpServers": { "docs-remote": claude_root["mcpServers"]["docs-remote"] } });
+    let docs_by_path = convert_with_secrets("/home/example/.claude.json", LocalFile::Servers(single_docs)).unwrap();
+    let docs_by_import = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "docs-remote",
+    ));
+    assert_eq!(check_same_package_and_keys("claude-server:docs-remote", &docs_by_path, docs_by_import), Ok(()));
+
+    // 3. Codex remote MCP server (`openai_docs` from `~/.codex/config.toml`, written as the JSON document).
+    let codex_table: toml::Table = toml::from_str(std::str::from_utf8(CODEX_CONFIG_TOML).unwrap()).unwrap();
+    let codex_docs_json = toml_to_json(&codex_table["mcp_servers"]["openai_docs"]);
+    let single_codex = json!({ "mcp_servers": { "openai_docs": codex_docs_json } });
+    let codex_by_path =
+        convert_with_secrets("/home/example/.codex/config.toml", LocalFile::Servers(single_codex)).unwrap();
+    let codex_by_import = expect_importable(find_entry(
+        &report,
+        ForeignTool::Codex,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "openai_docs",
+    ));
+    assert_eq!(check_same_package_and_keys("codex-server:openai_docs", &codex_by_path, codex_by_import), Ok(()));
+
+    // 4. Claude agent (`code-reviewer.md`).
+    let agent_by_path = convert_with_secrets(
+        "/home/example/.claude/agents/code-reviewer.md",
+        LocalFile::Agent(CLAUDE_AGENT_REVIEWER_MD.to_vec()),
+    )
+    .unwrap();
+    let agent_by_import = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::Agent,
+        "code-reviewer",
+    ));
+    assert_eq!(check_same_package_and_keys("claude-agent:code-reviewer", &agent_by_path, agent_by_import), Ok(()));
+    assert_eq!(agent_by_path.plugin.definition["name"], agent_by_import.plugin.definition["name"]);
+
+    // 5. Claude nested command (`release/deploy.md`) and Codex prompt (`review.md`).
+    let cmd_by_path = convert_with_secrets(
+        &format!("{OPEN_PROJECT}/.claude/commands/release/deploy.md"),
+        LocalFile::Command {
+            content: CLAUDE_COMMAND_DEPLOY_MD.to_vec(),
+            syntax: CommandSyntax::Claude,
+            relative_path: Some(String::from("release/deploy.md")),
+        },
+    )
+    .unwrap();
+    let cmd_by_import = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::Project,
+        ForeignKind::Command,
+        "release/deploy",
+    ));
+    assert_eq!(check_same_package_and_keys("claude-command:release/deploy", &cmd_by_path, cmd_by_import), Ok(()));
+    assert_eq!(cmd_by_path.plugin.definition["name"], cmd_by_import.plugin.definition["name"]);
+
+    let prompt_by_path = convert_with_secrets(
+        "/home/example/.codex/prompts/review.md",
+        LocalFile::Command {
+            content: CODEX_PROMPT_REVIEW_MD.to_vec(),
+            syntax: CommandSyntax::Codex,
+            relative_path: None,
+        },
+    )
+    .unwrap();
+    let prompt_by_import =
+        expect_importable(find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::Command, "review"));
+    assert_eq!(check_same_package_and_keys("codex-command:review", &prompt_by_path, prompt_by_import), Ok(()));
+    assert_eq!(prompt_by_path.plugin.definition["name"], prompt_by_import.plugin.definition["name"]);
+
+    // Counterexamples: mutating either path's package definition, files, or keys turns red immediately.
+    let mut diverged_entry = gh_by_import.clone();
+    diverged_entry.plugin.definition["entries"][0]["transport"] = json!("http");
+    assert_eq!(
+        check_same_package_and_keys("claude-server:github", &gh_by_path, &diverged_entry),
+        Err(ParityMismatch::Definition { label: String::from("claude-server:github"), field: "entries" })
+    );
+
+    let mut diverged_keys = gh_by_import.clone();
+    diverged_keys.secrets.pop();
+    assert_eq!(
+        check_same_package_and_keys("claude-server:github", &gh_by_path, &diverged_keys),
+        Err(ParityMismatch::Secrets { label: String::from("claude-server:github") })
+    );
+
+    let mut diverged_file = cmd_by_import.clone();
+    diverged_file.plugin.files.get_mut("commands/release/deploy.md").unwrap().push(b' ');
+    assert_eq!(
+        check_same_package_and_keys("claude-command:release/deploy", &cmd_by_path, &diverged_file),
+        Err(ParityMismatch::Files { label: String::from("claude-command:release/deploy") })
+    );
 }

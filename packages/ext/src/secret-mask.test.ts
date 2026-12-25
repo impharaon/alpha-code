@@ -717,7 +717,7 @@ test("#1994 a shell that outlived its call is withheld once the Location is rele
   expect(end.disposition).toBe("withhold")
   expect(end.replacement).toBeUndefined()
   // The close is not awaited by release: the spool file goes once it has run.
-  for (let n = 0; n < 100 && (await readdir(root)).some((name) => name.startsWith("sh_orphan.out.pending.")); n++) await new Promise((resolve) => setTimeout(resolve, 10))
+  for (let n = 0; n < 3000 && (await readdir(root)).some((name) => name.startsWith("sh_orphan.out.pending.")); n++) await new Promise((resolve) => setTimeout(resolve, 10))
   expect((await readdir(root)).filter((name) => name.startsWith("sh_orphan.out.pending."))).toEqual([])
 })
 

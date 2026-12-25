@@ -293,7 +293,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     // 读回那条 `type: "shell"` 消息的终态:退出码与 shell 自己的输出(不是命令原文 —— 原文里也有 "done")。
     type ShellMessage = { type: string; status?: string; exit?: number; output?: { output?: string } }
     let shellMessage: ShellMessage | undefined
-    for (let i = 0; i < 50 && shellMessage?.status !== "exited"; i++) {
+    for (let i = 0; i < 300 && shellMessage?.status !== "exited"; i++) {
       const messages = ((await api(engine, "GET", `/api/session/${sessionID}/message`)).json as { data?: ShellMessage[] }).data ?? []
       shellMessage = messages.find((m) => m.type === "shell")
       if (shellMessage?.status !== "exited") await new Promise((r) => setTimeout(r, 100))

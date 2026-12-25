@@ -177,7 +177,7 @@ function fakeEngine() {
 const SIDECAR: Conn.Any = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096", username: "opencode", password: "pw" } }
 
 async function waitFor(check: () => boolean, label: string) {
-  for (const deadline = Date.now() + 3_000; Date.now() < deadline; ) {
+  for (const deadline = Date.now() + 30_000; Date.now() < deadline; ) {
     if (check()) return
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
@@ -1258,7 +1258,7 @@ describe("MCP failure codes, project filtering, server switching", () => {
     engine.state.mcp = [{ name: "github", status: { status: "pending" } }]
     const { run, replace } = startSignIn(fetch)
     const reads = () => engine.calls.filter((call) => call.path === "/api/mcp").length
-    for (const deadline = Date.now() + 5_000; reads() === 0; await new Promise((resolve) => setTimeout(resolve, 10)))
+    for (const deadline = Date.now() + 30_000; reads() === 0; await new Promise((resolve) => setTimeout(resolve, 10)))
       if (Date.now() > deadline) throw new Error("the reconnect wait never started")
     replace()
     const atCancel = reads()

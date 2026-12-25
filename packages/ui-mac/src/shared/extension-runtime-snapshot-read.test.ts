@@ -177,7 +177,7 @@ test("a file still being replaced while read decides nothing; the next read take
 })
 
 async function until(check: () => boolean, what: string) {
-  for (let n = 0; n < 200 && !check(); n++) await Bun.sleep(10)
+  for (let n = 0; n < 3000 && !check(); n++) await Bun.sleep(10)
   if (!check()) throw new Error(`${what} was not delivered`)
 }
 

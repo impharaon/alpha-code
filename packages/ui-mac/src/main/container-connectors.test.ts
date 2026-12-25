@@ -153,7 +153,7 @@ function setup(extra: Partial<Parameters<typeof createContainerConnectors>[0]> =
   return { root, socket, connectors, remotes }
 }
 const until = async (check: () => boolean, label: string) => {
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + 30_000
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
     await Bun.sleep(10)

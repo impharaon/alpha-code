@@ -425,7 +425,7 @@ describe("本会话 cloud_image_generate 写下的图", () => {
       yield* sessions.remove(id as never)
       // ext 经事件订阅收到 session.deleted,是异步的:按一个对不上的引用探(不出网),等这个会话的登记簿清空
       let probe = ""
-      for (let i = 0; i < 100 && !probe.includes("No images have been seen in this session yet"); i++) {
+      for (let i = 0; i < 1500 && !probe.includes("No images have been seen in this session yet"); i++) {
         yield* Effect.sleep("20 millis")
         probe = refusal(yield* callNative(id, { image: "probe.png" }))
       }

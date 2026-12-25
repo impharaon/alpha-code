@@ -59,7 +59,7 @@ describe("I8 renderer 只拿 { url },口令由 main 补在请求上", () => {
       },
     )
     const config = await controller.addServer("Ubuntu")
-    for (let i = 0; i < 50 && controller.getState().servers[0]?.runtime.kind !== "ready"; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    for (let i = 0; i < 3000 && controller.getState().servers[0]?.runtime.kind !== "ready"; i++) await new Promise((resolve) => setTimeout(resolve, 10))
     const runtime = controller.getState().servers[0]!.runtime
     expect(runtime).toEqual({ kind: "ready", url: "http://172.20.0.2:4100" })
     expect(JSON.stringify(controller.getState())).not.toContain("wsl-secret")

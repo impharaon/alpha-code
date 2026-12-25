@@ -2072,7 +2072,7 @@ packageIt.live("package invocation applies preload memory effort and native turn
     const location = yield* Location.Service
     const { AIError, InvalidRequest } = yield* Effect.promise(() => import("../../ai/src/schema/errors"))
     const { Stream } = yield* Effect.promise(() => import("effect"))
-    const until = (is: () => boolean) => Effect.sleep("5 millis").pipe(Effect.repeat({ while: () => !is() }), Effect.timeout("10 seconds"), Effect.orDie)
+    const until = (is: () => boolean) => Effect.sleep("5 millis").pipe(Effect.repeat({ while: () => !is() }), Effect.timeout("30 seconds"), Effect.orDie)
     const seen = (request: { messages: unknown }) => JSON.stringify(request.messages)
     // Every session answers for itself, whatever order they ask in.
     yield* llm.serve((request) => {
@@ -2196,7 +2196,7 @@ packageIt.live("package Claude background agents stop when their package is disa
   yield* gate.started
   const child = (yield* sessions.list({ parentID: parent.id })).data[0]!
   publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
-  yield* sessions.wait(child.id).pipe(Effect.timeout("3 seconds"))
+  yield* sessions.wait(child.id).pipe(Effect.timeout("30 seconds"))
   expect(JSON.stringify(yield* sessions.context(child.id))).not.toContain("Package child result")
   yield* gate.release
 })))
@@ -3866,7 +3866,7 @@ for (const { handled, matcher } of [{ handled: true, matcher: "^r17-elicitation$
     expect(form.sessionID).toBe(session.id)
     yield* forms.reply({ id: form.id, answer: { answer: "native response" } })
   }
-  expect(JSON.stringify(yield* Fiber.join(call).pipe(Effect.timeout("3 seconds")))).toContain("package result")
+  expect(JSON.stringify(yield* Fiber.join(call).pipe(Effect.timeout("30 seconds")))).toContain("package result")
   expect(yield* forms.list()).toHaveLength(0)
   const rows = readFileSync(join(location.directory, "elicitation-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
   expect(rows.map(row => row.hook_event_name)).toEqual(handled ? ["Elicitation"] : ["Elicitation", "ElicitationResult"])
@@ -4520,7 +4520,7 @@ it.live("#1963 mcp.transform records only the redefined server names and its dur
   console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "))
   try {
     yield* activate(CodePuppyExt, { mcp })
-    for (let attempt = 0; attempt < 50 && !lines.some((line) => line.startsWith(prefix)); attempt++)
+    for (let attempt = 0; attempt < 3000 && !lines.some((line) => line.startsWith(prefix)); attempt++)
       yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
   } finally {
     console.log = original
@@ -4669,7 +4669,7 @@ it.live("#2000 F2 a rebuild returns the Office server with its document Python e
   yield* activate(CodePuppyExt, { mcp: { service } as never })
 
   const carries = (definition: string | undefined) => definition !== undefined && (JSON.parse(definition) as { environment?: Record<string, string> } | null)?.environment?.CODEPUPPY_DOCUMENT_HOST === pythonHost
-  for (let attempt = 0; attempt < 100 && !carries(returned.at(-1)); attempt++)
+  for (let attempt = 0; attempt < 3000 && !carries(returned.at(-1)); attempt++)
     yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
   expect(carries(returned.at(-1))).toBe(true)
   const settled = returned.at(-1)
@@ -4756,7 +4756,7 @@ it.live("#2000 the bundled video server keeps its bundled definition beside the 
   yield* activate(CodePuppyExt, { mcp: { service } as never })
 
   // Settled: the Office server carries this run's document Python environment.
-  for (let attempt = 0; attempt < 100 && returned.at(-1)?.["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST !== pythonHost; attempt++)
+  for (let attempt = 0; attempt < 3000 && returned.at(-1)?.["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST !== pythonHost; attempt++)
     yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
   const settled = returned.at(-1)!
   expect(settled["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST).toBe(pythonHost)

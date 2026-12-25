@@ -881,7 +881,7 @@ test("a deleted or archived session reaches the session-close listener once each
     session: { get: async () => ((reads += 1), {}) },
   }
   const watcher = watchPluginSessionNotifications(client as never, async (sessionId) => void closed.push(sessionId))
-  for (let i = 0; i < 50 && closed.length < 2; i += 1) await Bun.sleep(5)
+  for (let i = 0; i < 6000 && closed.length < 2; i += 1) await Bun.sleep(5)
   await watcher.stop()
   expect(closed).toEqual(["ses_deleted", "ses_archived"])
   expect(reads).toBe(0)

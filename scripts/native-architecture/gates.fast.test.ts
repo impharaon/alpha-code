@@ -1464,7 +1464,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real convers
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
-}, 20_000)
+})
 
 test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real bindings only pass verdicts on, and one made in either of them fails", () => {
   const tree = realSources()
@@ -1477,7 +1477,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real binding
     expect(found.map(item => item.rule), file).toEqual(["application-policy"])
     expect(found[0]!.message, file).toContain("the binding " + line)
   }
-}, 20_000)
+})
 
 // ---------------------------------------------------------------------------------------------------------------
 // AC-15/20/22: automatic impact analysis on the settings write port (codepuppy_settings::Ports::commit_document).
@@ -1663,7 +1663,7 @@ test.if(hasRealWorkspace)("impact: a re-export, a signature change, a new edge o
   const removed = classifyChange(before, edit("crates/codepuppy-settings/src/lib.rs", "pub trait Ports: Send + Sync {", "pub trait SettingsPorts: Send + Sync {")(before), impactInputs)
   expect(removed.architectureDecisionRequired).toBe(true)
   expect(removed.registryUpdates).toContain("module-standards.json portTargets Ports::commit_document")
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("impact: the module index for codepuppy-settings is derived from policy, Cargo and source", () => {
   const index = analyzeModule(buildWorkspaceModel(realSources(), impactInputs), "codepuppy-settings")
@@ -1708,7 +1708,7 @@ test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it i
   }
   const twice = g6Of(appendSource(COMPOSITION, "fn second(parts: HostParts, config: HostConfig) -> DesktopHost {\n    DesktopHost::assemble(parts, config)\n}")(realSources()))
   expect(twice.map(item => item.message)).toEqual([expect.stringMatching(/mod\.rs:\d+: a second DesktopHost::assemble; the first is at apps\/desktop\/src\/composition\/mod\.rs:\d+/)])
-}, 20_000)
+})
 
 /** Production on another activator, and what that activator is made of. */
 const activatedBy = (activator: string, ...items: string[]) =>
@@ -1837,7 +1837,7 @@ test.if(hasRealWorkspace)("G6: a stand-in or a missing port in Production fails 
     // One defect names one place; only the engine serves several capabilities at once.
     expect(new Set(found.map(item => item.location)).size, name).toBe(1)
   }
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G6: the window of the application runs Production and nothing else", () => {
   const production = "CompositionProfile::Production => production::compose_production(layout, engine_roots, seams, instance)"
@@ -1850,7 +1850,7 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
   }
   const headless = edit(BOOTSTRAP, "let host = production_host(options.workspace.as_deref(), instance)?;", "let host = desktop_host(&run()?, None)?;")
   expect(g6Of(headless(realSources())).map(item => item.message)).toEqual([expect.stringContaining("the window of the application is not opened on production_host")])
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
   const built = "let host = production_host(options.workspace.as_deref(), instance)?;"
@@ -1880,7 +1880,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
     edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that starts on demand pass", () => {
   const cases: Array<[string, Mutation]> = [
@@ -1897,7 +1897,7 @@ test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that s
       "struct Launcher {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Launcher", "self.connections.start(start)"))],
   ]
   for (const [name, apply] of cases) expect(g6Of(apply(realSources())).map(item => item.message), name).toEqual([])
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G6: its behaviour tests stay registered, unskipped and complete", () => {
   const registered = '[[test]]\nname = "production_composition_g6"\n'
@@ -1911,7 +1911,7 @@ test.if(hasRealWorkspace)("G6: its behaviour tests stay registered, unskipped an
   for (const [name, apply, expected] of cases) {
     expect(() => checkG6(apply(realSources()), rules, capabilityWiring, moduleStandards), name).toThrow(expected)
   }
-}, 20_000)
+})
 
 const runtimeInputs: RuntimeInputs = { transitions: runtimeTransitions, resources: runtimeResources, components: runtimeComponents, benchmarks: runtimeBenchmarks }
 const RUNTIME_CONTRACT = "crates/codepuppy-contracts/src/runtime.rs"
@@ -1948,7 +1948,7 @@ test.if(hasRealWorkspace)("G7: every one of the 24 transitions is missed when st
       expect.stringMatching(new RegExp(`^G7 ${RUNTIME_CONTRACT.replaceAll(".", "\\.")}:\\d+: the listed transition ${row.replace(/[[\]]/g, "\\$&")} is not taken`)),
     ])
   }
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G7: a transition with another end, another guard or no place in the list fails", () => {
   const start = "(S::Dormant, E::Acquire) => Ok((S::Starting, G::AdmittedAndUnoccupied))"
@@ -1960,7 +1960,7 @@ test.if(hasRealWorkspace)("G7: a transition with another end, another guard or n
     [edit(RUNTIME_CONTRACT, "if confirmed { Ok((to, G::ReleaseConfirmed)) } else { Err(TransitionError::UnconfirmedRelease) }", "decide(confirmed, to)"), "cannot be followed"],
   ]
   for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G7: a resource kind that is renamed, unlisted, unscoped or shared otherwise fails by its name", () => {
   const cases: Array<[Mutation, string]> = [
@@ -1971,7 +1971,7 @@ test.if(hasRealWorkspace)("G7: a resource kind that is renamed, unlisted, unscop
     [edit(REGISTRY, "Self::Terminal | Self::Document", "Self::Document"), "is_shared of terminal must be false"],
   ]
   for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
-}, 20_000)
+})
 
 /** The changes of `invalidateOn` that are made in the engine; the others are made in the application. */
 const ENGINE_CHANGES = ["policyRevision", "toolIdentity", "registration"]
@@ -2011,7 +2011,7 @@ test.if(hasRealWorkspace)("G7: each of the 13 per-run invariants must be named, 
     const renamed = edit(DIAGNOSTICS, `"${invariant}"`, '"other"')
     expect(g7Of(renamed(lifecycleSources())), invariant).toContainEqual(expect.stringContaining(invariant + " of runtime-benchmarks.json zeroPerRun is missing in ZeroPerRun"))
   }
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G7: a skipped, conditional or unregistered lifecycle test fails", () => {
   const source = lifecycleSources().get(G7_TESTS)!
@@ -2038,7 +2038,7 @@ test.if(hasRealWorkspace)("G7: a skipped, conditional or unregistered lifecycle 
   // Not named anywhere, but a proof in a step only some builds compile is none.
   const partly = rewrite(G7_TESTS, /^(    let listed = baseline\(TRANSITIONS\);)/m, "    #[cfg(windows)]\n$1")
   expect(g7Of(partly(lifecycleSources()))).toEqual([expect.stringContaining("no test compares the transitions a run took with runtime-transitions.json")])
-}, 20_000)
+})
 
 const REGISTRY_TESTS = "apps/desktop/src/runtime/resource_registry/tests.rs"
 /** Each race the runtime has to settle, the test that proves it, and an assertion that proof cannot do without. */
@@ -2064,7 +2064,7 @@ test.if(hasRealWorkspace)("G7: each race the runtime settles is missed by its na
     const hollow = edit(file, assertion, assertion.replace(/^assert_eq!(.*);$/, "drop($1);"))
     expect(g7Of(hollow(lifecycleSources())), race).toEqual([missingRace(race, file)])
   }
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G7: a proof counts for one race, in the test that makes it, and only where it runs", () => {
   const [last, stop, close] = ["waiter-cancel-last", "stop-timeout-quarantine-no-dual-start", "window-close-scoped-lease-release"].map(race => races.find(row => row[0] === race)!)
@@ -2088,7 +2088,7 @@ test.if(hasRealWorkspace)("G7: a proof counts for one race, in the test that mak
   expect(g7Of(undeclared(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
   const silent = edit(DESKTOP_MANIFEST, "[dependencies]\n", "[lib]\ntest = false\n\n[dependencies]\n")
   expect(g7Of(silent(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
-}, 20_000)
+})
 
 const HOST_USE_CASES = "apps/desktop/src/application"
 const g8Of = (tree: Tree) => collectG8Violations(tree, rules).violations.map(item => item.message)
@@ -2137,7 +2137,7 @@ test.if(hasRealWorkspace)("G8: each real entry and HC-05 is missed without its o
   const { file, name } = hc05Of(realSources())
   const deleted = rewrite(file, journeyOf(name), "")(realSources())
   expect(g8Failures(deleted)).toContainEqual(expect.stringMatching(/^G8 .*proof: no test of its own proves that one user goes from an own model/))
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G8: a real entry or HC-05 that returns before it asserts proves nothing", () => {
   const { file, name } = hc05Of(realSources())
@@ -2146,7 +2146,7 @@ test.if(hasRealWorkspace)("G8: a real entry or HC-05 that returns before it asse
     const early = rewrite(file, new RegExp(`^#\\[test\\]\\nfn ${name}\\w*\\(\\) \\{\\n`, "m"), "$&    return;\n")(realSources())
     expect(g8Failures(early), settles).toEqual([expect.stringMatching(/gate-test: \w+ may return early, and what follows proves nothing then$/), expect.stringContaining("proof: no test of its own proves that " + settles)])
   }
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on its way fails", () => {
   const accountPage = "features/account/src/lib.rs", input = HOST_USE_CASES + "/input.rs"
@@ -2167,7 +2167,7 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
   // Turning away what is no press of the page is not an action without effect.
   const foreign = rewrite(HOST_USE_CASES + "/account.rs", /(Some\(action\) => self\.account_action\(window, action\),\s*None => )Ok\(\(\)\)/, "$1Err(HostError::NotConnected(window))")
   expect(g8Failures(foreign(realSources()))).toEqual([])
-}, 20_000)
+})
 
 test.if(hasRealWorkspace)("G8: the real journeys count only while their target runs, no test is skipped and each one asserts", () => {
   const automation = "#[test]\nfn the_automation_entry_"

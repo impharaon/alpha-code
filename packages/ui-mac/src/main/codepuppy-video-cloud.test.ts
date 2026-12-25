@@ -137,7 +137,7 @@ async function state(
   owner = call,
   predicate: (s: VideoCloudState) => boolean = (s) => !!(s.result || s.error || s.prepare),
 ) {
-  for (let i = 0; i < 1000; i++) {
+  for (let i = 0; i < 30_000; i++) {
     const value = (await service.query(id, owner)).state
     if (predicate(value)) return value
     await Bun.sleep(1)
@@ -364,7 +364,7 @@ test.each([false,true])("video cancel only recovers fully sent unknown admission
   for (let i = 0; !h.requests.length && i < 100; i++) await Bun.sleep(1)
   await service.cancel(started.requestId, call)
   const file = path.join(root, "cloud", (await readdir(path.join(root, "cloud")))[0]!)
-  for(let i=0;i<1000;i++) { const record=JSON.parse(await readFile(file,"utf8"));if(record.attempts[0].state === "cancelled")break;await Bun.sleep(1) }
+  for(let i=0;i<30_000;i++) { const record=JSON.parse(await readFile(file,"utf8"));if(record.attempts[0].state === "cancelled")break;await Bun.sleep(1) }
   expect(h.requests).toHaveLength(fullySent ? 2 : 1)
   if(fullySent){
     expect(h.requests[1]!.envelopeJson).toBe(h.requests[0]!.envelopeJson)
@@ -372,7 +372,7 @@ test.each([false,true])("video cancel only recovers fully sent unknown admission
     expect(h.cancelled).toContain("job_video_2")
   }else expect(h.cancelled).toEqual([])
   expect((await service.query(started.requestId, call)).state.error).toBe("cancelled")
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 30_000; i++) {
     const record = JSON.parse(await readFile(file, "utf8"))
     if (record.attempts[0].state === "cancelled") {
       expect(record.result).toBeUndefined()

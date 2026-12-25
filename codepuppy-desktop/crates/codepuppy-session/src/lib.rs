@@ -228,6 +228,8 @@ pub struct Snapshot {
     comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
     /// What was typed in each chat and is not sent, as it outlives the application.
     pub unsent: UnsentTexts,
+    /// The drafts whose place the text of an old message took.
+    aside: BTreeMap<DraftKey, unsent::Aside>,
     /// The messages that were sent and are not handed to the engine yet.
     waiting: BTreeMap<MessageId, on_its_way::WaitingMessage>,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.

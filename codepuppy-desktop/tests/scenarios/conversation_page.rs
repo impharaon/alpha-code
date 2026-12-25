@@ -384,6 +384,39 @@ fn an_unsent_text_and_its_file_are_there_again_after_an_edit() {
     quit(host, vec![rt]);
 }
 
+/// What was typed before an old message was edited in its place is still there after a restart in the middle of the
+/// edit: the edit is taken back, or goes out.
+#[test]
+fn an_unsent_text_outlives_a_restart_in_the_middle_of_an_edit() {
+    for is_sent in [false, true] {
+        let world = World::new("chat-edit-restart");
+        let host = world.start();
+        let mut rt = window(&host);
+        let session = talk(&world, &mut rt);
+        fill(&mut rt, COMPOSER, "half a thought");
+        let edit = edit_button(&rt, TALK[2]);
+        press(&mut rt, &edit);
+        until(&mut rt, "the text of the message", |rt| value(rt, COMPOSER) == TALK[2]);
+        until(&mut rt, "the way back", |rt| says(rt, REVERTED).is_some());
+        quit(host, vec![rt]);
+
+        let host = world.start();
+        let mut rt = window(&host);
+        go_back_to(&host, &mut rt, &session);
+        until(&mut rt, "the way back", |rt| says(rt, REVERTED).is_some());
+        assert_eq!(value(&rt, COMPOSER), TALK[2]);
+        if is_sent {
+            fill(&mut rt, COMPOSER, " exactly");
+            press(&mut rt, "conversation/send");
+            until(&mut rt, "the edited message", |_| world.engine.prompts_of(&format!("{} exactly", TALK[2])) == 1);
+        } else {
+            press(&mut rt, UNDO_EDIT);
+        }
+        until(&mut rt, "what was there", |rt| value(rt, COMPOSER) == "half a thought");
+        quit(host, vec![rt]);
+    }
+}
+
 /// The files that went beside an old message are in the composer with its text: what is there is what is sent.
 #[test]
 fn the_files_of_an_edited_message_go_along_again() {

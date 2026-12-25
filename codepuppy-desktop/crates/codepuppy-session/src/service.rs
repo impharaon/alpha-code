@@ -43,7 +43,7 @@ use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
-use crate::unsent::{ShownChats, TypedTexts, UnsentText};
+use crate::unsent::{Aside, ShownChats, TypedTexts};
 use crate::{
     AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
     PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -268,23 +268,6 @@ pub fn probe_submission(
     }
 }
 
-/// What was in the composer as the user began to edit a message.
-#[derive(Clone, Debug)]
-pub(crate) struct Aside {
-    draft: Draft,
-    /// What the message said and took along, as it came there.
-    edited: Draft,
-    /// The user takes the edit back.
-    is_undone: bool,
-}
-
-impl Aside {
-    /// `now` is as the edit began: nobody wrote or attached anything.
-    fn is_untouched(&self, now: &Draft) -> bool {
-        (&now.text, &now.attachments) == (&self.edited.text, &self.edited.attachments)
-    }
-}
-
 /// Owns the session drafts, submission state and timelines for one application instance.
 #[derive(Debug, Default)]
 pub struct SessionService {
@@ -296,8 +279,6 @@ pub struct SessionService {
     lost: BTreeSet<MessageId>,
     pub(crate) shown: ShownChats,
     pub(crate) typed: TypedTexts,
-    /// The drafts whose place the text of an old message took.
-    pub(crate) aside: BTreeMap<DraftKey, Aside>,
     /// The windows that were closed.
     pub(crate) closed: BTreeSet<WindowId>,
     /// What came back into each draft and was not changed since, in the order it is there.
@@ -357,12 +338,19 @@ impl SessionService {
             Command::WindowClosed { window } => self.window_closed(window),
             Command::UnsentRead { texts } => self.snapshot.unsent_read(texts, &mut self.shown),
             Command::ChatShown { key } => {
-                if let Some(UnsentText { text, mentions }) = self.snapshot.unsent_for(&key, &mut self.shown) {
+                if let Some((text, aside)) = self.snapshot.unsent_for(&key, &mut self.shown) {
+                    if !text.text.is_empty() {
+                        let draft = self.snapshot.drafts.entry(key.clone()).or_default();
+                        draft.text = text.text;
+                        text.mentions.into_iter().for_each(|mention| draft.mention(mention));
+                    }
+                    if let Some(aside) = aside {
+                        self.snapshot.aside.insert(key.clone(), aside);
+                    }
+                    let session = key.session.clone();
                     // It is the text that was typed there, and no newer one.
-                    let draft = self.snapshot.drafts.entry(key.clone()).or_default();
-                    draft.text = text;
-                    mentions.into_iter().for_each(|mention| draft.mention(mention));
                     self.typed.given(key);
+                    session.iter().for_each(|session| self.settle_undone(session));
                 }
             }
             Command::NewChatMoved { from, to } => self.move_new_chat(&from, &to),
@@ -578,7 +566,7 @@ impl SessionService {
         let before = self.snapshot.submissions.get(&submission.message_id);
         let is_unclear = before.is_some_and(|sent| matches!(sent.state, SubmissionState::Unconfirmed { .. }));
         let command = before.and_then(|sent| sent.command.clone());
-        let (starts_chat, ends_edit) = (key.session.is_none(), self.aside.contains_key(key));
+        let (starts_chat, ends_edit) = (key.session.is_none(), self.snapshot.aside.contains_key(key));
         let key = key.clone();
         let (repeats, unclear) = self.repeats(&key, &submission);
         let prepared = PreparedPrompt {
@@ -938,7 +926,7 @@ impl SessionService {
         if result.is_err() || (&now.text, &now.attachments) != (&before.text, &before.attachments) {
             return;
         }
-        let draft = match self.aside.remove(&key) {
+        let draft = match self.snapshot.aside.remove(&key) {
             Some(aside) if aside.is_untouched(&now) => aside.draft,
             // What was made of the last message that was edited is unsent as well.
             Some(Aside { draft: Draft { text, attachments, mentions, .. }, .. }) => {
@@ -949,19 +937,21 @@ impl SessionService {
             None => now,
         };
         let Draft { text, attachments, mentions, .. } = edited.clone();
-        self.aside.insert(key.clone(), Aside { draft, edited, is_undone: false });
-        self.edit_draft(key, |draft| {
+        self.snapshot.aside.insert(key.clone(), Aside { draft, edited, is_undone: false });
+        self.edit_draft(key.clone(), |draft| {
             (draft.text, draft.attachments, draft.mentions) = (text, attachments, mentions);
         });
+        // Also when the message says what was there.
+        self.snapshot.keep_unsent(&key, &mut self.typed);
     }
 
     /// The chat `session` is at its end again: every composer has what was there before an old message was edited in
     /// it, with what the user wrote since behind that.
     fn edits_undone(&mut self, session: &SessionId) {
         let of_session = |key: &&DraftKey| key.session.as_ref() == Some(session);
-        let keys: Vec<DraftKey> = self.aside.keys().filter(of_session).cloned().collect();
+        let keys: Vec<DraftKey> = self.snapshot.aside.keys().filter(of_session).cloned().collect();
         for key in keys {
-            let edited = self.aside.get(&key).map(|aside| aside.edited.clone()).unwrap_or_default();
+            let edited = self.snapshot.aside.get(&key).map(|aside| aside.edited.clone()).unwrap_or_default();
             self.edit_draft(key.clone(), |now| {
                 if now.text == edited.text {
                     now.text.clear();
@@ -975,13 +965,14 @@ impl SessionService {
 
     /// Whether the user takes the edits of the chat `session` back.
     fn set_undone(&mut self, session: &SessionId, is_undone: bool) {
-        let of_session = self.aside.iter_mut().filter(|(key, _)| key.session.as_ref() == Some(session));
+        let of_session = self.snapshot.aside.iter_mut().filter(|(key, _)| key.session.as_ref() == Some(session));
         of_session.for_each(|(_, aside)| aside.is_undone = is_undone);
     }
 
     /// Puts what was in the composer of `key` before the edit there again, before what was written since.
     fn end_edit(&mut self, key: &DraftKey) {
-        let Some(Aside { draft: Draft { text, attachments, mentions, .. }, .. }) = self.aside.remove(key) else {
+        let Some(Aside { draft: Draft { text, attachments, mentions, .. }, .. }) = self.snapshot.aside.remove(key)
+        else {
             return;
         };
         self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions));
@@ -990,8 +981,11 @@ impl SessionService {
     /// The user took an edit back and nobody heard what became of it: the chat `session` says it.
     fn settle_undone(&mut self, session: &SessionId) {
         let of_session = |(key, aside): (&DraftKey, &Aside)| aside.is_undone && key.session.as_ref() == Some(session);
-        let is_at_end = || self.snapshot.timeline(session).is_some_and(|chat| chat.checkpoint().is_none());
-        if self.aside.iter().any(of_session) && is_at_end() {
+        let is_at_end = || {
+            let chat = self.snapshot.timeline(session).filter(|chat| !chat.awaiting_snapshot());
+            chat.is_some_and(|chat| chat.checkpoint().is_none())
+        };
+        if self.snapshot.aside.iter().any(of_session) && is_at_end() {
             self.edits_undone(session);
         }
     }
@@ -1000,8 +994,8 @@ impl SessionService {
     /// are behind those it had and its files beside them, with their transcripts under way. What was picked
     /// since counts instead of what was picked before. What waits to be handed to the engine goes on waiting.
     pub fn go_on_after(&mut self, since: SessionService) {
-        let SessionService { snapshot: since, effects, started, aside, closed, .. } = since;
-        self.aside.extend(aside);
+        let SessionService { snapshot: since, effects, started, closed, .. } = since;
+        self.snapshot.aside.extend(since.aside);
         for (message, sent) in since.waiting {
             self.goes_on_waiting(message, sent);
         }
@@ -1111,7 +1105,7 @@ impl SessionService {
             .drafts
             .get(key)
             .into_iter()
-            .chain(self.aside.get(key).map(|aside| &aside.draft))
+            .chain(self.snapshot.aside.get(key).map(|aside| &aside.draft))
             .chain(self.snapshot.sent_from(key))
             .flat_map(|draft| draft.attachments.iter().map(|attachment| attachment.url.clone()))
             .collect();

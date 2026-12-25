@@ -1,6 +1,7 @@
 //! The texts that were typed and not sent: one for each chat, and one for the new chat whatever its
 //! folder. They outlive the application and are there again where a chat is shown for the first time in a
 //! window, with what they mention. An attached file, which only the draft shows, is chosen again.
+//! What an old message took the place of, to be edited, is kept beside that until the edit is over.
 //!
 //! A text is kept until it is handed to the engine, also while its message waits for that, and again when the engine
 //! did not take it, so what was sent never comes back. The last window that typed in a chat has the say: what
@@ -18,6 +19,23 @@ use crate::{Draft, DraftKey, Snapshot};
 /// `v` of the document this build reads and writes.
 const VERSION: u32 = 2;
 
+/// What was in the composer as the user began to edit a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Aside {
+    pub(crate) draft: Draft,
+    /// What the message said and took along, as it came there.
+    pub(crate) edited: Draft,
+    /// The user takes the edit back, or it is one of an earlier run: whether it is over the chat says.
+    pub(crate) is_undone: bool,
+}
+
+impl Aside {
+    /// `now` is as the edit began: nobody wrote or attached anything.
+    pub(crate) fn is_untouched(&self, now: &Draft) -> bool {
+        (&now.text, &now.attachments) == (&self.edited.text, &self.edited.attachments)
+    }
+}
+
 /// A text and what it mentions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UnsentText {
@@ -33,18 +51,42 @@ impl UnsentText {
     }
 }
 
+/// The unsent text a chat had as one of its messages took the place of it to be edited, and what that said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct BeforeEdit {
+    #[serde(flatten)]
+    unsent: UnsentText,
+    edited: String,
+}
+
+/// What is kept of a chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeptChat {
+    #[serde(flatten)]
+    unsent: UnsentText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_edit: Option<BeforeEdit>,
+}
+
+impl KeptChat {
+    fn is_empty(&self) -> bool {
+        self.unsent.text.is_empty() && self.before_edit.is_none()
+    }
+}
+
 /// The unsent text of each chat; `None` is the new chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UnsentTexts(BTreeMap<Option<SessionId>, UnsentText>);
+pub struct UnsentTexts(BTreeMap<Option<SessionId>, KeptChat>);
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {
     v: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    new_chat: Option<UnsentText>,
+    new_chat: Option<KeptChat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    chats: BTreeMap<SessionId, UnsentText>,
+    chats: BTreeMap<SessionId, KeptChat>,
 }
 
 impl UnsentTexts {
@@ -53,7 +95,7 @@ impl UnsentTexts {
         let read = serde_json::from_slice(bytes).ok().filter(|document: &Document| document.v == VERSION);
         let Document { new_chat, chats, .. } = read.unwrap_or_default();
         let texts = chats.into_iter().map(|(session, text)| (Some(session), text));
-        Self(texts.chain(new_chat.map(|text| (None, text))).filter(|(_, unsent)| !unsent.text.is_empty()).collect())
+        Self(texts.chain(new_chat.map(|text| (None, text))).filter(|(_, kept)| !kept.is_empty()).collect())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -68,18 +110,22 @@ impl UnsentTexts {
     }
 
     pub fn of(&self, chat: Option<&SessionId>) -> Option<&str> {
-        self.0.get(&chat.cloned()).map(|unsent| unsent.text.as_str())
+        self.0.get(&chat.cloned()).map(|kept| kept.unsent.text.as_str()).filter(|text| !text.is_empty())
     }
 
     pub(crate) fn forget(&mut self, chat: SessionId) {
         self.0.remove(&Some(chat));
     }
 
-    fn keep(&mut self, chat: Option<SessionId>, draft: &Draft) {
-        if draft.text.is_empty() {
+    fn keep(&mut self, chat: Option<SessionId>, draft: &Draft, aside: Option<&Aside>) {
+        let before_edit = aside
+            .filter(|aside| !aside.draft.text.is_empty())
+            .map(|aside| BeforeEdit { unsent: UnsentText::of(&aside.draft), edited: aside.edited.text.clone() });
+        let kept = KeptChat { unsent: UnsentText::of(draft), before_edit };
+        if kept.is_empty() {
             self.0.remove(&chat);
         } else {
-            self.0.insert(chat, UnsentText::of(draft));
+            self.0.insert(chat, kept);
         }
     }
 }
@@ -149,38 +195,37 @@ impl TypedTexts {
 
 impl Snapshot {
     /// Keeps what is typed in the draft of `key` as the unsent text of its chat, behind what was sent from it and waits
-    /// to be handed to the engine.
+    /// to be handed to the engine, and what an old message that is edited took the place of.
     pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
         let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
         for sent in self.waiting.values().rev().filter(|sent| &sent.key == key) {
             draft.put_before(&sent.draft.text, Vec::new(), sent.draft.mentions.clone());
         }
-        self.keep_text(&key.session, typed.of(key), &draft, typed);
-    }
-
-    /// The text `number` of `chat` is that of `draft` now, unless a newer one is kept there. A chat that is gone gets none.
-    fn keep_text(&mut self, chat: &Option<SessionId>, number: Option<u64>, draft: &Draft, typed: &mut TypedTexts) {
+        // Unless a newer one is kept there.
+        let (chat, number) = (&key.session, typed.of(key));
         let Some(number) = number.filter(|number| typed.chats.get(chat).is_none_or(|kept| kept <= number)) else {
             return;
         };
         typed.chats.insert(chat.clone(), number);
+        // A chat that is gone gets none.
         if draft.text.is_empty() || !chat.as_ref().is_some_and(|session| self.is_gone(session)) {
-            self.unsent.keep(chat.clone(), draft);
+            self.unsent.keep(chat.clone(), &draft, self.aside.get(key));
         }
     }
 
     /// `texts` were kept by an earlier run. What was typed in a chat since goes first.
     pub(crate) fn unsent_read(&mut self, texts: UnsentTexts, shown: &mut ShownChats) {
         shown.is_read = true;
-        for (chat, text) in texts.0 {
-            self.unsent.0.entry(chat).or_insert(text);
+        for (chat, kept) in texts.0 {
+            self.unsent.0.entry(chat).or_insert(kept);
         }
     }
 
     /// The unsent text for the draft of `key`, whose window shows its chat now: only the first time, and
     /// only while nothing is typed there. The one of the new chat goes to one new chat at a time, and what waits in
-    /// another window to be handed to the engine stays there.
-    pub(crate) fn unsent_for(&self, key: &DraftKey, shown: &mut ShownChats) -> Option<UnsentText> {
+    /// another window to be handed to the engine stays there. With it comes what an old message that is edited took
+    /// the place of.
+    pub(crate) fn unsent_for(&self, key: &DraftKey, shown: &mut ShownChats) -> Option<(UnsentText, Option<Aside>)> {
         if !shown.is_read || !shown.shown.insert(key.clone()) {
             return None;
         }
@@ -189,10 +234,15 @@ impl Snapshot {
         if is_typed(key) || is_elsewhere {
             return None;
         }
-        let mut unsent = self.unsent.0.get(&key.session).cloned()?;
+        let KeptChat { mut unsent, before_edit } = self.unsent.0.get(&key.session).cloned()?;
         for sent in self.waiting.values().filter(|sent| sent.key.session == key.session) {
             unsent.text = since(&unsent.text, &sent.draft.text)?.to_owned();
         }
-        Some(unsent).filter(|unsent| !unsent.text.is_empty())
+        let aside = before_edit.map(|BeforeEdit { unsent: UnsentText { text, mentions }, edited }| Aside {
+            draft: Draft { text, mentions, ..Draft::default() },
+            edited: Draft { text: edited, ..Draft::default() },
+            is_undone: true,
+        });
+        (!unsent.text.is_empty() || aside.is_some()).then_some((unsent, aside))
     }
 }

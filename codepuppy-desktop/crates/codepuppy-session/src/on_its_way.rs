@@ -438,8 +438,8 @@ impl SessionService {
     /// `window` is closed. What was typed in it is still the unsent text of its chat.
     pub(crate) fn window_closed(&mut self, window: WindowId) {
         self.closed.insert(window);
-        let Snapshot { drafts, comments, .. } = &self.snapshot;
-        let keys = drafts.keys().chain(comments.keys()).chain(self.aside.keys());
+        let Snapshot { drafts, comments, aside, .. } = &self.snapshot;
+        let keys = drafts.keys().chain(comments.keys()).chain(aside.keys());
         let keys: BTreeSet<DraftKey> = keys.filter(|key| key.window == window).cloned().collect();
         keys.iter().for_each(|key| self.let_go(key));
     }
@@ -453,7 +453,7 @@ impl SessionService {
         self.snapshot.comments.remove(key);
         self.typed.discarded(key);
         self.back.remove(key);
-        self.aside.remove(key);
+        self.snapshot.aside.remove(key);
         self.release_attachments(key);
     }
 }

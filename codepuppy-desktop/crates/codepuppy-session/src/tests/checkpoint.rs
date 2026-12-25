@@ -14,6 +14,7 @@ use crate::timeline::{
     AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome,
     MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
 };
+use crate::unsent::UnsentTexts;
 use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionTimeline};
 
 /// Two questions with their answers, as of event 10, with the chat taken back to `checkpoint`.
@@ -231,6 +232,51 @@ fn what_waited_for_an_edit_is_there_again_once_the_message_went_out() {
         sessions.submit_prompt(&key, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
         assert_eq!(draft(&sessions, &key), is_next);
     }
+}
+
+/// What waited for an edit outlives the application like any other unsent text, whichever way the edit ends in the
+/// next run, also when that is over before the next run begins.
+#[test]
+fn what_waits_for_an_edit_is_there_in_the_next_run() {
+    let key = key(1, Some("ses_1"));
+    let next_run = |sessions: &SessionService, checkpoint| {
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let mut next = begin(checkpoint);
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next.apply(Command::ChatShown { key: key.clone() }).unwrap();
+        next
+    };
+    let edited = || {
+        let mut sessions = begin(None);
+        compose(&mut sessions, &key);
+        edits(&mut sessions, &key, 11, "msg_3");
+        sessions
+    };
+    let had = String::from("half a thought");
+    let mut next = next_run(&edited(), Some("msg_3"));
+    assert_eq!(draft(&next, &key).0, "第二个问题", "it is still edited");
+    assert!(next.undo_edit(&key).is_some());
+    answered(&mut next, Ok(()));
+    assert_eq!(draft(&next, &key).0, had);
+    assert_eq!(draft(&next_run(&next, None), &key).0, had);
+
+    // Something was made of the message, twice around.
+    let mut sessions = edited();
+    types(&mut sessions, &key, "better");
+    let mut next = next_run(&next_run(&sessions, Some("msg_3")), Some("msg_3"));
+    let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
+    next.submit_prompt(&key, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default()).unwrap();
+    assert_eq!(draft(&next, &key).0, had);
+
+    assert_eq!(draft(&next_run(&edited(), None), &key).0, had, "the chat is at its end");
+    // Its history may be read later than what was typed in it.
+    let texts = edited().snapshot().unsent.clone();
+    let mut next = SessionService::new();
+    next.apply(Command::UnsentRead { texts }).unwrap();
+    next.apply(Command::ChatShown { key: key.clone() }).unwrap();
+    assert_eq!(draft(&next, &key).0, "第二个问题");
+    read(&mut next, history(None));
+    assert_eq!(draft(&next, &key).0, had);
 }
 
 /// Nobody heard what became of taking it back: the chat says it. One the engine refused is still edited.

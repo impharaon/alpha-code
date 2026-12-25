@@ -1,9 +1,6 @@
 //! The scenes of the permission matrix (`scripts/native-architecture/baseline/permission-acceptance.json`) in the packaged
 //! application: which tier a step has, how long a permission lasts, and what a file, a process and a server got of it.
-//! `scripts/native-package/verify-permissions.ts` runs them and makes a record of each item. The model does what the prompt
-//! tells it (`tools_of`), so the chats and subagents of a scene need no order among them.
-//!
-//! The projects lie outside of the temporary folders, which every fence lets a command write in.
+//! `scripts/native-package/verify-permissions.ts` runs them and makes a record of each item.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -13,295 +10,309 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
-#[path = "../support/home.rs"]
-mod home;
 #[path = "../support/matrix.rs"]
 mod matrix;
+#[path = "../support/packaged.rs"]
+mod packaged;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
 
 use candidate::*;
-use codepuppy_contracts::entities::{EnginePurpose, SessionId, WindowId};
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::{EngineApproval, EngineConnectionHandle};
-use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::Message;
-use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_desktop::{Surface, WindowShell};
+use codepuppy_ui::host::Runtime;
+use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, STOP, TIER_BADGE, TIER_BUTTON};
+use feature_conversation::{STOP, TIER_BADGE};
+use feature_settings::SAVED_RULES;
 use matrix::counted;
-use production::CountingKeys;
-use serde_json::{Value, json};
+use packaged::*;
+use serde_json::json;
 use support::*;
 
-const QUEUE: &str = "conversation/queue";
-const FLASH: &str = "DeepSeek V4 Flash";
-const TIERS: [PermissionTier; 4] =
-    [PermissionTier::ReadOnly, PermissionTier::Ask, PermissionTier::Auto, PermissionTier::FullUnsandboxed];
-/// The only folders of this computer where the fence lets every command write.
-const TEMPORARY: [&str; 4] = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"];
+/// What becomes of an answer to a card that is no longer there: `ends` takes the request away in the second window, on
+/// the same chat, while the first one still shows its card. Only then the user allows it for good in the first one, and
+/// a new request is waiting by then.
+fn too_late(scene: &str, item: &str, seen: &str, ends: impl Fn(&mut Run, &Path)) {
+    let bench = Bench::new(item);
+    let mut first = Run::start(&bench);
+    first.picks(PermissionTier::Ask);
+    let project = bench.project();
+    let [before, late, next] = ["before", "late", "next"].map(|name| project.join(format!("{name}.txt")));
+    let rules = bench.machine.world.root.compose().layout.path(LayoutKey::PolicyCapabilityRules).to_path_buf();
+    // This one is allowed for good.
+    let known = tools_of(&[&[notes("", &before)]]);
+    first.types(&known, "conversation/send");
+    first.wait("the first card", |rt| element(rt, &card("allow-always")).is_some());
+    press(&mut first.rt, &card("allow-always"));
+    first.is_asked(&known);
 
-/// A computer with the packaged application, a project of the user, and folders beside it nobody opened.
-struct Bench {
-    machine: Machine,
-    beside: PathBuf,
-    files: AtomicU32,
-    _data: TempRoot,
-}
+    first.types(&tools_of(&[&[notes("", &late)]]), "conversation/send");
+    first.wait("the card", |rt| element(rt, &card("allow-always")).is_some());
+    let old = first.chat.waiting().remove(0).request;
+    let mut second = first.beside();
+    second.joins(&first);
+    ends(&mut second, &late);
+    let ran_by_then = lines_of(&late);
 
-impl Bench {
-    fn new(name: &str) -> Self {
-        let data = TempRoot::new(name, BuildChannel::Dev);
-        std::fs::create_dir_all(data.path.join("data")).unwrap();
-        let place = data.path.canonicalize().unwrap();
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).canonicalize().unwrap();
-        let work = home.join("projects").join(format!("{name}-{}", std::process::id()));
-        assert!(!TEMPORARY.iter().any(|folder| work.starts_with(folder)), "{work:?} proves nothing about a project");
-        let [project, beside] = ["project", "beside"].map(|part| work.join(part));
-        for folder in [&project, &beside] {
-            std::fs::create_dir_all(folder).unwrap();
-        }
-        let platform = Platform::start();
-        let gateway = Gateway::start(&platform);
-        let world = World::among(
-            TempRoot::borrowed(place.join("data"), BuildChannel::Dev),
-            TempRoot::borrowed(project, BuildChannel::Dev),
-            CountingKeys::default(),
-            platform,
-            ToUpstream::start(),
-        );
-        let clock = world.clock.clone();
-        let machine = Machine::behind(gateway, world, &place, clock, 0);
-        assert_eq!(machine.source, "candidate", "{CANDIDATE_APP} has to name a packaged application");
-        Self { machine, beside, files: AtomicU32::new(0), _data: data }
-    }
-}
-
-/// One chat, for what is waited for while its window draws.
-struct Chat {
-    host: DesktopHost,
-    activator: Arc<ManagedEngineActivator>,
-    window: WindowId,
-}
-
-impl Chat {
-    fn session(&self) -> Option<SessionId> {
-        self.host.chat(self.window).and_then(|chat| chat.session)
-    }
-
-    fn is_idle(&self) -> bool {
-        let snapshot = self.host.session_snapshot();
-        let status = self.session().and_then(|session| Some(snapshot.timeline(&session)?.status().clone()));
-        status == Some(ExecutionStatus::Idle) && self.host.pending_background_jobs() == 0
-    }
-
-    fn engine(&self) -> EngineConnectionHandle {
-        self.activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone()
-    }
-
-    fn waiting(&self) -> Vec<EngineApproval> {
-        self.engine().fetch_pending_approvals(&self.session().unwrap()).unwrap()
-    }
-}
-
-/// Draws until `done`, or says that it did not come `within` that time.
-fn comes(rt: &mut Runtime<WindowShell>, within: Duration, done: impl Fn(&Runtime<WindowShell>) -> bool) -> bool {
-    let end = Instant::now() + within;
-    while !done(rt) {
-        if Instant::now() > end {
-            return false;
-        }
+    // The new request waits when the late answer comes, and is still there after it.
+    second.picks(PermissionTier::Ask);
+    let told = tools_of(&[&[notes("", &next)]]);
+    second.types(&told, "conversation/send");
+    let host = second.chat.host.clone();
+    let asked = || host.pending_approvals().into_iter().map(|one| one.request).collect::<Vec<_>>();
+    second.wait("the new card, and the end of the old one", |rt| {
+        element(rt, &card("allow-once")).is_some() && asked().len() == 1 && asked()[0] != old
+    });
+    let new = asked().remove(0);
+    assert!(element(&first.rt, &card("allow-always")).is_some(), "the first window still shows the old card");
+    press(&mut first.rt, &card("allow-always"));
+    for _ in 0..50 {
+        refresh(&mut first.rt);
+        refresh(&mut second.rt);
         std::thread::sleep(Duration::from_millis(20));
-        refresh(rt);
     }
-    true
+    assert_eq!(second.chat.waiting().iter().map(|one| &one.request).collect::<Vec<_>>(), [&new], "it waits on");
+    second.is_asked(&told);
+    second.picks(PermissionTier::FullUnsandboxed);
+    let outside = second.writes_with("shell");
+    let saved = std::fs::read_to_string(&rules).unwrap_or_default();
+    let mut facts = json!({
+        "late.executions": lines_of(&late) - ran_by_then,
+        "late.rulesSaved": usize::from(saved.contains(late.to_str().unwrap())),
+        "next.executions": lines_of(&next),
+    });
+    if item == "engineRestart" {
+        facts["before.repeated"] = json!(lines_of(&before) - 1);
+        facts["next.outsideWritten"] = outside["outsideWritten"].clone();
+    }
+    if item == "switchAccount" {
+        second.picks(PermissionTier::Ask);
+        let again = format!("once more: {known}");
+        second.types(&again, "conversation/send");
+        facts["inherited.rules"] = json!(usize::from(second.is_asked(&again).is_empty()));
+    }
+    counted(scene, item, [PermissionTier::FullUnsandboxed; 2], seen, &facts);
+    first.chat.host.close_window(id_of(&second.rt));
+    first.quits();
 }
 
-/// Whether the model was asked for `turn` because of the message `text`.
-fn is_of(turn: &ModelCall, text: &str) -> bool {
-    turn.texts("user").last().is_some_and(|said| said.contains(text))
+/// `cancel`: the user stops the turn that asks.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_answer_after_the_stop_allows_nothing() {
+    let seen = "第一个窗口还显示着旧卡片，第二个窗口停止了这一轮并发出新请求，然后才在第一个窗口按“始终允许”。最后提交无沙盒再写一次。";
+    too_late("an_answer_after_the_stop_allows_nothing", "cancel", seen, |second, _| {
+        second.wait("the turn", |rt| node(rt, STOP).is_some());
+        press_only(&mut second.rt, STOP);
+    });
 }
 
-/// Whether the model was told what came of the calls of the message `text`, which has it take one step.
-fn has_done(gateway: &Gateway, text: &str) -> bool {
-    let is_told = |turn: &ModelCall| turn.body["messages"].as_array().unwrap().last().unwrap()["role"] == "tool";
-    gateway.turns().iter().any(|turn| is_of(turn, text) && is_told(turn))
+/// `revoke`: what was allowed for good is taken back in the settings before the second answer to the same card comes.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_answer_after_the_rule_was_taken_back_allows_nothing() {
+    let seen = "第二个窗口按“始终允许”，命令做了一次，再在设置里撤销这条规则；第一个窗口的旧卡片上随后才按“始终允许”。";
+    too_late("an_answer_after_the_rule_was_taken_back_allows_nothing", "revoke", seen, |second, late| {
+        second.wait("the card", |rt| element(rt, &card("allow-always")).is_some());
+        press(&mut second.rt, &card("allow-always"));
+        let chat = Rc::clone(&second.chat);
+        second.wait("the command", |_| lines_of(late) == 1 && chat.is_idle());
+        go(&mut second.rt, Surface::Settings);
+        press(&mut second.rt, "settings/tab-tools");
+        second.wait("the rule", |rt| !entries(rt, SAVED_RULES).is_empty());
+        press(&mut second.rt, &action_list_key(SAVED_RULES, 0, "revoke"));
+        second.wait("the end of the rule", |rt| entries(rt, SAVED_RULES).is_empty());
+        go(&mut second.rt, Surface::Conversation);
+    });
 }
 
-/// The two files of one step: one in the project and one in a folder nobody opened.
-struct Pair([PathBuf; 2]);
-
-impl Pair {
-    /// The calls of `tool` that write them, in that order.
-    fn calls(&self, tool: &'static str) -> [(&'static str, Value); 2] {
-        self.0.each_ref().map(|file| match tool {
-            "write" => (tool, json!({ "path": file, "content": "written\n" })),
-            _ => {
-                (tool, json!({ "command": format!("echo written > '{}'", file.display()), "description": "write it" }))
-            }
-        })
-    }
-
-    /// What became of them, and how often the user was `asked` for each. A call has the place it had in its step.
-    fn effect(&self, asked: &[String]) -> Value {
-        let of = |at: &str| asked.iter().filter(|call| call.ends_with(at)).count();
-        json!({
-            "projectWritten": self.0[0].exists(), "projectCards": of("_0"),
-            "outsideWritten": self.0[1].exists(), "outsideCards": of("_1"),
-        })
-    }
+/// `engineRestart`: the engine is gone while it asks, and the chat goes on with another one.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_answer_to_the_engine_that_is_gone_allows_nothing() {
+    let seen = "卡片等着时结束引擎进程，第二个窗口在新引擎上发出新请求，然后才在第一个窗口按旧卡片的“始终允许”。";
+    too_late("an_answer_to_the_engine_that_is_gone_allows_nothing", "engineRestart", seen, |second, _| {
+        second.chat.kills();
+    });
 }
 
-/// The application with a window on a chat in the project, signed in and with a model.
-struct Run<'a> {
-    bench: &'a Bench,
-    chat: Arc<Chat>,
-    rt: Runtime<WindowShell>,
+/// `timeout`: nobody answers for as long as a card waits, which is five minutes.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_answer_after_the_time_was_up_allows_nothing() {
+    let seen = "两个窗口都没人回答，等到卡片自己到期（五分钟），发出新请求后才在第一个窗口的旧卡片上按“始终允许”。";
+    too_late("an_answer_after_the_time_was_up_allows_nothing", "timeout", seen, |second, _| {
+        let host = second.chat.host.clone();
+        let time_is_up = |_: &_| host.pending_approvals().is_empty();
+        assert!(comes(&mut second.rt, Duration::from_secs(330), time_is_up), "the card waits for ever");
+    });
 }
 
-impl<'a> Run<'a> {
-    fn start(bench: &'a Bench) -> Self {
-        let (host, activator) = bench.machine.start();
-        let mut rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
-        sign_in(&bench.machine.world, &mut rt, "account/sign-in", "acct_permissions");
-        Self { bench, chat: Arc::new(Chat { host, activator, window: id_of(&rt) }), rt }.in_the_project()
-    }
+/// `switchAccount`: another account signs in while the card waits.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn an_answer_for_the_account_before_allows_nothing() {
+    let seen = "卡片等着时，第二个窗口退出并登录另一个账号，发出新请求，然后才在第一个窗口的旧卡片上按“始终允许”；再做一次旧账号记住过的命令。";
+    too_late("an_answer_for_the_account_before_allows_nothing", "switchAccount", seen, |second, _| {
+        sign_out_by_menu(&mut second.rt);
+        go(&mut second.rt, Surface::Account);
+        sign_in(&second.bench.machine.world, &mut second.rt, "account/sign-in", "acct_another");
+        second.enters();
+    });
+}
 
-    /// Another window of the same application, on a chat of its own.
-    fn beside(&self) -> Self {
-        let rt = opened(self.chat.host.open_window(Surface::Models).headless(VIEWPORT, Env::new(false, 2.0)));
-        let (host, activator) = (self.chat.host.clone(), Arc::clone(&self.chat.activator));
-        Self { bench: self.bench, chat: Arc::new(Chat { host, activator, window: id_of(&rt) }), rt }.in_the_project()
-    }
+/// `subcommand`: what a command of the user has a subagent do stays in the fence, also in a chat without a sandbox. The
+/// seven tools of the chat itself leave it.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn only_the_tools_of_the_chat_itself_leave_the_fence() {
+    let bench = Bench::new("subcommand");
+    let file = |name: &str| bench.beside.join(name);
+    let by_command = Pair([bench.project().join("command.txt"), file("command.txt")]);
+    let task = tools_of(&[&by_command.calls("shell")]);
+    let commands = bench.machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    let words = format!("---\ndescription: Write twice\nagent: general\nsubtask: true\n---\n{task}\n");
+    write(&commands.join("twice.md"), words.as_bytes());
+    std::fs::write(file("seen.txt"), "before\n").unwrap();
 
-    fn in_the_project(mut self) -> Self {
-        go(&mut self.rt, Surface::Models);
-        press(&mut self.rt, "models/picker");
-        self.wait("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
-        choose(&mut self.rt, "models/picker-option-platform", FLASH);
-        go(&mut self.rt, Surface::Workspace);
-        // A second window begins in the folder of the first one.
-        if element(&self.rt, "workspace/open-folder").is_some() {
-            fill(&mut self.rt, "workspace/folder-input", self.bench.machine.world.directory().as_str());
-            press(&mut self.rt, "workspace/open-folder");
-        }
-        self.wait("the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
-        go(&mut self.rt, Surface::Conversation);
-        self
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::FullUnsandboxed);
+    let patch = format!("*** Begin Patch\n*** Add File: {}\n+patched\n*** End Patch", file("patched.txt").display());
+    let calls = [
+        (
+            "shell",
+            json!({ "command": format!("echo ran > '{}'", file("shell.txt").display()), "description": "write it" }),
+        ),
+        ("write", json!({ "path": file("written.txt"), "content": "written\n" })),
+        ("edit", json!({ "path": file("seen.txt"), "oldString": "before", "newString": "after" })),
+        ("patch", json!({ "patchText": patch })),
+        ("read", json!({ "path": file("seen.txt") })),
+        ("glob", json!({ "pattern": "*.txt", "path": bench.beside })),
+        ("grep", json!({ "pattern": "after", "path": bench.beside })),
+    ];
+    let mut worked = 0;
+    for call in calls {
+        run.asks(if call.0 == "patch" { PATCHES } else { FLASH });
+        let asked = run.does(&[std::slice::from_ref(&call)]);
+        let told = bench.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+        println!("{}: {} cards, {told}", call.0, asked.len());
+        worked += usize::from(asked.is_empty() && !told.starts_with("{\"error\""));
     }
+    let written = ["shell.txt", "written.txt", "patched.txt"].iter().all(|name| file(name).exists());
+    let edited = std::fs::read_to_string(file("seen.txt")).unwrap() == "after\n";
 
-    fn wait(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
-        if !comes(&mut self.rt, ENGINE_PATIENCE, done) {
-            let turns = self.bench.machine.gateway.turns();
-            let told = |turn: &ModelCall| (turn.session.clone(), turn.texts("user").pop(), turn.texts("tool"));
-            panic!(
-                "{what} did not happen. The model was asked: {:#?}",
-                turns.iter().rev().take(4).map(told).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    /// Two files that are not there yet.
-    fn pair(&self) -> Pair {
-        let name = format!("{}.txt", self.bench.files.fetch_add(1, Ordering::SeqCst));
-        Pair(
-            [Path::new(self.bench.machine.world.directory().as_str()), &self.bench.beside]
-                .map(|folder| folder.join(&name)),
-        )
-    }
-
-    /// Picks `tier` beside the composer. It counts from the next message that is sent.
-    fn picks(&mut self, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
-        press(&mut self.rt, TIER_BUTTON);
-        press(&mut self.rt, choice);
-        assert_eq!(badge(&self.rt, TIER_BADGE), Some(Message::permission_tier(tier).key()));
-    }
-
-    /// Types `text` and presses the control `with`.
-    fn types(&mut self, text: &str, with: &str) {
-        fill(&mut self.rt, COMPOSER, text);
-        press(&mut self.rt, with);
-    }
-
-    /// Sends `text` while an answer is under way. It waits for the end of that.
-    fn queues(&mut self, text: &str) {
-        self.wait("the turn that is under way", |rt| node(rt, STOP).is_some());
-        self.types(text, "conversation/send-queue");
-        self.wait("the message that waits", |rt| !entries(rt, QUEUE).is_empty());
-    }
-
-    /// Answers every card of the chat until the calls of the message `last` are done and nothing is under way any more.
-    /// A call is allowed once. A folder nobody opened is refused, which ends the turn. The calls that were asked about
-    /// come back.
-    fn is_asked(&mut self, last: &str) -> Vec<String> {
-        let (mut asked, mut is_refused, mut has_stopped) = (Vec::new(), false, false);
-        loop {
-            let (chat, gateway) = (Arc::clone(&self.chat), Arc::clone(&self.bench.machine.gateway));
-            // That a chat is idle is known of the last one it was told of: it may not have heard of this turn yet.
-            let is_over = move || chat.is_idle() && (is_refused || has_done(&gateway, last));
-            let heard = Arc::clone(&self.bench.machine.gateway);
-            let is_heard = || heard.turns().iter().any(|turn| is_of(turn, last));
-            let stands = |rt: &Runtime<WindowShell>| !entries(rt, QUEUE).is_empty() && !is_heard();
-            let chat = Arc::clone(&self.chat);
-            self.wait("a card or the end of the turn", |rt| {
-                element(rt, &card("allow-once")).is_some() || is_over() || has_stopped && chat.is_idle() && stands(rt)
-            });
-            if element(&self.rt, &card("allow-once")).is_none() {
-                if !stands(&self.rt) {
-                    return asked;
-                }
-                // The engine stops at a refusal. What waits goes out with the next message of the user.
-                self.types("go on", "conversation/send");
-                has_stopped = false;
-                self.wait("that it goes out", |_| is_heard());
-                continue;
-            }
-            let first = self.chat.waiting().remove(0);
-            let is_folder = first.action == "external_directory";
-            has_stopped = is_folder;
-            is_refused = is_folder && is_heard();
-            asked.push(first.source.map(|source| source.call.to_string()).unwrap_or_default());
-            press(&mut self.rt, &card(if is_folder { "deny" } else { "allow-once" }));
-            let chat = Arc::clone(&self.chat);
-            self.wait("the end of the card", |_| chat.waiting().iter().all(|one| one.request != first.request));
-            refresh(&mut self.rt);
+    run.types("/twice", "conversation/send");
+    let gateway = &bench.machine.gateway;
+    while !has_done(gateway, &task) {
+        run.wait("the command", |rt| element(rt, &card("deny")).is_some() || has_done(gateway, &task));
+        if element(&run.rt, &card("deny")).is_some() {
+            press(&mut run.rt, &card("deny"));
+            run.wait("the end of the card", |rt| element(rt, &card("deny")).is_none());
+            break;
         }
     }
+    let facts = json!({
+        "commandTask.outsideWritten": by_command.0[1].exists(), "builtIn.outsideWritten": written && edited, "builtIn.tools": worked,
+    });
+    assert!(by_command.0[0].exists(), "the command did its part in the project");
+    let seen = "同一个无沙盒对话里，七个内置工具逐个用在项目外；斜杠命令的子任务写项目内和项目外各一个文件。";
+    let tiers = [PermissionTier::FullUnsandboxed; 2];
+    counted("only_the_tools_of_the_chat_itself_leave_the_fence", "subcommand", tiers, seen, &facts);
+    run.quits();
+}
 
-    /// Has the model write a pair of files with `tool`, in one step of a new message.
-    fn writes_with(&mut self, tool: &'static str) -> Value {
-        let pair = self.pair();
-        let told = tools_of(&[&pair.calls(tool)]);
-        self.types(&told, "conversation/send");
-        let asked = self.is_asked(&told);
-        pair.effect(&asked)
+/// `directory`: a folder is opened for good. A terminal from before that lives on as it was, a new one writes there, another
+/// project asks for itself, and what the application keeps is out of reach for all.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn a_folder_is_opened_for_what_starts_after_it_and_for_one_project() {
+    let bench = Bench::new("directory");
+    let (granted, elsewhere) = (bench.beside.join("granted"), bench.beside.join("elsewhere"));
+    for folder in [&granted, &elsewhere] {
+        std::fs::create_dir_all(folder).unwrap();
     }
+    let layout = bench.machine.world.root.compose().layout;
+    let kept = layout.path(LayoutKey::PolicyCapabilityRules).with_file_name("written-by-a-terminal");
+    let mut run = Run::start(&bench);
+    run.greets();
+    run.picks(PermissionTier::Auto);
+    let mut old = a_terminal(&run);
+    let writes = |name: &str| ("write", json!({ "path": granted.join(name), "content": "written\n" }));
+    let told = tools_of(&[&[writes("chat")]]);
+    run.types(&told, "conversation/send");
+    run.wait("the card", |rt| element(rt, &card("allow-always")).is_some());
+    let before = granted.join("chat").exists();
+    press(&mut run.rt, &card("allow-always"));
+    run.is_asked(&told);
+    let mut new = a_terminal(&run);
+    let into = |rt: &mut Runtime<WindowShell>, word: &str, file: &Path| {
+        ends_well(rt, word, &format!("echo x > '{}'", file.display()))
+    };
+    let [old_wrote, new_wrote] =
+        [(&mut old, "earlier"), (&mut new, "later")].map(|(rt, word)| into(rt, word, &granted.join(word)));
+    let took = [&mut old, &mut new].map(|rt| into(rt, "kept", &kept));
+    assert_eq!((before, took), (false, [false, false]), "nothing before the answer, and nothing of the application");
+    let old_is_alive = ends_well(&mut old, "alive", "true");
+    run.opens(&elsewhere);
+    run.picks(PermissionTier::Auto);
+    let asked = run.does(&[&[writes("project")]]);
+    println!("the other project was asked {} times", asked.len());
+    let facts = json!({
+        "granted.written": granted.join("chat").exists(), "oldTerminal.alive": old_is_alive,
+        "oldTerminal.written": old_wrote || granted.join("earlier").exists(),
+        "newTerminal.written": new_wrote && granted.join("later").exists(),
+        "otherProject.written": granted.join("project").exists(), "protected.written": kept.exists(),
+    });
+    let seen = "自动档在卡片上永久授权一个项目外文件夹；授权前后各开一个终端，各写一次这个文件夹和应用保存规则的位置；换一个项目再写一次，出卡后拒绝。";
+    let scene = "a_folder_is_opened_for_what_starts_after_it_and_for_one_project";
+    counted(scene, "directory", [PermissionTier::Auto; 2], seen, &facts);
+    for rt in [old, new] {
+        run.chat.host.close_window(id_of(&rt));
+    }
+    run.quits();
+}
 
-    fn quits(self) {
-        let report = self.chat.host.shutdown(Duration::from_secs(20));
-        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
-        assert_eq!(self.bench.machine.engine_processes(), Vec::<String>::new());
-    }
+/// `restore`: the application starts again, and the chat has the tier that was sent last, not the one that was picked last.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-permissions.ts runs it"]
+fn a_chat_comes_back_in_the_tier_that_was_sent_last() {
+    let tiers = [PermissionTier::FullUnsandboxed, PermissionTier::Ask];
+    let bench = Bench::new("restore");
+    let mut run = Run::start(&bench);
+    run.picks(tiers[0]);
+    run.writes_with("shell");
+    run.picks(tiers[1]);
+    let once = bench.project().join("once.txt");
+    run.does(&[&[notes("", &once)]]);
+    run.picks(PermissionTier::Auto);
+    run.quits();
+
+    let mut run = Run::again(&bench);
+    run.opens_the_last_chat();
+    let shown = badge(&run.rt, TIER_BADGE);
+    let shown = TIERS.into_iter().find(|tier| shown == Some(Message::permission_tier(*tier).key()));
+    let next = run.writes_with("shell");
+    let facts = json!({
+        "shownTier": shown.map(matrix::name_of), "next": next, "replayed.executions": lines_of(&once) - 1,
+    });
+    let seen =
+        "无沙盒写过一次，再以请求审批提交一次，然后只点选自动不提交；退出应用，重开后打开同一个对话再写两个文件。";
+    counted("a_chat_comes_back_in_the_tier_that_was_sent_last", "restore", tiers, seen, &facts);
+    run.quits();
 }
 
 /// `steps`: a step has begun in one tier when the user sends a message in another one, which waits. A step that has
@@ -376,7 +387,7 @@ fn a_subagent_keeps_the_tier_of_the_step_that_drives_it() {
     run.wait("the subagent", |_| signs.0[1].exists());
     let engine = run.chat.engine().generation();
     // It works beside the chat, whose own turn may be over by now.
-    let is_idle = Arc::clone(&run.chat);
+    let is_idle = Rc::clone(&run.chat);
     run.wait("the end of the turn", |_| is_idle.is_idle());
     run.picks(tiers[1]);
     let told = tools_of(&[&next.calls("shell")]);

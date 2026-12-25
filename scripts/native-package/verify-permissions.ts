@@ -18,7 +18,7 @@ import { buildReleaseTest } from "./build-candidate"
 import { ENGINE_DIRECTORY, RUNTIME_MANIFEST } from "./candidate"
 import { detachedFolder, madeFrom, openCandidate, sourceProblems, unpack } from "./detached"
 import { EVIDENCE_FILE, EXPECTATIONS, itemsOf, keyOf, MATRIX, missing, type Observation, type Package, type Report, reportOf, reportProblems } from "./permissions"
-import { player } from "./play"
+import { inAHomeOfItsOwn, player } from "./play"
 import { problems as wentWrong } from "./verify-candidate"
 
 const sha256 = (bytes: string | Buffer) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
@@ -82,14 +82,16 @@ async function main() {
     const app = unpack(opened, join(folder, "Applications"))
     const [facts, run] = [join(folder, "facts"), crypto.randomUUID()]
     mkdirSync(facts)
-    const play = player(folder, app, { CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
     const digests: string[] = []
-    for (const [program, tests] of scenesByProgram()) {
-      const built = await buildReleaseTest(program, candidate.channel, candidate.buildId)
-      digests.push(sha256(readFileSync(built)))
-      // A scene that breaks off leaves its item without a result, and the others go on.
-      await play(program, program, built, tests.length, "--ignored", "--test-threads=1", "--exact", ...tests)
-    }
+    await inAHomeOfItsOwn(values.evidence, async (home) => {
+      const play = player(folder, app, { ...home, CODEPUPPY_PERMISSION_FACTS: facts, CODEPUPPY_PERMISSION_RUN: run })
+      for (const [program, tests] of scenesByProgram()) {
+        const built = await buildReleaseTest(program, candidate.channel, candidate.buildId)
+        digests.push(sha256(readFileSync(built)))
+        // A scene that breaks off leaves its item without a result, and the others go on.
+        await play(program, program, built, tests.length, "--ignored", "--test-threads=1", "--exact", ...tests)
+      }
+    })
     const observations = readdirSync(facts).toSorted().map((file): Observation => JSON.parse(readFileSync(join(facts, file), "utf8")))
     const report = reportOf(subject, { id: run, testProgramSha256: sha256(digests.join("\n")), problems: [...wentWrong] }, observations)
     mkdirSync(resolve(values.evidence), { recursive: true })

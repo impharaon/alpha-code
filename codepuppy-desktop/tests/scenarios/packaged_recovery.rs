@@ -1,0 +1,336 @@
+//! What a user has left when the engine of the packaged application dies while something is under way: it comes back by
+//! itself, says what was cut off, and nothing is done or sent twice. The engine is always ended as a crash ends it
+//! (`kill -9`). `scripts/native-package/verify-scenes.ts --only recovery` runs this on a candidate; that an old card
+//! allows nothing any more is `an_answer_to_the_engine_that_is_gone_allows_nothing` of `packaged_permissions.rs`.
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/candidate.rs"]
+mod candidate;
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packaged.rs"]
+mod packaged;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/rail.rs"]
+mod rail;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/told.rs"]
+mod told;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use candidate::*;
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec};
+use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_desktop::{NoticeClicks, Notices};
+use codepuppy_platform::system::notifications::NotificationTarget;
+use entrypoints::*;
+use feature_conversation::{COMPACT, INFO_BUTTON, STOP};
+use packaged::*;
+use serde_json::{Value, json};
+use support::*;
+use told::Told;
+
+/// What the chat says of a turn that was cut off, and of an engine that does not come back (`features/conversation`).
+const CUT_OFF: &str = "conversation/cut-off";
+const OUT_OF_REACH: &str = "conversation/out-of-reach";
+const READ_AGAIN: &str = "conversation/read-again";
+
+/// Has the model run `calls`, waits until `began` says that they are under way, and ends the engine.
+fn cut_off(run: &mut Run, calls: &[(&str, Value)], waits: Option<&str>, began: &Path) -> u32 {
+    run.types(&tools_of(&[calls]), "conversation/send");
+    run.wait("the command", |_| began.exists());
+    if let Some(text) = waits {
+        run.queues(text);
+    }
+    run.chat.kills()
+}
+
+/// Step 1. What tells the engine of changed files is a program of the application: signed with it, and the very file
+/// its manifest names.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn what_follows_the_files_is_the_one_the_manifest_names() {
+    let app = PathBuf::from(std::env::var_os(CANDIDATE_APP).unwrap());
+    let engine = app.join("Contents/Resources/runtimes/engine");
+    let manifest = std::fs::read_to_string(engine.join("runtime-manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    let watcher = engine.join("assets/@parcel/watcher-darwin-arm64/watcher.node");
+    let told = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&watcher).output().unwrap();
+    let digest = String::from_utf8(told.stdout).unwrap();
+    assert_eq!(manifest["repaired"][0]["sha256"].as_str(), digest.split_whitespace().next());
+    let signed = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app).output().unwrap();
+    assert!(signed.status.success(), "{}", String::from_utf8_lossy(&signed.stderr));
+}
+
+/// Step 2. A long command runs and one more message waits.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_turn_that_is_cut_off_says_so_and_what_waits_goes_out_once() {
+    let bench = Bench::new("cut-off");
+    let mut run = Run::start(&bench);
+    let (began, ended) = (bench.project().join("began"), bench.project().join("ended"));
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &ended);
+    let gone = cut_off(&mut run, std::slice::from_ref(&long), Some("and then tell me"), &began);
+    run.is_back(gone);
+    run.wait("that it says so", |rt| node(rt, CUT_OFF).is_some() && node(rt, STOP).is_none());
+    assert_eq!(entries(&run.rt, QUEUE).len(), 1, "what waits is still there");
+
+    run.types("go on", "conversation/send");
+    let chat = Rc::clone(&run.chat);
+    run.wait("the answer", |_| bench.told("go on") == 1 && chat.is_idle());
+    assert_eq!((bench.told("and then tell me"), bench.told("sleep 45")), (1, 1), "each message once");
+    assert!(node(&run.rt, CUT_OFF).is_none() && entries(&run.rt, QUEUE).is_empty());
+    assert_eq!(lines_of(&ended), 0, "the command is not done again");
+    run.quits();
+}
+
+/// Step 3. Every engine that comes is ended at once, until the application gives up. The user has it try once more.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn an_engine_that_does_not_come_back_is_brought_back_by_hand() {
+    let bench = Bench::new("gives-up");
+    let mut run = Run::start(&bench);
+    run.greets();
+    let mut ended = 0;
+    while node(&run.rt, OUT_OF_REACH).is_none() {
+        assert!(ended < 10, "it starts engines without an end");
+        run.chat.kills();
+        ended += 1;
+        let chat = Rc::clone(&run.chat);
+        run.wait("the next engine, or that there is none", |rt| {
+            chat.pid().is_some() || node(rt, OUT_OF_REACH).is_some()
+        });
+    }
+    press(&mut run.rt, READ_AGAIN);
+    run.is_back(0);
+    run.wait("the chat", |rt| node(rt, OUT_OF_REACH).is_none());
+    let file = bench.project().join("again");
+    run.does(&[&[notes("", &file)]]);
+    assert_eq!(lines_of(&file), 1);
+    run.quits();
+}
+
+/// Step 4. No window is open. The notice is noted in place of being shown: nothing comes on the screen of anybody.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn one_notice_tells_of_a_turn_that_is_cut_off_without_a_window() {
+    let bench = Bench::new("notice");
+    let mut run = Run::start(&bench);
+    let (told, clicks) = (Arc::<Told>::default(), Arc::<NoticeClicks>::default());
+    run.chat.host.notify_by(Notices { port: told.clone(), clicks: clicks.clone() });
+    let began = bench.project().join("began");
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &bench.project().join("ended"));
+    run.types(&tools_of(&[&[long]]), "conversation/send");
+    run.wait("the command", |_| began.exists());
+    let session = run.chat.session().unwrap();
+    let Run { chat, .. } = run;
+    chat.host.close_window(chat.window);
+    chat.kills();
+    let end = Instant::now() + ENGINE_PATIENCE;
+    while told.notices.lock().unwrap().is_empty() {
+        assert!(Instant::now() < end, "nobody was told");
+        chat.host.flush_background();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A second one would come as soon as the next engine is there.
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        chat.host.flush_background();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let notices = told.notices.lock().unwrap().clone();
+    let [notice] = notices.as_slice() else { panic!("{notices:?}") };
+    assert!(matches!(&notice.target, NotificationTarget::Chat { session: of, .. } if *of == session), "{notice:?}");
+    clicks.on(&notice.target);
+    let report = chat.host.shutdown(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+}
+
+/// Step 5. Nothing is under way.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn an_engine_that_dies_while_nothing_runs_comes_back_by_itself() {
+    let bench = Bench::new("idle");
+    let mut run = Run::start(&bench);
+    let chat = Rc::clone(&run.chat);
+    run.wait("the engine", |_| chat.pid().is_some());
+    let gone = run.chat.kills();
+    run.is_back(gone);
+    let file = bench.project().join("first");
+    run.does(&[&[notes("", &file)]]);
+    assert_eq!(lines_of(&file), 1);
+    assert!(node(&run.rt, CUT_OFF).is_none() && node(&run.rt, OUT_OF_REACH).is_none());
+    run.quits();
+}
+
+/// Step 6. The watcher of the files was what an engine died of.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn many_changed_files_and_folders_that_open_and_close_end_no_engine() {
+    let bench = Bench::new("changes");
+    let mut run = Run::start(&bench);
+    run.greets();
+    let engine = run.chat.pid();
+    let (project, beside) = (bench.project(), bench.beside.clone());
+    for round in 0..12 {
+        for folder in [&project, &beside] {
+            let folder = folder.join(format!("round-{round}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for file in 0..200 {
+                std::fs::write(folder.join(format!("{file}.txt")), "changed").unwrap();
+            }
+        }
+        run.opens(if round % 2 == 0 { &beside } else { &project });
+        std::fs::remove_dir_all(project.join(format!("round-{round}"))).unwrap();
+    }
+    let file = project.join("last");
+    run.does(&[&[notes("", &file)]]);
+    assert_eq!((run.chat.pid(), lines_of(&file)), (engine, 1));
+    run.quits();
+}
+
+/// Step 7. A subagent works beside the chat.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_chat_goes_on_after_its_subagent_was_cut_off() {
+    let bench = Bench::new("subagent");
+    let mut run = Run::start(&bench);
+    let (began, ended) = (bench.project().join("began"), bench.project().join("ended"));
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &ended);
+    let task = json!({ "agent": "general", "description": "take long", "prompt": tools_of(&[&[long]]) });
+    let gone = cut_off(&mut run, &[("subagent", task)], None, &began);
+    run.is_back(gone);
+    run.wait("that it says so", |rt| node(rt, CUT_OFF).is_some());
+    let file = bench.project().join("next");
+    run.does(&[&[notes("", &file)]]);
+    assert_eq!((lines_of(&file), lines_of(&ended)), (1, 0));
+    run.quits();
+}
+
+/// Step 8. An automation runs a command and the engine dies. That run ends as not finished, and the next one starts.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_run_that_is_cut_off_ends_and_the_next_one_starts() {
+    let bench = Bench::new("automation");
+    let mut run = Run::start(&bench);
+    run.greets();
+    let (began, ended) = (bench.project().join("began"), bench.project().join("ended"));
+    // The first run waits for a long time, and every later one finds that it began before.
+    let first = format!("if [ ! -e '{0}' ]; then touch '{0}'; sleep 45; fi;", began.display());
+    let task = AutomationTask {
+        id: AutomationId::new("brief").unwrap(),
+        name: String::from("brief"),
+        prompt: tools_of(&[&[notes(&first, &ended)]]),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 5 },
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: bench.machine.world.clock.now_utc(),
+        next_due: None,
+    };
+    let host = run.chat.host.clone();
+    host.upsert_automation(task).unwrap();
+    let phases = || {
+        host.poll_automation_schedule();
+        host.automation_snapshot().unwrap().runs.iter().map(|run| run.phase.clone()).collect::<Vec<_>>()
+    };
+    let has_ended =
+        |phase: &RunPhase| matches!(phase, RunPhase::Failed { .. } | RunPhase::Succeeded { .. } | RunPhase::Cancelled);
+    bench.machine.world.clock.advance_millis(5 * 60_000);
+    run.wait("the first run", |_| !phases().is_empty() && began.exists());
+    run.chat.kills();
+    println!("as the engine went: {:?}", phases());
+    run.wait("its end", |_| phases().iter().all(has_ended));
+    assert_eq!((phases().len(), lines_of(&ended)), (1, 0), "{:?}", phases());
+    let cut_off = format!("{:?}", phases());
+    bench.machine.world.clock.advance_millis(5 * 60_000);
+    run.wait("the next run", |_| phases().len() == 2 && phases().iter().all(has_ended));
+    assert_eq!(lines_of(&ended), 1, "{:?}", phases());
+    println!("the run that was cut off ended as {cut_off}");
+    run.quits();
+}
+
+/// Step 10. The user picked another tier and sent nothing in it when the engine died.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_tier_that_was_only_picked_is_not_that_of_what_waited() {
+    let bench = Bench::new("picked");
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::ReadOnly);
+    run.greets();
+    run.picks(PermissionTier::Auto);
+    let (began, waits) = (bench.project().join("began"), run.pair());
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &bench.project().join("ended"));
+    let gone = {
+        run.types(&tools_of(&[&[long]]), "conversation/send");
+        run.wait("the command", |_| began.exists());
+        run.queues(&tools_of(&[&waits.calls("shell")]));
+        run.picks(PermissionTier::FullUnsandboxed);
+        run.chat.kills()
+    };
+    run.is_back(gone);
+    run.picks(PermissionTier::Auto);
+    run.types("go on", "conversation/send");
+    let asked = run.is_asked("go on");
+    assert_eq!(
+        waits.effect(&asked),
+        json!({ "projectWritten": true, "projectCards": 0, "outsideWritten": false, "outsideCards": 1 }),
+        "without a sandbox was picked and never sent"
+    );
+    run.quits();
+}
+
+/// Step 10, without a sandbox: what waits goes out while the chat is made shorter, and has the tier it was sent in.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn what_waits_keeps_its_tier_when_the_chat_is_made_shorter_after_a_crash() {
+    let bench = Bench::new("shorter");
+    let mut run = Run::start(&bench);
+    run.picks(PermissionTier::FullUnsandboxed);
+    let (began, waits) = (bench.project().join("began"), run.pair());
+    let long = notes(&format!("touch '{}'; sleep 45;", began.display()), &bench.project().join("ended"));
+    let told = tools_of(&[&waits.calls("shell")]);
+    let gone = cut_off(&mut run, &[long], Some(&told), &began);
+    run.is_back(gone);
+    press(&mut run.rt, INFO_BUTTON);
+    press(&mut run.rt, COMPACT);
+    let chat = Rc::clone(&run.chat);
+    run.wait("what waited", |_| waits.0.iter().all(|file| file.exists()) && chat.is_idle());
+    assert!(entries(&run.rt, QUEUE).is_empty());
+    run.quits();
+}
+
+/// Step 11. A command writes after a while, and the engine dies before that: nobody knows how it ended.
+#[test]
+#[ignore = "needs a packaged application (CODEPUPPY_CANDIDATE_APP); scripts/native-package/verify-scenes.ts runs it"]
+fn a_command_that_was_cut_off_has_an_unknown_end_and_is_not_done_again() {
+    let bench = Bench::new("half-way");
+    let mut run = Run::start(&bench);
+    let (began, written) = (bench.project().join("began"), bench.project().join("written"));
+    let slow = notes(&format!("touch '{}'; sleep 5;", began.display()), &written);
+    let gone = cut_off(&mut run, &[slow], None, &began);
+    run.is_back(gone);
+    run.wait("that it says so", |rt| shows(rt, "Outcome unknown"));
+    run.types("go on", "conversation/send");
+    let chat = Rc::clone(&run.chat);
+    run.wait("the answer", |_| bench.told("go on") == 1 && chat.is_idle());
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(lines_of(&written) <= 1, "it is written once at most");
+    println!("the command wrote {} times", lines_of(&written));
+    run.quits();
+}

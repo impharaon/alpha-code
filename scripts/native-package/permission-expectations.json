@@ -84,7 +84,8 @@
     "samples": [
      "packages/ext/src/policy/execution.test.ts::the real runner freezes all calls in a provider step and uses the selected tier on its next step without restarting"
     ]
-   }
+   },
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::a_step_keeps_the_tier_it_began_in_and_every_later_one_has_the_tier_sent_last"
   },
   "driven": {
    "clauses": [
@@ -116,7 +117,8 @@
     "samples": [
      "packages/ext/src/policy/execution.test.ts::subagents keep the driving step tier through switches, nesting, background work and independent call identities"
     ]
-   }
+   },
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::a_subagent_keeps_the_tier_of_the_step_that_drives_it"
   },
   "staleChild": {
    "clauses": [
@@ -164,7 +166,8 @@
      "level": "PACKAGED",
      "lacks": "命令子任务"
     }
-   ]
+   ],
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::only_the_tools_of_the_chat_itself_leave_the_fence"
   },
   "cancel": {
    "clauses": [
@@ -194,7 +197,8 @@
      "packages/ui-mac/src/main/sidecar-stop-pending-approval.engine.cases.ts::直接工具调用:工具部件以 error 结束、有结束时间;助手消息 aborted;待批为空;不在运行;零执行;会话接得住下一句",
      "packages/ext/src/policy/permission-reply-premises.test.ts::(iii) a second reply to the same id is NotFound: the engine keeps no reply history"
     ]
-   }
+   },
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::an_answer_after_the_stop_allows_nothing"
   },
   "timeout": {
    "clauses": [
@@ -218,7 +222,8 @@
      "level": "HOST",
      "lacks": "工具调用、之后的新请求"
     }
-   ]
+   ],
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::an_answer_after_the_time_was_up_allows_nothing"
   },
   "revoke": {
    "clauses": [
@@ -248,7 +253,8 @@
      "level": "ENGINE",
      "lacks": "撤销时仍在等待的调用"
     }
-   ]
+   ],
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::an_answer_after_the_rule_was_taken_back_allows_nothing"
   },
   "engineRestart": {
    "clauses": [
@@ -281,7 +287,8 @@
      "level": "HOST",
      "lacks": "真实进程"
     }
-   ]
+   ],
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::an_answer_to_the_engine_that_is_gone_allows_nothing"
   },
   "switchAccount": {
    "clauses": [
@@ -323,7 +330,8 @@
     "samples": [
      "packages/ui-mac/src/main/network-egress-approval.test.ts::记住结算站点全部 pending 并保留租户边界，撤销立即失效且废弃晚到请求"
     ]
-   }
+   },
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::an_answer_for_the_account_before_allows_nothing"
   },
   "once": {
    "clauses": [
@@ -387,7 +395,8 @@
      "lacks": "无沙盒",
      "in": "WORK 0dd9f56cd3"
     }
-   ]
+   ],
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::a_chat_comes_back_in_the_tier_that_was_sent_last"
   },
   "directory": {
    "clauses": [
@@ -428,7 +437,8 @@
      "lacks": "终端",
      "in": "INSTALL 2daae16b24"
     }
-   ]
+   ],
+   "scene": "codepuppy-desktop/tests/scenarios/packaged_permissions.rs::a_folder_is_opened_for_what_starts_after_it_and_for_one_project"
   },
   "install": {
    "clauses": [

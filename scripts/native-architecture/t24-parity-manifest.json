@@ -1915,7 +1915,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明、启动恢复窗口也可用，版本号在「关于」里。没有契约不兼容提示，触控板双指缩放也没有。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明、启动恢复窗口也可用，版本号在「关于」里。没有契约不兼容提示。触控板双指缩放没有做：正式版默认关着，也没有地方能打开它。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
       "absentInNative": ["pinch_zoom"]
     },
@@ -2708,18 +2708,22 @@
         "codepuppy-desktop/crates/codepuppy-platform/src/wake.rs",
         "codepuppy-desktop/crates/codepuppy-automation/src/schedule.rs",
         "codepuppy-desktop/apps/desktop/src/application/automation_host.rs",
-        "codepuppy-desktop/apps/desktop/src/application/background.rs"
+        "codepuppy-desktop/apps/desktop/src/application/background.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/awake.rs"
       ],
-      "requiredSymbols": ["WakeDetector", "CatchUpPolicy", "start_background_schedule_ticker"],
+      "requiredSymbols": ["WakeDetector", "CatchUpPolicy", "start_background_schedule_ticker", "AwakePorts"],
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_wake_after_sleeping_through_slots_follows_the_catch_up_rule_once",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
-        "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor/tests.rs::sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout"
+        "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor/tests.rs::sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_wake_the_system_tells_of_starts_what_came_due",
+        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::the_computer_is_held_awake_while_a_turn_runs_and_no_longer",
+        "codepuppy-desktop/tests/scenarios/own_program.rs::a_locked_screen_ends_what_controls_the_computer"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "靠时钟跳变发现睡眠，还不接收系统的睡眠通知：`codepuppy-ui` 的 `system.rs` 能认出系统的睡眠、唤醒和锁屏事件，也能让电脑在工作时不睡，都没有接上，也没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
+      "gap": "系统的睡眠、唤醒和锁屏已经接上：一唤醒就补上到点的定时，有对话在跑时电脑不会自己睡着，锁屏会结束电脑操作。电脑操作的驱动还要接到这里。没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
       "absentInNative": ["SMAppService", "schtasks", "LaunchdWakes::new"]
     },
     {

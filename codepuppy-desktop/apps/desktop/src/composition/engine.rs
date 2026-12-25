@@ -1666,6 +1666,10 @@ impl LazyEngine {
         }
     }
 
+    pub fn has_running_turns(&self) -> bool {
+        !self.turns().is_empty()
+    }
+
     /// Sessions whose turn holds an engine now.
     pub fn running_turns(&self) -> Vec<SessionId> {
         self.turns().keys().cloned().collect()

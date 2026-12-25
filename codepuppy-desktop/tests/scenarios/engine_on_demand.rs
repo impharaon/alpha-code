@@ -17,6 +17,7 @@ mod wave2;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::Command as AccountCommand;
@@ -31,6 +32,8 @@ use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+use codepuppy_desktop::application::system::SystemPorts;
+use codepuppy_desktop::application::system::awake::{AwakePorts, Hold};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
@@ -273,6 +276,59 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     let starts = outside.engine.started();
     assert_eq!(starts.len(), 2);
     assert!(starts[1].generation > starts[0].generation, "every engine has a generation of its own");
+}
+
+/// A turn that runs needs its connection to the model, so the computer does not go to sleep by itself: it is held
+/// awake once, however many turns run, and let go when the last one has ended.
+#[test]
+fn the_computer_is_held_awake_while_a_turn_runs_and_no_longer() {
+    /// Counts what is held.
+    struct Held(Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let root = TempRoot::new("awake", BuildChannel::Dev);
+    let mut outside = Outside::new(CountingEngine::managed());
+    let (held, asked) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+    let hold = {
+        let (held, asked) = (held.clone(), asked.clone());
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            held.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Held(held.clone())) as Hold)
+        }
+    };
+    let awake = AwakePorts { hold: Some(Arc::new(hold)), ..AwakePorts::default() };
+    outside.system = SystemPorts { awake, ..SystemPorts::default() };
+    let (host, first, _rt) = signed_in_host(&root, &outside);
+    let (second, _rt2) = open_drawn(&host, Surface::Models);
+    pick_platform_model(&host, second);
+    host.poll_background();
+    host.flush_background();
+    let counted = || (held.load(Ordering::SeqCst), asked.load(Ordering::SeqCst));
+    assert_eq!(counted(), (0, 0), "nothing runs");
+
+    press_send(&host, first, "one");
+    press_send(&host, second, "two");
+    poll_until(&host, "both prompts", |_| outside.engine.prompts.submitted().len() == 2);
+    poll_until(&host, "the hold", |_| counted().0 > 0);
+    let sessions: Vec<_> =
+        outside.engine.prompts.submitted().iter().map(|prompt| prompt.session_id.clone().unwrap()).collect();
+    let generation = outside.engine.started()[0].generation;
+    let ends = |session: &SessionId| {
+        let event = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
+        host.session_live_event(session.clone(), event);
+        for _ in 0..3 {
+            host.poll_background();
+            host.flush_background();
+        }
+    };
+    ends(&sessions[0]);
+    assert_eq!(counted(), (1, 1), "the other one still runs");
+    ends(&sessions[1]);
+    assert_eq!(counted(), (0, 1), "the computer may sleep again");
 }
 
 /// ADR-059#runtime: the engine hears every few minutes that a window has a folder open, which keeps the

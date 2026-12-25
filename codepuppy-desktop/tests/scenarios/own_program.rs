@@ -22,13 +22,14 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::application::system::SystemPorts;
+use codepuppy_desktop::application::system::awake::AwakePorts;
 use codepuppy_desktop::application::system::command_line::CommandLineEntry;
 use codepuppy_desktop::bindings::about::{ABOUT_DIALOG, VERSION_KEY};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
 use codepuppy_platform::system::command_line::{COMMAND, CommandLineState, CommandLineTool};
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::relaunch::RelaunchPort;
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{Env, PowerEvent, Runtime};
 use codepuppy_ui::{Command, Locale, Message};
 use production::{CountingEngine, Outside, open_drawn, poll_until};
 use support::{TempRoot, element, press_only, text_of};
@@ -174,6 +175,35 @@ fn how_it_is_removed_is_read_on_the_web() {
     desktop.runs(Command::UninstallHelp);
     let page = "https://github.com/impharaon/alpha-code/blob/alpha/docs/runbooks/uninstall.md";
     assert_eq!(desktop.rt.take_url_requests(), [page]);
+}
+
+/// Nobody sees what is done in the place of the user once the screen is locked.
+#[test]
+fn a_locked_screen_ends_what_controls_the_computer() {
+    let ended = Arc::<AtomicUsize>::default();
+    let end = {
+        let ended = Arc::clone(&ended);
+        move || {
+            ended.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let awake = AwakePorts { end_control: Some(Arc::new(end)), ..AwakePorts::default() };
+    let desktop = Desktop::new("locked", SystemPorts { awake, ..SystemPorts::default() });
+    let app = desktop.host.open_window(Surface::Conversation).app("Code Puppy (test)");
+    let hears = app.on_power.unwrap();
+    let mut rt = app.headless_runtime((1200.0, 800.0), Env::new(false, 2.0));
+    let events = [
+        (PowerEvent::WillSleep, 0),
+        (PowerEvent::DidWake { user: true }, 0),
+        (PowerEvent::ScreenLocked, 1),
+        (PowerEvent::ScreenUnlocked, 1),
+        (PowerEvent::SessionInactive, 2),
+    ];
+    for (event, times) in events {
+        rt.update(|shell, tx| hears(shell, event, tx));
+        poll_until(&desktop.host, "the end of it", |host| host.pending_background_jobs() == 0);
+        assert_eq!(ended.load(Ordering::SeqCst), times, "{event:?}");
+    }
 }
 
 /// The panel of macOS says it there; the other systems have none.

@@ -975,6 +975,7 @@ mod tests {
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_ui::system::PowerChange;
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER};
     use super::*;
@@ -1960,6 +1961,21 @@ mod tests {
         world.clock.advance_millis(HOUR / 2);
         host.on_system_wake();
         drive(&host, "the slot after the sleep", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// What came due starts with the word of the system, and not with the next look at the clock.
+    #[test]
+    fn a_wake_the_system_tells_of_starts_what_came_due() {
+        let world = World::new("told-of-a-wake").with_hourly();
+        let host = world.start_for_schedule();
+        rest(&host);
+        host.power_changed(PowerChange::WillSleep);
+        world.clock.advance_millis(HOUR);
+        assert_eq!(host.pending_background_jobs(), 0);
+        host.power_changed(PowerChange::Woke { for_user: false });
+        assert!(host.pending_background_jobs() > 0, "it is on its way");
+        drive(&host, "the run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 

@@ -11,6 +11,7 @@ use codepuppy_platform::system::command_line::CommandLinePort;
 use codepuppy_platform::system::files::SystemFilesPort;
 use codepuppy_platform::system::relaunch::RelaunchPort;
 
+use self::awake::{Awake, AwakePorts};
 use self::command_line::CommandLine;
 use super::pages::Place;
 use super::receipts::{Job, Settle};
@@ -18,6 +19,7 @@ use super::use_cases::WindowPart;
 use super::*;
 use crate::shell::{Placed, SystemAsk};
 
+pub mod awake;
 pub(crate) mod broken;
 pub mod chats;
 pub mod command_line;
@@ -48,6 +50,7 @@ pub struct SystemPorts {
     pub licences: Option<PathBuf>,
     /// The command in a terminal, on a system that has one.
     pub command_line: Option<Arc<dyn CommandLinePort>>,
+    pub awake: AwakePorts,
 }
 
 impl Default for SystemPorts {
@@ -62,6 +65,7 @@ impl Default for SystemPorts {
             relaunch: None,
             licences: None,
             command_line: None,
+            awake: AwakePorts::default(),
         }
     }
 }
@@ -75,6 +79,7 @@ pub(super) struct SystemScope {
     relaunch: Option<Arc<dyn RelaunchPort>>,
     licences: Option<PathBuf>,
     command_line: CommandLine,
+    awake: Awake,
     /// Opens and shows files.
     files: Option<Arc<dyn SystemFilesPort>>,
 }
@@ -142,7 +147,7 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line, awake } = ports;
         Self {
             updates: Updates::new(updates),
             news: News::new(version, changelog, app_state),
@@ -151,6 +156,7 @@ impl SystemScope {
             relaunch,
             licences,
             command_line: CommandLine::new(command_line),
+            awake: Awake::new(awake),
             files,
         }
     }

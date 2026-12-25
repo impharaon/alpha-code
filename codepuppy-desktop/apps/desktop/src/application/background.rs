@@ -201,6 +201,7 @@ impl DesktopHost {
         changed |= core.follow_engine();
         changed |= core.follow_shell();
         changed |= core.follow_updates();
+        core.follow_work();
         core.forget_outcomes();
         core.follow_palette();
         core.follow_preview_views();

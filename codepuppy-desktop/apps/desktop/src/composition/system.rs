@@ -26,9 +26,11 @@ use codepuppy_platform::{
 };
 use codepuppy_storage::chats::ChatsDatabase;
 use codepuppy_storage::resolve_data_layout;
+use codepuppy_ui::system::KeptAwake;
 
 use super::production::Watched;
 use crate::application::system::SystemPorts;
+use crate::application::system::awake::{AwakePorts, Hold};
 use crate::application::system::chats::Chats;
 use crate::application::system::diagnosis::Logs;
 use crate::bootstrap::is_deep_link;
@@ -49,9 +51,12 @@ impl SystemPorts {
         let (updates, logs) = (updates(layout.layout().channel, clock), logs(layout, clock));
         let program = own_executable();
         let licences = program.as_deref().and_then(packaged_resources).map(|files| files.join(LICENCES));
+        // The name the system shows who asks what keeps the computer awake.
+        let hold = || KeptAwake::hold("Code Puppy").map(|held| Box::new(held) as Hold);
+        let awake = AwakePorts { hold: Some(Arc::new(hold)), ..AwakePorts::default() };
         let command_line = program.as_deref().and_then(command_line);
         let relaunch = program.map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
-        Self { updates, changelog, logs, relaunch, licences, command_line, ..Self::default() }
+        Self { updates, changelog, logs, relaunch, licences, command_line, awake, ..Self::default() }
     }
 
     /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with

@@ -33,7 +33,7 @@ pub struct CloudRun {
     pub automation: AutomationId,
     pub at: UtcTimestamp,
     pub state: CloudJobState,
-    /// The project its files were saved in, which its task may have left since.
+    /// The project it began in, where its files are saved. Its task may have left that since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<CanonicalDirectory>,
     /// The files it made, as paths below that project.

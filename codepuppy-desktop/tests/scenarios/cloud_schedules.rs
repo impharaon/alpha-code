@@ -678,3 +678,35 @@ fn files_of_one_name_never_take_each_others_place() {
     let read: Vec<_> = saved.iter().map(read).collect();
     assert_eq!(read, files.iter().map(|(.., bytes)| bytes.to_vec()).collect::<Vec<_>>(), "{saved:?}");
 }
+
+/// A run that began in one project ends there, whatever its automation was given meanwhile.
+#[test]
+fn a_run_ends_in_the_project_it_began_in() {
+    let world = World::new("cloud-project-left");
+    let here = std::fs::canonicalize(&world.folder.path).unwrap();
+    let next = here.join("next");
+    std::fs::create_dir_all(&next).unwrap();
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("running"));
+    }
+    pass(&world, &mut rt, 120_000);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, "automation/project");
+    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    rt.resolve_file_dialog(Some(next.clone())).unwrap();
+    refresh(&mut rt);
+    settled(&mut rt);
+    assert_eq!(written(&world)["tasks"][0]["workspaceDirectory"], json!(next.to_str().unwrap()), "{:?}", page(&rt));
+    world.platform.state().jobs.insert(String::from("job_1"), json!("completed"));
+    pass(&world, &mut rt, 61_000);
+    let run = written(&world)["cloudRuns"][0].clone();
+    let below = ".codepuppy/runs/job_1/artifacts/report.md";
+    assert_eq!((&run["project"], &run["files"]), (&json!(here.to_str().unwrap()), &json!([below])), "{run}");
+    assert_eq!(std::fs::read(here.join(below)).unwrap_or_default(), REPORT);
+    assert!(!next.join(".codepuppy").exists());
+}

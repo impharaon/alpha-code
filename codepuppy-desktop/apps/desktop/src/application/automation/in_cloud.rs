@@ -114,13 +114,13 @@ struct Kept {
     project: Option<CanonicalDirectory>,
 }
 
-/// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. A job in `known`
-/// is on the record already. A schedule that was made for one of `unheard` ends.
+/// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. One of `known`
+/// goes on as it is on the record. A schedule that was made for one of `unheard` ends.
 fn look(
     desk: &CloudDesk,
     since: UtcTimestamp,
     tasks: &BTreeMap<CloudScheduleId, Kept>,
-    known: &[CloudJobId],
+    known: &BTreeMap<CloudJobId, CloudRun>,
     unheard: &[AutomationId],
 ) -> Said<News> {
     let kept = desk.run(|jobs, plan, ctx| jobs.schedules(plan, ctx))?;
@@ -130,21 +130,25 @@ fn look(
     let fired = desk.run(|jobs, plan, ctx| jobs.fired_jobs(since, plan, ctx))?;
     let mut runs = Vec::new();
     for FiredJob { schedule, job, at } in fired {
-        let Some(task) = tasks.get(&schedule).filter(|_| !known.contains(&job)) else { continue };
-        let run = CloudRun {
-            job: job.clone(),
-            automation: task.automation.clone(),
-            at,
-            state: CloudJobState::Queued,
-            project: task.project.clone(),
-            files: Vec::new(),
-            missing: 0,
+        let Some(task) = tasks.get(&schedule) else { continue };
+        let run = match known.get(&job) {
+            Some(run) if run.state.is_terminal() => continue,
+            Some(run) => run.clone(),
+            None => CloudRun {
+                job: job.clone(),
+                automation: task.automation.clone(),
+                at,
+                state: CloudJobState::Queued,
+                project: task.project.clone(),
+                files: Vec::new(),
+                missing: 0,
+            },
         };
         let state = match desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx)) {
             Ok(status) => linked(&status).state,
             // The cloud keeps no job for ever, and what it made is gone with it.
             Err(CloudError::Refused(CloudFailure::NotFound)) => CloudJobState::Failed,
-            Err(_) => CloudJobState::Queued,
+            Err(_) => run.state,
         };
         runs.push(if state == CloudJobState::Completed { save_files(desk, run) } else { CloudRun { state, ..run } });
     }
@@ -550,11 +554,8 @@ impl HostCore {
             return false;
         }
         let since = service.cloud_runs_since(self.kernel.clock.now_utc());
-        let ended = |id: &AutomationId| {
-            let runs = service.cloud_history(id).filter(|run| run.state.is_terminal());
-            runs.map(|run| run.job.clone()).collect::<Vec<_>>()
-        };
-        let known: Vec<_> = tasks.values().flat_map(|task| ended(&task.automation)).collect();
+        let known = tasks.values().flat_map(|task| service.cloud_history(&task.automation));
+        let known: BTreeMap<_, _> = known.map(|run| (run.job.clone(), run.clone())).collect();
         let is_shown = !self.windows.on_page(Surface::Automations).is_empty();
         let pause = if is_shown { LOOK_EVERY } else { LOOK_SELDOM };
         let Some(turn) = view.take_schedule_look(self.kernel.clock.as_ref(), self.account.epoch(), pause) else {

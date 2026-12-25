@@ -50,6 +50,7 @@ pub enum Command {
     FullScreen,
     CheckForUpdates,
     ExportLogs,
+    Relaunch,
     BackUpChats,
     ExportChats,
     OpenBackups,
@@ -58,7 +59,7 @@ pub enum Command {
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 41] = [
+    pub const ALL: [Command; 42] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -96,6 +97,7 @@ impl Command {
         Command::FullScreen,
         Command::CheckForUpdates,
         Command::ExportLogs,
+        Command::Relaunch,
         Command::BackUpChats,
         Command::ExportChats,
         Command::OpenBackups,
@@ -142,6 +144,7 @@ impl Command {
             Self::FullScreen => "view.toggleFullscreen",
             Self::CheckForUpdates => "app.checkForUpdates",
             Self::ExportLogs => "logs.export",
+            Self::Relaunch => "app.relaunch",
             Self::BackUpChats => "chats.backup",
             Self::ExportChats => "chats.export",
             Self::OpenBackups => "chats.backups.open",
@@ -205,6 +208,7 @@ impl Command {
             | Self::GoForward
             | Self::CheckForUpdates
             | Self::ExportLogs
+            | Self::Relaunch
             | Self::BackUpChats
             | Self::ExportChats
             | Self::OpenBackups
@@ -252,6 +256,7 @@ impl Command {
             Self::FullScreen => Message::CommandFullScreen,
             Self::CheckForUpdates => Message::CommandCheckForUpdates,
             Self::ExportLogs => Message::CommandExportLogs,
+            Self::Relaunch => Message::CommandRelaunch,
             Self::BackUpChats => Message::CommandChatsBackUp,
             Self::ExportChats => Message::CommandChatsExport,
             Self::OpenBackups => Message::CommandBackupsOpen,
@@ -445,7 +450,7 @@ impl DesktopMenu {
     pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
         match (self, platform) {
             (Self::Application, KeyPlatform::Mac) => {
-                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::ExportLogs]
+                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::Relaunch, Command::ExportLogs]
             }
             (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
             (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],

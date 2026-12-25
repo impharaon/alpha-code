@@ -2348,21 +2348,24 @@
     {
       "id": "app.relaunch",
       "legacyIds": ["app.relaunch"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
+      "nativeCommands": ["Relaunch"],
+      "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/composition/engine.rs",
-        "codepuppy-desktop/apps/desktop/src/application/startup.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/mod.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/relaunch.rs"
       ],
-      "requiredSymbols": ["LazyEngine", "shutdown"],
+      "requiredSymbols": ["Relaunch", "RelaunchPort", "relaunch"],
       "verificationTests": [
-        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
-        "codepuppy-desktop/tests/integration/runtime_lifecycle_g7.rs::quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed"
+        "codepuppy-desktop/tests/scenarios/own_program.rs::a_new_start_is_arranged_before_the_application_quits",
+        "codepuppy-desktop/tests/scenarios/own_program.rs::a_computer_without_one_says_so_and_nothing_quits",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/relaunch.rs::it_opens_once_the_process_has_ended_and_not_before",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/relaunch.rs::an_application_is_opened_by_the_system_with_what_it_was_started_with"
       ],
-      "provenBy": "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
-      "evidenceLevel": "③",
+      "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::a_new_start_is_arranged_before_the_application_quits",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "没有重启应用的菜单项。引擎退出后会在下次需要时重新启动，应用要用户自己退出再打开。"
+      "gap": "菜单「重启」会退出并重新打开应用，没能安排好就不退出并说明。还没有在打好的安装包上真的重启过一次。Windows 上不能重启，只提示失败。"
     },
     {
       "id": "view.reload",

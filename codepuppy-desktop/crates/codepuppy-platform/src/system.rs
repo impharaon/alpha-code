@@ -14,6 +14,7 @@ pub mod log_files;
 pub mod logs;
 mod new_file;
 pub mod notifications;
+pub mod relaunch;
 pub mod scheduled_wake;
 
 pub use codepuppy_contracts::system::SystemFailure;

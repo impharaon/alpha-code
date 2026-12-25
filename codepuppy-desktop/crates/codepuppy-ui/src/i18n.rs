@@ -1449,6 +1449,7 @@ messages! {
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
     CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
     CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
+    CommandRelaunch = "command.relaunch" { zh: "重启", en: "Restart" }
     CommandChatsBackUp = "command.chats.backup" { zh: "立即备份会话数据库", en: "Back Up Chats Now" }
     CommandChatsExport = "command.chats.export" { zh: "导出会话数据库…", en: "Export Chats…" }
     CommandBackupsOpen = "command.chats.backups" { zh: "打开备份文件夹", en: "Open Backups Folder" }
@@ -1492,6 +1493,10 @@ messages! {
     UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
     UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
     UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    RelaunchFailed = "app.relaunch-failed" {
+        zh: "没有重启成功，请退出后再打开",
+        en: "Couldn't restart. Quit the app and open it again"
+    }
     ChatsBackedUp = "chats.backed-up" { zh: "备份完成", en: "Backup finished" }
     ChatsNothingToCopy = "chats.nothing-to-copy" { zh: "当前没有可操作的会话数据库", en: "There are no chats to copy yet" }
     ChatsNotBackedUp = "chats.not-backed-up" {

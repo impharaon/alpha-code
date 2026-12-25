@@ -930,15 +930,17 @@ export const COMMANDS: Record<string, Binding> = {
     seen: ["ExportLogs", "LogFiles", "logs_export"],
   },
   "app.relaunch": {
-    action: "LazyEngine",
+    action: "Relaunch",
     proof: {
       says: [
-        'Command::new("/bin/kill").args(["-9", &process.pid().to_string()])',
-        "assert!(second.ports().generation > first.ports().generation,",
+        "desktop.runs(Command::Relaunch);",
+        "assert_eq!((again.arranged.load(Ordering::SeqCst), desktop.says()), (1, None));",
+        "assert!(desktop.quits(),",
       ],
     },
-    seen: ["shutdown"],
-    says: { gap: "重启应用" },
+    seen: ["RelaunchFailed", "arrange", "opens"],
+    says: { gap: "真的重启" },
+    native: /^app\.relaunch$/,
   },
   "view.reload": {
     action: "WindowShell",

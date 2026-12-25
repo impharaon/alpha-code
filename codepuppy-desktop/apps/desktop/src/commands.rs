@@ -50,6 +50,8 @@ pub enum CommandRoute {
     /// Look for a newer release of the application.
     CheckForUpdates,
     ExportLogs,
+    /// Quit the application and open it again.
+    Relaunch,
     /// Copy the chats into the folder of the backups.
     BackUpChats,
     ExportChats,
@@ -102,6 +104,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::FullScreen => CommandRoute::FullScreen,
         Command::CheckForUpdates => CommandRoute::CheckForUpdates,
         Command::ExportLogs => CommandRoute::ExportLogs,
+        Command::Relaunch => CommandRoute::Relaunch,
         Command::BackUpChats => CommandRoute::BackUpChats,
         Command::ExportChats => CommandRoute::ExportChats,
         Command::OpenBackups => CommandRoute::OpenBackups,

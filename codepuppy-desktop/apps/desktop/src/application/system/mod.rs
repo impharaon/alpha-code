@@ -8,8 +8,10 @@ use std::sync::Arc;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::app_update::AppUpdatePort;
 use codepuppy_platform::system::files::SystemFilesPort;
+use codepuppy_platform::system::relaunch::RelaunchPort;
 
 use super::pages::Place;
+use super::receipts::{Job, Settle};
 use super::use_cases::WindowPart;
 use super::*;
 use crate::shell::{Placed, SystemAsk};
@@ -37,12 +39,13 @@ pub struct SystemPorts {
     pub updates: Option<Arc<dyn AppUpdatePort>>,
     pub logs: Option<Logs>,
     pub chats: Option<Chats>,
+    pub relaunch: Option<Arc<dyn RelaunchPort>>,
 }
 
 impl Default for SystemPorts {
     fn default() -> Self {
         let version = env!("CARGO_PKG_VERSION").to_owned();
-        Self { version, changelog: "", updates: None, logs: None, chats: None }
+        Self { version, changelog: "", updates: None, logs: None, chats: None, relaunch: None }
     }
 }
 
@@ -52,6 +55,7 @@ pub(super) struct SystemScope {
     news: News,
     diagnosis: Diagnosis,
     chats: Option<Chats>,
+    relaunch: Option<Arc<dyn RelaunchPort>>,
     /// Opens and shows files.
     files: Option<Arc<dyn SystemFilesPort>>,
 }
@@ -98,7 +102,7 @@ impl WindowPart for SystemWindow {
 
 /// What ended on a lane and goes on at the host.
 pub(super) enum SystemEffect {
-    /// The release that is ready is put in place as soon as the application has quit.
+    /// What waits for the end of the application goes on then: a release that is ready, or a new start.
     Quit,
     /// The window asks the user something with a dialog of the system.
     Ask(WindowId, SystemAsk),
@@ -113,12 +117,13 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch } = ports;
         Self {
             updates: Updates::new(updates),
             news: News::new(version, changelog, app_state),
             diagnosis: Diagnosis::new(logs),
             chats,
+            relaunch,
             files,
         }
     }
@@ -145,6 +150,23 @@ impl HostCore {
             Placed::Logs => self.logs_placed(window, place),
             Placed::Chats => self.chats_placed(window, place),
         }
+    }
+
+    /// The application quits and opens again. What it works on ends with it, as with any other end.
+    pub(super) fn relaunch(&mut self, window: WindowId) -> Result<(), HostError> {
+        const NOT_OPENED: HostError = HostError::OperationRefused(Message::RelaunchFailed);
+        let again = self.system.relaunch.clone().ok_or(NOT_OPENED)?;
+        let arrange = move || -> Settle<SystemScope> {
+            let arranged = again.once_ended();
+            Box::new(move |_, _, effects| match arranged {
+                Ok(()) => {
+                    effects.settle(SystemEffect::Quit);
+                    None
+                }
+                Err(_) => Some(NOT_OPENED),
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Files, arrange).asked_in(window).within(&[]))?)
     }
 
     /// Has the application quit, as its menu does.

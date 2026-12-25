@@ -3,6 +3,7 @@
 //! hand on.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +17,10 @@ use codepuppy_platform::system::app_update::{
 };
 use codepuppy_platform::system::log_files::{LogFiles, LogPort};
 use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
-use codepuppy_platform::{Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, updates_dir, user_home};
+use codepuppy_platform::system::relaunch::SystemRelaunch;
+use codepuppy_platform::{
+    Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, own_executable, updates_dir, user_home,
+};
 use codepuppy_storage::chats::ChatsDatabase;
 use codepuppy_storage::resolve_data_layout;
 
@@ -24,6 +28,7 @@ use super::production::Watched;
 use crate::application::system::SystemPorts;
 use crate::application::system::chats::Chats;
 use crate::application::system::diagnosis::Logs;
+use crate::bootstrap::is_deep_link;
 use crate::runtime::diagnostics::{APPLICATION_LOG, RuntimeDiagnostics};
 
 /// The servers that have the releases, in the order they are asked in: the relay in Hong Kong first
@@ -39,7 +44,9 @@ impl SystemPorts {
     pub(super) fn of_this_computer(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Self {
         let changelog = include_str!("../../../../../CHANGELOG.md");
         let (updates, logs) = (updates(layout.layout().channel, clock), logs(layout, clock));
-        Self { updates, changelog, logs, ..Self::default() }
+        let relaunch =
+            own_executable().map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
+        Self { updates, changelog, logs, relaunch, ..Self::default() }
     }
 
     /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with
@@ -82,6 +89,11 @@ fn logs(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Option<Logs>
         downloads: downloads().unwrap_or_else(|| folder.clone()),
         folders: vec![("desktop", folder)],
     })
+}
+
+/// What this process was started with, for the next one. A link was followed and is not again.
+fn started_with() -> Vec<OsString> {
+    std::env::args_os().skip(1).filter(|word| !word.to_str().is_some_and(is_deep_link)).collect()
 }
 
 fn downloads() -> Option<PathBuf> {

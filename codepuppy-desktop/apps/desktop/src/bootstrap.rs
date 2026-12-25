@@ -155,7 +155,7 @@ pub struct LaunchOptions {
 }
 
 /// Whether `argument` is a `codepuppy://` link (the scheme compares case-insensitively).
-fn is_deep_link(argument: &str) -> bool {
+pub(crate) fn is_deep_link(argument: &str) -> bool {
     argument.get(..DEEP_LINK_SCHEME.len()).is_some_and(|scheme| scheme.eq_ignore_ascii_case(DEEP_LINK_SCHEME))
 }
 

@@ -22,7 +22,7 @@ use codepuppy_contracts::entities::{
     SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
@@ -221,6 +221,8 @@ pub struct PlatformState {
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
+    /// When the tokens end that are issued now, in seconds; a day after [`NOW`] unless a test says so.
+    pub tokens_end: Option<i64>,
     /// Tokens the platform does not take any more, although they have not expired.
     pub expired: BTreeSet<String>,
     /// How many refused requests have to be in flight before the first one is told.
@@ -275,8 +277,12 @@ pub fn subject_of(token: &str) -> String {
 
 /// An access token as the platform issues it, unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
+    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+}
+
+fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": NOW / 1000 + 86_400,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -288,8 +294,9 @@ impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
         let serial = self.issued;
+        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), serial)))
+            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -1385,8 +1392,18 @@ impl World {
 
     /// The same for the claim the engine was made for.
     pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
+        self.compose_by(self.clock.clone(), engine, instance)
+    }
+
+    /// The same by another clock.
+    pub fn compose_by(
+        &self,
+        clock: Arc<dyn ClockPort>,
+        engine: Arc<dyn EngineActivatorPort>,
+        instance: RunningInstance,
+    ) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
-        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let ids = self.ids.clone();
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {

@@ -2376,7 +2376,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::a_new_start_is_arranged_before_the_application_quits",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "菜单「重启」会退出并重新打开应用，没能安排好就不退出并说明。还没有在打好的安装包上真的重启过一次。Windows 上不能重启，只提示失败。"
+      "gap": "菜单「重启」会退出并重新打开应用，没能安排好就不退出并说明。还没有在打好的安装包上真的重启过一次，这一条的真机用例已写好待跑。Windows 上不能重启，只提示失败。"
     },
     {
       "id": "view.reload",
@@ -2730,7 +2730,7 @@
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "系统的睡眠和唤醒已经接上：一唤醒就补上到点的定时、续上到期的登录凭证，睡过去的时间不算在插件代码头上。没有让真实机器睡眠后验过。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
+      "gap": "系统的睡眠和唤醒已经接上：一唤醒就补上到点的定时、续上到期的登录凭证，睡过去的时间不算在插件代码头上。没有让真实机器睡眠后验过，这一条的真机用例已写好待跑，机器要有人或管理员叫醒。定时只在应用运行时有效：`launchd` 的登记已有实现，还没有接上，任务计划程序没有接。",
       "absentInNative": ["SMAppService", "schtasks", "LaunchdWakes::new"]
     },
     {
@@ -2815,7 +2815,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/own_notices.rs::an_answer_a_failure_and_an_approval_are_told_as_the_switches_say",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "回答完成、出错、等待许可、自动化、云端任务和备份完成都会通知，声音和开关按设置，点通知打开对应的对话或页面。只在替身上验过，没有让真实系统弹过通知，也没有真的响过。"
+      "gap": "回答完成、出错、等待许可、自动化、云端任务和备份完成都会通知，声音和开关按设置，点通知打开对应的对话或页面。只在替身上验过，没有让真实系统弹过通知，也没有真的响过，真机用例已写好待跑。"
     },
     {
       "id": "login-item",

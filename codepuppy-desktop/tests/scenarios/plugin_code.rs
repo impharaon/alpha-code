@@ -10,6 +10,8 @@ mod entrypoints;
 mod fixtures;
 #[path = "../support/packages.rs"]
 mod packages;
+#[path = "../support/plugin_code.rs"]
+mod plugin;
 #[path = "../support/production.rs"]
 mod production;
 #[path = "../support/desktop.rs"]
@@ -17,26 +19,19 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_engine::sidecar_wire::{
-    HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
-    HostCodeSettleRequest,
-};
-use codepuppy_engine::{HostReply, SidecarInbound};
+use codepuppy_engine::sidecar_wire::{HostCodeBeginReply, HostCodeError};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use packages::{PLUGIN_ENTRY, host_code, install, pid};
-use serde_json::Value;
+use packages::pid;
+use plugin::{begins_to_load, install_plugin, loads};
 use support::*;
 
 const ASKED: &str = "sum up the notes";
@@ -57,49 +52,19 @@ impl Desk {
         let world = World::new(name);
         let host = world.start();
         let mut rt = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
-        let definition = host_code("guard");
-        host.install_package(&install(&definition, false, true)).unwrap();
-        let snapshot = std::fs::read(world.root.compose().runtime_snapshot.path()).unwrap();
-        let snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
-        let loads = snapshot["packages"].as_array().unwrap().iter();
-        let load = loads.into_iter().find(|package| package["packageId"] == definition["id"]).unwrap();
-        let load = Path::new(load["entries"][0]["hostCode"]["loadTarget"].as_str().unwrap());
-        std::fs::create_dir_all(load).unwrap();
-        std::fs::write(load.join("server.mjs"), "export default async () => ({})").unwrap();
+        let plugin = install_plugin(&world, &host);
         ready_to_chat(&world, &mut rt, "acct_a");
-        let plugin = pid(definition["id"].as_str().unwrap());
         Self { world, host, rt, plugin }
     }
 
     /// The engine that runs now begins to load the plugin.
     fn begins(&self) -> HostCodeBeginReply {
-        let load = HostCodeBeginRequest {
-            request_id: HostCodeRequestId::new("load").unwrap(),
-            package_id: self.plugin.clone(),
-            scope_key: String::new(),
-            entry_id: PLUGIN_ENTRY.into(),
-            directory: self.world.directory(),
-            digest: HostCodeDigest::Pinned { runtime_digest: Sha256Digest::hash_bytes(b"guard runtime") },
-        };
-        match self.asks(&SidecarInbound::HostCodeBegin(load)) {
-            HostReply::HostCodeBegin(reply) => reply,
-            other => panic!("{other:?}"),
-        }
+        begins_to_load(&self.world, &self.host, &self.plugin)
     }
 
     /// It has loaded it.
     fn loads(&self) {
-        let HostCodeBeginReply::Admitted(attempt_id) = self.begins() else { panic!("it is held back") };
-        let request_id = HostCodeRequestId::new("loaded").unwrap();
-        let loaded = HostCodeSettleRequest { request_id, attempt_id, outcome: HostCodeOutcome::SetupComplete };
-        let HostReply::HostCodeSettle(reply) = self.asks(&SidecarInbound::HostCodeSettle(loaded)) else { panic!() };
-        assert!(reply.ok);
-    }
-
-    fn asks(&self, question: &SidecarInbound) -> HostReply {
-        let start = self.world.engine.state().starts.last().unwrap().clone();
-        let engine = AskingEngine { generation: start.generation, account_epoch: start.account_epoch, fence: None };
-        self.host.sidecar_answers().answer(&engine, question).unwrap()
+        loads(&self.world, &self.host, &self.plugin);
     }
 
     /// `millis` pass, in which the application goes on by itself.

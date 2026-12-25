@@ -1037,12 +1037,20 @@ impl PackageCredentials {
     }
 }
 
-/// Reads the credential `reference` names for the package of `key`, whose credentials are below `store`.
+/// Reads and opens the sealed credential `reference` names for `secret_id` of the package `key`,
+/// whose credentials are below `store`.
 ///
 /// Only the package's own file counts, spelled as it is there: a path that leaves the folder and comes
 /// back, one that is relative or has something to expand, one through a link and one in other letters
-/// name nothing here, and what they lead to is not opened.
-fn own_credential(store: &Path, key: &PackageKey, reference: &str) -> Option<PackageCredential> {
+/// name nothing here, and what they lead to is not opened. An unsealed, tampered or foreign file
+/// fails closed and counts as missing.
+fn own_credential(
+    db: &PackagesDb,
+    store: &Path,
+    key: &PackageKey,
+    secret_id: &str,
+    reference: &str,
+) -> Option<PackageCredential> {
     let path = reference.strip_prefix("{file:")?.strip_suffix('}')?;
     let package = package_folder(key.project(), key.id.as_str());
     let own = store.join(&package);
@@ -1059,7 +1067,7 @@ fn own_credential(store: &Path, key: &PackageKey, reference: &str) -> Option<Pac
         return None;
     }
     let bytes = project_clip(store, inside.to_str()?, CREDENTIAL_CAP).ok()??;
-    let value = Redacted::new(String::from_utf8(bytes).ok()?);
+    let value = db.open_secret(key, secret_id, &bytes).ok()?;
     Some(PackageCredential { path: path.to_owned(), package, value })
 }
 
@@ -1199,10 +1207,19 @@ struct Committed {
     /// package was removed.
     connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
+    /// Sealed package credentials that opened and authenticated cleanly for their package, scope and
+    /// secret id. Unsealed or unreadable files are omitted so they are neither handed to the engine
+    /// nor treated as present on the page.
+    readable_secrets: HashMap<PackageKey, BTreeMap<String, PackageCredential>>,
     builtin: BuiltinPolicy,
 }
 
 impl Committed {
+    /// The credentials of `key` that opened cleanly under this data root's package sealer.
+    pub(super) fn readable_secrets_of(&self, key: &PackageKey) -> Option<&BTreeMap<String, PackageCredential>> {
+        self.readable_secrets.get(key)
+    }
+
     /// The package of `key` as the engine sees it.
     fn runtime(&self, key: &PackageKey) -> Option<&RuntimePackage> {
         let mut packages = self.snapshot.as_ref()?.packages.iter();
@@ -1308,12 +1325,13 @@ fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Optio
 }
 
 /// What the user can set for `package`, each as the engine reads it: what the user set, or else the
-/// package's default. The value of a sensitive one stays where it is.
-fn options_of(package: &RuntimePackage) -> Vec<OptionRow> {
+/// package's default. The value of a sensitive one stays where it is; an unsealed or unreadable
+/// credential file counts as unset so the page shows which key is missing.
+fn options_of(package: &RuntimePackage, readable: Option<&BTreeMap<String, PackageCredential>>) -> Vec<OptionRow> {
     let default = |key: &str| package.option_defs.as_ref()?.get(key)?.get("default");
     let row = |setting: Setting| {
         let value = if setting.is_sensitive() {
-            let is_set = setting.secret().is_some_and(|id| package.secret_refs.contains_key(id));
+            let is_set = setting.secret().is_some_and(|id| readable.is_some_and(|held| held.contains_key(id)));
             if is_set { OptionValue::Hidden } else { OptionValue::Unset }
         } else {
             match setting.option().and_then(|key| package.options.get(key).or_else(|| default(key))) {
@@ -1541,7 +1559,32 @@ impl ExtensionsHost {
             .collect();
         let builtin = db.builtin_policy()?.and_then(|document| serde_json::from_str(&document).ok());
         let builtin = builtin.unwrap_or_default();
-        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot), builtin })
+        let mut readable_secrets = HashMap::new();
+        if let Some(roots) = &self.roots {
+            for package in &snapshot.packages {
+                let Some(key) = key_of(package) else { continue };
+                let opened: BTreeMap<String, PackageCredential> = package
+                    .secret_refs
+                    .iter()
+                    .filter_map(|(id, reference)| {
+                        let held = own_credential(db, &roots.credentials, &key, id, reference)?;
+                        Some((id.clone(), held))
+                    })
+                    .collect();
+                if !opened.is_empty() {
+                    readable_secrets.insert(key, opened);
+                }
+            }
+        }
+        Ok(Committed {
+            packages,
+            trust,
+            host_code_granted,
+            connections,
+            snapshot: Some(snapshot),
+            readable_secrets,
+            builtin,
+        })
     }
 
     /// Reads the committed rows again. A ledger that cannot be read is reported and the rows read
@@ -1790,11 +1833,13 @@ impl ExtensionsHost {
 
     /// Hands out the credentials of the packages that may run, as they are now.
     fn keep_credentials(&self) {
-        let Some(roots) = &self.roots else { return };
         let live = self.in_use().filter(|package| package.entries.iter().any(RuntimeEntry::live));
-        let held = live.filter_map(|package| Some((key_of(package)?, package))).flat_map(|(key, package)| {
-            let own = package.secret_refs.values();
-            own.filter_map(|reference| own_credential(&roots.credentials, &key, reference)).collect::<Vec<_>>()
+        let held = live.filter_map(key_of).flat_map(|key| {
+            self.committed
+                .readable_secrets_of(&key)
+                .into_iter()
+                .flat_map(|secrets| secrets.values().cloned())
+                .collect::<Vec<_>>()
         });
         // One file may serve two needs of its package; the table an engine gets names it once.
         let by_path: BTreeMap<String, PackageCredential> = held.map(|held| (held.path.clone(), held)).collect();
@@ -1925,7 +1970,9 @@ impl ExtensionsHost {
                 connectors: self.held_connectors(&package.key, standing),
                 cloud: runtime.map(cloud_of).unwrap_or_default(),
                 awaits_code_consent: self.awaits_code_consent(package),
-                options: runtime.map(options_of).unwrap_or_default(),
+                options: runtime
+                    .map(|runtime| options_of(runtime, self.committed.readable_secrets_of(&package.key)))
+                    .unwrap_or_default(),
                 update: self.update_of(package),
                 is_withdrawn: self.is_withdrawn(package),
                 package: package.clone(),

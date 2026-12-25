@@ -775,6 +775,22 @@ pub(super) fn credential_sealer(
     Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))
 }
 
+/// The sealer of this data root's package and connector credentials: independent master key and
+/// purpose from login credentials so signing out or losing the account key leaves plugin keys intact.
+fn package_credential_sealer(
+    layout: &DataRootLayout,
+    seams: &HostSeams,
+    diagnostics: &Arc<RuntimeDiagnostics>,
+) -> Result<Arc<PlatformCredentialSealer>, CompositionError> {
+    let keys = Watched { seam: Arc::clone(&seams.key_store), diagnostics: Arc::clone(diagnostics) };
+    let account = key_label(layout)?;
+    let label = KeyStoreLabel::new(account.service(), format!("{}.packages", account.account()))
+        .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })?;
+    let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))
+        .with_purpose("package-secrets");
+    Ok(Arc::new(sealer))
+}
+
 /// Constructs the adapter of every capability over `seams`. Starts and opens nothing.
 pub fn production_ports(
     composition: &Composition,
@@ -929,7 +945,8 @@ pub(super) fn compose_production(
     // The thread that composes the application is the one that draws it.
     diagnostics.frame().watch_current_thread();
     let sealer = credential_sealer(layout, &seams, &diagnostics)?;
-    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?;
+    let package_sealer = package_credential_sealer(layout, &seams, &diagnostics)?;
+    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?.with_package_sealer(package_sealer);
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
     let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);
     let environment = HostEnvironment::production(ports)?;

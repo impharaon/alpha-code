@@ -90,8 +90,9 @@ impl ExtensionsHost {
     pub(super) fn unmet(&self, key: &PackageKey) -> Vec<(ConnectorDefinition, ConnectorNeeds)> {
         let Some(package) = self.runtime_package(key) else { return Vec::new() };
         let connections = self.connections_of(key);
+        let readable = self.committed.readable_secrets_of(key);
         let connectors = connectors_of(package).into_iter().filter_map(|connector| {
-            let held = package.secret_refs.keys();
+            let held = readable.into_iter().flat_map(|secrets| secrets.keys());
             let needs = outstanding(&connector.entry_id, &connector.needs, held, &connections, self.last_seen);
             (!needs.is_empty()).then_some((connector, needs))
         });

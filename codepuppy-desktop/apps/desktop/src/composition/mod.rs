@@ -181,6 +181,8 @@ pub struct Composition {
     /// How every store of this data root restricts and syncs its files; the extensions ledger
     /// opens with it when a host is built.
     hardening: Hardening,
+    /// Seals package credentials in the extensions ledger; defaults to unavailable until wired.
+    package_sealer: Sealer,
 }
 
 /// The write hardening a composition keeps for the stores it opens later.
@@ -190,6 +192,16 @@ struct Hardening(Arc<dyn WriteHardening>);
 impl std::fmt::Debug for Hardening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Hardening")
+    }
+}
+
+/// The sealer a composition keeps for the extensions ledger it opens later.
+#[derive(Clone)]
+struct Sealer(Arc<dyn CredentialSealer>);
+
+impl std::fmt::Debug for Sealer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sealer")
     }
 }
 
@@ -248,13 +260,24 @@ pub fn compose_with_sealer(
         unsaved_files,
         approval_journal,
         hardening: Hardening(hardening),
+        package_sealer: Sealer(Arc::new(UnavailableSealer)),
     })
 }
 
 impl Composition {
+    /// Hands `sealer` into the extensions ledger for package credentials.
+    pub fn with_package_sealer(mut self, sealer: Arc<dyn CredentialSealer>) -> Self {
+        self.package_sealer = Sealer(sealer);
+        self
+    }
+
     /// Where the extensions ledger of this data root opens from.
     pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
-        PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() }
+        PackagesLedgerSource {
+            layout: self.layout.clone(),
+            hardening: self.hardening.clone(),
+            sealer: self.package_sealer.clone(),
+        }
     }
 
     /// Projects the user capability config into the last-good input of the engine, which a broken
@@ -702,6 +725,7 @@ pub struct PackagesLedger {
 pub struct PackagesLedgerSource {
     layout: ResolvedDataLayout,
     hardening: Hardening,
+    sealer: Sealer,
 }
 
 impl PackagesLedgerSource {
@@ -710,9 +734,16 @@ impl PackagesLedgerSource {
     pub fn open(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);
+        let sealer = Arc::clone(&self.sealer.0);
         PackagesLedger {
-            existing: PackagesDb::open_existing(&self.layout, Arc::clone(&self.hardening.0)),
-            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            existing: PackagesDb::open_existing_with_sealer(
+                &self.layout,
+                Arc::clone(&self.hardening.0),
+                Arc::clone(&self.sealer.0),
+            ),
+            create: Box::new(move || {
+                PackagesDb::open_with_sealer(&layout, Arc::clone(&hardening), Arc::clone(&sealer))
+            }),
         }
     }
 
@@ -721,9 +752,12 @@ impl PackagesLedgerSource {
     pub fn unopened(&self) -> PackagesLedger {
         let layout = self.layout.clone();
         let hardening = Arc::clone(&self.hardening.0);
+        let sealer = Arc::clone(&self.sealer.0);
         PackagesLedger {
             existing: Ok(None),
-            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            create: Box::new(move || {
+                PackagesDb::open_with_sealer(&layout, Arc::clone(&hardening), Arc::clone(&sealer))
+            }),
         }
     }
 }

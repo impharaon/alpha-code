@@ -1879,7 +1879,7 @@ mod tests {
 
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use codepuppy_contracts::entities::{CanonicalToolId, HostCodeAttemptId, ProjectId};
@@ -1908,12 +1908,16 @@ mod tests {
     use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+    use codepuppy_platform::credentials::{
+        InMemoryMasterKeyStore, KeyStoreLabel, MasterKey, MasterKeyStore, PlatformCredentialSealer,
+    };
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
-        CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, SystemClock, TransportFailure,
+        CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, OsSecretSource, SecretSource,
+        SystemClock, TransportFailure,
     };
     use codepuppy_storage::packages_db::{ConnectionRecord, TrustDecision};
-    use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
+    use codepuppy_storage::{CredentialSealer, PackagesDb, SealError, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
         Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
@@ -2402,6 +2406,60 @@ mod tests {
         }
     }
 
+    /// In-memory key store for tests that can simulate the OS key store becoming unavailable.
+    #[derive(Default)]
+    struct ToggleKeyStore {
+        inner: InMemoryMasterKeyStore,
+        locked: AtomicBool,
+    }
+
+    impl ToggleKeyStore {
+        fn set_locked(&self, locked: bool) {
+            self.locked.store(locked, Ordering::SeqCst);
+        }
+    }
+
+    impl MasterKeyStore for ToggleKeyStore {
+        fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            self.inner.load_key(label)
+        }
+
+        fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(SealError::Unavailable);
+            }
+            self.inner.load_or_create_key(label, source)
+        }
+    }
+
+    /// Walks every regular file below `dir` and asserts none contains `secret` in plaintext.
+    fn assert_no_plaintext_below(dir: &Path, secret: &str) {
+        let mut stack = vec![dir.to_path_buf()];
+        let mut checked = 0usize;
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        checked += 1;
+                        let bytes = std::fs::read(&path).unwrap();
+                        assert!(
+                            !bytes.windows(secret.len()).any(|window| window == secret.as_bytes()),
+                            "plaintext secret {secret:?} leaked into {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "expected stored files under {}", dir.display());
+    }
+
     // ── one data root and its windows ───────────────────────────────────────────────────────────
 
     struct Desk {
@@ -2411,6 +2469,7 @@ mod tests {
         user: Arc<SignIn>,
         launcher: Arc<Launcher>,
         replies: Arc<Replies>,
+        keys: Arc<ToggleKeyStore>,
     }
 
     impl Drop for Desk {
@@ -2438,13 +2497,29 @@ mod tests {
                 user: Arc::default(),
                 launcher: Arc::default(),
                 replies: Arc::default(),
+                keys: Arc::default(),
             }
+        }
+
+        fn account_sealer(&self) -> Arc<dyn CredentialSealer> {
+            let label = KeyStoreLabel::new("com.tide.codepuppy.test", "dev").unwrap();
+            Arc::new(PlatformCredentialSealer::new(self.keys.clone(), label, Arc::new(OsSecretSource)))
+        }
+
+        fn package_sealer(&self) -> Arc<dyn CredentialSealer> {
+            let label = KeyStoreLabel::new("com.tide.codepuppy.test", "dev.packages").unwrap();
+            Arc::new(
+                PlatformCredentialSealer::new(self.keys.clone(), label, Arc::new(OsSecretSource))
+                    .with_purpose("package-secrets"),
+            )
         }
 
         fn compose(&self) -> Composition {
             let root = DataRoot::new(self.root.clone()).unwrap();
             let layout = DataRootLayout { channel: BuildChannel::Dev, root };
-            crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap()
+            crate::compose_with_sealer(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, self.account_sealer())
+                .unwrap()
+                .with_package_sealer(self.package_sealer())
         }
 
         /// A start of the app that nothing outside this process is connected to.
@@ -2500,7 +2575,13 @@ mod tests {
 
         /// The ledger opened beside the app, as another reader or a process that dies would.
         fn ledger(&self) -> PackagesDb {
-            PackagesDb::open_existing(&self.compose().layout, Arc::new(PlatformWriteHardening)).unwrap().unwrap()
+            PackagesDb::open_existing_with_sealer(
+                &self.compose().layout,
+                Arc::new(PlatformWriteHardening),
+                self.package_sealer(),
+            )
+            .unwrap()
+            .unwrap()
         }
 
         fn connections(&self) -> Vec<ConnectionRecord> {
@@ -4527,14 +4608,25 @@ mod tests {
             panic!("{package}")
         };
         let sealed = reference.as_str().unwrap().strip_prefix("{file:").and_then(|path| path.strip_suffix('}'));
-        assert_eq!(read(Path::new(sealed.unwrap())), b"FAKE-typed");
+        let sealed = PathBuf::from(sealed.unwrap());
+        assert!(sealed.is_file());
+        assert_no_plaintext_below(&desk.root, "FAKE-typed");
         assert!(!desk.published().to_string().contains("FAKE-"), "the snapshot names it and no more");
         drop(rt);
 
-        // It is there after a start, and gone with the package.
-        let sealed = PathBuf::from(sealed.unwrap());
+        // It is there after a start, still delivered to the engine, and gone with the package.
         let mut rt = desk.start();
         press(&mut rt, "app/customize-connectors");
+        let after_restart: Vec<String> = host(&rt)
+            .core
+            .borrow()
+            .extensions_host()
+            .package_credentials()
+            .held()
+            .into_iter()
+            .map(|c| c.value.expose_secret().clone())
+            .collect();
+        assert_eq!(after_restart, vec![String::from("FAKE-typed")]);
         open_installed(&mut rt);
         press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));
@@ -5074,5 +5166,163 @@ mod tests {
             (error(&rt), options(&desk)),
             (None, json!({ "a_folder": "/tmp/b", "b_rows": 2001, "c_quiet": true }))
         );
+    }
+
+    /// I-44 Acceptance #3 & #4: when sealing fails or the key store is away, nothing unsealed is
+    /// written, the earlier valid key stays usable, the page tells the user with the existing
+    /// keychain-unavailable notice and what they typed stays in the form. Losing the account's
+    /// master key never takes the user's plugin keys along.
+    #[test]
+    fn a_package_secret_that_cannot_be_sealed_keeps_the_earlier_value_and_the_typed_form() {
+        const CONFIG: &str = r#"{
+          "mcpServers": {
+            "github": {
+              "command": "npx",
+              "args": ["-y", "@example/github-mcp"],
+              "env": { "GITHUB_TOKEN": "FAKE-placeholder" }
+            }
+          }
+        }"#;
+        let desk = Desk::new("custody-seal-fail");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), CONFIG.as_bytes());
+        press(&mut rt, "customization/consent:allow");
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+
+        // Save first valid key sealed.
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
+        type_text(&mut rt, option_input(0), "FAKE-first-key");
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
+        let on = || desk.launcher.on.lock().unwrap().clone();
+        assert_eq!(on(), [(String::from("github"), vec![String::from("FAKE-first-key")])]);
+        let secret_path = |desk: &Desk| -> PathBuf {
+            let pkg = desk.published_package(key).unwrap();
+            let [reference] = &pkg["secretRefs"].as_object().unwrap().values().collect::<Vec<_>>()[..] else {
+                panic!("{pkg}")
+            };
+            PathBuf::from(reference.as_str().unwrap().strip_prefix("{file:").and_then(|p| p.strip_suffix('}')).unwrap())
+        };
+        let first_file = secret_path(&desk);
+        assert_no_plaintext_below(&desk.root, "FAKE-first-key");
+
+        // Key store goes away: saving a new key fails with AppKeychainUnavailable, keeps what was
+        // typed in the form, writes nothing unsealed, and leaves the earlier valid key usable.
+        desk.keys.set_locked(true);
+        press(&mut rt, "customization/detail-options");
+        type_text(&mut rt, option_input(0), "FAKE-second-key");
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!(failure(&rt), Some(Message::AppKeychainUnavailable.key()));
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("•••••••••••••••"), "what was typed stays in the form");
+        assert_no_plaintext_below(&desk.root, "FAKE-first-key");
+        assert_no_plaintext_below(&desk.root, "FAKE-second-key");
+        assert_eq!(secret_path(&desk), first_file, "earlier secret reference is unchanged");
+        assert_eq!(on(), [(String::from("github"), vec![String::from("FAKE-first-key")])]);
+
+        // Key store returns: saving the same form now succeeds, replaces the key, and removes the old file.
+        desk.keys.set_locked(false);
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
+        assert_eq!(on(), [(String::from("github"), vec![String::from("FAKE-second-key")])]);
+        let second_file = secret_path(&desk);
+        assert_ne!(second_file, first_file);
+        assert!(!first_file.exists(), "old secret file is gone after rotation");
+        assert_no_plaintext_below(&desk.root, "FAKE-second-key");
+
+        // Losing the account's master key does not touch the package's sealed key after restart.
+        let account_label = KeyStoreLabel::new("com.tide.codepuppy.test", "dev").unwrap();
+        desk.account_sealer().seal(b"account-data").unwrap();
+        desk.keys.inner.remove(&account_label);
+        drop(rt);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
+        let after_restart: Vec<String> = host(&rt)
+            .core
+            .borrow()
+            .extensions_host()
+            .package_credentials()
+            .held()
+            .into_iter()
+            .map(|c| c.value.expose_secret().clone())
+            .collect();
+        assert_eq!(after_restart, vec![String::from("FAKE-second-key")]);
+    }
+
+    /// I-44 Acceptance #7: an unsealed file on disk counts as not readable — it is never handed to
+    /// the engine, and the page identifies which key is missing just as for a missing key today.
+    #[test]
+    fn an_unsealed_package_secret_file_is_not_handed_out_and_the_page_shows_which_key_is_missing() {
+        const CONFIG: &str = r#"{
+          "mcpServers": {
+            "dual": {
+              "command": "npx",
+              "args": ["-y", "@example/dual-mcp"],
+              "env": {
+                "ALPHA_TOKEN": "FAKE-a-placeholder",
+                "BETA_TOKEN": "FAKE-b-placeholder"
+              }
+            }
+          }
+        }"#;
+        let desk = Desk::new("custody-unsealed-missing");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), CONFIG.as_bytes());
+        press(&mut rt, "customization/consent:allow");
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
+        type_text(&mut rt, option_input(0), "FAKE-alpha-val");
+        type_text(&mut rt, option_input(1), "FAKE-beta-val");
+        press(&mut rt, OPTIONS_SAVE);
+        assert_eq!((error(&rt), state(&rt, key)), (None, Some(PackageRuntimeState::Active)));
+        let held = || {
+            host(&rt)
+                .core
+                .borrow()
+                .extensions_host()
+                .package_credentials()
+                .held()
+                .into_iter()
+                .map(|c| c.value.expose_secret().clone())
+                .collect::<Vec<_>>()
+        };
+        let mut initial = held();
+        initial.sort();
+        assert_eq!(initial, ["FAKE-alpha-val", "FAKE-beta-val"]);
+
+        // Identify the file backing the second option (`option_input(1)`) and overwrite it with unsealed plaintext.
+        let pkg = desk.published_package(key).unwrap();
+        let secret_order: Vec<String> =
+            pkg["secrets"].as_array().unwrap().iter().map(|need| need["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(secret_order.len(), 2);
+        let second_ref = pkg["secretRefs"][&secret_order[1]].as_str().unwrap();
+        let second_path = PathBuf::from(second_ref.strip_prefix("{file:").and_then(|p| p.strip_suffix('}')).unwrap());
+        std::fs::write(&second_path, b"FAKE-beta-val").unwrap();
+        drop(rt);
+
+        // After restart, the unsealed file counts as unreadable: the engine never gets it, the
+        // connector reports NeedsKey, and the options form shows key 0 set (••••••) and key 1 missing ("").
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-connectors");
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::NeedsAuth(ConnectorWait::Key)));
+        let delivered: Vec<String> = host(&rt)
+            .core
+            .borrow()
+            .extensions_host()
+            .package_credentials()
+            .held()
+            .into_iter()
+            .map(|c| c.value.expose_secret().clone())
+            .collect();
+        assert!(!delivered.iter().any(|v| v == "FAKE-beta-val"), "unsealed file must never reach the engine");
+        open_installed(&mut rt);
+        press(&mut rt, "customization/detail-options");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"), "the sealed key is still recognized");
+        assert_eq!(field(&rt, option_input(1)).as_deref(), Some(""), "the unsealed key is shown as missing");
     }
 }

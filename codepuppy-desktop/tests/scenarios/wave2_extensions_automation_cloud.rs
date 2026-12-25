@@ -1031,6 +1031,55 @@ mod on_a_managed_engine {
         path.to_str().unwrap().to_owned()
     }
 
+    /// Walks every regular file below `dir` and asserts none contains `secret` in plaintext.
+    fn assert_no_plaintext_below(dir: &Path, secret: &str) {
+        let mut stack = vec![dir.to_path_buf()];
+        let mut checked = 0usize;
+        while let Some(at) = stack.pop() {
+            for entry in fs::read_dir(&at).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        checked += 1;
+                        let bytes = fs::read(&path).unwrap();
+                        assert!(
+                            !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                            "plaintext secret {secret:?} leaked into {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "expected stored files under {}", dir.display());
+    }
+
+    /// Saves `value` for the first secret (`option_input(0)`) of `acme:notes` through the real
+    /// Customization page and returns the stored credential file path from the published snapshot.
+    fn save_notes_token(host: &DesktopHost, bench: &Bench, value: &str) -> String {
+        use feature_customization::{FeatureAction as Press, option_input};
+        let (window, _rt) = open_drawn(host, Surface::Customization);
+        let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
+        host.flush_background();
+        host.customization_action(window, Press::OpenOptions(item.clone())).unwrap();
+        let typed = codepuppy_ui::host::Ime::Commit(value.to_owned());
+        assert!(host.handle_ime(window, &typed, Some(option_input(0))));
+        host.customization_action(window, Press::SaveOptions(item)).unwrap();
+        host.flush_background();
+        assert_eq!(host.job_error(window), None);
+        let snapshot = published(&bench.root.compose());
+        let package =
+            snapshot["packages"].as_array().unwrap().iter().find(|row| row["packageId"] == "acme:notes").unwrap();
+        package["secretRefs"]["token"]
+            .as_str()
+            .and_then(|reference| reference.strip_prefix("{file:"))
+            .and_then(|path| path.strip_suffix('}'))
+            .unwrap()
+            .to_owned()
+    }
+
     /// A host with somebody signed in, and `acme:notes`, which needs the secrets `ids`. Its own engine is gone
     /// for want of work.
     fn signed_in(bench: &Bench, outside: &Outside, ids: &[&str]) -> (DesktopHost, WindowId) {
@@ -1043,15 +1092,14 @@ mod on_a_managed_engine {
         (host, window)
     }
 
-    /// EP-06: the account keeps the platform's credential, the extensions host those of the packages, and
-    /// only the composition puts them in one table.
+    /// EP-06 + I-44: the account keeps the platform's credential, the extensions host seals and keeps
+    /// those of the packages under a separate key/purpose, and only the composition puts them in one table.
     #[test]
     fn the_credentials_of_packages_and_account_reach_the_engine_in_one_table_and_follow_every_change() {
         let (bench, outside) = (Bench::new("w2-credentials"), Outside::new(CountingEngine::managed()));
         let (host, window) = signed_in(&bench, &outside, &["token"]);
-        let own = put(&bench.credentials_of("acme:notes").join("tx-1/TOKEN"), "FAKE-one");
-        bench.record("acme:notes", &[("token", &own)]);
-        change_something(&host, "first");
+        let own = save_notes_token(&host, &bench, "FAKE-one");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-one");
         let engine = bench.run(&host);
         let started = bench.heard("start").pop().unwrap()["credentials"].as_object().unwrap().clone();
         let folder = bench.credentials_of("acme:notes").file_name().unwrap().to_str().unwrap().to_owned();
@@ -1060,10 +1108,13 @@ mod on_a_managed_engine {
         let (account, platform) = started.iter().find(|(path, _)| **path != own).unwrap();
         assert_eq!(platform["use"], json!({ "kind": "inline" }));
 
-        // Replaced: the engine is given the new one alone, and is asked to load once more for it.
-        let next = put(&bench.credentials_of("acme:notes").join("tx-2/TOKEN"), "FAKE-two");
-        bench.record("acme:notes", &[("token", &next)]);
-        change_something(&host, "second");
+        // Replaced through the real page: the engine is given the new one alone, the old file is gone,
+        // and no plaintext secret exists anywhere below the data root.
+        let next = save_notes_token(&host, &bench, "FAKE-two");
+        assert_ne!(next, own);
+        assert!(!Path::new(&own).exists(), "the replaced credential file is removed");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-one");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-two");
         let told = bench.hears("credentials", |told| told["credentials"].get(&next).is_some());
         assert_eq!(told["credentials"].as_object().unwrap().len(), 2);
         assert_eq!(told["credentials"][&next]["value"], "FAKE-two");
@@ -1086,7 +1137,7 @@ mod on_a_managed_engine {
     }
 
     /// The options of a package, as its page shows them: set by the user, by the package, or not at all. What
-    /// the user types is saved for the engine to read, and what is sensitive is never shown or published.
+    /// the user types is saved sealed for the engine to read, and what is sensitive is never shown or published.
     #[test]
     fn the_page_shows_what_the_options_of_a_package_are_set_to_and_never_a_sensitive_one() {
         use codepuppy_ui::components::TextField;
@@ -1136,7 +1187,11 @@ mod on_a_managed_engine {
         let sealed = package["secretRefs"]["token"].as_str().and_then(|reference| reference.strip_prefix("{file:"));
         let sealed = PathBuf::from(sealed.and_then(|path| path.strip_suffix('}')).unwrap());
         assert!(sealed.starts_with(bench.credentials_of("acme:notes")), "{}", sealed.display());
-        assert_eq!(std::fs::read(&sealed).unwrap(), b"FAKE-one");
+        assert!(sealed.is_file());
+        assert_no_plaintext_below(&bench.root.path, "FAKE-one");
+        let held = host.sidecar_answers().package_credentials().unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].value.expose_secret(), "FAKE-one");
         assert!(!published.to_string().contains("FAKE-"), "the snapshot names it and no more");
     }
 
@@ -1350,32 +1405,49 @@ mod on_a_managed_engine {
     #[test]
     fn a_credential_is_followed_by_its_one_exact_name_and_given_to_nobody_but_its_owner() {
         let (bench, outside) = (Bench::new("w2-aliases"), Outside::new(CountingEngine::managed()));
-        let ids =
-            ["token", "relative", "dotted", "outside", "link", "folder-link", "tilde", "variable", "case", "other"];
+        let ids = [
+            "token",
+            "relative",
+            "dotted",
+            "outside",
+            "link",
+            "folder-link",
+            "tilde",
+            "variable",
+            "case",
+            "other",
+            "unsealed",
+        ];
         let (host, _) = signed_in(&bench, &outside, &ids);
         let folder = bench.credentials_of("acme:notes");
-        let own = put(&folder.join("tx-1/TOKEN"), "FAKE-own");
+        let own = save_notes_token(&host, &bench, "FAKE-own");
+        assert_no_plaintext_below(&bench.root.path, "FAKE-own");
+        let own_path = PathBuf::from(&own);
+        let tx_dir = own_path.parent().unwrap().to_path_buf();
+        let rel_inside = own_path.strip_prefix(&folder).unwrap().to_str().unwrap().to_owned();
         let other = put(&bench.credentials_of("acme:other").join("tx-1/TOKEN"), "FAKE-other");
         let elsewhere = put(&bench.app.join("elsewhere"), "FAKE-elsewhere");
-        let (link, folder_link) = (folder.join("tx-1/LINK"), folder.join("linked"));
+        let unsealed = put(&tx_dir.join("unsealed"), "FAKE-unsealed");
+        let (link, folder_link) = (tx_dir.join("LINK"), folder.join("linked"));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&own, &link).unwrap();
-            std::os::unix::fs::symlink(folder.join("tx-1"), &folder_link).unwrap();
+            std::os::unix::fs::symlink(&tx_dir, &folder_link).unwrap();
         }
         let name = folder.file_name().unwrap().to_str().unwrap();
         let below = own.trim_start_matches('/').to_owned();
         let paths = [
             own.clone(),
             below.clone(),
-            format!("{}/../{name}/tx-1/TOKEN", folder.display()),
+            format!("{}/../{name}/{rel_inside}", folder.display()),
             elsewhere,
             link.to_str().unwrap().to_owned(),
-            folder_link.join("TOKEN").to_str().unwrap().to_owned(),
+            folder_link.join("token").to_str().unwrap().to_owned(),
             format!("~/{below}"),
             format!("$HOME/{below}"),
-            own.replace("/tx-1/", "/TX-1/"),
+            own.replace("/token", "/TOKEN"),
             other,
+            unsealed,
         ];
         let secrets: Vec<(&str, &str)> = ids.into_iter().zip(paths.iter().map(String::as_str)).collect();
         bench.record("acme:notes", &secrets);
@@ -1384,7 +1456,7 @@ mod on_a_managed_engine {
         let table = bench.table();
         let given = table.as_object().unwrap();
         let (account, platform) = given.iter().find(|(_, entry)| entry["use"]["kind"] == "inline").unwrap();
-        assert_eq!(given.len(), 2, "only its own name leads to it");
+        assert_eq!(given.len(), 2, "only its own sealed file under its exact name leads to it");
         assert_eq!(given[&own]["value"], "FAKE-own");
 
         // The engine puts each of the two only where it belongs, and names what it left out.

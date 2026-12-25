@@ -131,6 +131,18 @@ pub(crate) fn read_messages(
     message_page(connection, request, cursor)
 }
 
+/// The same with the messages of the type `kind` alone.
+pub(super) fn read_messages_of(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+    limit: &str,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
+    let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]);
+    message_page(connection, request.query("type", kind).query("limit", limit), cursor)
+}
+
 /// The page of `request` for messages, newest first, that begins at `cursor`.
 fn message_page(
     connection: &EngineConnectionHandle,

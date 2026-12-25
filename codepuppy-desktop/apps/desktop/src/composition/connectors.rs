@@ -28,7 +28,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
 use codepuppy_engine::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnectionHandle, EngineConnector, EngineReadError,
-    ExchangeFailure, LocalConnector, NotSentReason, SignInState, prepare_engine_directory,
+    ExchangeFailure, LocalConnector, NotSentReason, SignInRefusal, SignInState, prepare_engine_directory,
 };
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
@@ -607,7 +607,7 @@ impl EngineConnectors {
             match engine.sign_in_state(sign_in).map_err(unanswered)? {
                 SignInState::Pending => thread::sleep(SIGN_IN_POLL),
                 SignInState::Complete => return Ok(()),
-                SignInState::Failed => return Err(AuthorizationFailure::Refused),
+                SignInState::Failed(_) => return Err(AuthorizationFailure::Refused),
                 SignInState::Expired => break,
             }
         }
@@ -661,7 +661,10 @@ impl ConnectorSignIns for EngineConnectors {
         self.on_engine(|engine| {
             let found = self.to_sign_in(engine, &listing, &request.login.server_url).map_err(unanswered)?;
             let (connector, was_off_at) = found;
-            let sign_in = engine.start_sign_in(&connector).map_err(unanswered);
+            let sign_in = engine.start_sign_in(&connector).map_err(|refused| match refused {
+                SignInRefusal::Read(error) => unanswered(error),
+                SignInRefusal::NotBegun(_) => AuthorizationFailure::Refused,
+            });
             let ended = sign_in.and_then(|sign_in| {
                 let ended = self.wait_for_user(engine, &sign_in, turn);
                 if ended.is_err() {

@@ -30,9 +30,10 @@ pub use client::{
     HandshakeError, NotSentReason,
 };
 pub use connection::{
-    ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, ConnectorTimeouts,
-    DirectoryRefusal, DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections,
-    EngineConnector, EngineReadError, EngineTraffic, LocalConnector, OpenError, SignInState, StopAuthority,
+    CallEnd, ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCall, ConnectorCalls, ConnectorSignIn,
+    ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
+    EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, LocalConnector,
+    OpenError, SignInRefusal, SignInState, StopAuthority,
 };
 pub use instructions::{SessionCapabilities, plan_instructions};
 pub use managed::{

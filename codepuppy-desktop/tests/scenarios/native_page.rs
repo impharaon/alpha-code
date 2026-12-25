@@ -38,7 +38,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
@@ -48,9 +48,11 @@ use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
 use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key};
+use codepuppy_workspace::ClearLevel;
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::{TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::json;
@@ -58,7 +60,7 @@ use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 40] = [
+const PAGES: [&str; 41] = [
     "home",
     "chat",
     "composer",
@@ -68,6 +70,7 @@ const PAGES: [&str; 40] = [
     "settings-appearance",
     "settings-notifications",
     "settings-keybinds",
+    "settings-memory",
     "settings-runtimes",
     "settings-diagnostics",
     "settings-problems",
@@ -104,8 +107,16 @@ const PAGES: [&str; 40] = [
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 5] = ["files", "changes", "terminal", "preview", "code"];
 
-/// The size of a new window of the released client.
-const SIZE: (f32, f32) = (1280.0, 800.0);
+/// The size of a new window of the released client, or one as wide as `SHOT_WIDTH` says.
+fn size() -> (f32, f32) {
+    (asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0)
+}
+
+/// What `scripts/native-pages/shot.ts` was given as `name`.
+fn asked_for<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
@@ -212,13 +223,13 @@ fn main() {
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine };
+    let mut app = App { rt: opened(shell.headless(size(), Env::new(false, SCALE))), machine: &machine };
 
     app.begins(page, look == "dark");
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     if page != "tooltip" {
-        app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+        app.rt.pointer_move(size().0 / 2.0, 2.0);
     }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
@@ -237,7 +248,7 @@ fn main() {
         wallet.settle_all();
         draw(&mut wallet, WALLET_SIZE, Path::new(out));
     } else {
-        draw(&mut app.rt, SIZE, Path::new(out));
+        draw(&mut app.rt, size(), Path::new(out));
     }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
@@ -323,8 +334,8 @@ impl App<'_> {
         until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
     }
 
-    /// The folder, the look, the account and the model of somebody who has used the application before. For the
-    /// page with a problem the platform never told its models.
+    /// The folder, the look, the font size, the account and the model of somebody who has used the application
+    /// before. For the page with a problem the platform never told its models.
     fn begins(&mut self, page: &str, dark: bool) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
@@ -333,6 +344,11 @@ impl App<'_> {
         self.press("settings/tab-appearance");
         self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
+        if let Some(font) = asked_for("SHOT_FONT") {
+            self.host().settings_action(id_of(&self.rt), SettingsAction::SetFontSize(font)).unwrap();
+            self.host().flush_settings();
+            refresh(&mut self.rt);
+        }
         go(&mut self.rt, Surface::Account);
         let has_models = page != "settings-problems";
         if !has_models {
@@ -375,6 +391,7 @@ impl App<'_> {
             "settings-appearance"
             | "settings-notifications"
             | "settings-keybinds"
+            | "settings-memory"
             | "settings-runtimes"
             | "settings-diagnostics" => {
                 go(&mut self.rt, Surface::Settings);

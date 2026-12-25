@@ -7,10 +7,10 @@ import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
 import * as rail from "./rail"
 
-export type Released = { page: string; look: "light" | "dark" }
+export type Released = { page: string; look: "light" | "dark"; font: number }
 declare const window: Window & { __released: Released; __missing: string[]; __unrouted: string[]; api: unknown }
 
-const { page, look } = window.__released
+const { page, look, font } = window.__released
 const missing: string[] = (window.__missing = [])
 const unrouted: string[] = (window.__unrouted = [])
 // stores/theme.tsx 的 THEME_STORAGE_KEYS.colorScheme(那个文件带 JSX,进不了这段脚本);shot.ts 会核对外观真的落上了。
@@ -132,6 +132,7 @@ const accountSays = <T>(value: T): Promise<T | { error: string }> =>
   page === "account-loading" ? new Promise(() => {}) : Promise.resolve(page === "account-failed" ? { error: "network" } : value)
 
 let settings = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
+settings.appearance.fontSize = font
 let revision = 0
 const store = new Map<string, string>()
 

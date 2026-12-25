@@ -48,10 +48,10 @@ use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_settings::runtimes::RuntimeState;
-use codepuppy_ui::Message;
 use codepuppy_ui::components::Toasts;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::system::ScreenAccess;
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use docker::{Container, PlayedDocker, calendar};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
@@ -455,6 +455,12 @@ def main():
 
 // ── connectors of what is on this computer ──────────────────────────────────────────────────
 
+/// What the page says of a test that failed: what is missing and what to do, in the words of the user.
+fn failed_by(missing: Message) -> String {
+    let words = I18nCatalog::new(Locale::EnUs);
+    words.text(Message::CustomizationTestFailedBecause).replace("{}", words.text(missing))
+}
+
 impl Run<'_> {
     /// Presses the test of the connector the package `id` brings, and gives back what the page says then.
     fn tests(&mut self, id: &str) -> String {
@@ -465,8 +471,7 @@ impl Run<'_> {
         self.wait("the end of the test", |_| host.pending_background_jobs() == 0);
         let page = host_of(&self.rt).page(id_of(&self.rt)).unwrap();
         let notice = page.component::<Toasts>("customization/notices").unwrap().toasts.first().unwrap();
-        // The second line says what is missing and what to do.
-        let said = words_of(notice.detail.as_ref().unwrap_or(&notice.title));
+        let said = words_of(&notice.title);
         go(&mut self.rt, Surface::Conversation);
         said
     }
@@ -558,7 +563,7 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     write(&layout.path(LayoutKey::Packages).join(digest.to_hex()).join(".mcp.json"), declared);
     run.host.install_package(&install(&definition, false, false)).unwrap();
     run.sends("hi", "hello");
-    assert_eq!(run.tests(&id), "customization.failure.docker-missing");
+    assert_eq!(run.tests(&id), failed_by(Message::CustomizationFailureDockerMissing));
 
     let docker = PlayedDocker::at(&socket, calendar);
     run.finds_again("calendar");
@@ -582,7 +587,7 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     let had = docker.quits();
     let gone = run.calls("calendar", "ask_day", &json!({}));
     assert!(!gone.contains("Thursday"), "{gone}");
-    assert_eq!(run.tests(&id), "customization.failure.docker-missing");
+    assert_eq!(run.tests(&id), failed_by(Message::CustomizationFailureDockerMissing));
     let docker = PlayedDocker::at(&socket, calendar);
     docker.change(|state| *state = had);
     run.finds_again("calendar");
@@ -647,9 +652,9 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     run.host.install_package(&package).unwrap();
     run.sends("hi", "hello");
     // It answers all the same, and its tools would come to nothing.
-    assert_eq!(run.tests(&id), "customization.failure.app-missing");
+    assert_eq!(run.tests(&id), failed_by(Message::CustomizationFailureAppMissing));
     let bundle = apps.bundle("Applications", "Drawing", &identifier);
-    assert_eq!(run.tests(&id), "customization.failure.app-closed");
+    assert_eq!(run.tests(&id), failed_by(Message::CustomizationFailureAppClosed));
 
     let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let elsewhere = other.local_addr().unwrap().port();
@@ -664,7 +669,7 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     assert_eq!(run.tests(&id), HEALTHY);
 
     apps.quit(first);
-    assert_eq!(run.tests(&id), "customization.failure.app-closed");
+    assert_eq!(run.tests(&id), failed_by(Message::CustomizationFailureAppClosed));
     let second = apps.open(&bundle, "second", "0");
     assert_ne!(second.port, first.port);
     assert_eq!(connects(&mut run, second.port), "done", "nothing had to be started anew by the user");

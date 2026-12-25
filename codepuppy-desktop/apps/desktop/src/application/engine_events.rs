@@ -2946,7 +2946,7 @@ mod tests {
         for (request, resource) in [("per_engine", &of_home), ("per_command", &of_new)] {
             ask_to_write(&host, &engine, request, "write", (&[resource], &[(&new, &home)]));
             let card = host.pending_approvals()[0].clone();
-            assert_eq!(card.facts.normalized_resources, [of_new.clone()], "{request}");
+            assert_eq!(card.facts.normalized_resources, std::slice::from_ref(&of_new), "{request}");
             assert!(card.title.contains(&of_new), "{}", card.title);
             host.run_command(window, Command::ApprovalAllowAlways).unwrap();
             settle(&host);

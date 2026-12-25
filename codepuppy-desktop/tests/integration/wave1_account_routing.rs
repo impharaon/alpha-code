@@ -824,6 +824,38 @@ fn two_uses_that_are_refused_at_once_share_one_renewal_and_each_gets_its_answer(
     }
 }
 
+/// The cloud can be asked for something that takes long, a file on a slow line say, and more of it waits behind that.
+/// The turns that run meanwhile need credentials, so their renewal waits for none of it.
+#[test]
+fn a_renewal_that_is_due_waits_for_nothing_the_cloud_is_asked() {
+    let root = TempRoot::new("w1-slow-cloud", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let (mut outside, clock) = (outside(&website, StartOrder::BeforeFirstFrame, false), support::clock());
+    outside.clock = clock.clone();
+    let host = composition.desktop_host(signed_out_config(), outside);
+    let rt = signed_in_at(&host, &website);
+    let issuer = Arc::new(StepGate::default());
+    issuer.open();
+    *website.held_renewal.lock().unwrap() = Some(issuer);
+
+    let slow = website.cloud.hold(CloudRoute::JobDispatch);
+    let asked = [submit(&host, dispatch_call()), submit(&host, dispatch_call())];
+    slow.wait_entered(1);
+    clock.advance_millis(56 * 60_000);
+    host.poll_background();
+    let until = std::time::Instant::now() + StepGate::PATIENCE;
+    while token(&host) != "a2-model.invoke" {
+        assert!(std::time::Instant::now() < until, "the turns go on with {}", token(&host));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(asked.iter().all(|answer| answer.try_recv().is_err()), "the cloud has said nothing yet");
+    slow.open();
+    host.flush_background();
+    assert_eq!(slow.overstayed(), 0);
+    drop(rt);
+}
+
 /// The user signs out, or in to another account, while the issuer still thinks about a renewal. Whatever it answers
 /// then, new credentials or none, is about somebody who left: nothing of it is held, stored or used.
 #[test]

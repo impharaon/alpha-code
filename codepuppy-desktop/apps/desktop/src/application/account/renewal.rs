@@ -21,7 +21,7 @@ impl HostCore {
                 None
             })
         };
-        let renewal = Job::on(LaneName::Cloud, renew).within(&[]).lost_untold();
+        let renewal = Job::on(LaneName::Renewal, renew).within(&[]).lost_untold();
         self.account.is_renewing = self.submit(renewal.if_lost(|own, _, _| own.is_renewing = false)).is_ok();
     }
 }

@@ -281,6 +281,19 @@ fn turn_history() -> Vec<Value> {
     ]
 }
 
+/// Some services repeat the key they refuse. What a chat shows and keeps of a failed answer is without it.
+#[test]
+fn a_failed_answer_does_not_repeat_a_key() {
+    let said = json!({ "type": "provider.auth", "message": "Incorrect API key provided: sk-proj-Secret1234." });
+    let Some(codepuppy_session::timeline::PartPayload::TurnError(error)) =
+        crate::session_shapes::error_payload(Some(&said))
+    else {
+        panic!("it says why")
+    };
+    assert!(error.message.starts_with("Incorrect API key provided: "), "{}", error.message);
+    assert!(!error.message.contains("Secret1234"), "{}", error.message);
+}
+
 /// Applies what the projector says to a real timeline.
 fn timeline_of(projector: &mut EventProjector, events: &[Value]) -> SessionTimeline {
     let mut timeline = SessionTimeline::new(SessionId::new(SESSION).unwrap());

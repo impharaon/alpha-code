@@ -19,7 +19,7 @@ use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart,
     TextPart, TurnErrorPart,
 };
-use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus, scrub_secrets};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -104,7 +104,8 @@ pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
     if kind.contains("abort") || kind.contains("interrupt") {
         return None;
     }
-    Some(PartPayload::TurnError(TurnErrorPart { message: text(error, "message").unwrap_or_default().to_owned() }))
+    // A service may repeat the key it refused.
+    Some(PartPayload::TurnError(TurnErrorPart { message: scrub_secrets(text(error, "message").unwrap_or_default()) }))
 }
 
 pub(crate) fn error_part_id(message: &str) -> String {

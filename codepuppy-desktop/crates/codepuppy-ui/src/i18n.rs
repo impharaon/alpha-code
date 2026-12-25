@@ -319,6 +319,10 @@ messages! {
     ProvidersTestNoKey = "providers.test.no-key" { zh: "还没有保存密钥", en: "No key is saved yet" }
     ProvidersTestAddress = "providers.test.address" { zh: "地址不能用", en: "The address can’t be used" }
     ProvidersTestKey = "providers.test.key" { zh: "密钥里有不能用的字符", en: "The key has characters it can’t have" }
+    ProvidersTestKeyRefused = "providers.test.key-refused" { zh: "密钥没有被接受", en: "The key was not accepted" }
+    ProvidersTestKeyNotAllowed = "providers.test.key-not-allowed" { zh: "这个密钥没有权限", en: "The key has no access" }
+    ProvidersTestNoModel = "providers.test.no-model" { zh: "没有这个模型", en: "There is no such model" }
+    ProvidersTestNotThere = "providers.test.not-there" { zh: "地址不对", en: "The address is wrong" }
     ProvidersTestUnfinished = "providers.test.unfinished" { zh: "测试没有完成", en: "The test didn’t finish" }
 
     // ── settings ────────────────────────────────────────────────────────────────────────

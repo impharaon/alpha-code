@@ -157,13 +157,24 @@ pub fn typed_service(form: &CustomProviderForm) -> ProbeTarget {
     }
 }
 
-/// Why a provider did not answer as it should, in words; what it said itself stays as it is.
-fn trouble(trouble: &ServiceTrouble) -> ChoiceLabel {
+/// Why a provider did not answer as it should, in words, and behind them what it said itself.
+fn trouble(trouble: &ServiceTrouble, catalog: &I18nCatalog) -> ChoiceLabel {
     match trouble {
         ServiceTrouble::Probe(ProbeFailure::Refused { status, said }) => {
+            let lower = said.to_lowercase();
+            let has_no_model = ["model_not_found", "model not exist"].iter().any(|name| lower.contains(name));
+            let means = match status {
+                _ if has_no_model => Some(Message::ProvidersTestNoModel),
+                401 => Some(Message::ProvidersTestKeyRefused),
+                403 => Some(Message::ProvidersTestKeyNotAllowed),
+                404 if lower.contains("model") => Some(Message::ProvidersTestNoModel),
+                404 => Some(Message::ProvidersTestNotThere),
+                _ => None,
+            };
             let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-            let (dot, said) = if said.is_empty() { ("", String::new()) } else { (" · ", said) };
-            ChoiceLabel::Text(format!("HTTP {status}{dot}{said}"))
+            let parts = [means.map(|means| catalog.text(means).to_owned()), Some(format!("HTTP {status}")), Some(said)];
+            let parts: Vec<String> = parts.into_iter().flatten().filter(|part| !part.is_empty()).collect();
+            ChoiceLabel::Text(parts.join(" · "))
         }
         ServiceTrouble::Probe(ProbeFailure::Timeout) => Message::ProvidersTestTimeout.into(),
         ServiceTrouble::Probe(ProbeFailure::Unreachable) => Message::ProvidersTestUnreachable.into(),
@@ -179,7 +190,7 @@ fn test_view(test: &ServiceTest, passed: Message, catalog: &I18nCatalog) -> Test
     match test.answer() {
         None => TestView::Running,
         Some(Ok(took)) => TestView::Passed(catalog.filled(passed, &took.as_millis().to_string())),
-        Some(Err(why)) => TestView::Failed(trouble(why)),
+        Some(Err(why)) => TestView::Failed(trouble(why, catalog)),
     }
 }
 
@@ -372,8 +383,9 @@ mod tests {
         let mark = |source, end: &str| KeyMark { source, end: end.to_owned() };
         let marks =
             [(id("deepseek"), mark(KeySource::Environment, "0001")), (id("zhipuai"), mark(KeySource::Saved, "0002"))];
-        let refused =
-            |said: &str| Err(ServiceTrouble::Probe(ProbeFailure::Refused { status: 403, said: said.to_owned() }));
+        let refused = |status: u16, said: &str| {
+            Err(ServiceTrouble::Probe(ProbeFailure::Refused { status, said: said.to_owned() }))
+        };
         let answer = |answer: ServiceAnswer| {
             let tests = [(id("zhipuai"), ServiceTest::Answered(answer))].into();
             let keys = ByokKeyStatus { marks: marks.clone().into(), ..ByokKeyStatus::default() };
@@ -388,7 +400,15 @@ mod tests {
             "in the order of the list, and nothing of a key of the environment"
         );
         assert_eq!(rows[1].test, Some(TestView::Passed(String::from("可用 · 320 毫秒"))));
-        for (trouble, says) in [(refused("  no\n access "), "HTTP 403 · no access"), (refused(" "), "HTTP 403")] {
+        // What a refusal means is said first; what the service said itself stays behind it.
+        for (trouble, says) in [
+            (refused(401, ""), "密钥没有被接受 · HTTP 401"),
+            (refused(403, "  no\n access "), "这个密钥没有权限 · HTTP 403 · no access"),
+            (refused(404, "The model `m` does not exist"), "没有这个模型 · HTTP 404 · The model `m` does not exist"),
+            (refused(400, "Model Not Exist"), "没有这个模型 · HTTP 400 · Model Not Exist"),
+            (refused(404, "<h1>Not Found</h1>"), "地址不对 · HTTP 404 · <h1>Not Found</h1>"),
+            (refused(500, " "), "HTTP 500"),
+        ] {
             assert_eq!(answer(trouble)[1].test, Some(TestView::Failed(ChoiceLabel::Text(says.to_owned()))));
         }
         let unfinished = answer(Err(ServiceTrouble::Unfinished))[1].test.clone();

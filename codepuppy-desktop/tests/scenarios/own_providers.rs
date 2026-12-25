@@ -202,7 +202,11 @@ fn a_key_is_tested_saved_replaced_and_removed() {
     opens_dialog(&mut rt, ADD);
     fill(&mut rt, TYPED_KEY, "sk-wrong");
     press(&mut rt, TEST_TYPED);
-    until_says(&mut rt, "Can’t connect: HTTP 401 · {\"error\":{\"message\":\"Incorrect API key provided\"}}");
+    until_says(
+        &mut rt,
+        "Can’t connect: The key was not accepted · HTTP 401 · {\"error\":{\"message\":\"Incorrect API key provided: ••••\"}}",
+    );
+    assert!(!says_now(&rt, "sk-wrong"), "a service that repeats the key does not put it on the page");
     empty(&mut rt, TYPED_KEY);
     assert!(!says_now(&rt, "HTTP 401"), "it was said of another key");
     // Nobody types a key. The end of its line comes along easily.
@@ -224,7 +228,8 @@ fn a_key_is_tested_saved_replaced_and_removed() {
     assert_eq!(questions(&world), [asked(place, KEY, model)]);
     world.platform.state().services = [(DEEPSEEK.to_owned(), vec![NEW_KEY.to_owned()])].into();
     press(&mut rt, &row("deepseek", "test"));
-    until_says(&mut rt, "Incorrect API key provided");
+    until_says(&mut rt, "The key was not accepted · HTTP 401 · ");
+    assert!(!says_now(&rt, KEY));
     assert!(says_now(&rt, text(Message::ProvidersNoAnswer)));
     assert!(element(&rt, &row("deepseek", "test")).is_none(), "another key is what helps");
 

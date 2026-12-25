@@ -353,7 +353,10 @@ impl Platform {
             Some(keys) if keys.contains(&key) => {
                 Reply::Json(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
             }
-            Some(_) => Reply::Json(401, json!({ "error": { "message": "Incorrect API key provided" } })),
+            // Some repeat what they were sent.
+            Some(_) => {
+                Reply::Json(401, json!({ "error": { "message": format!("Incorrect API key provided: {key}") } }))
+            }
         }
     }
 

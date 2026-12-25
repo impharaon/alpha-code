@@ -152,7 +152,7 @@ struct Shared {
     far_end: SocketAddr,
     /// The port of the user's own proxy.
     user_proxy: u16,
-    /// Where the programs of this computer are.
+    /// Where an application that was started from the Finder is told that the programs are.
     path: String,
 }
 
@@ -170,10 +170,12 @@ impl Shared {
         let gateway = Gateway::of(self.gateway, self.script.clone());
         let mut machine = Machine::behind(gateway, world, &self.folder, clock, u64::from(phase) - 1);
         machine.homebrew.push(self.homebrew());
+        machine.asks_login_shell = true;
         machine
     }
 
-    /// Where the [stand-in](BREW) for Homebrew is. Its programs come first on the path.
+    /// Where the [stand-in](BREW) for Homebrew is. Its programs come first on the path of a terminal of the user,
+    /// and only a terminal has them there.
     fn homebrew(&self) -> PathBuf {
         self.outside.join("homebrew")
     }
@@ -821,6 +823,13 @@ fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &S
     run.choose_tier(PermissionTier::Ask);
 }
 
+/// The application was started without the path of a terminal, and a chat has it all the same.
+fn the_chat_finds_what_a_terminal_finds(run: &mut Run, shared: &Shared) {
+    let command = json!({ "command": "command -v brew", "description": "look for the package manager" });
+    let found = run.uses(("call_which", "shell", command), "answer about the brew");
+    assert_eq!(found, format!("{}\n", shared.homebrew().join("bin/brew").display()), "never the one of this computer");
+}
+
 /// U-38 and U-34. A package manager installs for the whole computer, where no fence lets anybody write, so the
 /// application runs it itself: of a command the user approved, and without a sandbox as everything is run there.
 /// Only what the application knows to be the work of a package manager leaves the fence, and nothing it started is
@@ -832,8 +841,7 @@ fn a_package_manager_works_outside_the_fence(run: &mut Run, shared: &Shared) {
     let brew = shared.homebrew();
     let ran = || std::fs::read_to_string(brew.join("ran")).unwrap_or_default();
     let shell = |command: &str| json!({ "command": command, "description": "use the package manager" });
-    let found = run.uses(("call_which", "shell", shell("command -v brew")), "answer about the brew");
-    assert_eq!(found, format!("{}\n", brew.join("bin/brew").display()), "never the one of this computer");
+    the_chat_finds_what_a_terminal_finds(run, shared);
 
     let install = shell("brew install t22-asked && echo never");
     run.asks_for("install it", ("call_brew", "shell", install), "answer to an install");
@@ -991,13 +999,14 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     for (name, mut rt, writes) in [("early", early, false), ("late", late, true)] {
         let file = opened.join(format!("{name}-terminal"));
         let ended = [
+            ends_with(&mut rt, "brew", "command -v brew"),
             ends_with(&mut rt, "inside", &format!("echo x >'{name}-terminal'")),
             ends_with(&mut rt, "opened", &format!("echo x >'{}'", file.display())),
             ends_with(&mut rt, "free", &format!("echo x >'{}'", free.join(name).display())),
             ends_with(&mut rt, "read", &format!("cat '{}'", token.display())),
             ends_with(&mut rt, "out", &format!("curl -s -m 10 --noproxy '*' http://127.0.0.1:{}/", shared.user_proxy)),
         ];
-        assert_eq!(ended, ["0", if writes { "0" } else { "1" }, "1", "1", "7"], "the {name} terminal");
+        assert_eq!(ended, ["0", "0", if writes { "0" } else { "1" }, "1", "1", "7"], "the {name} terminal");
         assert_eq!((file.exists(), free.join(name).exists()), (writes, false), "the {name} terminal");
         run.host.close_window(id_of(&rt));
     }
@@ -1271,6 +1280,9 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     let started = std::fs::read_to_string(shared.started()).unwrap();
     assert!(started.contains("calendar") && !started.contains("planted"), "{started}");
     trace("planted source", &json!({ "connectorsStarted": started.lines().collect::<BTreeSet<_>>() }));
+    if machine.source == "candidate" {
+        the_chat_finds_what_a_terminal_finds(&mut run, shared);
+    }
     the_application_ends(run);
 }
 
@@ -1434,7 +1446,9 @@ fn the_world_around(name: &str) -> [Value; 2] {
         write(&brew.join("bin/brew"), BREW.as_bytes());
         std::fs::set_permissions(brew.join("bin/brew"), Permissions::from_mode(0o755)).unwrap();
         write(&brew.join("Library/Homebrew/brew.sh"), b"");
-        shared.path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", brew.join("bin").display());
+        let profile = format!("export PATH='{}':\"$PATH\"\n", brew.join("bin").display());
+        write(&shared.home().join(".profile"), profile.as_bytes());
+        shared.path = "/usr/bin:/bin:/usr/sbin:/sbin".into();
     }
     shared.user_proxy = proxy_of_the_user(shared.user_proxy_heard());
     std::fs::create_dir_all(shared.home()).unwrap();

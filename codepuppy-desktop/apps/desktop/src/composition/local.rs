@@ -184,9 +184,14 @@ impl EngineProjects {
 /// and W12 of `packages/ext/host/main/process-fence-profile.ts`).
 const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
-/// The folders of a data root nobody a fence holds may read.
-const CREDENTIAL_STORES: [LayoutKey; 4] =
-    [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+/// What nobody a fence holds may read of a data root. Users export keys in the files of their shell.
+const CREDENTIAL_STORES: [LayoutKey; 5] = [
+    LayoutKey::Credentials,
+    LayoutKey::ConnectorRuntime,
+    LayoutKey::Crashpad,
+    LayoutKey::Partitions,
+    LayoutKey::ShellEnv,
+];
 
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
@@ -648,7 +653,13 @@ mod tests {
             listed.sort_unstable();
             listed
         };
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let stores = [
+            LayoutKey::Credentials,
+            LayoutKey::ConnectorRuntime,
+            LayoutKey::Crashpad,
+            LayoutKey::Partitions,
+            LayoutKey::ShellEnv,
+        ];
         let pages = web_view_storage();
         assert_eq!(pages.is_some(), codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs);
         let mut closed: Vec<_> =

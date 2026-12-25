@@ -521,6 +521,9 @@ pub struct Machine {
     pub source: &'static str,
     /// Where this computer has a Homebrew: nowhere, until a test puts one there. Never the one of whoever runs it.
     pub homebrew: Vec<PathBuf>,
+    /// Whether the application asks the login shell of the user, as it does. What that says counts for the whole
+    /// process, so only one that is this application says yes.
+    pub asks_login_shell: bool,
     home: PathBuf,
     clock: Arc<dyn ClockPort>,
     starts: AtomicU64,
@@ -546,7 +549,8 @@ impl Machine {
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
         let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
-        Self { gateway, install, source, homebrew: Vec::new(), home, clock, starts, mark, world }
+        let (homebrew, asks_login_shell) = (Vec::new(), false);
+        Self { gateway, install, source, homebrew, asks_login_shell, home, clock, starts, mark, world }
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -571,7 +575,8 @@ impl Machine {
         let instance = world.root.claim();
         self.mark.get_or_init(|| instance.ownership().mark());
         let activator = ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap();
-        let activator = Arc::new(activator.with_homebrew(self.homebrew.clone()));
+        let activator = activator.with_homebrew(self.homebrew.clone());
+        let activator = Arc::new(if self.asks_login_shell { activator.asking_the_login_shell() } else { activator });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
         // Two starts of one computer never mint the same id.

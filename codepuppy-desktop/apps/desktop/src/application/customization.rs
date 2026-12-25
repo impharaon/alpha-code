@@ -4258,13 +4258,20 @@ mod tests {
         press_entry(&mut rt, switch);
         assert_eq!(host(&rt).pending_background_jobs(), 2, "the press only queued the change");
         assert_eq!(on_record(&rt), before);
+        let release_next = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
         press_entry(&mut rt, remove);
         assert_eq!(on_record(&rt), before);
         assert_eq!(desk.published(), published, "nothing was written yet");
 
         release.send(()).unwrap();
+        until(&mut rt, "switched off", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
+        assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationWordOff)));
+        let entries = desk.published_package(&key).unwrap()["entries"].take();
+        assert!(entries.as_array().unwrap().iter().all(|entry| entry["enabled"] == json!(false)), "{entries}");
+
+        release_next.send(()).unwrap();
         settle(&mut rt);
-        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "switched off, then removed");
+        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "and then removed");
         assert_eq!(desk.published_package(&key), None);
     }
 

@@ -1198,7 +1198,8 @@ fn a_chat_needs_no_folder_to_be_chosen_first() {
     until(&mut rt, "it is in no project", |rt| is_in(rt, &default, None));
     press(&mut rt, &chat("ses_shop0"));
     until(&mut rt, "the project", |rt| is_in(rt, &shop, Some("ses_shop0")));
-    assert_eq!(world.root.compose().projects.folders(), [shop], "the default folder is no project");
+    // It is put on record beside the page. The default folder is none.
+    until(&mut rt, "the project alone on record", |_| world.root.compose().projects.folders() == [shop.clone()]);
     drop((beside, rt, host));
     let mut rt = window(&start_by_itself(&world, &default), FIRST_PAGE, WINDOW_SIZE.0);
     until(&mut rt, "the default folder", |rt| is_in(rt, &default, None));

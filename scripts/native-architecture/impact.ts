@@ -6,7 +6,7 @@
 // the code actually does, with the differences listed rather than hidden.
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join, posix, resolve } from "node:path"
 import type capabilityWiringBaseline from "./baseline/capability-wiring.json"
 import type { ModuleStandards, PortTarget } from "./foundation"
@@ -39,7 +39,31 @@ import {
   type UsageKind,
   type WiringSite,
 } from "./port-analysis"
-import { directory, verifySnapshot } from "./snapshot"
+import { directory, planSnapshotName, verifySnapshot } from "./snapshot"
+import { TaskQueryError, type PlanTablesSnapshot } from "./plan-tables"
+import {
+  type ActiveDispatchRecord,
+  analyzeTask,
+  buildTaskWorkspace,
+  compactTask,
+  type TaskImpact,
+  type TaskInputs,
+  type TaskQueryOptions,
+  type TaskWorkspace,
+} from "./task-impact"
+
+export {
+  analyzeTask,
+  buildTaskWorkspace,
+  compactTask,
+  TaskQueryError,
+  type ActiveDispatchRecord,
+  type PlanTablesSnapshot,
+  type TaskImpact,
+  type TaskInputs,
+  type TaskQueryOptions,
+  type TaskWorkspace,
+}
 
 type DependencyKind = "normal" | "dev" | "build"
 export type ImpactInputs = {
@@ -78,14 +102,34 @@ type Location = { file: string; line: number }
 
 const repoRoot = resolve(import.meta.dir, "../..")
 
-export async function loadInputs(): Promise<ImpactInputs> {
-  const snapshot = verifySnapshot()
-  const read = (name: string) => Bun.file(join(directory, name)).json()
+export async function loadInputs(dir = directory): Promise<ImpactInputs> {
+  const snapshot = verifySnapshot(dir)
+  const read = (name: string) => Bun.file(join(dir, name)).json()
   return {
     policy: await read("architecture.json"),
     contracts: (await read("contracts.json")).contracts,
     moduleStandards: await read("module-standards.json"),
     capabilityWiring: await read("capability-wiring.json"),
+    snapshot,
+  }
+}
+
+export async function loadTaskInputs(dir = directory): Promise<TaskInputs> {
+  let snapshot: string
+  try {
+    snapshot = verifySnapshot(dir)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new TaskQueryError("stale-source", detail, join(dir, "source.lock.json"), detail)
+  }
+  const read = (name: string) => Bun.file(join(dir, name)).json()
+  return {
+    policy: await read("architecture.json"),
+    contracts: (await read("contracts.json")).contracts,
+    moduleStandards: await read("module-standards.json"),
+    capabilityWiring: await read("capability-wiring.json"),
+    rustWorkspaces: await read("rust-workspaces.json"),
+    planTables: await read(planSnapshotName),
     snapshot,
   }
 }
@@ -216,7 +260,10 @@ function locate(model: WorkspaceModel, file: string, offset: number): Location {
 }
 
 /** Compares the manifest-derived graph with `cargo metadata --no-deps`; returns "unavailable" without cargo. */
-export function verifyWithCargoMetadata(model: WorkspaceModel, workspaceDir: string) {
+export function verifyWithCargoMetadata(
+  model: { packages: Map<string, Pick<PackageModel, "dependencies" | "tests">> },
+  workspaceDir: string,
+) {
   const run = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1", "--offline"], { cwd: workspaceDir, encoding: "utf8" })
   if (run.status !== 0 || !run.stdout) return "unavailable" as const
   const metadata = JSON.parse(run.stdout) as {
@@ -964,21 +1011,59 @@ export function formatCompactJson(obj: Record<string, unknown>) {
 
 if (import.meta.main) {
   const args = Bun.argv.slice(2)
-  const inputs = await loadInputs()
-  const workspaceRel = inputs.policy.workspace
-  const workspaceDir = resolve(argument(args, "--workspace") ?? join(repoRoot, workspaceRel))
-  assert(existsSync(join(workspaceDir, "Cargo.toml")), "impact: no Cargo workspace at " + workspaceDir)
-  const model = buildWorkspaceModel(readWorkspaceSources(workspaceDir), inputs, gitRevision(repoRoot, workspaceRel))
-  const cargoMetadata = verifyWithCargoMetadata(model, workspaceDir)
-  const port = argument(args, "--port")
-  const module = argument(args, "--module")
-  const diff = argument(args, "--diff")
-  assert(port || module || diff, "Usage: bun scripts/native-architecture/impact.ts --port <crate>::<Trait>[::<method>] | --module <crate> | --diff <git-ref> [--workspace <dir>] [--compact]")
-  const result = port ? analyzePort(model, port)
-    : module ? analyzeModule(model, module)
-    : classifyChange(readRevisionSources(repoRoot, diff!, workspaceRel), model.files, inputs)
+  const task = argument(args, "--task")
   const compact = args.includes("--compact")
-  const output = compact && "symbol" in result ? compactPort(result, argument(args, "--workspace")) : result
-  const payload = { cargoMetadata, ...output }
-  console.log(compact && "symbol" in result ? formatCompactJson(payload) : JSON.stringify(payload, null, compact ? undefined : 2))
+  if (task !== undefined) {
+    try {
+      const baselineDir = argument(args, "--baseline") ? resolve(argument(args, "--baseline")!) : directory
+      const taskInputs = await loadTaskInputs(baselineDir)
+      const workspaceRel = taskInputs.policy.workspace
+      const workspaceDir = resolve(argument(args, "--workspace") ?? join(repoRoot, workspaceRel))
+      assert(existsSync(join(workspaceDir, "Cargo.toml")), "impact: no Cargo workspace at " + workspaceDir)
+      const ws = buildTaskWorkspace(readWorkspaceSources(workspaceDir), taskInputs, gitRevision(repoRoot, workspaceRel), { repoRoot })
+      const cargoMetadata = verifyWithCargoMetadata(ws, workspaceDir)
+      const activeTasksArg = argument(args, "--active-tasks")
+      const dispatchPath = argument(args, "--dispatch")
+      let activeDispatch: ActiveDispatchRecord | undefined
+      if (dispatchPath) {
+        const absDispatch = resolve(dispatchPath)
+        if (!existsSync(absDispatch)) {
+          throw new TaskQueryError("stale-source", `dispatch file ${dispatchPath}`, absDispatch)
+        }
+        const raw = JSON.parse(readFileSync(absDispatch, "utf8")) as ActiveDispatchRecord
+        activeDispatch = { ...raw, source: raw.source ?? dispatchPath }
+      }
+      const result = analyzeTask(ws, task, {
+        expectedSnapshotCommit: argument(args, "--expect-snapshot"),
+        activeTasks: activeTasksArg ? activeTasksArg.split(",").map(s => s.trim()).filter(Boolean) : undefined,
+        activeDispatch,
+      })
+      const output = compact ? compactTask(result, argument(args, "--workspace")) : result
+      const payload = { cargoMetadata, ...output }
+      console.log(compact ? formatCompactJson(payload) : JSON.stringify(payload, null, 2))
+    } catch (err) {
+      if (err instanceof TaskQueryError) {
+        console.error(JSON.stringify({ error: err.message, code: err.code, missing: err.missing, where: err.where }, null, 2))
+        process.exit(1)
+      }
+      throw err
+    }
+  } else {
+    const inputs = await loadInputs()
+    const workspaceRel = inputs.policy.workspace
+    const workspaceDir = resolve(argument(args, "--workspace") ?? join(repoRoot, workspaceRel))
+    assert(existsSync(join(workspaceDir, "Cargo.toml")), "impact: no Cargo workspace at " + workspaceDir)
+    const model = buildWorkspaceModel(readWorkspaceSources(workspaceDir), inputs, gitRevision(repoRoot, workspaceRel))
+    const cargoMetadata = verifyWithCargoMetadata(model, workspaceDir)
+    const port = argument(args, "--port")
+    const module = argument(args, "--module")
+    const diff = argument(args, "--diff")
+    assert(port || module || diff, "Usage: bun scripts/native-architecture/impact.ts --port <crate>::<Trait>[::<method>] | --module <crate> | --task <T..> | --diff <git-ref> [--workspace <dir>] [--compact]")
+    const result = port ? analyzePort(model, port)
+      : module ? analyzeModule(model, module)
+      : classifyChange(readRevisionSources(repoRoot, diff!, workspaceRel), model.files, inputs)
+    const output = compact && "symbol" in result ? compactPort(result, argument(args, "--workspace")) : result
+    const payload = { cargoMetadata, ...output }
+    console.log(compact && "symbol" in result ? formatCompactJson(payload) : JSON.stringify(payload, null, compact ? undefined : 2))
+  }
 }

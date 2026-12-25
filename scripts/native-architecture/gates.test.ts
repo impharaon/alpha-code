@@ -39,3 +39,27 @@ test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port que
   expect(summary.tests).toEqual([...new Set(output.tests.map((t: { command: string }) => t.command))])
   expect(short.stdout.length).toBeLessThan(run.stdout.length)
 })
+
+test.if(hasRealWorkspace)("impact: --task T15 --compact runs under 3s within 40 lines, and unknown/stale fail non-zero", () => {
+  const script = join(repoRoot, "scripts/native-architecture/impact.ts")
+  const t0 = performance.now()
+  const ok = spawnSync(process.execPath, [script, "--task", "T15", "--compact"], { encoding: "utf8" })
+  const elapsedMs = performance.now() - t0
+  expect(ok.status).toBe(0)
+  expect(elapsedMs).toBeLessThan(3000)
+  const lines = ok.stdout.trimEnd().split("\n")
+  expect(lines.length).toBeLessThanOrEqual(40)
+  const parsed = JSON.parse(ok.stdout)
+  expect(parsed.task.id).toBe("T15")
+  expect(parsed.prerequisites.start).toEqual(["T05"])
+  expect(parsed.prerequisites.joint_test).toEqual(["T11", "T14"])
+  expect(parsed.shared_files.active_writers.status).toBe("not-checked")
+
+  const unknown = spawnSync(process.execPath, [script, "--task", "T99", "--compact"], { encoding: "utf8" })
+  expect(unknown.status).not.toBe(0)
+  expect(JSON.parse(unknown.stderr).code).toBe("unknown-task")
+
+  const stale = spawnSync(process.execPath, [script, "--task", "T15", "--expect-snapshot", "0".repeat(40), "--compact"], { encoding: "utf8" })
+  expect(stale.status).not.toBe(0)
+  expect(JSON.parse(stale.stderr).code).toBe("stale-source")
+})

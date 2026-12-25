@@ -66,7 +66,7 @@ use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -1955,6 +1955,10 @@ impl EngineActivatorPort for CallingEngine {
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.account.set(account).ok();
+    }
+
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.engine.is_behind(instance, aspect)
     }
 }
 

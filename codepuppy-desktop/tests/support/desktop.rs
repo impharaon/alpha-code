@@ -380,6 +380,11 @@ impl CommitGate {
         self.changed.notify_all();
     }
 
+    /// How many commits have reached the gate.
+    pub fn entered(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+
     /// Waits until a commit has reached the gate.
     pub fn wait_entered(&self) {
         let mut state = self.state.lock().unwrap();

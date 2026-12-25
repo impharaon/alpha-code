@@ -5,9 +5,9 @@
 //! host drains when a window polls; until then every window keeps showing the last published
 //! snapshot.
 //!
-//! A window that queues several edits before it has seen its first one land would otherwise
-//! submit them all against the same, now stale, revision. The writer remembers what each window's
-//! last commit produced and uses it as the base of the next edit that still names the old one.
+//! A window may change the same setting again while the first change waits: it is written once, as the last one has it,
+//! and both end as that did. What an edit is made to, when the window has not been shown its last one
+//! yet, is the settings domain's to say ([`codepuppy_settings::ShownTo`]).
 //!
 //! Every edit is numbered in the order it was made, refused ones included: an edit the full queue
 //! refused is known before the older ones ahead of it have landed, and the number is what tells
@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use codepuppy_contracts::entities::WindowId;
-use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
@@ -70,13 +69,21 @@ pub struct WriteDone {
 /// The window an accepted edit is of, its number and its row ([`WriteDone`]).
 type Edit = (WindowId, u64, Option<&'static str>);
 
-/// The writer's own state: the queue it writes through and the per-window chain of commits.
+/// What the writer writes through.
 struct WriterState {
     service: Arc<DesktopSettings>,
-    /// window → (the base revision its last commit was queued against, what that commit produced).
-    chain: BTreeMap<WindowId, (Option<RevisionToken>, SettingsAuthority)>,
     /// What running engines read of the memory; `None` until the composition connects it.
     context: Option<Arc<MemoryContext>>,
+}
+
+/// The changes a window made of one setting while none of them was written.
+#[derive(Default)]
+enum SameSetting {
+    /// The last of them.
+    Waits(Box<WriteJob>),
+    #[default]
+    Begun,
+    Ended(SettingsEffect),
 }
 
 impl WriteDone {
@@ -89,35 +96,34 @@ impl WriteDone {
 }
 
 impl WriterState {
-    fn run(&mut self, job: WriteJob) -> SettingsEffect {
-        let named = job.base.as_ref().map(|base| base.revision.clone());
-        let stored = self.service.shared_snapshot().ui.as_ref().map(|ui| ui.revision.clone());
-        let base = match self.chain.get(&job.window) {
-            // The window has not shown its own last commit yet: build on what it produced. What the window
-            // names may be what is stored once more, as after a clear: then that commit is gone.
-            Some((from, produced)) if *from == named && stored != named => Some(produced.clone()),
-            _ => job.base,
+    fn run(&self, job: WriteJob) -> SettingsEffect {
+        let shown = self.service.shown_to(job.window, job.base);
+        let effect = match &job.edit {
+            SettingsEdit::Page(action) => apply(&self.service, shown, action),
+            SettingsEdit::NewChatModel(reference) => set_new_chat_model(shown, reference),
         };
-        let (effect, produced) = match &job.edit {
-            SettingsEdit::Page(action) => apply(&self.service, base.as_ref(), action),
-            SettingsEdit::NewChatModel(reference) => set_new_chat_model(&self.service, base.as_ref(), reference),
-        };
-        if let Some(produced) = produced {
-            self.chain.insert(job.window, (named, produced));
-        }
         // Whether and how much memory goes along holds for engines that run already. A choice they do
         // not hear of did not take effect, and making it again tries again.
-        let carries = matches!(
-            job.edit,
-            SettingsEdit::Page(
-                SettingsAction::SetMemoryInject(_) | SettingsAction::SetMemoryMaxItems(_) | SettingsAction::Repair
-            )
-        );
+        let carries = matches!(&job.edit, SettingsEdit::Page(action) if action.sets_memory());
         let context = self.context.as_ref().filter(|_| carries && matches!(effect, SettingsEffect::Committed { .. }));
         match context.map(|context| context.refresh()) {
             Some(Err(failure)) => SettingsEffect::Refused(SettingsError::Unwritten(failure).into()),
             _ => effect,
         }
+    }
+
+    /// Writes what `same` has by now, unless an earlier one of these changes did.
+    fn run_same(&self, same: &Mutex<SameSetting>) -> SettingsEffect {
+        let lock = || same.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = std::mem::replace(&mut *lock(), SameSetting::Begun);
+        let effect = match first {
+            SameSetting::Waits(job) => self.run(*job),
+            SameSetting::Ended(effect) => effect,
+            // The worker ended on it.
+            SameSetting::Begun => SettingsEffect::Refused(HostError::Interrupted),
+        };
+        *lock() = SameSetting::Ended(effect.clone());
+        effect
     }
 }
 
@@ -205,8 +211,10 @@ impl CapabilityDesk {
 /// The host's handle on the background writer.
 pub struct SettingsWriter {
     lane: SerialLane<SettingsEffect, Edit>,
-    /// The writer's chain of commits; only the lane's worker uses it, one job at a time.
+    /// Only the lane's worker uses it, one job at a time.
     state: Arc<Mutex<WriterState>>,
+    /// The last changes of each setting a window made.
+    same: BTreeMap<(WindowId, &'static str), Arc<Mutex<SameSetting>>>,
     /// Refusals of jobs the lane did not accept.
     local: Vec<WriteDone>,
     /// The number of the last edit handed over.
@@ -220,7 +228,8 @@ impl SettingsWriter {
     pub fn start(service: Arc<DesktopSettings>, writes: Arc<WriteGate>) -> SettingsWriter {
         SettingsWriter {
             lane: SerialLane::start_behind("codepuppy-settings-writer", QUEUE_CAPACITY, Some(writes)),
-            state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new(), context: None })),
+            state: Arc::new(Mutex::new(WriterState { service, context: None })),
+            same: BTreeMap::new(),
             local: Vec::new(),
             seq: 0,
             capability: CapabilityDesk::default(),
@@ -247,8 +256,29 @@ impl SettingsWriter {
         };
         let edit = (job.window, self.number_edit(), row);
         let state = Arc::clone(&self.state);
-        let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
-        if let Err(refused) = self.lane.submit(edit, run) {
+        let accepted = match row {
+            None => {
+                // It may be of several settings: what is changed after it stays after it.
+                self.same.retain(|(window, _), _| *window != job.window);
+                self.lane.submit(edit, move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job))
+            }
+            Some(row) => {
+                let known = self.same.entry((job.window, row)).or_default();
+                if !matches!(*known.lock().unwrap_or_else(PoisonError::into_inner), SameSetting::Waits(_)) {
+                    *known = Arc::default();
+                }
+                let of_all = Arc::clone(known);
+                // Held until the change is in it, for the writer may be at it at once.
+                let mut same = known.lock().unwrap_or_else(PoisonError::into_inner);
+                let write = move || state.lock().unwrap_or_else(PoisonError::into_inner).run_same(&of_all);
+                let accepted = self.lane.submit(edit, write);
+                if accepted.is_ok() {
+                    *same = SameSetting::Waits(Box::new(job));
+                }
+                accepted
+            }
+        };
+        if let Err(refused) = accepted {
             self.local.push(WriteDone::refused(refused.meta, refused.reason.into()));
         }
         edit.1
@@ -275,6 +305,9 @@ impl SettingsWriter {
             LaneOutcome::NotBegun { meta } => WriteDone::refused(meta, TaskSubmitError::WorkerStopped.into()),
         }));
         ready.sort_by_key(|done| done.seq);
+        if self.lane.pending() == 0 {
+            self.same.clear();
+        }
         ready
     }
 

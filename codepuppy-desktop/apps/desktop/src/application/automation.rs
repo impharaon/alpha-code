@@ -564,10 +564,10 @@ impl HostCore {
         })
     }
 
-    /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
+    /// What the automations have to do by themselves. What may not begin now stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
-        !self.data_clear.is_running()
+        self.may_begin().is_ok()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
                 | self.follow_cloud_schedules()
@@ -973,8 +973,8 @@ mod tests {
     use crate::bindings::sidebar::{ALLOW_LOGIN_KEY, LOGIN_KEY, NEW_KEY, PAUSE_KEY, task_key};
     use crate::composition::StartOrder;
     use crate::composition::engine::{
-        DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts,
-        EngineSite, EngineStart,
+        Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
+        EngineRuntimePorts, EngineSite, EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1490,16 +1490,15 @@ mod tests {
             self.state.lock().unwrap().watcher = Some(watcher);
         }
 
-        fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-            !self.has_a_folder_taken_back(instance)
-        }
-
         fn folder_taken_back(&self) {
             let mut state = self.state.lock().unwrap();
             state.taken_back_from = state.starts.len();
         }
 
-        fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            if aspect != Aspect::Folders {
+                return false;
+            }
             if self.inbox.takes_back.swap(false, Ordering::SeqCst) {
                 self.folder_taken_back();
             }
@@ -2085,6 +2084,23 @@ mod tests {
         world.clock.sleep_millis(HOUR / 2);
         drive(&host, "the end", has_ended);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// A run that begins as the application ends would only be cut off. The next start finds it due.
+    #[test]
+    fn nothing_that_is_due_begins_as_the_application_ends() {
+        let world = World::new("ends-first").with_hourly();
+        let host = world.start_for_schedule();
+        rest(&host);
+        world.clock.advance_millis(HOUR);
+        host.core.borrow_mut().kernel.is_ending = true;
+        for _ in 0..20 {
+            assert!(!host.poll_automation_schedule());
+            rest(&host);
+        }
+        assert_eq!((runs(&host).len(), world.engines.starts().len()), (0, 0));
+        host.core.borrow_mut().kernel.is_ending = false;
+        drive(&host, "the run", runs_now);
     }
 
     #[test]

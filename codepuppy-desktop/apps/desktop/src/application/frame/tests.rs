@@ -358,7 +358,7 @@ fn a_frame_reads_the_settings_once_whatever_page_it_draws() {
             // Somebody saves right behind it.
             let read = counted.fetch_add(1, Ordering::SeqCst);
             let next = if read.is_multiple_of(2) { PromptDelivery::Steer } else { PromptDelivery::Queue };
-            settings_binding::apply(&store, None, &SettingsAction::SetFollowup(next));
+            settings_binding::apply(&store, store.shown_to(window, None), &SettingsAction::SetFollowup(next));
         });
         let page = draw(&host, window);
         host.core.borrow().settings.after_each_read(|| {});
@@ -367,7 +367,9 @@ fn a_frame_reads_the_settings_once_whatever_page_it_draws() {
             assert_eq!(followup(&page) == queued, remembered.followup == PromptDelivery::Queue, "drawn as remembered");
         }
         assert_eq!(reads.load(Ordering::SeqCst), 1, "{surface:?}: read by the frame and by nothing it draws");
-        settings_binding::apply(&host.settings_service(), None, &SettingsAction::SetFollowup(PromptDelivery::Queue));
+        let store = host.settings_service();
+        let anew = SettingsAction::SetFollowup(PromptDelivery::Queue);
+        settings_binding::apply(&store, store.shown_to(window, None), &anew);
     }
 }
 

@@ -137,7 +137,7 @@ impl UserFolders {
 
 impl HostCore {
     /// Reads which folders the user worked in, once a window shows the page that lists them.
-    pub(super) fn read_recent_folders(&mut self) {
+    pub(in crate::application) fn read_recent_folders(&mut self) {
         let lists_them = |state: &WindowState| state.shows(Surface::Workspace);
         if self.workspace.folders.recent.is_some() || !self.windows.values().any(lists_them) {
             return;

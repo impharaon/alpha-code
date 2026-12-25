@@ -36,8 +36,8 @@ use codepuppy_desktop::application::extensions_host::{
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
-    LazyEngine,
+    Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+    EngineStart, LazyEngine,
 };
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, ResourceKey, ScopeField};
 use codepuppy_desktop::runtime::{
@@ -344,17 +344,16 @@ impl EngineActivatorPort for Engine {
 
     fn disconnect_engine(&self, _: EngineInstanceId) {}
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+    fn refresh_models(&self, _: EngineInstanceId) {
         self.looks.fetch_add(1, Ordering::SeqCst);
-        !self.has_a_folder_taken_back(instance)
     }
 
     fn folder_taken_back(&self) {
         self.stale.store(self.starts.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
-    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        instance.0 <= self.stale.load(Ordering::SeqCst)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        aspect == Aspect::Folders && instance.0 <= self.stale.load(Ordering::SeqCst)
     }
 }
 

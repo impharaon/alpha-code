@@ -146,8 +146,9 @@ impl DesktopHost {
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
         core.windows.values_mut().for_each(WindowState::frame_begins);
-        // What nobody asks for just now waits while a clear removes what is stored: it may write there.
-        if !core.data_clear.is_running() {
+        // What nobody asks for just now waits while a clear removes what is stored: it may write there. At the end of
+        // the application none of it begins either.
+        if core.may_begin().is_ok() {
             core.restore_after_frame();
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
@@ -166,8 +167,13 @@ impl DesktopHost {
             changed |= core.absorb_jobs(ended);
         }
         core.begin_look_ups();
+        let may_begin = core.may_begin().is_ok();
+        if may_begin {
+            core.read_recent_folders();
+            core.begin_in_a_folder();
+        }
         core.poll_workspaces();
-        changed |= !core.data_clear.is_running() && core.sweep_connectors();
+        changed |= may_begin && core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.forget_copied();
         changed |= core.follow_engine();

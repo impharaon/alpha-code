@@ -165,7 +165,7 @@ fn component(view: &ComponentView, say: &I18nCatalog) -> SettingRow {
     let (id, name) = (view.id, say.text(view.id.name()));
     let key = |part: &str| format!("{}-{part}", id.key());
     let (status, word) = view.state.badge();
-    let state = StatusMark::new(key("state"), status).label(word).pill();
+    let state = StatusMark::new(key("status"), status).label(word).pill();
     let row = SettingRow::new(id.key(), id.name()).lead(nodes![id.mark()]).badge(nodes![state]);
     let row = if let ComponentState::Fetching { received, total } = view.state {
         let label = say.filled(Message::SettingsRuntimeProgress, name);

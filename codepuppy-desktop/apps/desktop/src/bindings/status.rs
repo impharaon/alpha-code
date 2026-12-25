@@ -113,7 +113,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
             Message::ConversationEngineOffline
         }
         // Nothing was accepted; what was typed or chosen is still there.
-        HostError::Busy(TaskSubmitError::QueueFull)
+        HostError::Busy(TaskSubmitError::QueueFull | TaskSubmitError::Clearing)
         | HostError::Session(SessionError::SubmissionInFlight)
         | HostError::DeepLink(DeepLinkError::QueueFull)
         | HostError::Clear(ClearError::AlreadyRunning) => Message::AppBusy,

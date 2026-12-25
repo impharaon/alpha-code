@@ -95,15 +95,14 @@ impl HostCore {
         self.conversation.kept.failed = None;
     }
 
-    /// Has what changed since the last write written, unless one is on its way or a clear empties the data
-    /// root. Returns whether it handed one to the lane. A text that cannot be written stays due, and is only not
+    /// Has what changed since the last write written, unless one is on its way. Returns whether it handed one to the lane. A text that cannot be written stays due, and is only not
     /// there after a restart, which nobody is told.
     pub(in crate::application) fn store_unsent(&mut self) -> bool {
-        let (is_clearing, now) = (self.data_clear.is_running(), self.kernel.clock.monotonic());
+        let now = self.kernel.clock.monotonic();
         let ConversationScope { session, kept, .. } = &mut self.conversation;
         let texts = &session.snapshot().unsent;
         let rests = kept.failed.is_some_and(|failed| now.saturating_elapsed_since(failed) < WRITE_AGAIN_NANOS);
-        if is_clearing || rests || !kept.is_read || kept.is_writing || kept.stored.as_ref() == Some(texts) {
+        if rests || !kept.is_read || kept.is_writing || kept.stored.as_ref() == Some(texts) {
             return false;
         }
         let (store, texts) = (kept.store.clone(), texts.clone());
@@ -116,7 +115,7 @@ impl HostCore {
                 None
             })
         };
-        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold();
+        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold().by_itself();
         // One the lane has no room for is offered with the next poll.
         if self.queue(write.if_lost(|own, _, _| own.kept.is_writing = false)).is_err() {
             return false;

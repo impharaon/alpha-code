@@ -292,10 +292,10 @@ impl HostCore {
     }
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
-    /// again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
+    /// again on the next poll.
     fn write_arrangement(&mut self) {
         let is_due = self.shell.is_known && !self.shell.is_writing && !self.shell.unwritten.is_empty();
-        if !is_due || self.data_clear.is_running() {
+        if !is_due {
             return;
         }
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());
@@ -308,8 +308,11 @@ impl HostCore {
                 None
             }) as Settle<ShellScope>
         };
-        let write =
-            Job::on(LaneName::Host, write).within(&[]).lost_untold().if_lost(|own, _, _| own.is_writing = false);
+        let write = Job::on(LaneName::Host, write)
+            .within(&[])
+            .lost_untold()
+            .if_lost(|own, _, _| own.is_writing = false)
+            .by_itself();
         if self.submit(write).is_ok() {
             self.shell.unwritten.clear();
             self.shell.is_writing = true;

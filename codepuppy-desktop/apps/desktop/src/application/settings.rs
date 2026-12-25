@@ -133,8 +133,7 @@ impl SettingsWindow {
 
     /// What the window says of its last edit when that was not made; `settings` as they are now.
     pub(super) fn refusal(&self, settings: &SettingsSnapshot) -> Option<Message> {
-        let health = settings_binding::health(settings.state);
-        self.refused.error().map(|refused| settings_binding::last_error(refused, health))
+        self.refused.error().map(|refused| settings_binding::last_error(refused, settings.state))
     }
 }
 
@@ -414,11 +413,14 @@ impl Own<'_, SettingsScope> {
     /// to.
     fn writes_ended(&mut self, ready: Vec<WriteDone>, published: &SettingsSnapshot, now: MonotonicInstant) {
         for WriteDone { window, seq, row, effect } in ready {
+            if effect != WriteEffect::Read {
+                self.redraw(window);
+            }
             let Some(part) = self.window(window) else { continue };
             if let Some(row) = row {
                 let refused = match &effect {
                     WriteEffect::Refused(reason) => Some(reason.clone()),
-                    WriteEffect::Committed { .. } | WriteEffect::Read { .. } => None,
+                    WriteEffect::Committed { .. } | WriteEffect::Read => None,
                 };
                 let is_refused = refused.is_some();
                 part.rows.settle(row, seq, refused, now);
@@ -438,7 +440,7 @@ impl Own<'_, SettingsScope> {
                     self.settings_shown(window, &published.ui);
                 }
                 // What is published says how that went.
-                WriteEffect::Read { .. } => {}
+                WriteEffect::Read => {}
                 // The page says it beside the control, once: the scheme holds for this window, unsaved.
                 WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
                     part.unsaved_scheme = picked;
@@ -452,8 +454,8 @@ impl Own<'_, SettingsScope> {
             if is_saved {
                 // One that was not saved is over for every window: they all follow this one.
                 for other in self.windows() {
-                    if let Some(part) = self.window(other) {
-                        part.unsaved_scheme = None;
+                    if self.window(other).is_some_and(|part| part.unsaved_scheme.take().is_some()) {
+                        self.redraw(other);
                     }
                 }
             }
@@ -571,7 +573,7 @@ impl HostCore {
             section: part.section,
             refused: part.refused.error().cloned(),
             unstored: part.rows.unstored(),
-            saves: part.rows.saves(settings_binding::health(settings.state)),
+            saves: part.rows.saves(settings.state),
             unsaved_scheme: part.unsaved_scheme,
             language: state.summary.locale,
             editors: self.settings.editors.clone(),
@@ -688,19 +690,14 @@ impl HostCore {
         true
     }
 
-    /// Applies finished settings writes to the windows that asked for them.
+    /// Applies finished settings writes to the windows that asked for them. What the settings are by then is no news
+    /// of theirs: every window is drawn again that showed others ([`DesktopHost::is_stale`]), whoever wrote them.
     fn absorb(&mut self, ready: Vec<WriteDone>) -> bool {
         if ready.is_empty() {
             return false;
         }
-        let published = self.settings.shared_snapshot();
-        let now = self.kernel.clock.monotonic();
-        let has_news = ready.iter().any(|done| done.effect != WriteEffect::Read { changed: false });
+        let (published, now) = (self.settings.shared_snapshot(), self.kernel.clock.monotonic());
         self.own::<SettingsScope>().writes_ended(ready, &published, now);
-        if has_news {
-            self.sync_preference(&published);
-            self.kernel.redraw();
-        }
         true
     }
 
@@ -710,10 +707,9 @@ impl HostCore {
         self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
     }
 
-    /// What engines read of the memory follows the settings, the open projects and the files. While a clear
-    /// removes what is stored that waits for its end.
+    /// What engines read of the memory follows the settings, the open projects and the files.
     fn follow_memory(&mut self) {
-        if !self.data_clear.is_running() {
+        if self.may_begin().is_ok() {
             self.settings.memory.follow();
         }
     }
@@ -851,15 +847,6 @@ impl DesktopHost {
         ));
         core.settings.writer.connect_memory(Arc::clone(&context));
         core.settings.memory.connect(context);
-    }
-
-    /// Re-reads the settings document (after a background requester committed) and republishes.
-    pub fn reload_settings(&self) -> Result<SettingsSnapshot, SettingsError> {
-        let mut core = self.core.borrow_mut();
-        let snapshot = core.settings.store.reload()?;
-        core.sync_preference(&snapshot);
-        core.kernel.redraw();
-        Ok(snapshot)
     }
 
     /// The window's unsaved memory text, typed by the user.
@@ -1102,7 +1089,7 @@ mod tests {
         ConnectorInstance, ConnectorLaunch, ConnectorLauncher, CustomizationServices,
     };
     use crate::composition::engine::{
-        EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+        Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
@@ -1264,6 +1251,10 @@ mod tests {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+            false
+        }
     }
 
     /// The data root of one test of this checkout, empty before and after it.
@@ -1955,7 +1946,8 @@ mod tests {
         assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
 
         codepuppy_settings::Ports::commit_document(&root.0.settings, b"{ broken").unwrap();
-        host.reload_settings().unwrap();
+        host.settings_action(window, SettingsAction::Reload).unwrap();
+        host.flush_settings();
         host.refresh_memory();
         host.flush_background();
         assert!(host.settings_snapshot().ui.is_none());

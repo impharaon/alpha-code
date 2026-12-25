@@ -216,6 +216,7 @@ impl DesktopHost {
             theme,
             system_dark: env.system_dark,
             settings: settings.ui.clone(),
+            document: settings.state,
             account_epoch,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,

@@ -18,6 +18,7 @@
 //! Handing a job over is the host's: the kernel has the lanes, the start what goes ahead of it, and what it is good
 //! for is of the account, the engine and the window it was asked under.
 
+use super::begin::NotNow;
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
 use crate::runtime::LaneWork;
@@ -78,6 +79,7 @@ pub(super) struct Job<S: UseCase> {
     is_told: bool,
     has_kept_place: bool,
     is_for_account: bool,
+    is_by_itself: bool,
     draws_all: bool,
 }
 
@@ -95,6 +97,7 @@ impl<S: UseCase> Job<S> {
             is_told: true,
             has_kept_place: false,
             is_for_account: false,
+            is_by_itself: false,
             draws_all: true,
         }
     }
@@ -161,6 +164,13 @@ impl<S: UseCase> Job<S> {
     /// begun, as the next step of another is.
     pub(super) const fn for_its_account(mut self) -> Self {
         self.is_for_account = true;
+        self
+    }
+
+    /// Nobody pressed for it: it keeps what changed. While a clear empties the data root no lane takes it, for what it
+    /// has may be of what is removed; the use case offers it again, as it does when the lane is full.
+    pub(super) const fn by_itself(mut self) -> Self {
+        self.is_by_itself = true;
         self
     }
 
@@ -287,13 +297,21 @@ impl HostCore {
         if self.kernel.is_over {
             return Err(TaskSubmitError::Superseded);
         }
+        self.may_be_handed_over(&job)?;
         self.restore_before(job.lane)?;
         self.queue(job)
     }
 
     /// Hands `job` to its lane as it is.
     pub(super) fn queue<S: UseCase>(&mut self, job: Job<S>) -> Result<(), TaskSubmitError> {
+        self.may_be_handed_over(&job)?;
         self.queue_work(job.into(), false).map_err(|(reason, _)| reason)
+    }
+
+    /// At the end of the application [what begins by itself](Job::by_itself) is still written down.
+    fn may_be_handed_over<S: UseCase>(&self, job: &Job<S>) -> Result<(), TaskSubmitError> {
+        let waits = job.is_by_itself && self.may_begin() == Err(NotNow::Clearing);
+        if waits { Err(TaskSubmitError::Clearing) } else { Ok(()) }
     }
 
     /// Goes on with `job` as the next step of the receipt whose effect is being done
@@ -553,6 +571,56 @@ mod tests {
             assert_eq!((host.pending_background_jobs(), notes.take()), (0, vec![String::from("found")]), "{lane:?}");
             assert_eq!((host.job_error(window), host.job_error(other)), (Some(REFUSED), None), "{lane:?}");
         }
+    }
+
+    /// While a clear empties the data root nothing begins on a lane that may write there. What only reads goes on, so
+    /// that a folder can be opened in the other window.
+    #[test]
+    fn nothing_that_may_write_begins_while_a_clear_empties_the_data_root() {
+        let host = host("emptied");
+        host.flush_background();
+        let (writes, notes) = (Arc::clone(&host.core.borrow().kernel.writes), Notes::default());
+        let emptied = writes.shut(std::time::Instant::now()).unwrap();
+        for lane in LaneName::ALL {
+            let (begun, name) = (notes.clone(), format!("{lane:?}"));
+            let work = move || {
+                begun.note(name);
+                nothing::<SettingsScope>()
+            };
+            host.core.borrow_mut().queue(Job::on(lane, work)).unwrap();
+        }
+        let reads = [LaneName::Files, LaneName::Folder];
+        let mut apart: Vec<_> = [LaneName::Terminal, LaneName::Engine, LaneName::Models, LaneName::Update]
+            .into_iter()
+            .chain(reads)
+            .chain(LaneName::REQUESTS)
+            .map(|lane| format!("{lane:?}"))
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while notes.0.lock().unwrap().len() < apart.len() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", notes.take());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut begun = notes.take();
+        begun.sort();
+        apart.sort();
+        assert_eq!(begun, apart);
+        drop(emptied);
+        host.core.borrow_mut().finish_all();
+        assert_eq!(notes.take().len(), LaneName::ALL.len() - apart.len());
+    }
+
+    /// At the end of the application nothing begins any more, and what changed until then is still written down.
+    #[test]
+    fn what_changed_is_written_when_nothing_begins_any_more() {
+        let (host, notes) = (host("ending"), Notes::default());
+        assert_eq!(host.core.borrow().may_begin(), Ok(()));
+        host.core.borrow_mut().kernel.is_ending = true;
+        assert_eq!(host.core.borrow().may_begin(), Err(NotNow::Ending));
+        host.core.borrow_mut().submit(notes.job(LaneName::Host, "a text").by_itself()).unwrap();
+        host.core.borrow_mut().finish_all();
+        assert_eq!(notes.take(), ["a text", "a text Current"]);
     }
 
     /// A late receipt is told which of the things it was for has gone, and what it raises for them is dropped.

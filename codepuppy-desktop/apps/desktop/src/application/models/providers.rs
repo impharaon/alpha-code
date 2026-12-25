@@ -255,16 +255,15 @@ impl HostCore {
         // It only replaces what was known.
         self.models.service.apply(ModelsCommand::ByokCatalogArrived(newer)).ok();
         self.kernel.redraw();
+        let engine = self.server.engine().cloned();
         let path = self.data_clear.root().join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog));
         let keep = move || -> Settle<ModelsScope> {
             let hardening = &PlatformWriteHardening;
             let kept = codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, hardening).is_ok();
-            Box::new(move |_, _, effects| {
-                if kept {
-                    effects.settle(ModelsEffect::Outdated);
-                }
-                None
-            })
+            if let Some(engine) = engine.filter(|_| kept) {
+                engine.list_kept();
+            }
+            nothing()
         };
         // One that is not kept is fetched again by the next start.
         self.submit(Job::on(LaneName::Host, keep).within(&[Scope::Root]).lost_untold()).ok();

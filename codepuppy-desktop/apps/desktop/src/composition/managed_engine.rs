@@ -95,8 +95,8 @@ use super::connectors::{PackagedCredentials, programs_of};
 use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
-    ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
-    EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
+    Aspect, ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort,
+    EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
 use super::free_places::{HOMEBREW, tool_variables};
 use super::launches::{Launches, Proxied};
@@ -512,6 +512,15 @@ impl KnownEngine {
 
     fn have_packages_ended(&self, within: Duration) -> bool {
         self.packages.as_ref().is_none_or(|(packages, _)| packages.has_ended(within))
+    }
+
+    /// Whether it was started for somebody else, or for another endpoint of the platform, than `models` is for. One
+    /// whose credential ended is still for the same.
+    fn is_of_another(&self, models: &ModelAccess, sources: &CredentialSources) -> bool {
+        let endpoint = models.platform.as_ref().map(|platform| &platform.base_url);
+        let has_expired = self.endpoint.is_some() && endpoint.is_none();
+        sources.policy_account(self.account_epoch) != self.policy_account
+            || !has_expired && endpoint != self.endpoint.as_ref()
     }
 
     fn asking(&self) -> AskingEngine {
@@ -1470,6 +1479,11 @@ const fn broken_by(cause: &StartError) -> Option<TripReason> {
 
 impl ManagedEngineActivator {
     /// Whether the fence of `engine` still has a folder open the user took back.
+    /// The engine `instance` that runs.
+    fn known(&self, instance: EngineInstanceId) -> Option<Arc<KnownEngine>> {
+        lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))
+    }
+
     fn keeps_a_folder(&self, engine: &KnownEngine) -> bool {
         self.taken_back.load(Ordering::SeqCst) != engine.taken_back
     }
@@ -2224,42 +2238,44 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
     }
 
-    fn has_earlier_configuration(&self, instance: EngineInstanceId) -> bool {
-        let endpoints = lock(&self.running).get(&instance).map(|engine| engine.known.endpoints);
-        self.user_config.is_written_since()
-            || endpoints.is_some_and(|read| read != FileMark::of(self.layout.path(LayoutKey::CustomProviders)))
-    }
-
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
     /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
     /// reach the folders it opens from then on, and the others only in an engine started anew. Its
     /// endpoint it reads as it starts, and whom it works for: a sign-in restored under the epoch the
     /// engine was started in makes it another's. Its fence never gets narrower.
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
-            return true;
-        };
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        let Some(engine) = self.known(instance) else { return false };
+        match aspect {
+            Aspect::Account => {
+                let sources = &self.desk.credentials;
+                let models = sources.models(engine.account_epoch);
+                models.is_none_or(|models| {
+                    engine.is_of_another(&models, sources) || told_apart(&models) != engine.provider_keys
+                })
+            }
+            Aspect::Folders => self.keeps_a_folder(&engine),
+            Aspect::Packages => self.desk.missed_by(&engine).is_some() || engine.failed_to_load.load(Ordering::SeqCst),
+            Aspect::Files => {
+                self.user_config.is_written_since()
+                    || engine.endpoints != FileMark::of(self.layout.path(LayoutKey::CustomProviders))
+            }
+        }
+    }
+
+    /// What goes with one account or endpoint is never handed to an engine that works for another. An expired
+    /// credential is replaced once it was renewed; the turn that runs keeps it.
+    fn refresh_models(&self, instance: EngineInstanceId) {
+        let Some(engine) = self.known(instance) else { return };
         let sources = &self.desk.credentials;
-        let Some(models) = sources.models(engine.account_epoch) else { return false };
-        if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
-            return false;
+        let Some(models) = sources.models(engine.account_epoch) else { return };
+        let has_expired = engine.endpoint.is_some() && models.platform.is_none();
+        if has_expired || engine.is_of_another(&models, sources) || self.keeps_a_folder(&engine) {
+            return;
         }
-        let same_keys = told_apart(&models) == engine.provider_keys;
-        match (&engine.endpoint, models.platform.map(|platform| platform.base_url)) {
-            // An expired credential is replaced once it was renewed; the turn that runs keeps it.
-            (Some(_), None) => return same_keys,
-            (started, now) if *started == now => {}
-            // What goes with one endpoint is never handed to an engine that calls another.
-            _ => return false,
+        // The credentials of a connector are no reason for another engine: it gets them when they can be told.
+        if let Ok(false) | Err(NoTable::NotNow) = engine.keep_current(sources) {
+            engine.recover(sources);
         }
-        match engine.keep_current(sources) {
-            Ok(true) => {}
-            // The credentials of a connector are no reason for another engine: it gets them when they can
-            // be told.
-            Ok(false) | Err(NoTable::NotNow) => engine.recover(sources),
-            Err(NoTable::AccountGone) => return false,
-        }
-        same_keys
     }
 
     fn load_packages(&self, builtin: Map<String, Value>, is_new: bool) -> Option<u64> {
@@ -2272,12 +2288,6 @@ impl EngineActivatorPort for ManagedEngineActivator {
         Some(change)
     }
 
-    fn has_earlier_code(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|Running { known, .. }| {
-            self.desk.missed_by(known).is_some() || known.failed_to_load.load(Ordering::SeqCst)
-        })
-    }
-
     fn waits_for_another(&self, instance: EngineInstanceId) -> bool {
         let running = lock(&self.running);
         running.get(&instance).is_some_and(|engine| engine.known.waits_for_another.load(Ordering::SeqCst))
@@ -2285,10 +2295,6 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn folder_taken_back(&self) {
         self.taken_back.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
     }
 
     fn variable(&self, instance: EngineInstanceId, name: &str) -> Option<String> {

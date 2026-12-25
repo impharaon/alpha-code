@@ -33,6 +33,7 @@ impl DesktopHost {
         let now = Instant::now();
         {
             let mut core = self.core.borrow_mut();
+            core.kernel.is_ending = true;
             if let Some(instance) = &core.kernel.instance {
                 instance.close();
             }

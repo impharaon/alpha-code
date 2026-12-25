@@ -320,7 +320,7 @@ impl HostCore {
             WarmUp::Over | WarmUp::Starting(_) => false,
         };
         let is_known = !self.start.is_due() && self.start.account_known && self.models.is_known();
-        if !is_due || !is_known || self.data_clear.is_running() {
+        if !is_due || !is_known || self.may_begin().is_err() {
             return;
         }
         self.start.warm_up = WarmUp::Over;
@@ -616,6 +616,7 @@ impl DesktopHost {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        core.kernel.is_ending = true;
         // A launch from now on waits for the end of this process and runs after it.
         if let Some(instance) = &core.kernel.instance {
             instance.close();

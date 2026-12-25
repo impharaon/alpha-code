@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::settings::{CodePuppySettings, MemorySettings};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
 use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
@@ -355,6 +355,17 @@ impl FeatureAction {
             Self::SetShortcut(command, _) => shortcut_field_key(*command),
             _ => None,
         }
+    }
+
+    /// Whether the change says what of the memory goes along with a message. [`Self::edit_ui`] knows: of two documents
+    /// that say it otherwise, such a change makes at least one say something else.
+    pub fn sets_memory(&self) -> bool {
+        let changes = |inject, max_items| {
+            let before = MemorySettings { inject, max_items };
+            let mut ui = CodePuppySettings { memory: before.clone(), ..CodePuppySettings::default() };
+            self.edit_ui(&mut ui) && ui.memory != before
+        };
+        *self == Self::Repair || changes(true, *MEMORY_MAX_ITEMS.start()) || changes(false, *MEMORY_MAX_ITEMS.end())
     }
 
     /// Applies this action to the `ui` candidate, touching only the field it names. Returns false

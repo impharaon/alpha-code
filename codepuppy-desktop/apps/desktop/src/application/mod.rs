@@ -127,6 +127,7 @@ pub(crate) mod automation;
 pub mod automation_host;
 pub mod automation_wakes;
 pub(crate) mod background;
+mod begin;
 mod cloud;
 mod conversation;
 mod customization;
@@ -501,8 +502,6 @@ impl DesktopHost {
         if !is_staged {
             core.load_custom_providers();
         }
-        let snapshot = core.settings.shared_snapshot();
-        core.sync_preference(&snapshot);
         // A restored sign-in is the account's current state: every subscriber hears it before the
         // first frame. Without one, the configured start facts stay as they are.
         if is_restoring {

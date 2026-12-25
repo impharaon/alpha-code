@@ -827,11 +827,8 @@ impl HostCore {
     }
 
     /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
+    /// is asked again on the next poll.
     fn store_last_folder(&mut self) {
-        if self.data_clear.is_running() {
-            return;
-        }
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || -> Settle<WorkspaceScope> {
@@ -844,16 +841,13 @@ impl HostCore {
                 None
             })
         };
-        if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
+        if self.submit(Job::on(LaneName::Folder, write).by_itself()).is_err() {
             self.workspace.service.keep_unstored_folder(folder);
         }
     }
 
     /// The same for the projects the user opened or closed: the engines of the next start are made from them.
     fn store_projects(&mut self) {
-        if self.data_clear.is_running() {
-            return;
-        }
         let (projects, changes) = (self.workspace.projects.clone(), self.workspace.projects.take_unstored());
         if changes.is_empty() {
             return;
@@ -863,14 +857,14 @@ impl HostCore {
             projects.store(&stored);
             nothing()
         };
-        if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
+        if self.submit(Job::on(LaneName::Folder, write).by_itself()).is_err() {
             self.workspace.projects.keep_unstored(changes);
         }
     }
 
     /// Brings every window that shows the chats and is in no folder into the default one, so that nobody has to
     /// choose one before they write. Where there is none, or it cannot be made, that of the last run stands in.
-    fn begin_in_a_folder(&mut self) {
+    pub(super) fn begin_in_a_folder(&mut self) {
         let Some(default) = self.workspace.folders.default_folder().cloned() else {
             return self.restore_last_folder();
         };
@@ -1891,11 +1885,6 @@ impl HostCore {
     /// Has what the terminals wrote since drawn and looks at the folder of every window that shows the
     /// workspace page for the first time.
     pub(super) fn poll_workspaces(&mut self) {
-        // While a clear removes what is stored this waits: nobody asked for it.
-        if !self.data_clear.is_running() {
-            self.read_recent_folders();
-            self.begin_in_a_folder();
-        }
         self.store_last_folder();
         self.store_projects();
         for window in self.windows.ids() {

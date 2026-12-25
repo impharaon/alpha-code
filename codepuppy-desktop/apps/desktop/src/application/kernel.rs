@@ -17,6 +17,23 @@ pub(super) const LOOK_UPS: usize = 4;
 /// own, before another one has to wait for them.
 const COMMANDS: usize = 4;
 
+/// What a data clear, which empties the data root, has to do with a lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InAClear {
+    /// What runs on it may write to the data root, or start an engine that does: the clear waits until nothing is on
+    /// it, and what is handed to it from then on waits for the clear ([`WriteGate`]).
+    Writes,
+    /// What runs on it reads files and folders for a page, which writes nothing there: the clear waits until nothing
+    /// is on it, and a folder can be opened meanwhile. The few jobs of it that do write there go through the gate
+    /// themselves.
+    Reads,
+    /// The steps of the clear are done on it, behind what was there before.
+    HasTheClear,
+    /// What runs on it writes nothing there, and may take however long: it asks a provider, draws a screen, looks at a
+    /// drive that is gone or fetches a release.
+    Apart,
+}
+
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
 /// document, or moves one generation on, stays in one lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,22 +111,23 @@ impl LaneName {
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
-    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page,
-    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for
-    /// ever: no clear waits for that. On the engine lane a clear itself is done, so nothing else is there
-    /// meanwhile.
-    const fn may_write(self) -> bool {
-        !matches!(
-            self,
-            Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_) | Self::Update
-        )
-    }
-
-    /// Whether a clear waits until nothing is on it: on those that [may write](Self::may_write), and on those that
-    /// read files, folders and the engine. A look-up may take however long, what draws the screens of the terminals
-    /// or asks a provider of models writes nothing, and an update nowhere near the data root.
-    const fn holds_up_a_clear(self) -> bool {
-        self.may_write() || matches!(self, Self::Files | Self::Folder | Self::Engine)
+    /// What a data clear has to do with it.
+    const fn in_a_clear(self) -> InAClear {
+        match self {
+            Self::Host
+            | Self::Decision
+            | Self::Automation
+            | Self::Prompt
+            | Self::Command(_)
+            | Self::Control
+            | Self::Account
+            | Self::Cloud
+            | Self::ConnectorSignIn
+            | Self::ExtensionIo => InAClear::Writes,
+            Self::Files | Self::Folder => InAClear::Reads,
+            Self::Engine => InAClear::HasTheClear,
+            Self::Request(_) | Self::Terminal | Self::Models | Self::Update => InAClear::Apart,
+        }
     }
 
     /// What the lane is called where its load is reported.
@@ -143,7 +161,8 @@ impl LaneName {
 
     /// Starts the lane, counted in `diagnostics` from now on. What ends on it wakes `waker`.
     fn start(self, diagnostics: &RuntimeDiagnostics, writes: &Arc<WriteGate>, waker: &Waker) -> HostLane {
-        let (name, gate) = (format!("codepuppy-{}-worker", self.name()), self.may_write().then(|| Arc::clone(writes)));
+        let name = format!("codepuppy-{}-worker", self.name());
+        let gate = (self.in_a_clear() == InAClear::Writes).then(|| Arc::clone(writes));
         let lane = SerialLane::start_waking(&name, DEFAULT_CAPACITY, gate, waker);
         // A turn can always be stopped, however much else is asked of the engine.
         let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
@@ -256,6 +275,8 @@ pub(super) struct Kernel {
     /// Whether what is being done settles something whose account or data root has gone: no lane takes work
     /// for it.
     pub(super) is_over: bool,
+    /// Whether the application is to end: what is on its way still ends, and nothing begins by itself.
+    pub(super) is_ending: bool,
     /// Whether the lanes were stopped for good: the application quits.
     pub(super) has_ended: bool,
     /// The number of the last request of each kind a window made.
@@ -289,6 +310,7 @@ impl Kernel {
             generation: 0,
             root: 0,
             is_over: false,
+            is_ending: false,
             has_ended: false,
             asked: BTreeMap::new(),
         }
@@ -323,7 +345,8 @@ impl Kernel {
 
     /// Whether anything is on its way that a clear waits for.
     pub(super) fn holds_up_a_clear(&mut self) -> bool {
-        LaneName::ALL.into_iter().filter(|lane| lane.holds_up_a_clear()).any(|lane| self.lane(lane).pending() > 0)
+        let waited_for = LaneName::ALL.into_iter().filter(|lane| lane.in_a_clear() != InAClear::Apart);
+        waited_for.into_iter().any(|lane| self.lane(lane).pending() > 0)
     }
 
     /// The proof that this process is the one of the data root; `None` for a host that only looks at it.

@@ -98,7 +98,6 @@ pub(super) struct ModelsScope {
     start_account: AccountFacts,
     /// The catalog this build came with, which a start has until the platform's is known.
     start_catalog: CatalogFacts,
-    published_preference: Option<Option<EngineModelRef>>,
     custom: CustomEndpoints,
     /// When the lists of the platform are asked for.
     lists: Lists,
@@ -217,8 +216,6 @@ pub(super) enum ModelsEffect {
     ProvidersFetched(Result<Vec<u8>, CatalogFetchError>),
     /// The network gave no answer just before it would have been asked for its catalog.
     Unreached,
-    /// The models on disk are others than those an engine that runs now has read.
-    Outdated,
     /// Save `seq` of the endpoint document ended, which was to remove the endpoint `removed` or to change another.
     ListSaved { seq: u64, removed: Option<ProviderId>, written: WrittenCustomList },
     /// The save of a form ended for the endpoint document; its key follows.
@@ -371,7 +368,6 @@ impl ModelsScope {
             start_account: account,
             start_catalog: catalog.clone(),
             catalog,
-            published_preference: None,
             custom: CustomEndpoints {
                 store: endpoints,
                 list: CustomListState::NotRead,
@@ -390,7 +386,8 @@ impl ModelsScope {
     }
 
     /// A models domain that was told `account` and `catalog`. Facts of an earlier account than `epoch` are
-    /// refused; the current ones follow when the account is published.
+    /// refused; the current ones follow when the account is published. The model new chats start on is of the
+    /// settings: whoever asks brings it ([`ChatChoice::saved`]).
     fn domain(
         registration: &Arc<dyn RegistrationSource>,
         account: &AccountFacts,
@@ -549,7 +546,6 @@ impl HostCore {
             ModelsEffect::Unreached => self.platform_list_unreached(),
             ModelsEffect::WantProviders => self.begin_provider_list(),
             ModelsEffect::ProvidersFetched(found) => self.provider_list_came(found),
-            ModelsEffect::Outdated => self.outdate_engine(),
             ModelsEffect::ListSaved { seq, removed, written } => {
                 let saved = self.custom_saved(seq, written);
                 self.forget_removed(removed);
@@ -584,16 +580,6 @@ impl HostCore {
         self.models.service.apply(ModelsCommand::AccountFactsArrived(facts)).map(|_| ())
     }
 
-    /// Hands the committed new-chat preference to the models domain when it changed.
-    pub(super) fn sync_preference(&mut self, settings: &SettingsSnapshot) {
-        let preferred = saved_default(settings);
-        if self.models.published_preference.as_ref() != Some(&preferred) {
-            // The preference command cannot fail; it only replaces an input.
-            self.models.service.apply(ModelsCommand::PreferenceChanged(preferred.clone())).ok();
-            self.models.published_preference = Some(preferred);
-        }
-    }
-
     /// The data root was emptied: a fresh domain over the same registrations takes what is stored now, the
     /// custom endpoint file and the platform's catalog being gone.
     pub(super) fn models_cleared(&mut self, engine: Registered, custom: StoredCustomProviders) {
@@ -601,14 +587,11 @@ impl HostCore {
         let models = &mut self.models;
         models.catalog.clone_from(&models.start_catalog);
         models.service = ModelsScope::domain(&models.registration, &models.start_account, &models.catalog, epoch);
-        models.published_preference = None;
         models.custom.pending = None;
         models.custom.error = None;
         models.custom.switched_off.clear();
         models.marks.clear();
         models.lists = Lists::default();
-        let settings = self.settings.shared_snapshot();
-        self.sync_preference(&settings);
         self.endpoints_restored(custom);
         // Missing engine facts are reported by the snapshot itself.
         self.registration_read(Some(engine));
@@ -680,16 +663,13 @@ impl HostCore {
             return;
         }
         self.models.take_registration(self.models.registration.snapshot());
-        if self.data_clear.is_running() {
-            return;
-        }
         let registration = Arc::clone(&self.models.registration);
         let keep = move || {
             // Without it the next run asks an engine again.
             registration.keep().ok();
             nothing::<ModelsScope>()
         };
-        self.queue(Job::on(LaneName::Host, keep).lost_untold()).ok();
+        self.queue(Job::on(LaneName::Host, keep).lost_untold().by_itself()).ok();
     }
 
     /// `window` typed `text` in the field `field` of its form.
@@ -879,7 +859,6 @@ impl HostCore {
     /// go by what it holds. A form that still has what was saved closes; a failure keeps it open.
     fn provider_key_edited(&mut self, edit: &KeyEdit, ended: Result<(), HostError>) -> Result<(), HostError> {
         if ended.is_ok() {
-            self.outdate_engine();
             self.forget_tests(&edit.provider);
         }
         self.publish_account();
@@ -1167,15 +1146,8 @@ impl HostCore {
     /// endpoints or the platform its offer, so that the request at hand starts one that has them as they
     /// are. An engine at work goes on; the first request after its work replaces it.
     pub(super) fn retire_outdated_engine(&self) {
-        let (Some(engine), Some(outdated)) = (self.server.engine(), self.models.service.outdated_engine()) else {
-            return;
-        };
-        if self.engine_at_work() {
-            return;
-        }
-        if let Some((key, _)) = self.server.interactive() {
-            // Does nothing when that engine is not the one that runs any more.
-            engine.registry().retire(&key, outdated);
+        if let Some(engine) = self.server.engine().filter(|_| !self.engine_at_work()) {
+            engine.renew_for_files();
         }
     }
 
@@ -1268,24 +1240,12 @@ impl HostCore {
         Err(failure)
     }
 
-    /// Makes `list`, which is on disk, the models domain's. An engine that read the list before is out of date.
+    /// Makes `list`, which is on disk, the models domain's.
     fn take_custom_list(&mut self, list: CustomProvidersV1) {
-        let before = self.models.service.snapshot().custom_providers.clone().unwrap_or_default();
-        // What the start reads changes nothing: an engine that runs already read the same document.
-        let known =
-            std::mem::replace(&mut self.models.custom.list, CustomListState::Loaded) != CustomListState::NotRead;
-        if known && models_binding::document_of(&before) != models_binding::document_of(&list) {
-            self.outdate_engine();
-        }
+        self.models.custom.list = CustomListState::Loaded;
         // A validated list always replaces the one before.
         let list = list.switched(&self.models.custom.switched_off);
         self.models.service.apply(ModelsCommand::CustomProvidersChanged(list)).ok();
-    }
-
-    /// The models on disk are others than those an engine that runs now has read.
-    fn outdate_engine(&mut self) {
-        let engine = self.server.interactive().map(|(_, generation)| generation);
-        self.models.service.models_saved_after(engine);
     }
 
     /// Reads what is stored about models here: the custom endpoint document, the platform catalog and
@@ -1344,19 +1304,17 @@ impl HostCore {
     /// next start, which reads it back the same way. Anything else is refused and changes nothing.
     fn platform_catalog_arrived(&mut self, bytes: &[u8]) -> Result<(), HostError> {
         let platform = platform_catalog(bytes)?;
-        let (path, bytes) = (self.platform_catalog_path(), bytes.to_vec());
+        let (path, bytes, engine) = (self.platform_catalog_path(), bytes.to_vec(), self.server.engine().cloned());
         let keep = move || -> Settle<ModelsScope> {
             let kept = matches!(codepuppy_storage::read_raw(&path), Ok(RawReadOutcome::Bytes(kept)) if kept == bytes);
             // A catalog that could not be kept is fetched again; the file before stays whole. The same one is
             // written again too: the file says when the platform sent it.
             let written =
                 codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening);
-            Box::new(move |_, _, effects| {
-                if !kept && written.is_ok() {
-                    effects.settle(ModelsEffect::Outdated);
-                }
-                None
-            })
+            if let Some(engine) = engine.filter(|_| !kept && written.is_ok()) {
+                engine.list_kept();
+            }
+            nothing()
         };
         self.submit(Job::on(LaneName::Host, keep))?;
         self.models.take_platform_catalog(platform);
@@ -1390,7 +1348,7 @@ impl HostCore {
     /// Part of what is stored is known, or it is known that it cannot be read. Once all of it is, whoever asked
     /// for models or sent on one before gets the answer.
     pub(super) fn models_known(&mut self) {
-        if !self.models.is_known() || self.data_clear.is_running() {
+        if !self.models.is_known() {
             return;
         }
         if std::mem::take(&mut self.models.is_asked) {
@@ -1404,7 +1362,7 @@ impl HostCore {
     pub(super) fn discover_models(&mut self) {
         // What the last run registered may still be on its way from the disk; the question is kept then.
         // A clear that runs removes what an engine would be started on; it is asked behind it.
-        let is_known = self.models.is_known() && !self.data_clear.is_running();
+        let is_known = self.models.is_known() && self.may_begin().is_ok();
         self.models.is_asked |= self.models.is_unknown() && !is_known;
         if !self.models.is_unknown() || !is_known {
             return;
@@ -1730,7 +1688,7 @@ mod tests {
     use crate::application::UserFiles;
     use crate::composition::account_link::AccountLink;
     use crate::composition::engine::{
-        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
+        Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
         LazyRegistration,
     };
     use crate::composition::production::HostSeams;
@@ -1837,6 +1795,13 @@ mod tests {
         sent: Mutex<Vec<String>>,
         /// Which providers had a key each time a running engine was handed the credentials.
         handed: Mutex<Vec<Vec<String>>>,
+        /// What each start read: the endpoint document and which providers had a key.
+        read: Mutex<Vec<StartRead>>,
+    }
+
+    struct StartRead {
+        document: Option<Vec<u8>>,
+        keyed: Vec<String>,
     }
 
     impl Engine {
@@ -1850,6 +1815,7 @@ mod tests {
                 stops: AtomicUsize::new(0),
                 sent: Mutex::default(),
                 handed: Mutex::default(),
+                read: Mutex::default(),
             })
         }
 
@@ -1874,6 +1840,7 @@ mod tests {
                 return Err(StartFailure::clean("engine-exited"));
             }
             let instance = EngineInstanceId(self.0.starts.fetch_add(1, Ordering::SeqCst) as u64 + 1);
+            self.0.read.lock().unwrap().push(StartRead { document: read(&self.0.document), keyed: self.0.keyed() });
             let mut models = self.0.platform.clone();
             for entry in read(&self.0.document).map_or_else(Vec::new, |bytes| providers(&bytes)) {
                 let provider = entry["id"].as_str().unwrap();
@@ -1902,6 +1869,19 @@ mod tests {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            let started = self.0.read.lock().unwrap();
+            let Some(StartRead { document, keyed }) = instance.0.checked_sub(1).and_then(|at| started.get(at as usize))
+            else {
+                return false;
+            };
+            match aspect {
+                Aspect::Account => *keyed != self.0.keyed(),
+                Aspect::Files => *document != read(&self.0.document),
+                Aspect::Folders | Aspect::Packages => false,
+            }
+        }
     }
 
     struct Handle(Arc<Engine>);

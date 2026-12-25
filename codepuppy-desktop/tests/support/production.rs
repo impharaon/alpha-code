@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
+use codepuppy_account::{KeyMark, PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_contracts::entities::{
     ApprovalRequestId, CanonicalDirectory, EngineGeneration, ServerOwner, SessionId, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
-use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::runtime::RuntimeState;
@@ -23,7 +23,7 @@ use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -172,11 +172,21 @@ pub struct CountingEngine {
     access: AtomicUsize,
     /// Whether the user's own configuration was written since an engine was started.
     pub is_configured_anew: AtomicBool,
-    /// What that count was as each engine was started.
-    started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
+    /// What each engine was started with.
+    started_with: Mutex<BTreeMap<EngineInstanceId, StartedWith>>,
+    /// Where that document is.
+    endpoints: Mutex<Option<PathBuf>>,
     /// The starts, stops and disconnects that are not counted: of the engine that was warmed up and what was
     /// before it.
     warm_up: Mutex<[usize; 3]>,
+}
+
+/// The count of the ways models are called, the user's own keys and the document of his endpoints, as an engine was
+/// started.
+struct StartedWith {
+    access: usize,
+    keys: BTreeMap<ProviderId, KeyMark>,
+    endpoints: Option<Vec<u8>>,
 }
 
 impl CountingEngine {
@@ -208,8 +218,19 @@ impl CountingEngine {
             access: AtomicUsize::new(0),
             is_configured_anew: AtomicBool::new(false),
             started_with: Mutex::default(),
+            endpoints: Mutex::default(),
             warm_up: Mutex::default(),
         })
+    }
+
+    /// The document of the user's endpoints as it is now.
+    fn endpoints(&self) -> Option<Vec<u8>> {
+        self.endpoints.lock().unwrap().as_ref().and_then(|document| std::fs::read(document).ok())
+    }
+
+    /// The keys the user has now, by their marks.
+    fn keys(&self) -> BTreeMap<ProviderId, KeyMark> {
+        self.account.get().map(|account| account.byok_status().marks).unwrap_or_default()
     }
 
     /// From now on models are called in a way that no engine started before knows.
@@ -273,11 +294,14 @@ impl EngineActivatorPort for CountingEngine {
             starts.push(start.clone());
             EngineInstanceId(starts.len() as u64)
         };
-        self.started_with.lock().unwrap().insert(instance, self.access.load(Ordering::SeqCst));
+        let access = self.access.load(Ordering::SeqCst);
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
         }
+        // It reads them as it gets going.
+        let read = StartedWith { access, keys: self.keys(), endpoints: self.endpoints() };
+        self.started_with.lock().unwrap().insert(instance, read);
         if let Some(failure) = self.failures.lock().unwrap().pop_front() {
             return Err(failure);
         }
@@ -307,12 +331,18 @@ impl EngineActivatorPort for CountingEngine {
         self.account.set(account).ok();
     }
 
-    fn has_earlier_configuration(&self, _instance: EngineInstanceId) -> bool {
-        self.is_configured_anew.load(Ordering::SeqCst)
-    }
-
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        self.started_with.lock().unwrap()[&instance] == self.access.load(Ordering::SeqCst)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        match aspect {
+            Aspect::Account => {
+                let started_with = &self.started_with.lock().unwrap()[&instance];
+                started_with.access != self.access.load(Ordering::SeqCst) || started_with.keys != self.keys()
+            }
+            Aspect::Files => {
+                self.is_configured_anew.load(Ordering::SeqCst)
+                    || self.started_with.lock().unwrap()[&instance].endpoints != self.endpoints()
+            }
+            Aspect::Folders | Aspect::Packages => false,
+        }
     }
 }
 
@@ -570,6 +600,8 @@ impl Outside {
 
     pub fn compose(&self, root: &TempRoot, profile: CompositionProfile) -> Result<ComposedHost, CompositionError> {
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        *self.engine.endpoints.lock().unwrap() =
+            Some(root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders)));
         compose_for_profile(profile, &root.layout(), &roots, self.seams(), root.claim())
     }
 

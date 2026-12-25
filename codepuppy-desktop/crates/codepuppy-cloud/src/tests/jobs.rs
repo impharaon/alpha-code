@@ -525,7 +525,7 @@ fn a_stop_is_on_record_before_it_leaves_and_counts_until_the_cloud_heard_it() {
 
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     assert!(is_stopping(&service) && service.unwanted(&account(2)).is_empty());
-    assert_eq!(service.unwanted(&account(1)), [first.clone()], "also after a restart");
+    assert_eq!(service.unwanted(&account(1)), std::slice::from_ref(&first), "also after a restart");
     // It was not heard: the job runs.
     h.transport.answer(lost());
     h.transport.answer(said("job_1", "running"));
@@ -560,7 +560,7 @@ fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
         // Pressed again it counts again, also when it cannot be written.
         h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
         service.want_stop(&first, &account(1), h.storage.as_ref()).unwrap();
-        assert_eq!(service.unwanted(&account(1)), [first.clone()]);
+        assert_eq!(service.unwanted(&account(1)), std::slice::from_ref(&first));
         assert_eq!(service.want_stop(&first, &account(2), h.storage.as_ref()), Err(DomainError::StaleEpoch));
 
         // The cloud does not know it any more: there is nothing to stop.

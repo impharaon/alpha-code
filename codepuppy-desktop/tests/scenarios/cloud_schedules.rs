@@ -313,6 +313,43 @@ const ANOTHER: &[u8] = b"another of that name";
 const ESCAPED: &[u8] = b"below the project all the same";
 
 /// What ran in the cloud while nobody looked, with its files, once and only once.
+/// Who pays never changes unsaid: the place says it where it is chosen, before anything moves.
+#[test]
+fn the_place_says_what_uses_the_quota_of_the_platform_before_a_task_moves() {
+    const BOTH: &str = "Runs here and in the cloud use your platform quota.";
+    const CLOUD: &str = "Cloud runs use a platform model and your platform quota.";
+    const HERE_NOW: &str = "Runs use a platform model and your platform quota.";
+    let says = |rt: &Runtime<WindowShell>| {
+        let said =
+            |words: &str| rt.elements().iter().any(|own| own.text.as_deref().is_some_and(|text| text.ends_with(words)));
+        [BOTH, CLOUD, HERE_NOW].map(said)
+    };
+    let world = World::new("cloud-quota");
+    let (host, mut rt) = opened_on(&world);
+    press(&mut rt, NEW_KEY);
+    assert_eq!(says(&rt), [true, false, false], "{:?}", page(&rt));
+    press(&mut rt, PLACE_CLOUD);
+    assert_eq!(says(&rt), [false, false, true], "{:?}", page(&rt));
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    assert_eq!(says(&rt), [true, false, false], "{:?}", page(&rt));
+
+    // A task that stays with a model the user has a key for costs nothing there, until it goes to the cloud.
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let mut kept_here = written(&world);
+    kept_here["tasks"][0]["options"]["model"] = json!({ "providerId": "deepseek-byok", "modelId": "deepseek-chat" });
+    std::fs::write(ledger(&world), kept_here.to_string()).unwrap();
+    let (host, mut rt) = opened_on(&world);
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
+    press(&mut rt, "automation/tab#2");
+    assert_eq!(says(&rt), [false, true, false], "{:?}", page(&rt));
+    assert!(kept(&world).is_empty(), "nothing has moved");
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    assert_eq!((says(&rt), kept(&world).len()), ([false, false, true], 1), "{:?}", page(&rt));
+}
+
 #[test]
 fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
     let world = World::new("cloud-ran");

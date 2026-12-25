@@ -8,6 +8,7 @@ use codepuppy_automation::{
     TaskOptions, limits, read_schedule, upcoming, upcoming_in_cloud,
 };
 use codepuppy_contracts::entities::{AccountId, AutomationId, CanonicalDirectory, CloudJobId};
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
@@ -40,6 +41,8 @@ pub struct Shown<'a> {
     pub(crate) followed: &'a dyn Fn(&CloudJobId) -> bool,
     /// Who is signed in.
     pub(crate) account: Option<AccountId>,
+    /// The model a new automation is given now; `None` where that is left to the engine, or not shown.
+    pub(crate) model: Option<EngineModelRef>,
     /// Whether the application starts when the user logs in, and whether the user has to allow that first.
     pub(crate) login: Option<(bool, bool)>,
     pub(crate) now: UtcTimestamp,
@@ -106,6 +109,8 @@ pub struct Settings {
     project: Option<CanonicalDirectory>,
     notify: bool,
     pub(crate) max_minutes: u16,
+    /// The model of its runs here; without one the engine chooses.
+    model: Option<EngineModelRef>,
 }
 
 impl Settings {
@@ -115,13 +120,14 @@ impl Settings {
         page: Option<&TaskPage>,
         now: MonotonicInstant,
     ) -> Self {
-        let TaskOptions { notify, max_minutes, .. } = service.options(id);
+        let TaskOptions { notify, max_minutes, model } = service.options(id);
         let mut settings = Self {
             plan: service.task(id).map(|task| Plan::of(&task.schedule)).unwrap_or_default(),
             in_cloud: service.cloud_place(id).is_some(),
             project: service.workspace_directory(id).cloned(),
             notify,
             max_minutes,
+            model,
         };
         for (_, edit) in page.into_iter().flat_map(|page| page.rows(now)) {
             match edit.change.clone() {
@@ -142,6 +148,7 @@ impl Settings {
             plan: plan_view(&self.plan, locale),
             in_cloud: self.in_cloud,
             is_signed_in,
+            is_on_quota: codepuppy_models::uses_platform_quota(self.model.as_ref(), is_signed_in),
             project: self.project.as_ref().map(folder_name),
             notify: self.notify,
             limit: Some(ChoiceView {
@@ -412,6 +419,7 @@ impl Shown<'_> {
             project: new.project.as_ref().or(self.folder).cloned(),
             notify: new.notify,
             max_minutes: TaskOptions::default().max_minutes,
+            model: self.model.clone(),
         };
         let upcoming = schedule.as_ref().map(|schedule| match new.in_cloud {
             true => upcoming_in_cloud(schedule, self.now, self.view.zone(), UPCOMING),

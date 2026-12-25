@@ -20,7 +20,7 @@ use codepuppy_contracts::models::{
 use codepuppy_contracts::settings::ModelSettings;
 
 use crate::catalog_wire::{BYOK_ADAPTERS, ModelTraits, ModelTraitsIndex, byok_adapter};
-use crate::custom_providers::CustomProvidersV1;
+use crate::custom_providers::{CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::{ModelChoice, SavedDefault};
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
@@ -365,6 +365,12 @@ pub fn model_source(
     } else {
         ModelSource::Custom
     }
+}
+
+/// Whether what runs with `model` uses the quota of the platform. Without one the engine chooses, which takes one of
+/// the platform for whoever is signed in.
+pub fn uses_platform_quota(model: Option<&EngineModelRef>, is_signed_in: bool) -> bool {
+    is_signed_in && model.is_none_or(|model| model.provider_id.as_str() == PLATFORM_PROVIDER_ID)
 }
 
 /// The model a send runs on, or why there is none. This is the single executability verdict:

@@ -45,7 +45,7 @@ pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
     check_selected_model, is_byok_engine_id, keyed_byok_providers, missing_byok_key, model_choices, model_source,
     model_traits, model_variants, preferred_model_ref, preflight_block_reason, resolve_default_model, saved_default,
-    selection_verdict, send_verdict,
+    selection_verdict, send_verdict, uses_platform_quota,
 };
 pub use service::{AccountFacts, CatalogFacts, DEFAULT_PLATFORM_MODEL, ModelsService, StoredModels};
 pub use variants::{

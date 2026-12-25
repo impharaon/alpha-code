@@ -1588,12 +1588,16 @@ messages! {
     AutomationNotify = "automation.notify" { zh: "完成后通知我", en: "Tell me when it’s done" }
     AutomationLimit = "automation.limit" { zh: "单次最长", en: "Longest run" }
     AutomationLocalHint = "automation.local.hint" {
-        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行",
-        en: "Runs on time even when Code Puppy is closed, not while the Mac is off"
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行；云端运行用平台模型，消耗平台额度",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off. Cloud runs use a platform model and your platform quota."
+    }
+    AutomationLocalHintQuota = "automation.local.hint-quota" {
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行；本机和云端运行都消耗平台额度",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off. Runs here and in the cloud use your platform quota."
     }
     AutomationCloudHint = "automation.cloud.hint" {
-        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限",
-        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit."
+        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限；用平台模型，消耗平台额度",
+        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit. Runs use a platform model and your platform quota."
     }
     AutomationCloudSignIn = "automation.cloud.sign-in" {
         zh: "需登录 Code Puppy 账户",

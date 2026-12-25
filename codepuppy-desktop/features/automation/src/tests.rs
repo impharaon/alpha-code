@@ -34,6 +34,7 @@ fn settings() -> SettingsView {
         },
         in_cloud: false,
         is_signed_in: true,
+        is_on_quota: false,
         project: Some(String::from("shop")),
         notify: true,
         limit: Some(choice(&["5 分钟", "10 分钟"], 1)),

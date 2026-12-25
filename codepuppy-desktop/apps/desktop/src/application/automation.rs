@@ -27,6 +27,7 @@ use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
 use self::sidecar_answers::linked;
+use super::models::saved_default;
 use super::system::alerts::Alert;
 use super::use_cases::HostEffect;
 use super::*;
@@ -740,24 +741,34 @@ impl HostCore {
         jobs.runs().iter().any(|run| Some(&run.account) == account.as_ref() && run.job() == Some(job))
     }
 
-    /// The page of the automations in the window of `state`.
-    pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
-        self.shown_automations(state, automation_binding::props)
+    /// The page of the automations in the window of `state` under `settings`.
+    pub(super) fn automation_props(
+        &self,
+        state: &WindowState,
+        settings: &SettingsSnapshot,
+    ) -> feature_automation::ViewProps {
+        self.shown_automations(state, saved_default(settings), automation_binding::props)
     }
 
     /// The automations as the sidebar of `state` lists them.
     pub(super) fn automation_side(&self, state: &WindowState) -> SideView {
-        self.shown_automations(state, automation_binding::side)
+        self.shown_automations(state, None, automation_binding::side)
     }
 
-    /// What `word` makes of the automations as the window of `state` shows them.
-    fn shown_automations<T>(&self, state: &WindowState, word: impl Fn(&automation_binding::Shown<'_>) -> T) -> T {
+    /// What `word` makes of the automations as the window of `state` shows them, when new chats have `model`.
+    fn shown_automations<T>(
+        &self,
+        state: &WindowState,
+        model: Option<EngineModelRef>,
+        word: impl Fn(&automation_binding::Shown<'_>) -> T,
+    ) -> T {
         word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
             followed: &|job| self.cloud_job_followed(job),
             account: self.account.signed_in(),
+            model,
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
             now: self.kernel.clock.now_utc(),
             instant: self.kernel.clock.monotonic(),
@@ -788,7 +799,10 @@ impl DesktopHost {
             // What was typed is no part of a press: it counts as it is now.
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.automations());
             drawn.map_or_else(
-                || feature_automation::intent_action(&core.automation_props(state), intent),
+                || {
+                    let settings = core.settings.shared_snapshot();
+                    feature_automation::intent_action(&core.automation_props(state, &settings), intent)
+                },
                 |drawn| feature_automation::intent_action(drawn, intent),
             )
         };
@@ -3353,7 +3367,8 @@ mod tests {
         rest(&host);
         assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Cancelled, (0, 0, 0)));
         let core = host.core.borrow();
-        let page = core.automation_props(core.windows.get(&window).unwrap()).page;
+        let settings = core.settings.shared_snapshot();
+        let page = core.automation_props(core.windows.get(&window).unwrap(), &settings).page;
         let feature_automation::PageView::Task(shown) = page else { panic!("{page:?}") };
         let run = &shown.runs.rows[0];
         assert_eq!((run.has_chat, run.time.as_str(), shown.remark.as_ref()), (false, "", None));

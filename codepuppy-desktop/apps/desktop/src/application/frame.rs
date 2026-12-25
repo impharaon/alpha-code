@@ -43,7 +43,9 @@ impl HostCore {
                 Surface::Customization => {
                     Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
                 }
-                Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
+                Surface::Automations => {
+                    Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings))))
+                }
                 Surface::Conversation | Surface::Workspace | Surface::Account => None,
             })
         });

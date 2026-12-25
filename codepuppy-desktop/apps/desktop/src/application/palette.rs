@@ -141,7 +141,8 @@ impl HostCore {
     fn palette_entries(&self, window: WindowId, state: &WindowState, catalog: &I18nCatalog) -> Vec<PaletteEntry> {
         let chats = self.conversation.snapshot();
         let projects = chats.projects(&self.shell.layout().archived_projects, |_| usize::MAX);
-        let (now, offset) = (self.kernel.clock.now_utc(), self.shell.offset_minutes());
+        let now = self.kernel.clock.now_utc();
+        let offset = self.shell.offset_at(now);
         let can_run = |command| match command {
             Command::RailToggle => state.is_in_chat(),
             Command::ConversationStop => self.has_to_stop(window),

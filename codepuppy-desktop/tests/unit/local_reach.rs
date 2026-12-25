@@ -13,7 +13,10 @@ use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_engine::sidecar_wire::{ConnectorLaunchReply, ConnectorLaunchRequest, LaunchHolding, LaunchIdentity};
 use codepuppy_platform::OsSecretSource;
-use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
+use codepuppy_platform::crypto::encode_base64;
+use codepuppy_platform::proxy::{
+    EgressDecision, EgressDecisionPort, EgressProxyHost, EgressRequestContext, EgressTarget, GateVerdict, ProxyFence,
+};
 use codepuppy_storage::resolve_data_layout;
 use serde_json::{Value, json};
 
@@ -147,21 +150,23 @@ fn identity(attempt: &str) -> LaunchIdentity {
     LaunchIdentity { directory: "/work".into(), server: "calendar".into(), attempt: attempt.into() }
 }
 
-/// Asks for the container of `attempt`, whose lines go to `engine`.
+/// Asks for the container of `attempt`, whose lines go to `engine`, as a use in a chat does.
 fn contain(launches: &Launches, attempt: &str, engine: &Engine) -> ConnectorLaunchReply {
-    contain_beside(launches, attempt, engine, &|_| false)
+    contain_beside(launches, attempt, engine, true, &|_| false)
 }
 
 fn contain_beside(
     launches: &Launches,
     attempt: &str,
     engine: &Engine,
+    is_asked_for: bool,
     may_write: &dyn Fn(&Path) -> bool,
 ) -> ConnectorLaunchReply {
     let start = json!({ "image": IMAGE, "args": ["--stdio"], "environment": { "KEY": "FAKE-key" } });
     let asked = ConnectorLaunchRequest::ContainerStart {
         identity: identity(attempt),
         start: serde_json::from_value(start).unwrap(),
+        asked: is_asked_for,
     };
     let opens = || Some(Arc::clone(&engine.pipe) as Arc<dyn LinePipe>);
     launches.awaits_container(&identity(attempt));
@@ -226,21 +231,45 @@ fn a_connector_in_a_container_is_fetched_started_used_and_leaves_nothing_behind(
     assert_eq!((fetched, bench.opened.load(Ordering::SeqCst)), (1, 0));
 }
 
-/// The network of a connector leads nowhere but to the proxy, under the credential of its own start.
-#[test]
-fn a_connector_in_a_container_leaves_as_every_other_does() {
-    let bench = Bench::new("leaves");
-    let docker = PlayedDocker::at(&bench.socket(), calendar);
+/// Lets everything out.
+struct Open;
+
+impl EgressDecisionPort for Open {
+    fn decide(&self, _context: &EgressRequestContext, _target: &EgressTarget) -> EgressDecision {
+        EgressDecision::Allow
+    }
+}
+
+/// A proxy on this computer, and the connectors that leave by it.
+fn proxied(bench: &Bench) -> (Arc<EgressProxyHost>, Launches) {
     let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
     let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
-    let launches = bench.launches_through(Some(Proxied { proxy, port: 4711, fence }), bench.reach(|| false));
-    let begin = ConnectorLaunchRequest::BeginEgress { identity: identity("one") };
+    let by = Proxied { proxy: Arc::clone(&proxy), port: 4711, fence };
+    (proxy, bench.launches_through(Some(by), bench.reach(|| false)))
+}
+
+/// Begins the start `attempt`: where its container leaves, and what it asks the proxy for there.
+fn way_out_of(launches: &Launches, attempt: &str) -> (String, String) {
+    let begin = ConnectorLaunchRequest::BeginEgress { identity: identity(attempt) };
     let by = AskingLaunch { programs: &|_| None, report: Arc::new(|_| {}), may_write: &|_| false, opens: &|| None };
     let ConnectorLaunchReply::WayOut(way_out) = launches.answer(&begin, &by) else { panic!() };
     let way_out = serde_json::to_value(way_out).unwrap();
     let own =
         way_out["proxyEnvironment"]["HTTPS_PROXY"].as_str().unwrap().replace("127.0.0.1:4711", "codepuppy-relay:3128");
     assert!(own.starts_with("http://cp:"));
+    let user = encode_base64(own.strip_prefix("http://").unwrap().split_once('@').unwrap().0.as_bytes());
+    let head = format!("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {user}\r\n\r\n");
+    (own, head)
+}
+
+/// The network of a connector leads nowhere but to the proxy, under the credential of its own start, which ends with it.
+#[test]
+fn a_connector_in_a_container_leaves_as_every_other_does() {
+    let bench = Bench::new("leaves");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let (proxy, launches) = proxied(&bench);
+    let (own, head) = way_out_of(&launches, "one");
+    let leaves = || proxy.admit(head.as_bytes(), &Open);
 
     assert!(is_started(&contain(&launches, "one", &Engine::new())));
     {
@@ -262,11 +291,39 @@ fn a_connector_in_a_container_leaves_as_every_other_does() {
         assert!(variables.contains(&json!(format!("HTTPS_PROXY={own}"))), "the credential of this start");
         assert_eq!(variables.len(), 5);
     }
+    let GateVerdict::Tunnel { lease, target, .. } = leaves() else { panic!("{:?}", leaves()) };
+    let held = proxy.open_tunnel(lease, &target).unwrap();
+    // Switched off, it has no way out from that moment on, also while its container is still being taken away.
+    launches.ended(LaunchHolding::Egress, &identity("one"));
+    assert!(matches!(leaves(), GateVerdict::Refuse(_)), "{:?}", leaves());
+    assert!(!proxy.tunnel_live(held), "nor by what it held open");
     launches.close();
     assert!(docker.is_empty());
     let gone: Vec<_> = docker.state().log.iter().filter(|asked| asked.starts_with("DELETE")).cloned().collect();
     let [connector, relay, network] = &*gone else { panic!("{gone:?}") };
     assert!(connector.contains("container") && relay.contains("container") && network.contains("networks"));
+}
+
+/// Also when its container was gone and another had started before the engine gave the way out back.
+#[test]
+fn the_way_out_of_a_container_that_is_gone_ends_whatever_started_since() {
+    let bench = Bench::new("gone-first");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let (proxy, launches) = proxied(&bench);
+    let (_, head) = way_out_of(&launches, "one");
+    assert!(is_started(&contain(&launches, "one", &Engine::new())));
+    launches.ended(LaunchHolding::Container, &identity("one"));
+    docker.until("it is gone", |state| state.containers.is_empty() && state.networks.is_empty());
+    let until = Instant::now() + Duration::from_secs(20);
+    while launches.contains("/work", "calendar") {
+        assert!(Instant::now() < until, "it is still held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, of_the_next) = way_out_of(&launches, "two");
+    assert!(is_started(&contain(&launches, "two", &Engine::new())));
+    launches.ended(LaunchHolding::Egress, &identity("one"));
+    let leaves = |head: &str| matches!(proxy.admit(head.as_bytes(), &Open), GateVerdict::Tunnel { .. });
+    assert_eq!((leaves(&head), leaves(&of_the_next)), (false, true));
 }
 
 #[test]
@@ -310,11 +367,7 @@ fn docker_is_missed_opened_once_for_all_and_found_without_a_new_start_of_this_ap
     assert_eq!(bench.opened.load(Ordering::SeqCst), 0);
 
     // The user installs it, and it cannot be opened: that is said at once.
-    let docker = bench.folder.join("Applications/Docker.app/Contents");
-    fs::create_dir_all(&docker).unwrap();
-    let entry = "<key>CFBundleIdentifier</key><string>com.docker.docker</string>";
-    let plist = format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{entry}</dict></plist>");
-    fs::write(docker.join("Info.plist"), plist).unwrap();
+    docker::installed_in(&bench.folder.join("Applications"));
     let begun = Instant::now();
     assert_eq!(why(contain(&launches, "two", &Engine::new())), json!({ "kind": "docker", "state": "not-running" }));
     assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
@@ -413,6 +466,35 @@ fn a_start_is_asked_for_again_once_its_container_was_given_back() {
     assert!(!launches.contains("/work", "calendar"));
 }
 
+/// What the user did to Docker lasts. The first start that needs it opens it; once they closed it, a start the engine
+/// makes by itself does not, and the next use of the connector does.
+#[test]
+fn docker_that_the_user_closed_is_opened_by_a_use_and_by_nothing_else() {
+    let bench = Bench::new("closed");
+    docker::installed_in(&bench.folder.join("Applications"));
+    let (socket, playing) = (bench.socket(), Arc::new(Mutex::new(None)));
+    let played = Arc::clone(&playing);
+    let launches = bench.launches(bench.reach(move || {
+        let docker = PlayedDocker::at(&socket, calendar);
+        docker.change(has_image);
+        *lock(&played) = Some(docker);
+        true
+    }));
+    let by_itself = |attempt| contain_beside(&launches, attempt, &Engine::new(), false, &|_| false);
+    let opened = || bench.opened.load(Ordering::SeqCst);
+    assert!(is_started(&by_itself("first")));
+    assert_eq!(opened(), 1, "nobody closed it before");
+
+    lock(&playing).take().unwrap().quits();
+    for attempt in ["again", "and again"] {
+        assert_eq!(why(by_itself(attempt)), json!({ "kind": "docker", "state": "not-running" }));
+    }
+    assert_eq!(opened(), 1, "it stays closed");
+    assert!(is_started(&contain(&launches, "used", &Engine::new())));
+    assert_eq!(opened(), 2);
+    launches.close();
+}
+
 /// Docker keeps the containers it had when it was quit.
 #[test]
 fn what_was_running_when_docker_was_quit_goes_once_it_answers_again() {
@@ -448,7 +530,8 @@ fn an_image_that_does_not_come_and_a_docker_anybody_could_play_are_named() {
     assert_eq!(failed, json!({ "kind": "download", "detail": "docker.io/someone/calendar: no route to host" }));
     docker.change(|state| state.fetch_fails = None);
     let before = docker.state().log.len();
-    let refused = why(contain_beside(&launches, "two", &Engine::new(), &|place| place.starts_with(&bench.folder)));
+    let refused =
+        why(contain_beside(&launches, "two", &Engine::new(), true, &|place| place.starts_with(&bench.folder)));
     assert!(refused["detail"].as_str().unwrap().contains("may write"), "{refused}");
     assert_eq!((docker.state().log.len(), bench.opened.load(Ordering::SeqCst)), (before, 0));
     assert!(is_started(&contain(&launches, "three", &Engine::new())));
@@ -483,8 +566,9 @@ fn what_a_process_that_is_gone_left_behind_goes_and_nothing_else() {
         }
     });
     let launches = bench.launches(bench.reach(|| false));
-    assert!(is_started(&contain(&launches, "one", &Engine::new())));
-    docker.until("swept", |state| !state.networks.contains_key("of-nobody-we-know-network"));
+    // Nothing has to be started for that.
+    launches.clean_up(&|_| false);
+    docker.until("swept", |state| (state.containers.len(), state.networks.len()) == (2, 2));
     launches.close();
     let state = docker.state();
     let left: Vec<_> = state.containers.keys().map(String::as_str).collect();

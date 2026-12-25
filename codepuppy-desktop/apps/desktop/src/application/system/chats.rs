@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_extensions::encoding::format_iso_utc;
-use codepuppy_platform::system::files::{Handed, SystemFilesPort};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_storage::chats::{ChatsDatabase, ChatsError};
 
 use super::super::receipts::{Job, Settle};
@@ -25,6 +25,7 @@ fn no_copy(why: ChatsError, unfinished: Message) -> HostError {
     HostError::OperationRefused(match why {
         ChatsError::Nothing => Message::ChatsNothingToCopy,
         ChatsError::NotWhole => unfinished,
+        ChatsError::Taken => Message::WorkspaceFileCopyTaken,
         ChatsError::Storage(failure) => status_binding::storage_error(failure),
     })
 }
@@ -99,11 +100,12 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let unfinished = Message::ChatsNotExported;
         let Some(to) = place.map_err(|_| HostError::OperationRefused(unfinished))? else { return Ok(()) };
+        let to = CopyPlace::chosen_now(to);
         let files = self.system.files.clone();
         self.with_chats(window, move |database| {
-            let exported = database.export(&to);
+            let exported = database.export(to.path(), to.was_taken());
             if let (Ok(()), Some(files)) = (&exported, files) {
-                files.reveal(Handed::Own(&to)).ok();
+                files.reveal(Handed::Own(to.path())).ok();
             }
             Box::new(move |_, _, _| exported.err().map(|why| no_copy(why, unfinished)))
         })

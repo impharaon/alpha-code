@@ -22,6 +22,7 @@ pub struct MenuItem {
     pub is_danger: bool,
     pub is_on: Option<bool>,
     pub press: Option<UiIntent>,
+    pub asks: Option<NodeKey>,
     pub(crate) gate: Gate,
 }
 
@@ -34,6 +35,7 @@ impl MenuItem {
             is_danger: false,
             is_on: None,
             press: None,
+            asks: None,
             gate: Gate::default(),
         }
     }
@@ -48,6 +50,8 @@ impl MenuItem {
         fn on(is_on: bool) => is_on = Some(is_on);
         /// What a press sends. It closes the menu.
         fn press(intent: impl Into<UiIntent>) => press = Some(intent.into());
+        /// A press opens the [`super::AlertDialog`] `dialog` of the page, which asks first.
+        fn asks(dialog: impl Into<NodeKey>) => asks = Some(dialog.into());
     }
 
     /// Whether it can be used now.
@@ -214,8 +218,12 @@ fn drawn_menu(draw: &Draw<'_>, key: &str, name: String, entries: &[MenuEntry]) -
             return line.disabled(true);
         }
         let (close, press) = (draw.closer(key), item.press.map(|intent| draw.press(intent)));
+        let (memory, asks) = (draw.memory.clone(), item.asks.as_ref().map(NodeKey::to_string));
         line.press_on_return().on_press(TxHandler::from_erased(move |mut state, tx| {
             close.call(state.reborrow(), tx);
+            if let Some(dialog) = &asks {
+                memory.open(dialog, None);
+            }
             if let Some(press) = &press {
                 press.call(state, tx);
             }
@@ -255,7 +263,7 @@ impl Part for Menu {
         let is_open = gate.is_usable() && draw.memory.is_open(key);
         let control = self.trigger.drawn(draw, HasPopup::Menu, is_open, draw.opener(key, self.on_open));
         if !is_open {
-            return draw.gated(gate, control);
+            return draw.gated(key, gate, control);
         }
         let menu = drawn_menu(draw, key, draw.say(self.trigger.label()), &self.entries);
         Hung::beside(self.place, 4.0).hang(control, key, draw.forgets(key, menu), draw.closer(key))

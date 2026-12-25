@@ -112,6 +112,8 @@ pub(crate) struct SystemWindow {
     broken: Vec<(Place, Surface)>,
     /// Nothing else on the screen is in front of it.
     is_in_front: bool,
+    /// The chats it showed or began, also those it left again.
+    chats: BTreeSet<SessionId>,
 }
 
 impl SystemWindow {
@@ -130,7 +132,14 @@ impl SystemWindow {
 }
 
 impl WindowPart for SystemWindow {
-    fn take_back(&mut self, left: Self, _: bool) {
+    fn forget(&mut self) -> Self {
+        // No clear changes what is in front.
+        let kept = Self { is_in_front: self.is_in_front, ..Self::default() };
+        std::mem::replace(self, kept)
+    }
+
+    fn take_back(&mut self, mut left: Self, _: bool) {
+        left.chats.append(&mut self.chats);
         *self = Self { is_in_front: self.is_in_front, ..left };
     }
 }

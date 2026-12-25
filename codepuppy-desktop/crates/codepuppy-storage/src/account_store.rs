@@ -21,7 +21,7 @@ use std::sync::Arc;
 use codepuppy_account::{
     AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
     CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState,
-    PlatformPurposeScope, Ports, RestoredAccount, StoredAuth, TokenPurpose,
+    PlatformPurposeScope, Ports, RestoredAccount, ServiceAt, StoredAuth, TokenPurpose,
 };
 #[cfg(test)]
 use codepuppy_account::{SealError, UnavailableSealer};
@@ -38,6 +38,10 @@ use crate::io::{WriteHardening, classify, read_raw, write_durable};
 const ENVELOPE_VERSION: u64 = 1;
 /// Version of the discovery cache.
 const DISCOVERY_SCHEMA: u64 = 1;
+/// Version of the note about a sign-in that is over.
+const OVER_SCHEMA: u64 = 1;
+/// Below the state folder, so it can be written where the credentials cannot be: `{"v":1,"epoch":<epoch>}`.
+const OVER_FILE: &str = "signed-out.json";
 /// Purpose name of the archive credential inside a sealed auth record.
 const ARCHIVE_PURPOSE: &str = "archive";
 
@@ -53,6 +57,7 @@ pub struct CredentialReadReport {
 #[derive(Clone)]
 pub struct CredentialFileStore {
     auth: PathBuf,
+    over: PathBuf,
     pkce: PathBuf,
     byok: PathBuf,
     env: PathBuf,
@@ -75,6 +80,7 @@ impl CredentialFileStore {
     ) -> Self {
         Self {
             auth: layout.path(LayoutKey::Auth).to_path_buf(),
+            over: layout.path(LayoutKey::State).join(OVER_FILE),
             pkce: layout.path(LayoutKey::Pkce).to_path_buf(),
             byok: layout.path(LayoutKey::ByokKeys).to_path_buf(),
             env: layout.path(LayoutKey::EnvFile).to_path_buf(),
@@ -129,7 +135,7 @@ impl CredentialFileStore {
         let env = read(LayoutKey::EnvFile, &self.env);
         let discovery = read(LayoutKey::DiscoveredEndpoints, &self.discovery);
         let mut unreadable = |key: LayoutKey| report.unreadable.push(key);
-        let mut restored = RestoredAccount::default();
+        let mut restored = RestoredAccount { over_before: self.over_before(), ..RestoredAccount::default() };
         if let Some(bytes) = auth {
             match self.opened(&bytes).as_ref().and_then(decode_auth) {
                 Some(stored) => restored.auth = Some(stored),
@@ -164,6 +170,20 @@ impl CredentialFileStore {
         report
     }
 
+    fn over_before(&self) -> Option<AccountEpoch> {
+        match read_raw(&self.over).ok()? {
+            RawReadOutcome::Bytes(bytes) => decode_over(&bytes),
+            RawReadOutcome::Missing => None,
+        }
+    }
+
+    /// The sign-in the note was about is not there any more. A note that stays is about no later one.
+    fn forget_note(&self, slot: CredentialSlot) {
+        if slot == CredentialSlot::Auth {
+            self.remove(&self.over).ok();
+        }
+    }
+
     fn remove(&self, path: &Path) -> Persisted {
         match fs::remove_file(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -189,11 +209,20 @@ impl Ports for CredentialFileStore {
             CredentialRecord::Pkce(pending) => encode_pkce(pending),
             CredentialRecord::EnvAllowlist(secrets) => encode_env(secrets)?,
         };
-        write_durable(self.path(slot), &bytes, slot.confidentiality(), self.hardening.as_ref())
+        write_durable(self.path(slot), &bytes, slot.confidentiality(), self.hardening.as_ref())?;
+        self.forget_note(slot);
+        Ok(())
     }
 
     fn clear(&self, slot: CredentialSlot) -> Persisted {
-        self.remove(self.path(slot))
+        self.remove(self.path(slot))?;
+        self.forget_note(slot);
+        Ok(())
+    }
+
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted {
+        let note = json!({ "v": OVER_SCHEMA, "epoch": epoch.get() }).to_string();
+        write_durable(&self.over, note.as_bytes(), Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted {
@@ -264,6 +293,7 @@ fn encode_auth(
         })),
         "edition": edition.map(edition_wire),
         "refresh_token": table.refresh_token().map(|token| token.expose_secret().clone()),
+        "received_at_ms": table.received_at().map(|at| at.epoch_millis()),
         "tokens": tokens,
     })
 }
@@ -287,8 +317,15 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
         tokens.insert(purpose, AccessToken::new(access, expires_at).ok()?);
     }
     let refresh = Redacted::new(value.get("refresh_token")?.as_str()?.to_owned());
-    let table = CredentialTable::from_stored(tokens, refresh).ok()?;
+    let received_at = value.get("received_at_ms").and_then(Value::as_i64).map(UtcTimestamp::from_epoch_millis);
+    let table = CredentialTable::from_stored(tokens, refresh, received_at).ok()?;
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
+}
+
+fn decode_over(bytes: &[u8]) -> Option<AccountEpoch> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let is_known = value.get("v")?.as_u64()? == OVER_SCHEMA;
+    is_known.then(|| value.get("epoch")?.as_u64().map(AccountEpoch::new)).flatten()
 }
 
 fn encode_byok(keys: &ByokKeyTable) -> Value {
@@ -298,13 +335,21 @@ fn encode_byok(keys: &ByokKeyTable) -> Value {
             map.insert(provider.as_str().to_owned(), Value::String(key.expose_secret().clone()));
         }
     }
-    json!({ "keys": Value::Object(map) })
+    let services = keys.services().map(|(service, key)| {
+        json!({ "id": service.provider.as_str(), "address": service.address, "key": key.expose_secret() })
+    });
+    json!({ "keys": Value::Object(map), "services": services.collect::<Vec<_>>() })
 }
 
 fn decode_byok(value: &Value) -> Option<ByokKeyTable> {
     let mut keys = ByokKeyTable::default();
     for (provider, key) in value.get("keys")?.as_object()? {
         keys.set(ProviderId::new(provider.as_str()).ok()?, Redacted::new(key.as_str()?.to_owned())).ok()?;
+    }
+    for service in value.get("services")?.as_array()? {
+        let text = |name: &str| Some(service.get(name)?.as_str()?.to_owned());
+        let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
+        keys.set_service(at, Redacted::new(text("key")?)).ok()?;
     }
     Some(keys)
 }

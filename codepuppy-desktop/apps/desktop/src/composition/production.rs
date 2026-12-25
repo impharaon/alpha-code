@@ -103,8 +103,8 @@ pub struct HostSeams {
 
 impl HostSeams {
     /// The seams of this computer: its key store (the macOS keychain, DPAPI on Windows), its
-    /// browser and its network. Nothing is opened yet. Process endpoint pins come from
-    /// `read_variable`.
+    /// browser and its network. Nothing is opened yet. Process endpoint pins and the keys the user has in the
+    /// environment come from `read_variable`.
     pub fn system(
         layout: &DataRootLayout,
         engine: Arc<dyn EngineActivatorPort>,
@@ -848,7 +848,8 @@ pub fn production_ports(
     let runtimes =
         runtimes.map(|seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn RuntimesPort>);
     let connectors = engine.clone().map(|engine| {
-        Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), composition.runtime_snapshot.clone()))
+        let packages = composition.runtime_snapshot.clone();
+        Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), packages, egress.desk()))
     });
     if let Some(desk) = egress.desk() {
         desk.send_engines_to(Arc::new(EngineDestinations {

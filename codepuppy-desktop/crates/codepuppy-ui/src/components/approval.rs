@@ -5,7 +5,7 @@
 use rune::{El, col, row};
 
 use super::badge::drawn_risk;
-use super::draw::{Draw, Mark, outlined, raised, rest, wrapping_row};
+use super::draw::{Draw, Mark, outlined, raised_clipped, rest, wrapping_row};
 use super::layout::{TextSize, Weight};
 use super::{
     Button, ButtonLook, ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Risk, Role, UiIntent, Width,
@@ -259,20 +259,21 @@ impl Part for ApprovalDockCard {
                 .justify_end()
                 .gap(8.0)
                 .px(14.0)
-                .py(10.0)
+                .pt(11.0)
+                .pb(10.0)
                 .fill(palette.subtle_background.color())
                 .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_faint.color());
             vec![foot.child(draw.beside_buttons(row()).children(note)).children(buttons)]
         };
-        let card = col().key(&*self.key).role(Role::Region.aria()).label(draw.say(&self.title));
-        let card = card.radius(radius::LG).clip_rounded(radius::LG).fill(palette.panel_background.color());
-        let card = outlined(raised(card, draw.theme.shadows.md), palette.border);
-        let card = card.child(head).child(body).children(foot);
+        let card = col().child(head).child(body).children(foot);
+        let card = raised_clipped(card, palette, draw.theme.shadows.md);
+        let card = card.key(&*self.key).role(Role::Region.aria()).label(draw.say(&self.title));
         if !self.is_first {
             return card;
         }
         let first = approval_part_key(&self.key, ApprovalDecision::AllowOnce.part());
-        card.on_mount_any(move |tx| tx.focus(first.clone(), true))
+        // It is 8 points over the composer, and what else stands there 10.
+        card.mb(-2.0).on_mount_any(move |tx| tx.focus(first.clone(), true))
     }
 }
 

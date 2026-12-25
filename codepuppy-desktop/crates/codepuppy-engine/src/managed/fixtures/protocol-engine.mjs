@@ -75,6 +75,9 @@ function inSession(method, session, [part, id, action], query, body) {
       return [204]
     case "POST prompt":
       return prompt(session, body)
+    // `session.compact` in packages/protocol/src/groups/session.ts: accepted, and nothing is summed up.
+    case "POST compact":
+      return [204]
     case "GET message": {
       if (!id) return data([...session.messages].reverse().slice(0, Number(query.get("limit") ?? 50)))
       const message = session.messages.find((known) => known.id === id)
@@ -139,6 +142,8 @@ async function inTest(route, body) {
   if (route === "cut") for (const stream of streams) stream.destroy()
   if (route === "host") return [200, await askHost()]
   if (route === "exit") process.exit(3)
+  // What a plugin that does not return makes of the engine it runs in.
+  if (route === "hang") for (;;);
   return [200, {}]
 }
 

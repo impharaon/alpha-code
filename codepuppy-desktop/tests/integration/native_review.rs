@@ -25,7 +25,7 @@ use codepuppy_contracts::session::ChangeSide;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::components::{ChangesHead, all_files_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::{DiffPress, Message, diff_part_key, list_item_key};
+use codepuppy_ui::{DiffPress, I18nCatalog, Locale, Message, diff_part_key, list_item_key};
 use feature_conversation::COMMENTS;
 use feature_workspace::{TURN_COMMENT_KEY, TURN_COMMENTS_KEY, TURN_KEY, TURN_LAYOUT_KEY, WorkspaceTab};
 use serde_json::{Value, json};
@@ -314,9 +314,11 @@ fn way(row: usize, side: ChangeSide) -> String {
 
 /// The comments over the composer, each as it is called there and with whether it is of an older version.
 fn chips(rt: &Runtime<WindowShell>) -> Vec<(String, bool)> {
+    let outdated = I18nCatalog::new(Locale::EnUs).text(Message::ConversationCommentOutdated);
     let chip = |at: usize| {
-        let old = element(rt, &format!("{COMMENTS}-{at}:outdated")).is_some();
-        Some((label_of(rt, &format!("{COMMENTS}-{at}:open"))?, old))
+        let key = format!("{COMMENTS}-{at}");
+        let is_old = reads(rt, &key)?.contains(outdated);
+        Some((label_of(rt, &format!("{key}:open"))?, is_old))
     };
     (0..).map_while(chip).collect()
 }

@@ -253,7 +253,7 @@ fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
 /// The data root it lives in is returned too: it must outlive the host.
 /// Why nothing can be sent from `window` now.
 fn blocked_in(host: &DesktopHost, window: WindowId) -> Option<Message> {
-    host.window_models(window).send_block.map(Message::send_block)
+    host.window_models(window).send_block.map(|reason| Message::send_block(reason, false))
 }
 
 fn blocked_send_host(

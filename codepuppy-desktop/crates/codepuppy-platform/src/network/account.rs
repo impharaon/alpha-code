@@ -273,7 +273,7 @@ fn decode_tokens(body: &[u8], spent: Option<&Redacted<String>>) -> Option<SignIn
     let mut platform = BTreeMap::new();
     let mut subject: Option<AccountId> = None;
     let mut edition = None;
-    let mut earliest: Option<UtcTimestamp> = None;
+    let (mut issued_at, mut earliest): (Option<UtcTimestamp>, Option<UtcTimestamp>) = (None, None);
     for (purpose, token) in bundle {
         let scope = PlatformPurposeScope::parse_wire(purpose)
             .filter(|scope| PlatformPurposeScope::ROUTE_BUNDLE.contains(scope))?;
@@ -285,6 +285,8 @@ fn decode_tokens(body: &[u8], spent: Option<&Redacted<String>>) -> Option<SignIn
         }
         subject = Some(claims.sub.clone());
         edition = edition.or(claims.edition);
+        // The last of them counts, so that none is taken to last longer than it does.
+        issued_at = issued_at.max(Some(claims.iat_ms));
         earliest = Some(earliest.map_or(claims.exp_ms, |at: UtcTimestamp| at.min(claims.exp_ms)));
         platform.insert(scope, AccessToken::new(Redacted::new(token.to_owned()), claims.exp_ms).ok()?);
     }
@@ -317,7 +319,7 @@ fn decode_tokens(body: &[u8], spent: Option<&Redacted<String>>) -> Option<SignIn
     Some(SignInGrant {
         identity,
         edition,
-        credentials: IssuedCredentials { platform, archive, refresh_token },
+        credentials: IssuedCredentials { issued_at: issued_at?, platform, archive, refresh_token },
         discovery,
     })
 }

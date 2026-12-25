@@ -69,10 +69,7 @@ use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
-use feature_conversation::{
-    ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
-    elicitation_input,
-};
+use feature_conversation::{COMPOSER, ELICITATION_SUBMIT, elicitation_input};
 use feature_customization::{ItemRef, REQUEST_KEY, installed_key};
 use feature_settings::SAVED_RULES;
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
@@ -362,21 +359,7 @@ impl Run<'_> {
 
     /// Picks `tier` next to the composer. The next prompt goes out in it.
     fn choose_tier(&mut self, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
-        press(&mut self.rt, TIER_BUTTON);
-        press(&mut self.rt, choice);
-        assert_eq!(self.tier(), Some(Message::permission_tier(tier).key()));
-        assert!(element(&self.rt, choice).is_none(), "the selector closes with the choice");
-    }
-
-    /// The tier the next prompt goes out in, as the badge next to the composer says it.
-    fn tier(&self) -> Option<&'static str> {
-        badge(&self.rt, TIER_BADGE)
+        choose_tier(&mut self.rt, tier);
     }
 
     /// Picks the model `name` of `kind` on the page of the models and comes back to the chat.
@@ -536,13 +519,13 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     assert!(text.contains("First bold & plain text") && text.contains("━━ 2 ━━"), "{text}");
     let picture = json!({ "width": width, "height": height, "bytes": rgba.len() });
     trace("preview", &json!({ "picture": picture, "pagesOfTheDocument": text.matches("━━ ").count() }));
-    go(&mut run.rt, Surface::Conversation);
+    go_to_chat_alone(&mut run.rt);
 }
 
 /// A chat begins in the automatic tier. When it may only read, what would change something is refused:
 /// nobody is asked, or the turn would wait for the answer.
 fn nothing_is_written_when_only_reading(run: &mut Run) {
-    assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Auto).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Auto));
     run.choose_tier(PermissionTier::ReadOnly);
     let written = run.machine.world.folder.path.join("read-only.txt");
     let write = json!({ "path": written, "content": "not allowed" });
@@ -559,7 +542,7 @@ fn nothing_is_written_when_only_reading(run: &mut Run) {
 /// What the user opened is theirs to have changed: in the automatic tier a file is written there and a program
 /// writes there, nobody is asked and the engine is the one that ran before.
 fn the_project_is_written(run: &mut Run, step: &str, call: &str) {
-    let (before, engine) = (run.tier(), run.connection().generation());
+    let (before, engine) = (tier(&run.rt), run.connection().generation());
     run.choose_tier(PermissionTier::Auto);
     let project = run.machine.world.folder.path.clone();
     let (written, touched) = (project.join(format!("{call}.md")), project.join(format!("{call}.txt")));
@@ -573,7 +556,7 @@ fn the_project_is_written(run: &mut Run, step: &str, call: &str) {
     assert!(touched.exists(), "{}", run.told());
     run.follow(step, None, call);
     assert_eq!(run.connection().generation(), engine, "it is the engine that ran before");
-    if before == Some(Message::permission_tier(PermissionTier::Ask).key()) {
+    if before == Some(PermissionTier::Ask) {
         run.choose_tier(PermissionTier::Ask);
     }
 }
@@ -582,9 +565,8 @@ fn the_project_is_written(run: &mut Run, step: &str, call: &str) {
 /// the user: allowed once, it runs once.
 fn a_prompt_with_a_file(run: &mut Run) {
     run.choose_tier(PermissionTier::Ask);
-    let notes = run.machine.world.folder.path.join("notes.txt").to_str().unwrap().to_owned();
-    fill(&mut run.rt, ATTACHMENT_INPUT, &notes);
-    press(&mut run.rt, ATTACH);
+    let notes = run.machine.world.folder.path.join("notes.txt");
+    attach(&mut run.rt, &notes);
 
     let before = run.machine.gateway.turns().len();
     let shell = json!({ "command": COMMAND, "description": "say it" });
@@ -772,7 +754,7 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
 /// The tool of the connector asks the user for something in the chat, and gets what the user typed there.
 fn a_connector_asks_the_user(run: &mut Run, call: &str) {
     go(&mut run.rt, Surface::Conversation);
-    if run.tier() != Some(Message::permission_tier(PermissionTier::Ask).key()) {
+    if tier(&run.rt) != Some(PermissionTier::Ask) {
         run.choose_tier(PermissionTier::Ask);
     }
     let (code, reply) = ("return await tools.calendar.ask_day({})", format!("answer to {call}"));
@@ -1296,16 +1278,15 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
         assert!(offers(&run.rt, &format!("models/{list}"), name).is_some(), "{name}: {:?}", drawn(&run.rt));
     }
 
-    go(&mut run.rt, Surface::Conversation);
-    press(&mut run.rt, CHATS_BUTTON);
-    run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));
-    fill(&mut run.rt, CHAT_SEARCH, "journey");
-    run.wait("the search", |rt| entries(rt, CHATS) == [TITLE]);
-    press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));
+    go_to_chat_alone(&mut run.rt);
+    let row = |rt: &Runtime<WindowShell>| chats(rt).into_iter().find(|(title, _)| title == TITLE);
+    run.wait("the past chats", |rt| row(rt).is_some());
+    let (_, chat) = row(&run.rt).unwrap();
+    press_only(&mut run.rt, &chat);
     run.wait("the chat", |rt| shows(rt, "answer from custom"));
     run.idle("the history");
     assert_eq!(machine.gateway.calls(), calls, "reading it asks no model");
-    assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Ask).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Ask));
     let prompts = run.prompts();
     trace(
         "a chat of the last start",
@@ -1618,9 +1599,8 @@ fn a_run_asks_the_model_its_automation_was_made_with() {
     let mut run = Run { machine: &machine, host, activator, rt };
     ready_to_chat(&machine.world, &mut run.rt, SUBJECT);
     let new_chats_use = |run: &mut Run, name: &str| {
-        go(&mut run.rt, Surface::Settings);
-        press(&mut run.rt, "settings/tab-models");
-        choose(&mut run.rt, "settings/new-chat-option", name);
+        show_providers(&mut run.rt);
+        pick_option(&mut run.rt, NEW_CHAT_MODEL, name);
         go(&mut run.rt, Surface::Automations);
     };
     new_chats_use(&mut run, "DeepSeek V4 Pro");

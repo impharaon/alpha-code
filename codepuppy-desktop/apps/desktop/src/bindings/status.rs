@@ -4,7 +4,7 @@
 //! "Try again" is for what is over with the next press, and says nothing to anybody else.
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
+use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError, SignInLeft};
 use codepuppy_automation::DomainError as AutomationDomainError;
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -25,7 +25,7 @@ use codepuppy_session::FileRefusal;
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
@@ -86,33 +86,6 @@ pub fn done(message: Message) -> Toast {
 /// [`done`] in the corner of the window.
 pub fn toasts(message: Message) -> Node {
     Toasts::new("app/toasts", vec![done(message)]).into()
-}
-
-/// Says on home that the configuration of the user has no effect.
-pub const CONFIGURATION_KEY: &str = "home/configuration";
-/// Opens the file of that configuration.
-pub const OPEN_CONFIGURATION: &str = "home.configuration.open";
-
-/// `page` with a line at its top that says so, and the way to the file.
-pub fn unconfigured(mut page: Node) -> Node {
-    if let Node::Column { children, .. } = &mut page {
-        let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(OPEN_CONFIGURATION);
-        let said = Banner::new(CONFIGURATION_KEY, Tone::Warning, Message::ConfigurationNotInEffect);
-        children.insert(0, said.actions(vec![open.into()]).into());
-    }
-    page
-}
-
-/// What home asks above the chat nothing was said in yet.
-pub const GREETING_KEY: &str = "home/greeting";
-
-/// `page` with the greeting at its top. It stays the same page, so its composer keeps the focus and what is
-/// typed while the greeting goes.
-pub fn greeted(mut page: Node) -> Node {
-    if let Node::Column { children, .. } = &mut page {
-        children.insert(0, Node::Heading { key: GREETING_KEY, message: Message::HomeGreeting.key() });
-    }
-    page
 }
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
@@ -366,7 +339,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationNeedsAuth
         }
         CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
-        CustomizationError::ImportUnread(PreviewReadError::NotFound) => Message::WorkspaceFileGone,
+        CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
+            Message::WorkspaceFileGone
+        }
+        CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
         CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
             Message::CustomizationImportFailed
@@ -414,6 +390,14 @@ pub const fn sign_in_not_kept(failure: &MutationFailure<StorageFailure>) -> Mess
         | StorageFailure::Unreadable
         | StorageFailure::Interrupted
         | StorageFailure::Other => Message::AccountNotKept,
+    }
+}
+
+/// What a window says of a sign-in that is over here and could not be removed from this computer.
+pub const fn sign_in_left(left: SignInLeft) -> Message {
+    match left {
+        SignInLeft::Noted => Message::AccountSignInLeft,
+        SignInLeft::Unnoted => Message::AccountSignInMayReturn,
     }
 }
 
@@ -656,6 +640,7 @@ mod tests {
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),
+                CustomizationError::CodeNotAllowed.into(),
             ],
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),

@@ -1,6 +1,8 @@
 //! Custom endpoints: admission (`validateProviderInput`, `classifyBaseUrl`), the projection
 //! digest, and how the models service treats their models across the three predicates.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, ModelSource, PreflightBlockReason,
@@ -290,13 +292,14 @@ fn a_new_endpoint_is_called_by_its_name_and_never_like_something_that_is_there()
         ("codepuppy", "codepuppy-2"),
         (".hidden", "hidden"),
     ] {
-        assert_eq!(list.new_id(name), id, "{name}");
+        assert_eq!(list.new_id(name, &BTreeSet::new()), id, "{name}");
     }
-    assert_eq!(list.new_id(&"x".repeat(200)).len(), 60);
-    let mut added = entry(&list.new_id("公司内网网关"), &["a"]);
+    assert_eq!(list.new_id(&"x".repeat(200), &BTreeSet::new()).len(), 60);
+    let mut added = entry(&list.new_id("公司内网网关", &BTreeSet::new()), &["a"]);
     added.display_name = String::from("公司内网网关");
     let list = list.apply(CustomProviderEdit::Add(added)).unwrap();
-    assert_eq!(list.new_id("测试环境"), "custom-2");
+    assert_eq!(list.new_id("测试环境", &BTreeSet::new()), "custom-2");
+    assert_eq!(list.new_id("测试环境", &[pid("custom-2")].into()), "custom-3", "another one is being added");
 }
 
 #[test]

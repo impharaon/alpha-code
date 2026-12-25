@@ -16,7 +16,7 @@ import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { parseMacSigningOutputs } from "./release-manifest"
 import { bundleFiles } from "./bundle-files"
-import { BUILDS, chooseBuild, type BuildId, type SourceTree } from "./builds"
+import { BUILDS, chooseBuild, manifestProblems, type BuildId, type SourceTree } from "./builds"
 import {
   APP_IDS,
   BILL_NAME,
@@ -88,13 +88,13 @@ export function changedFiles(status: string) {
 }
 
 /** What the engine in the folder `engine` is. `read` reads the sources it was built from. */
-export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "version" | "buildId" | "sourceCommit" | "node" | "engine">, read: (path: string) => string): RuntimeManifest {
+export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "version" | "buildId" | "sourceCommit" | "node" | "engine" | "repaired">, read: (path: string) => string): RuntimeManifest {
   const found = bundleFiles(engine)
   const files = found
     .filter((file) => file.path !== RUNTIME_MANIFEST)
     .map(({ path, bytes, link }) => (link === undefined ? { path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } : { path, link }))
-  const { version, buildId, sourceCommit, node, engine: opencode } = facts
-  return { schemaVersion: 2, version, buildId, sdkMode: BUILDS[buildId], sourceCommit, node, engine: opencode, files, components: serviceComponents(found, read) }
+  const { version, buildId, sourceCommit, node, engine: opencode, repaired } = facts
+  return { schemaVersion: 2, version, buildId, sdkMode: BUILDS[buildId], sourceCommit, node, engine: opencode, files, repaired, components: serviceComponents(found, read) }
 }
 
 export const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -259,7 +259,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     renameSync(join(engineDirectory(bundle), NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
 
     const source = (path: string) => readFileSync(join(repository, path), "utf8")
-    const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion }, source)
+    const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion, repaired: facts.repaired }, source)
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
     const billed = { name: BILL_NAME, version, channel, timestamp, ...billedLocks(runtime, source), runtime }
     const sbom = buildSbom(billed)
@@ -275,7 +275,7 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const program = run(executable(bundle), ["--headless-smoke", "--data-root", join(staging, "asked")])
     const plist = readFileSync(join(bundle, "Contents/Info.plist"), "utf8")
     const versions = versionProblems(version, { program, plist, runtimeManifest: runtime.version, bill: JSON.parse(sbom).metadata.component.version })
-    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...versions]
+    const problems = [...missingContents(paths, channel), ...forbiddenContents(files, folders), ...processorProblems(files), ...checkSbom(sbom, billed), ...identityProblems(channel, bundle, plist), ...manifestProblems(runtime), ...versions]
     if (problems.length > 0) throw new Error(`this is no candidate:\n${problems.join("\n")}`)
 
     const release = join(made, "release")

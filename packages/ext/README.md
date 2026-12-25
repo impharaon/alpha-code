@@ -16,7 +16,8 @@ alpha-code 的**后端隔离扩展**:零改 opencode 源码的 server plugin + �
 
 - `src/`:扩展与自有工具,打成 `dist/server.js`,在引擎里运行。
 - `host/`:引擎宿主。`host/main/sidecar.ts` 是引擎进程的入口,`host/main/execution-file-worker.ts` 是它的围栏文件工人;桌面端与它共用的线格式在 `host/shared/`。
-- `engine/`:引擎包的入口与接缝,由 `scripts/build-engine.ts --out <目录>` 用上游自己的 Node 构建配置打包。
+- `engine/`:引擎包的入口与接缝,由 `scripts/build-engine.ts --out <目录>` 用上游自己的 Node 构建配置打包。macOS 的文件监听模块由
+  `scripts/build-parcel-watcher.ts` 从 `@parcel/watcher` 的源码加 `scripts/parcel-watcher.patch` 现编,需要 Xcode 命令行工具。
 - `native/`:围栏插件的 C 源码,由 `scripts/build-fence-addon.ts --out <文件>` 编译。
 - `office-page/`:画出 Word、Excel、PowerPoint 原版式的预览页,由 `scripts/build-office-page.ts --out <目录>` 打包;与宿主的约定在 `wire.ts`。
 

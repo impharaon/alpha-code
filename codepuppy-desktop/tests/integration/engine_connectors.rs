@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,11 +30,13 @@ use codepuppy_session::{HistorySnapshot, PromptTransportPort};
 use codepuppy_storage::runtime_snapshot::{RuntimeEntry, RuntimePackage};
 use serde_json::json;
 
+use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
     ConnectorSignIns, ConnectorTurn,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
+use codepuppy_desktop::composition::egress::{EgressListener, KnownDestinations};
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
     LazyEngine,
@@ -47,7 +49,11 @@ use codepuppy_desktop::runtime::{
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
-use codepuppy_platform::{BrowserOpener, HttpUrl};
+use codepuppy_extensions::reach::ConnectorService;
+use codepuppy_permissions::egress_cua::EgressDestination;
+use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
+use codepuppy_platform::{BrowserOpener, HttpUrl, OsSecretSource};
+use codepuppy_storage::PolicyJsonStores;
 use codepuppy_storage::runtime_snapshot::RuntimeScope;
 use serde_json::Value;
 
@@ -387,6 +393,7 @@ impl BrowserOpener for Engine {
 struct Desk {
     connectors: Arc<EngineConnectors>,
     engine: Arc<LazyEngine>,
+    egress: Option<Arc<EgressDesk>>,
     root: PathBuf,
 }
 
@@ -402,6 +409,15 @@ fn entry() -> Value {
 }
 
 fn desk(name: &str, engine: &Arc<Engine>) -> Desk {
+    desk_with(name, engine, |_| None)
+}
+
+/// [`desk`] whose connections leave through what `egress` makes of the policy documents.
+fn desk_with(
+    name: &str,
+    engine: &Arc<Engine>,
+    egress: impl FnOnce(PolicyJsonStores) -> Option<Arc<EgressDesk>>,
+) -> Desk {
     let checkout = Sha256Digest::hash_bytes(env!("CARGO_MANIFEST_DIR").as_bytes()).to_string();
     let root = std::env::temp_dir().join(format!("cp-connectors-{}-{name}", &checkout[..12]));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.clone()).unwrap() };
@@ -420,8 +436,9 @@ fn desk(name: &str, engine: &Arc<Engine>) -> Desk {
     let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)));
     let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
     let lazy = Arc::new(LazyEngine::new(engine.clone(), site, clock, ids, diagnostics));
-    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), composition.runtime_snapshot.clone());
-    Desk { connectors: Arc::new(connectors), engine: lazy, root }
+    let (egress, packages) = (egress(composition.policy), composition.runtime_snapshot);
+    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), packages, egress.clone());
+    Desk { connectors: Arc::new(connectors), engine: lazy, egress, root }
 }
 
 fn request() -> AuthorizationRequest {
@@ -614,6 +631,9 @@ fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
     is_now(AppState::Closed);
     engine.said.lock().unwrap().connects_to = "failed";
     assert_eq!(refused().as_deref(), Some("app_closed"));
+    // It did not come as far as the application: that is what has to be mended first.
+    engine.said.lock().unwrap().why = "[codepuppy:dependency_missing] ENOENT: no such file or directory";
+    assert_eq!(refused().as_deref(), Some("dependency_missing"));
     // The user opens it: nothing else has to be started anew.
     is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
     *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };
@@ -973,6 +993,32 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     assert_eq!(prompt("/other"), ["prompt"]);
 }
 
+/// `engineRestart`: the engine that follows one that is gone knows of no connector, whatever this process told the
+/// earlier one. It is told of them once more, before the prompt that needs them, and that prompt goes out once.
+#[test]
+fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_next_prompt() {
+    let new_process = || Some(Runs { folders: vec!["/work/site"], ..Runs::default() });
+    let engine = Engine::start(Said { runs: new_process(), ..Said::default() });
+    let desk = desk("follows", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let on = [process("local:1", "notes", RuntimeScope::Global, Some("FAKE"))];
+    desk.engine.prepare_folders_with(move |folder| launcher.prepare(folder, &on));
+    let prompt = |id: &str| {
+        let submission = json!({ "messageId": id, "sessionId": "ses_1", "directory": "/work/site",
+            "delivery": "queue", "text": "ask it", "parts": [] });
+        desk.engine.submit(&serde_json::from_value(submission).unwrap());
+        engine.done()
+    };
+    assert_eq!(prompt("msg_1"), ["PUT notes in /work/site", "prompt"]);
+    assert_eq!(prompt("msg_2"), ["prompt"], "it has it");
+
+    let before = desk.engine.running_generation();
+    desk.engine.end_running(EngineDemand::user("test"));
+    engine.said.lock().unwrap().runs = new_process();
+    assert_eq!(prompt("msg_3"), ["PUT notes in /work/site", "prompt"]);
+    assert!(desk.engine.running_generation() > before, "it is another one");
+}
+
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.
 #[test]
 fn a_connector_that_goes_off_leaves_those_of_the_same_name_of_other_packages_running() {
@@ -1009,6 +1055,81 @@ fn a_connector_that_goes_off_leaves_those_of_the_same_name_of_other_packages_run
     let done = engine.done();
     assert!(done.iter().all(|done| done.ends_with(" in /work/a")), "{done:?}");
     assert_eq!((key("/work/a"), key("/work/b")), (None, Some(json!("FAKE-project"))));
+}
+
+/// Whatever is asked for is this server.
+struct ToTestServer(TcpListener);
+
+impl EgressDialer for ToTestServer {
+    fn dial(&self, _: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+        TcpStream::connect(self.0.local_addr().unwrap()).map_err(|_| DialFailure::Unreachable)
+    }
+}
+
+/// Knows what the connectors reach, and nothing else.
+struct Reached(Arc<EngineConnectors>);
+
+impl KnownDestinations for Reached {
+    fn knows(&self, asked: &EgressDestination) -> bool {
+        self.0.reaches(|url| url.contains(asked.host()))
+    }
+}
+
+/// A command reaches the service of a connector while somebody works in its project. What it still holds open to it
+/// then ends with the folder the engine has left (scene `pooled`, net:AC-18).
+#[test]
+fn a_connection_to_the_service_of_a_project_ends_once_the_engine_has_left_that_project() {
+    let folders = ["/work/a", "/work/b"];
+    let [a, b] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
+    let engine =
+        Engine::start(Said { runs: Some(Runs { folders: folders.to_vec(), ..Runs::default() }), ..Said::default() });
+    let (clock, ids) = (ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)), SequentialIdMint::default());
+    let dialer = Arc::new(ToTestServer(TcpListener::bind("127.0.0.1:0").unwrap()));
+    let desk = desk_with("left", &engine, |policy| {
+        Some(EgressDesk::new(policy, Arc::new(clock), Arc::new(ids), dialer, [1; 16]))
+    });
+    let egress = desk.egress.clone().unwrap();
+    egress.send_engines_to(Arc::new(Reached(Arc::clone(&desk.connectors))));
+    let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+    let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
+    let (port, lease) = (egress.listen(&proxy, fence).unwrap(), proxy.mint_engine_lease(fence).unwrap());
+    let opens = |host: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let bearer = lease.token.expose_secret();
+        write!(client, "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n")
+            .unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            client.read_exact(&mut byte).unwrap();
+            answer.extend(byte);
+        }
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{host}");
+        client
+    };
+    let is_open = |client: &mut TcpStream| match client.read(&mut [0; 8]) {
+        Ok(count) => count > 0,
+        Err(error) => error.kind() != std::io::ErrorKind::ConnectionReset,
+    };
+
+    let service = |project: &CanonicalDirectory, host: &str| ConnectorService {
+        project: Some(project.clone()),
+        url: format!("https://{host}/mcp"),
+    };
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    launcher.serve(vec![service(&a, "a.example"), service(&b, "b.example")]);
+    let (_, context) = launch_of(&desk);
+    let used = process("local:1", "used", RuntimeScope::Global, Some("FAKE"));
+    launcher.launch(&ConnectorLaunch { directory: Some(a.clone()), ..used.clone() }, &context).unwrap();
+    launcher.opened(&[a, b], std::slice::from_ref(&used));
+    let (mut in_a, mut in_b) = (opens("a.example"), opens("b.example"));
+
+    engine.said.lock().unwrap().runs.as_mut().unwrap().folders.remove(0);
+    launcher.follow(&[turn_of(&used, true)], std::slice::from_ref(&used));
+    assert!(!is_open(&mut in_a), "nobody works there any more");
+    in_b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    assert!(is_open(&mut in_b), "there the engine still works");
 }
 
 /// The user has a service of their own under the name of a connector of a package, which leaves it alone.

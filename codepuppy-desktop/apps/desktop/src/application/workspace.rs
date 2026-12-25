@@ -316,21 +316,24 @@ impl Look {
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
 /// changed meanwhile is read again. A document that cannot be read is kept as it is. Returns what is stored
-/// then, `None` when that is not known. Off the frame only.
-pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateCommand) -> Option<AppStateV1> {
+/// then, or why it is not. Off the frame only.
+pub(super) fn store_app_state(
+    store: &AppStateFileStore,
+    command: &AppStateCommand,
+) -> Result<AppStateV1, AppStateWriteError> {
     for _ in 0..STORE_ATTEMPTS {
-        let document = store.read().ok()?;
+        let document = store.read().map_err(AppStateWriteError::Read)?;
         let state = document.state();
         let next = state.apply(command.clone());
         if next == state {
-            return Some(state);
+            return Ok(state);
         }
         match store.apply(app_state_revision(&document), command.clone()) {
             Err(AppStateWriteError::Conflict) => {}
-            written => return written.is_ok().then_some(next),
+            written => return written.map(|_| next),
         }
     }
-    None
+    Err(AppStateWriteError::Conflict)
 }
 
 impl WorkspaceScope {
@@ -874,7 +877,7 @@ impl HostCore {
             // One that cannot be stored leaves the next start without a folder.
             let state = store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
             Box::new(move |own, _, _| {
-                if let Some(state) = state {
+                if let Ok(state) = state {
                     own.folders.know(state.recent_workspaces);
                 }
                 None
@@ -1417,6 +1420,9 @@ impl HostCore {
         session: Option<SessionId>,
     ) {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
+        if let Some(session) = &session {
+            self.chat_is_in(window, session);
+        }
         if current.as_ref().is_some_and(|chat| chat.workspace == workspace) {
             let is_left = current.as_ref().is_some_and(|chat| chat.session != session);
             if let Some(state) = self.windows.get_mut(&window) {
@@ -3197,7 +3203,7 @@ mod tests {
                     let (store, together) = (store.clone(), &together);
                     scope.spawn(move || {
                         together.wait();
-                        store_app_state(&store, &command);
+                        store_app_state(&store, &command).unwrap();
                     });
                 }
             });
@@ -4317,6 +4323,7 @@ mod tests {
             id: codepuppy_contracts::entities::MessageId::new("msg_report").unwrap(),
             role: codepuppy_session::timeline::MessageRole::Assistant,
             turn_id: None,
+            facts: codepuppy_session::timeline::MessageFacts::default(),
             parts: vec![codepuppy_session::timeline::HistoryPart {
                 id: codepuppy_contracts::entities::PartId::new("msg_report:text:0").unwrap(),
                 payload: text,

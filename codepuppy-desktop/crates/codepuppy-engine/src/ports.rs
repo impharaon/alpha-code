@@ -476,7 +476,7 @@ impl EngineConnectionHandle {
             let session = submission.session_id.as_ref().ok_or(definite(DefiniteSendError::InvalidRequest))?;
             let directory = self.directories().to_engine(&submission.directory);
             let directory = directory.map_err(|_| definite(DefiniteSendError::InvalidRequest))?;
-            let body = self.prompt_body(submission, call).map_err(definite)?;
+            let mut body = self.prompt_body(submission, call).map_err(definite)?;
             let info = self.ensure_session(session, &directory).map_err(|refusal| match refusal {
                 SessionRefusal::Missing => definite(DefiniteSendError::SessionNotFound),
                 SessionRefusal::Invalid => definite(DefiniteSendError::InvalidRequest),
@@ -488,6 +488,10 @@ impl EngineConnectionHandle {
                 }
             })?;
             let is_switched = self.select(session, &info, submission).map_err(definite)?;
+            // What it does not hear of now keeps no message back.
+            if self.tell_of_left_work(session, &info).unwrap_or(false) {
+                body["delivery"] = json!(delivery_name(PromptDelivery::Steer));
+            }
             let sent = if is_command {
                 self.run_command(session, submission, &body)
             } else {
@@ -711,7 +715,7 @@ impl EngineControlPort for EngineConnectionHandle {
             EngineControl::Unrevert { session } => {
                 self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "revert"]))
             }
-            EngineControl::Compact { session } => {
+            EngineControl::Compact { session, .. } => {
                 self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "compact"], &json!({})))
             }
             // Neither the engine's routes nor the control pipe carries a transcript request: the

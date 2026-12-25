@@ -402,6 +402,11 @@ impl SidecarAnswers {
         self.packages.ask(|host| host.launches())
     }
 
+    /// Whether a connector of an installed package runs in a container, whether that package is on or not.
+    pub(crate) fn has_a_contained_connector(&self) -> bool {
+        self.packages.ask(|host| host.has_a_contained_connector()) == Some(true)
+    }
+
     /// The programs of the user the installed `package` says it needs.
     pub(crate) fn programs_needed_by(&self, package: &codepuppy_storage::RuntimePackage) -> Vec<String> {
         self.packages.ask(|host| host.programs_needed_by(package)).unwrap_or_default()

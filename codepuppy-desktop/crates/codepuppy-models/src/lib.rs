@@ -157,14 +157,15 @@ pub struct Snapshot {
     pub choices: Vec<ModelChoice>,
     /// What decided the model of the chat; `None` while there is none.
     pub source: Option<ChoiceSource>,
-    /// The model the user picked for the chat, or the one its session works with; kept even when it is
-    /// not currently usable. `None` while the chat is on a default or its session's model is unknown.
+    /// The model the user picked for the chat, the one its session works with, or the one of a service of their own
+    /// they saved for new chats; kept even when it is not currently usable. `None` while the chat is on a default of
+    /// the platform or its session's model is unknown.
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
     /// The built-in direct provider, by display id, whose key the selection needs and the user has not
     /// given. The selection is then invalid as well; this says what puts it right.
     pub missing_key: Option<ProviderId>,
-    /// What a new chat runs on when nobody picked a model for it.
+    /// What a new chat runs on when nothing is [`Self::selected`] for it.
     pub default: DefaultResolution,
     /// Preflight of the selection, or of the default when there is none.
     pub preflight: Option<PreflightBlockReason>,

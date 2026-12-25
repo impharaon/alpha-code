@@ -2,6 +2,8 @@
 //! open in it, the dialog above the page and the chats it was in before. The chats themselves are the session
 //! domain's, and where a chat opens is [`HostCore::enter_chat`]'s.
 
+use codepuppy_automation::LocalZone;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_storage::AppStateFileStore;
 use codepuppy_ui::Columns;
 use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
@@ -12,12 +14,11 @@ use super::*;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
 use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
 use crate::bindings::status::done;
-use crate::bindings::wall_time::offset_at;
 use crate::navigation::{Trail, TrailStep};
 use crate::shell::SystemAsk;
 
-/// How long the clock on the wall is taken to stay as far ahead of UTC as it was.
-const OFFSET_FOR_NANOS: u64 = 30 * 60 * 1_000_000_000;
+/// How long the clock on the wall is taken to be the one that was asked for.
+const ZONE_FOR_NANOS: u64 = 30 * 60 * 1_000_000_000;
 const MINUTE_MS: i64 = 60_000;
 
 /// How the user arranged the windows.
@@ -30,9 +31,9 @@ pub(super) struct ShellScope {
     /// Changes no lane took yet, or that were made before the stored arrangement was read.
     unwritten: Vec<LayoutChange>,
     is_writing: bool,
-    /// How many minutes the clock on the wall is ahead of UTC, and when that was asked.
-    offset_minutes: i16,
-    offset_asked: Option<MonotonicInstant>,
+    /// The clock on the wall, and when the system was asked for it.
+    zone: LocalZone,
+    zone_asked: Option<MonotonicInstant>,
     /// The minute the ages of the chats were last drawn in.
     minute: i64,
 }
@@ -132,8 +133,8 @@ impl ShellScope {
             is_reading: false,
             unwritten: Vec::new(),
             is_writing: false,
-            offset_minutes: 0,
-            offset_asked: None,
+            zone: LocalZone::default(),
+            zone_asked: None,
             minute: 0,
         }
     }
@@ -142,8 +143,9 @@ impl ShellScope {
         &self.layout
     }
 
-    pub(super) const fn offset_minutes(&self) -> i16 {
-        self.offset_minutes
+    /// How many minutes the clock on the wall is ahead of UTC at `at`: in summer an hour more than in winter.
+    pub(super) fn offset_at(&self, at: UtcTimestamp) -> i16 {
+        self.zone.offset_minutes(at)
     }
 
     /// Takes in what is stored, with what was changed since it was asked for.
@@ -303,7 +305,7 @@ impl HostCore {
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());
         let write = move || {
             for change in changes {
-                store_app_state(&store, &AppStateCommand::ChangeSidebar(change));
+                store_app_state(&store, &AppStateCommand::ChangeSidebar(change)).ok();
             }
             Box::new(|own: &mut Own<'_, ShellScope>, _, _: &mut Effects| {
                 own.is_writing = false;
@@ -344,7 +346,7 @@ impl HostCore {
         if self.kernel.timeline.elapsed_nanos(StartupMilestone::FirstFrame).is_some() {
             // The next poll tries again when there is no room for it.
             self.read_arrangement().ok();
-            self.read_local_offset();
+            self.read_zone();
         }
         self.write_arrangement();
         for window in self.windows.ids() {
@@ -363,24 +365,23 @@ impl HostCore {
         true
     }
 
-    /// Asks off the frame how far the clock on the wall is ahead of UTC, now and then: the user travels, and
-    /// the summer ends.
-    fn read_local_offset(&mut self) {
+    /// Asks off the frame for the clock on the wall, now and then: the user travels.
+    fn read_zone(&mut self) {
         let now = self.kernel.clock.monotonic();
-        let is_new = |asked: MonotonicInstant| now.nanos().saturating_sub(asked.nanos()) < OFFSET_FOR_NANOS;
-        if self.shell.offset_asked.is_some_and(is_new) {
+        let is_new = |asked: MonotonicInstant| now.nanos().saturating_sub(asked.nanos()) < ZONE_FOR_NANOS;
+        if self.shell.zone_asked.is_some_and(is_new) {
             return;
         }
         let clock = Arc::clone(&self.kernel.clock);
         let ask = move || -> Settle<ShellScope> {
-            let offset = offset_at(clock.as_ref(), clock.now_utc());
+            let zone = LocalZone::read(clock.as_ref());
             Box::new(move |own, _, _| {
-                own.offset_minutes = offset;
+                own.zone = zone;
                 None
             })
         };
         if self.submit(Job::on(LaneName::Files, ask).within(&[]).lost_untold()).is_ok() {
-            self.shell.offset_asked = Some(now);
+            self.shell.zone_asked = Some(now);
         }
     }
 

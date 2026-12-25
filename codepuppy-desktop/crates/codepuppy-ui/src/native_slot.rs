@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{NativeView, PasteContentHandler};
+use rune::{NativeView, PasteContentHandler, Tx};
 
 use crate::components::Memory;
 use crate::render::UiIntent;
@@ -52,6 +52,18 @@ impl NativeSlots {
         if let Some(slot) = self.places.borrow().get(region) {
             slot.placed.set(Some(placed));
         }
+    }
+
+    /// The window is drawn again at `now`, in milliseconds since the epoch.
+    pub fn redrawn(&self, now: i64) {
+        self.memory.redrawn(now);
+    }
+
+    /// Lets the words of the window that say how long something goes on go on, without the window being drawn
+    /// again. It is for the poll of the window, which is woken for them once a second while there are any and the
+    /// window is seen.
+    pub fn go_on(&self, tx: &mut Tx) {
+        self.memory.go_on(tx);
     }
 
     /// What is pasted while a dialog is open goes to `handler`: only the dialog hears of it then, not the window.

@@ -31,7 +31,8 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{
-    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
+    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, KeyMark, KeySource,
+    ProcessEndpointOverrides, ServiceAt,
 };
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
@@ -901,6 +902,11 @@ fn open_wallet_view(host: &DesktopHost, carrier: &ProductionCarrier) -> PathBuf 
     carrier.backend().surface(wallet).unwrap().storage.unwrap()
 }
 
+fn allow(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// What the wallet's web view leaves in `storage` while its account is signed in to it.
 fn sign_wallet_in(storage: &Path) -> PathBuf {
     std::fs::create_dir(storage.join("Cookies")).unwrap();
@@ -1023,6 +1029,57 @@ fn a_wipe_the_disk_refuses_is_tried_again_and_never_on_the_ui_thread() {
         assert!(wiped_on.iter().all(|thread| *thread != ui), "a wipe on the UI thread");
         assert_eq!(*disk.ended_on.lock().unwrap(), [ui, ui], "a sign-in and a sign-out");
     }
+}
+
+/// AC-13: what the disk did not give up at the sign-out is removed while the application stays open, without
+/// another sign-in, and what is still there at its end by the next start. It is not asked for ever.
+#[test]
+fn a_wallet_session_that_stayed_goes_while_the_application_runs_or_with_the_next_start() {
+    let root = TempRoot::new("g6-wallet-stays", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, rt) = restored_host(&root, &outside);
+    let wipes = |host: &DesktopHost| host.epoch_log().last().unwrap().wiped.clone();
+    let signs_out_and_stays = |storage: &Path| {
+        let session = sign_wallet_in(storage);
+        allow(session.parent().unwrap(), 0o500);
+        sign_out(&host, window);
+        poll_until(&host, "word of the wipe", |host| !wipes(host).failures.is_empty());
+        assert!(session.exists());
+        session
+    };
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    // Not at every frame.
+    for _ in 0..50 {
+        host.run_due_work();
+    }
+    assert_eq!((wipes(&host).failures.len(), host.pending_background_jobs()), (1, 0));
+    // The user leaves the computer: nothing but the time goes on.
+    allow(session.parent().unwrap(), 0o700);
+    outside.clock.advance_millis(60_000);
+    poll_until(&host, "the next try", |host| {
+        host.run_due_work();
+        !wipes(host).wiped.is_empty()
+    });
+    assert!(!session.exists());
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+
+    // One that never goes is asked for a few times, and once more at the end.
+    sign_in(&host, &outside, window, SUBJECT);
+    let session = signs_out_and_stays(&open_wallet_view(&host, &carrier));
+    for _ in 0..200 {
+        outside.clock.advance_millis(3_600_000);
+        host.run_due_work();
+        poll_until(&host, "the wipe", |host| host.pending_background_jobs() == 0);
+    }
+    let tries = wipes(&host).failures.len();
+    assert!((2..=10).contains(&tries), "{tries} tries");
+    assert_eq!(host.shutdown(Duration::from_secs(10)).unconfirmed_work, 1);
+    drop((rt, host, carrier));
+    allow(session.parent().unwrap(), 0o700);
+    let (_host, _carrier, _, _rt) = restored_host(&root, &outside);
+    assert!(!session.exists(), "the next start removes it");
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
 }
 
 /// AC-13: the epoch starts over with every run. Account A leaves a wallet session and is not restored;
@@ -1565,6 +1622,119 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(processes_of(&entry), 0);
 }
 
+/// Code of a plugin that does not return, in a real engine process: nothing in there hears that it is to stop, and the
+/// whole process stands still. The host ends it, holds the plugin back it was loading, and the next prompt runs in
+/// another engine.
+#[test]
+fn an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_goes_on_in_another() {
+    let (root, outside) = (TempRoot::new("g6-hangs", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
+    // It gives a sign of life every tenth of a second and loads the plugin once the folder is there to say so.
+    let begin = json!({
+        "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
+        "entryId": PLUGIN_ENTRY, "directory": folder,
+        "digest": { "kind": "pinned", "runtimeDigest": prefixed(&runtime_digest) },
+    });
+    let (entry, go, hangs) = (folder.join("engine.mjs"), folder.join("go"), folder.join("hangs"));
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let beat = r#"port.postMessage({ type: "engine.heartbeat", refusals: [] })"#;
+    assert_eq!(script.matches(beat).count(), 1);
+    let loads = format!(
+        r#"{beat}
+        const {{ existsSync, unlinkSync, writeFileSync }} = await import("node:fs")
+        setInterval(() => {beat}, 100)
+        setInterval(() => {{
+          if (!existsSync({go:?})) return
+          unlinkSync({go:?})
+          waiting.push({{ left: 1, received: [], answers: {{ resolve: ({{ received }}) => {{
+            if (!received[0].result.ok) return
+            writeFileSync({hangs:?}, "")
+            for (;;);
+          }} }} }})
+          port.postMessage({begin})
+        }}, 5)"#
+    );
+    let script = script.replace(beat, &loads);
+    let opening = "return server.listen(message.port, message.hostname, () => {";
+    assert_eq!(script.matches(opening).count(), 1);
+    std::fs::write(&entry, script.replace(opening, &opening.replace("() =>", "async () =>"))).unwrap();
+    let install_of = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install: install_of,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.install_package(&install(&guard, false, true)).unwrap();
+    let published = std::fs::read(root.compose().runtime_snapshot.path()).unwrap();
+    let published: Value = serde_json::from_slice(&published).unwrap();
+    let load_target = Path::new(published["packages"][0]["entries"][0]["hostCode"]["loadTarget"].as_str().unwrap());
+    std::fs::create_dir_all(load_target).unwrap();
+    std::fs::write(load_target.join("server.mjs"), "export default async () => ({})").unwrap();
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+    let engine = activator.process(EnginePurpose::Interactive).unwrap();
+
+    // The time of the host is the test's: a sign of life of the process may come at any look.
+    let looks = |times: u32| {
+        for _ in 0..times {
+            outside.clock.advance_millis(5_000);
+            host.poll_background();
+        }
+    };
+    for _ in 0..20 {
+        let before = engine.heartbeats();
+        poll_until(&host, "a sign of life", |_| engine.heartbeats() > before);
+        looks(1);
+    }
+    assert_eq!((engine.state(), processes_of(&entry)), (RuntimeState::Ready, 1), "an engine that lives is left alone");
+    std::fs::write(&go, "").unwrap();
+    poll_until(&host, "the plugin that does not return", |_| hangs.exists());
+    let silent = engine.heartbeats();
+    looks(5);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((engine.heartbeats(), processes_of(&entry)), (silent, 1));
+    looks(2);
+    poll_until(&host, "the end of the process", |_| processes_of(&entry) == 0);
+    let guard = pid("acme:guard");
+    poll_until(&host, "the plugin that is held back", |host| {
+        matches!(host.package_state(&guard, &InstallScope::Global), Some(PackageRuntimeState::Quarantined(_)))
+    });
+
+    press_send(&host, window, "go on");
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
+    let next = activator.process(EnginePurpose::Interactive).unwrap();
+    assert_ne!(next.pid(), engine.pid());
+    std::fs::write(&go, "").unwrap();
+    poll_until(&host, "the answer to the load", |_| !go.exists());
+    let before = next.heartbeats();
+    poll_until(&host, "the engine that goes on", |_| next.heartbeats() > before + 3);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
+}
+
 /// The server that speaks the engine's protocol, where the turn of a prompt "take your time" ends once
 /// the file `go` is there. It prints the last letters of every key it is started with or handed later.
 fn patient_engine(go: &Path) -> String {
@@ -1988,7 +2158,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
 }
 
 /// What a connector may reach every command may, so a connector opens a way only as long as it is on and somebody
-/// works in its project.
+/// works in its project. A connection from before is no way around that (scene `pooled`, net:AC-18); one to a site the
+/// user allowed does not depend on any connector.
 #[test]
 fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_is_open() {
     let (root, outside) = (TempRoot::new("g6-ways", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
@@ -2002,7 +2173,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
         compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(outside.config());
-    let (window, _rt) = open_drawn(&host, Surface::Conversation);
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
     let out = egress.terminals_way_out().unwrap().unwrap();
@@ -2011,24 +2182,49 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
         host.poll_background();
         proxied(&mut connect(&out, authority), &dialer) == "HTTP/1.1 200"
     };
+    // A command can keep its connection for as long as it likes and use it again.
+    let keeps = |authority: &str| {
+        let mut client = connect(&out, authority);
+        assert_eq!(proxied(&mut client, &dialer), "HTTP/1.1 200");
+        client
+    };
+    let ends_within = |client: &mut TcpStream, seconds: u64| {
+        client.set_read_timeout(Some(Duration::from_secs(seconds))).unwrap();
+        let ended = client.read_to_end(&mut Vec::new());
+        ended.err().is_none_or(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+    };
     let act = |action: CustomizationAction| {
         host.customization_action(window, action).unwrap();
         poll_until(&host, "it is done", |host| host.pending_background_jobs() == 0);
     };
 
+    // The user allowed this one for a command, before there was a connector for the same service.
+    let crm = "crm.example.test:443";
+    let mut allowed = connect(&out, crm);
+    poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
+    refresh(&mut rt);
+    host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)).unwrap();
+    assert_eq!(proxied(&mut allowed, &dialer), "HTTP/1.1 200");
+    let (of_crm, _) = install_connector(&host, window, ("crm", "https://crm.example.test/mcp"), None);
+
     let (item, part) = install_connector(&host, window, ("notes", "https://192.168.1.50:8443/mcp"), None);
-    let notes = "192.168.1.50:8443";
-    assert!(reaches(notes), "it is on");
+    install_connector(&host, window, ("mail", "https://192.168.1.70:8443/mcp"), None);
+    let (notes, mut mail) = ("192.168.1.50:8443", keeps("192.168.1.70:8443"));
+    let mut kept = keeps(notes);
     act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: false });
     assert!(!reaches(notes), "its package is off");
+    assert!(ends_within(&mut kept, 5), "nor over a connection from before");
     act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: true });
-    assert!(reaches(notes), "it is on again");
+    let mut kept = keeps(notes);
     act(CustomizationAction::TogglePart { item: item.clone(), part: part.clone(), enabled: false });
-    assert!(!reaches(notes), "it is off by itself");
+    assert!(!reaches(notes) && ends_within(&mut kept, 5), "it is off by itself");
     act(CustomizationAction::TogglePart { item: item.clone(), part, enabled: true });
-    assert!(reaches(notes));
+    let mut kept = keeps(notes);
     act(CustomizationAction::Uninstall(item));
-    assert!(!reaches(notes), "it is gone");
+    assert!(!reaches(notes) && ends_within(&mut kept, 5), "it is gone");
+    assert!(!ends_within(&mut mail, 1), "the other one goes on");
+    act(CustomizationAction::Uninstall(of_crm));
+    assert!(!ends_within(&mut allowed, 1) && reaches(crm), "the user allowed the site itself");
 
     let (project, directory) = {
         let [open] = &host.workspaces_snapshot().open[..] else { panic!("one folder is open") };
@@ -2038,7 +2234,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     let shop = "192.168.1.60:8443";
     assert!(!reaches(shop), "nobody trusts its project yet");
     act(CustomizationAction::GrantProjectTrust(project));
-    assert!(reaches(shop), "its project is open");
+    let mut kept = keeps(shop);
     let elsewhere = TempRoot::new("g6-ways-other", BuildChannel::Dev);
     std::fs::create_dir_all(&elsewhere.path).unwrap();
     let opens = |path: &str| {
@@ -2049,7 +2245,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     };
     let other = std::fs::canonicalize(&elsewhere.path).unwrap();
     opens(other.to_str().unwrap());
-    assert!(!reaches(shop), "nobody works in its project any more");
+    assert!(!reaches(shop) && ends_within(&mut kept, 5), "nobody works in its project any more");
     opens(directory.as_str());
     assert!(reaches(shop));
     assert!(host.pending_approvals().is_empty());
@@ -2399,13 +2595,16 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
     assert_eq!(given(epoch()), (None, BTreeMap::new()), "nobody is signed in: no route without a credential");
 
     let account = host.account_service().unwrap();
-    for (provider, key) in [("deepseek", "sk-direct"), ("relay", "sk-relay")] {
-        let (provider, api_key) = (ProviderId::new(provider).unwrap(), Redacted::new(key.to_owned()));
-        account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
-    }
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let key = |key: &str| Redacted::new(key.to_owned());
+    account.apply(AccountCommand::SetByokKey { provider: provider("deepseek"), api_key: key("sk-direct") }).unwrap();
+    let service = ServiceAt { provider: provider("relay"), address: "https://relay.example.com/v1".to_owned() };
+    account.apply(AccountCommand::SetServiceKey { service, api_key: key("sk-relay") }).unwrap();
+    // The key of a service goes by its address, too (`customProviderSecretName`).
+    let relay = "custom-provider--relay@3aa5cfb6a8890ef63315e017a3b59973a210c04d810917426ca73dc4714b3618";
     let own = BTreeMap::from([
         ("DEEPSEEK_API_KEY".to_owned(), "sk-direct".to_owned()),
-        ("custom-provider--relay".to_owned(), "sk-relay".to_owned()),
+        (relay.to_owned(), "sk-relay".to_owned()),
     ]);
     assert_eq!(given(epoch()), (None, own.clone()));
 
@@ -2457,7 +2656,7 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
             let Some(models) = link.model_access(epoch) else { continue };
             let platform = models.platform.expect("the account of this epoch is signed in");
             assert_eq!(platform.base_url.as_str(), format!("https://platform-{}.test/v1", epoch.get()));
-            assert_eq!(*platform.credential.expose_secret(), format!("{}-model.invoke", epoch.get()));
+            assert_eq!(*platform.credential.unwrap().expose_secret(), format!("{}-model.invoke", epoch.get()));
             let [(_, key)] = models.provider_keys.as_slice() else { panic!("one provider has a key") };
             // The key n is stored after the sign-in of account n and before the next one.
             let key: u64 = key.expose_secret().parse().unwrap();
@@ -2467,6 +2666,39 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
         assert_eq!(switching.join().unwrap().get(), first.get() + SWITCHES);
     });
     assert!(whole > SWITCHES, "only {whole} reads were compared");
+}
+
+/// AC-07: the application itself, and a run without a window alike, finds a key the user has in the environment,
+/// and the address of a service they pinned there. Only a process of its own can have variables, so the test
+/// starts itself again.
+#[test]
+fn the_application_itself_finds_a_key_in_the_environment() {
+    let name = "the_application_itself_finds_a_key_in_the_environment";
+    const INNER: &str = "CODEPUPPY_G6_EXPORTED_KEY";
+    if std::env::var_os(INNER).is_none() {
+        let home = TempRoot::new("g6-exported-home", BuildChannel::Dev);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let mut inner = Command::new(std::env::current_exe().unwrap());
+        inner.args(["--exact", name, "--nocapture"]).env(INNER, "1").env("DEEPSEEK_API_KEY", "sk-exported-4321");
+        inner.env("CODEPUPPY_ACCOUNT_URL", "https://exported.invalid");
+        for variable in ["HOME", "CFFIXED_USER_HOME"] {
+            inner.env(variable, &home.path);
+        }
+        let ran = inner.output().unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let root = TempRoot::new("g6-exported", BuildChannel::Dev);
+    let host = production_host(None, root.claim()).unwrap();
+    let account = host.account_service().unwrap();
+    let deepseek = ProviderId::new("deepseek").unwrap();
+    let mark = KeyMark { source: KeySource::Environment, end: String::from("4321") };
+    assert_eq!(account.byok_status().marks.get(&deepseek), Some(&mark));
+    let key = account.byok_key(&deepseek).map(|key| key.expose_secret().clone());
+    assert_eq!(key.as_deref(), Some("sk-exported-4321"));
+    let account = host.resolve_endpoints().unwrap().preferred.account;
+    assert_eq!(account.as_str(), "https://exported.invalid");
 }
 
 #[test]

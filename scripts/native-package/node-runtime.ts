@@ -59,14 +59,13 @@ export interface PlacedNode {
   version: string
 }
 
-/** Puts the Node of `platform` and its licence into `out`, under the names it has in its archive. */
-export async function placeNode(platform: NodePlatform, out: string, { cache = CACHE, fetched = download } = {}): Promise<PlacedNode> {
-  const { archive, program } = NODE_ARCHIVES[platform]
+/** Puts the files `names` of the archive of `platform` into `out`, under the names they have in it. */
+async function unpack(platform: NodePlatform, names: string[], out: string, cache = CACHE, fetched = download) {
+  const { archive } = NODE_ARCHIVES[platform]
   const kept = await verifiedArchive(platform, cache, fetched)
   const folder = mkdtempSync(join(tmpdir(), "native-node-"))
   try {
     const inside = archive.replace(/\.(tar\.gz|zip)$/, "")
-    const names = [program, "LICENSE"]
     // The `tar` of macOS and of Windows reads both kinds of archive.
     const { exitCode, stderr } = Bun.spawnSync(["tar", "-xf", kept, "-C", folder, ...names.map((name) => `${inside}/${name}`)])
     if (exitCode !== 0) throw new Error(`${archive} was not unpacked: ${stderr}`)
@@ -77,7 +76,20 @@ export async function placeNode(platform: NodePlatform, out: string, { cache = C
   } finally {
     rmSync(folder, { recursive: true, force: true })
   }
+}
+
+/** Puts the Node of `platform` and its licence into `out`. */
+export async function placeNode(platform: NodePlatform, out: string, { cache = CACHE, fetched = download } = {}): Promise<PlacedNode> {
+  const { program } = NODE_ARCHIVES[platform]
+  await unpack(platform, [program, "LICENSE"], out, cache, fetched)
   return { path: join(out, program), version: NODE_VERSION }
+}
+
+/** Puts what a native module of this Node is compiled against into `out` and returns its folder. The archive for Windows has none. */
+export async function placeNodeHeaders(out: string) {
+  const headers = "include/node"
+  await unpack("darwin-arm64", ["js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h"].map((name) => `${headers}/${name}`), out)
+  return join(out, headers)
 }
 
 /** What the placed Node says of itself. Its digest says who made it, and not that it runs here or which modules are its own. */

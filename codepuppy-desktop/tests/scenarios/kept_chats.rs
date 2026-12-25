@@ -39,6 +39,8 @@ use told::Told;
 /// Opens and shows nothing, and notes what it was to.
 #[derive(Default)]
 struct Folders {
+    /// Runs before the next one is opened, which keeps the lane from what comes after it.
+    before_opening: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     opened: Mutex<Vec<PathBuf>>,
     shown: Mutex<Vec<PathBuf>>,
 }
@@ -56,6 +58,8 @@ impl SystemFilesPort for Folders {
 
     fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
         assert_eq!(with, None);
+        let before = self.before_opening.lock().unwrap().take();
+        before.into_iter().for_each(|before| before());
         self.opened.lock().unwrap().push(own(handed));
         Ok(())
     }
@@ -226,6 +230,33 @@ fn an_export_goes_where_the_user_says_and_is_shown_there() {
     desktop.rt.resolve_file_dialog(None).unwrap();
     desktop.settles();
     assert_eq!((desktop.says(), desktop.folders.shown.lock().unwrap().len()), (None, 1));
+}
+
+/// The user agreed to replace what the dialog showed them, and nothing that came there since.
+#[test]
+fn an_export_leaves_what_another_program_put_there_meanwhile() {
+    let mut desktop = Desktop::new("chats-taken");
+    let _engine = desktop.keeps_a_chat();
+    let place = desktop.outside.folder.path.join("chats.db");
+    desktop.runs(Command::ExportChats);
+    // The lane is at something else until the other program was there.
+    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+    *desktop.folders.before_opening.lock().unwrap() = Some(Box::new(move || waits.recv().unwrap()));
+    desktop.host.run_command(desktop.window, Command::OpenBackups).unwrap();
+    desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    desktop.redraw();
+    fs::write(&place, "theirs").unwrap();
+    goes_on.send(()).unwrap();
+    desktop.settles();
+    assert_eq!(desktop.says(), refused(Message::WorkspaceFileCopyTaken));
+    assert_eq!(fs::read_to_string(&place).unwrap(), "theirs");
+    assert!(desktop.folders.shown.lock().unwrap().is_empty());
+
+    // The dialog has asked about it now.
+    desktop.runs(Command::ExportChats);
+    desktop.rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    desktop.settles();
+    assert_eq!((desktop.says(), chats_in(&place)), (None, String::from("第一条对话\n")));
 }
 
 /// A copy of a damaged database would be believed.

@@ -196,6 +196,9 @@ impl Part for Select {
         if self.error.is_some() {
             control = control.invalid(true);
         }
+        if self.is_required {
+            control = control.required(true);
+        }
         let control = if is_usable {
             let ground = raised(control.fill(palette.panel_background.color()), draw.theme.shadows.xs);
             let line = match (is_open, self.error.is_some()) {
@@ -218,7 +221,7 @@ impl Part for Select {
             tx.live_only();
         });
         let control = if is_open { self.with_list(draw, control, name) } else { control };
-        around.drawn(draw, draw.gated(&self.gate, control))
+        around.drawn(draw, key, draw.gated(key, &self.gate, control))
     }
 }
 

@@ -502,6 +502,10 @@ impl HostCore {
     /// [`Self::automation_job`] for a change that needs the engine. One that has to start is waited
     /// for first; when it does not, the change is never made and nothing is recorded.
     pub(super) fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
+        if matches!(ask, EngineAsk::Start(..)) {
+            // One that read the services of the user before they changed goes once it has no work.
+            self.retire_outdated_engine();
+        }
         let asked = self.server.engine().cloned().and_then(|engine| ask.demand(&engine).map(|demand| (engine, demand)));
         match asked {
             Some((engine, demand)) => {
@@ -953,7 +957,7 @@ mod tests {
     use codepuppy_contracts::layout::{
         BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey,
     };
-    use codepuppy_contracts::models::EngineModelFacts;
+    use codepuppy_contracts::models::{EngineModelFacts, ModelId, ProviderId};
     use codepuppy_contracts::ports::{ManualClock, MonotonicInstant, SequentialIdMint};
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::session::{
@@ -965,6 +969,8 @@ mod tests {
     use codepuppy_engine::{
         EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, UnattendedDelivery,
     };
+    use codepuppy_models::catalog_wire::ProviderProtocol;
+    use codepuppy_models::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1};
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
     use codepuppy_platform::system::notifications::{NotificationPermission, NotificationTarget};
     use codepuppy_platform::system::scheduled_wake::{WakeTime, WakeTimes};
@@ -1427,6 +1433,8 @@ mod tests {
         offline: bool,
         /// How many had started when the user last took a folder back.
         taken_back_from: usize,
+        /// How many had started when the user last replaced or removed a key.
+        other_keys_from: usize,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
@@ -1441,6 +1449,12 @@ mod tests {
         fn hold(&self, held: bool) {
             self.state.lock().unwrap().held = held;
             self.changed.notify_all();
+        }
+
+        /// The user replaces or removes a key, which an engine reads as it starts.
+        fn keys_changed(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.other_keys_from = state.starts.len();
         }
 
         /// The next start fails.
@@ -1505,7 +1519,8 @@ mod tests {
         }
 
         fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-            !self.has_a_folder_taken_back(instance)
+            let has_other_keys = instance.0 <= self.state.lock().unwrap().other_keys_from as u64;
+            !has_other_keys && !self.has_a_folder_taken_back(instance)
         }
 
         fn folder_taken_back(&self) {
@@ -3078,6 +3093,31 @@ mod tests {
         (engine, generation)
     }
 
+    /// An engine reads the services of the user as it starts. One that worked while they changed is replaced
+    /// once it does not, whoever comes first then.
+    #[test]
+    fn the_first_run_after_the_work_of_an_engine_has_the_services_as_they_are_now() {
+        let world = World::new("other-services").with_hourly();
+        let host = world.start();
+        let (window, _rt) = open(&host);
+        let (engine, generation) = chat_turn(&host, "ses_chat");
+        host.edit_custom_providers(CustomProviderEdit::Add(CustomProviderEntryV1 {
+            provider_id: ProviderId::new("lab").unwrap(),
+            display_name: String::from("Lab"),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.test/v1"),
+            models: vec![CustomModelEntryV1 { id: ModelId::new("lab-1").unwrap(), image_input: false }],
+            enabled: true,
+            has_credential: false,
+        }))
+        .unwrap();
+        engine.turn_ended_in(&session("ses_chat"), generation);
+        assert!(engine.is_running(EnginePurpose::Interactive), "nobody has asked for another one");
+        host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
     #[test]
     fn a_run_and_a_chat_share_one_engine_that_stops_once_neither_needs_it() {
         for chat_first in [true, false] {
@@ -3281,20 +3321,29 @@ mod tests {
         assert!(host.job_error(second).is_some(), "it was gone");
     }
 
+    type Change = fn(&Engines);
+
+    /// What the user changes while an engine works, which that engine goes on without: they take a folder back,
+    /// or replace or remove a key or a service.
+    const CHANGES: [(&str, Change); 2] =
+        [("taken-back", |engines| engines.folder_taken_back()), ("other-keys", Engines::keys_changed)];
+
     /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.
     #[test]
-    fn a_run_waits_for_the_engine_without_a_folder_that_was_taken_back_and_its_page_says_so() {
-        for by_hand in [false, true] {
-            waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand);
+    fn a_run_waits_for_the_engine_that_has_what_the_user_changed_and_its_page_says_so() {
+        for (name, change) in CHANGES {
+            for by_hand in [false, true] {
+                waits_for_the_engine_that_has_it(name, change, by_hand);
+            }
         }
     }
 
-    fn waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand: bool) {
-        let world = World::new(if by_hand { "taken-back-by-hand" } else { "taken-back" }).with_hourly();
+    fn waits_for_the_engine_that_has_it(name: &str, change: Change, by_hand: bool) {
+        let world = World::new(&format!("{name}-{by_hand}")).with_hourly();
         let host = world.start();
         let (window, mut rt) = open(&host);
         let (engine, generation) = chat_turn(&host, "ses_chat");
-        world.engines.folder_taken_back();
+        change(&world.engines);
         if by_hand {
             host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
         } else {
@@ -3470,23 +3519,43 @@ mod tests {
         assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
-    /// It was sent before the folder was taken back and has not begun: it keeps no engine it is not to run on.
+    /// It was sent before the change and has not begun: it keeps no engine it is not to run on.
     #[test]
-    fn a_staged_run_begins_on_the_engine_that_follows_the_one_a_folder_was_taken_back_from() {
-        let world = World::new("taken-back-staged").with_hourly();
-        let host = world.start_for_schedule();
-        world.inbox().lose(Loss::StageReceipt);
-        world.clock.advance_millis(HOUR);
-        drive(&host, "the run", |host| !runs(host).is_empty());
-        rest(&host);
-        world.inbox().unreachable.store(0, Ordering::SeqCst);
-        world.engines.folder_taken_back();
-        world.pass(FOLLOW_EVERY);
-        rest(&host);
-        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
-        world.pass(FOLLOW_EVERY);
-        drive(&host, "the turn", runs_now);
-        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    fn a_staged_run_begins_on_the_engine_that_has_what_the_user_changed_since() {
+        for (name, change) in CHANGES {
+            let world = World::new(&format!("{name}-staged")).with_hourly();
+            let host = world.start_for_schedule();
+            world.inbox().lose(Loss::StageReceipt);
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the run", |host| !runs(host).is_empty());
+            rest(&host);
+            world.inbox().unreachable.store(0, Ordering::SeqCst);
+            change(&world.engines);
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+            assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)), "{name}");
+            world.pass(FOLLOW_EVERY);
+            drive(&host, "the turn", runs_now);
+            assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)), "{name}");
+        }
+    }
+
+    /// Nothing works in it: the run begins at once, on the next engine.
+    #[test]
+    fn a_run_begins_at_once_when_the_engine_without_what_the_user_changed_has_no_work() {
+        for (name, change) in CHANGES {
+            let world = World::new(&format!("{name}-idle")).with_hourly();
+            let host = world.start();
+            let (window, _rt) = open(&host);
+            let (engine, generation) = chat_turn(&host, "ses_chat");
+            engine.turn_ended_in(&session("ses_chat"), generation);
+            assert!(engine.is_running(EnginePurpose::Interactive), "{name}");
+            change(&world.engines);
+            host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+            drive(&host, "the run", runs_now);
+            assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)), "{name}");
+            assert!(!only_run(&host).waited_for_engine, "{name}");
+        }
     }
 
     #[test]

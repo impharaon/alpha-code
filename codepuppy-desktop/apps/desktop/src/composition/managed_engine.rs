@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use codepuppy_account::{EndpointUrl, ModelAccess};
+use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner, SessionId,
 };
@@ -28,7 +28,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
@@ -129,7 +129,7 @@ const USER_WORKSPACE: &str = "code-puppy";
 const STANDALONE_CONFIG: &str = ".config/opencode";
 
 /// The credential file names the engine asks for (`codepuppy-secret-files.ts`): the platform's, and
-/// what stands before the id of a custom endpoint. A built-in provider has its own name.
+/// what stands before the id and the address of a custom endpoint. A built-in provider has its own name.
 const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
 const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 
@@ -332,13 +332,21 @@ struct Given {
 /// Tells the keys the user has for providers of their own from any others.
 fn told_apart(models: &ModelAccess) -> Sha256Digest {
     let mut keys = Sha256Hasher::new();
-    for (provider, key) in &models.provider_keys {
+    let known = models.provider_keys.iter().map(|(provider, key)| [provider.as_str(), "", key.expose_secret()]);
+    let services = models.service_keys.iter();
+    let services = services.map(|(at, key)| [at.provider.as_str(), at.address.as_str(), key.expose_secret()]);
+    for part in known.chain(services).flatten() {
         // Of equal length each, so that no two lists read the same.
-        for part in [provider.as_str(), key.expose_secret()] {
-            keys.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
-        }
+        keys.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
     }
     keys.finalize()
+}
+
+/// The name the engine looks up the key of a service the user added by: of the service and the address the key was
+/// given for (`customProviderSecretName`). An engine that has read another address finds none.
+fn service_credential(service: &ServiceAt) -> String {
+    let address = Sha256Digest::hash_bytes(service.address.as_bytes());
+    format!("{CUSTOM_PROVIDER_CREDENTIAL}{}@{address}", service.provider.as_str())
 }
 
 /// Where the one table of credentials an engine gets comes from. Neither owner of a part of it knows of
@@ -391,15 +399,18 @@ impl CredentialSources {
             Some(())
         };
         for (provider, key) in models.provider_keys {
-            match byok_adapter(provider.as_str()) {
-                Some(adapter) => add(adapter.key_env, key)?,
-                None => add(&format!("{CUSTOM_PROVIDER_CREDENTIAL}{}", provider.as_str()), key)?,
+            if let Some(adapter) = byok_adapter(provider.as_str()) {
+                add(adapter.key_env, key)?;
             }
+        }
+        for (service, key) in models.service_keys {
+            add(&service_credential(&service), key)?;
         }
         let mut platform = None;
         if let Some(access) = models.platform {
-            add(PLATFORM_CREDENTIAL, access.credential)?;
-            platform = Some(access.base_url);
+            platform = access.credential.is_some().then_some(access.base_url);
+            // An empty one says that it has ended: a call waits for the next one (`platform-credential-header.ts`).
+            add(PLATFORM_CREDENTIAL, access.credential.unwrap_or_else(|| Redacted::new(String::new())))?;
         }
         let table = CredentialsTable::new(entries).ok()?;
         let given = Given { platform, table: Some(table.digest()) };
@@ -1661,6 +1672,11 @@ impl ManagedEngineActivator {
         self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
     }
 
+    /// The engine that runs as `instance`.
+    fn known(&self, instance: EngineInstanceId) -> Option<Arc<KnownEngine>> {
+        lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))
+    }
+
     /// The installation a start of now uses.
     fn installed(&self) -> Result<&EngineInstall, StartFailure> {
         let install = &self.config.install;
@@ -1870,7 +1886,9 @@ impl ManagedEngineActivator {
             };
             login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled());
         }
-        let models = self.models_of(start.account_epoch)?;
+        let mut models = self.models_of(start.account_epoch)?;
+        // One that starts without a good credential is replaced once there is one.
+        models.platform.take_if(|platform| platform.credential.is_none());
         let provider_keys = told_apart(&models);
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
@@ -2085,8 +2103,9 @@ impl EngineLivePort for LiveConnection {
     }
 }
 
-/// Sends the prompts of the user, those that waited included, and knows by the time the engine has one whether the
-/// chat works outside the fence.
+/// Sends the prompts of the user, those that waited included, and what else brings a chat on, and knows by the time the
+/// engine has it whether the chat works outside the fence. An engine that took the place of another one was told
+/// nothing of that yet.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
@@ -2097,6 +2116,21 @@ impl WatchedPrompts {
         if let Some(session) = &submission.session_id {
             lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
         }
+    }
+}
+
+impl EngineControlPort for WatchedPrompts {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        if let EngineControl::Compact { session, tier: Some(tier) }
+        | EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request
+        {
+            lock(&self.known.sessions).prompted(session, tier.agent_name());
+        }
+        self.connection.control(request)
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        self.connection.settle_elicitation(reply)
     }
 }
 
@@ -2121,19 +2155,6 @@ impl PromptTransportPort for WatchedPrompts {
     }
 }
 
-impl EngineControlPort for WatchedPrompts {
-    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        if let EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request {
-            lock(&self.known.sessions).prompted(session, tier.agent_name());
-        }
-        self.connection.control(request)
-    }
-
-    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
-        self.connection.settle_elicitation(reply)
-    }
-}
-
 impl PromptReconcilePort for WatchedPrompts {
     fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
         self.connection.probe_admitted(session, message)
@@ -2145,6 +2166,17 @@ impl PromptReconcilePort for WatchedPrompts {
 
     fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
         self.connection.probe_command(submission, sent)
+    }
+}
+
+impl ManagedEngineActivator {
+    /// Has the containers of a run that crashed taken away while `engine` starts. Docker is not asked by an app that
+    /// has nothing in it.
+    fn clean_up_beside(&self, engine: &Arc<KnownEngine>) {
+        if self.desk.answers.get().is_some_and(SidecarAnswers::has_a_contained_connector) {
+            let engine = Arc::clone(engine);
+            thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
+        }
     }
 }
 
@@ -2179,6 +2211,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         // It asks its host while it starts already.
         let known = Arc::new(known);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
+        self.clean_up_beside(&known);
         let started = self.start_unless_cancelled(&spec, start);
         let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
             .inspect_err(|_| {
@@ -2268,6 +2301,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
         lock(&self.running).remove(&instance);
     }
 
+    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
+        Some(self.known(instance)?.running.get()?.0.heartbeats())
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        if let Some((process, _)) = self.known(instance).as_ref().and_then(|known| known.running.get()) {
+            process.give_up();
+        }
+    }
+
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *lock(&self.desk.watcher) = Some(watcher);
     }
@@ -2319,16 +2362,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
     /// endpoint it reads as it starts, and whom it works for: a sign-in restored under the epoch the
     /// engine was started in makes it another's. Its fence never gets narrower.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
-            return true;
-        };
+        let Some(engine) = self.known(instance) else { return true };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
         if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
             return false;
         }
         let same_keys = told_apart(&models) == engine.provider_keys;
-        match (&engine.endpoint, models.platform.map(|platform| platform.base_url)) {
+        let usable = models.platform.filter(|platform| platform.credential.is_some());
+        match (&engine.endpoint, usable.map(|platform| platform.base_url)) {
             // An expired credential is replaced once it was renewed; the turn that runs keeps it.
             (Some(_), None) => return same_keys,
             (started, now) if *started == now => {}
@@ -2371,7 +2413,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
+        self.known(instance).is_some_and(|engine| self.keeps_a_folder(&engine))
     }
 
     fn variable(&self, instance: EngineInstanceId, name: &str) -> Option<String> {
@@ -2407,8 +2449,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
+    use std::io::Read;
+
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome, ReloadReport};
+    use codepuppy_platform::{ManagedChild, ProcessSpec};
 
     use super::super::terminals::tests::sh;
     use super::*;
@@ -2515,6 +2560,47 @@ pub(crate) mod tests {
         let layout = resolve_data_layout(&layout).unwrap();
         let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
         LiveFence { inputs, opened: Mutex::default() }
+    }
+
+    /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys
+    /// a service has while it moves it takes the one of the address it read, and without that one none.
+    #[test]
+    fn the_engine_asks_for_the_key_of_the_address_it_has_read() {
+        let root = own_executable().unwrap().with_extension("key-names");
+        let service = |address: &str| ServiceAt {
+            provider: codepuppy_contracts::models::ProviderId::new("relay").unwrap(),
+            address: format!("https://{address}.example.com/v1"),
+        };
+        let asks = |read: &str, keyed: &[&str]| -> Option<String> {
+            let names: Vec<String> = keyed.iter().map(|address| service_credential(&service(address))).collect();
+            let input = serde_json::json!({
+                "root": root.to_str().unwrap(), "names": names, "document": { "v": 1, "providers": [
+                    { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": service(read).address, "models": ["m"] }
+                ] },
+            });
+            let imports = "import { mkdirSync, writeFileSync } from 'node:fs'\n\
+                import { basename, dirname } from 'node:path'\n\
+                import { buildCodePuppyModelConfig } from './host/main/codepuppy-models'\n\
+                import { customProviderTruthPath } from './host/main/custom-provider-truth'";
+            let main = "const path = customProviderTruthPath(root)\n\
+                mkdirSync(dirname(path), { recursive: true })\n\
+                writeFileSync(path, JSON.stringify(document) + '\\n')\n\
+                const credential = (file) => (names.includes(basename(file)) ? 'sk-some' : undefined)\n\
+                const { provider } = buildCodePuppyModelConfig(root, { credential })\n\
+                const key = provider.relay?.options.apiKey\n\
+                console.log(JSON.stringify(key ? basename(key.slice(0, -1)) : null))";
+            let script = format!("{imports}\nconst {{ root, names, document }} = {input}\n{main}");
+            let ext = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext");
+            let bun = ProcessSpec::new("/bin/sh", ext).arg("-c").arg("exec \"${BUN:-bun}\" -e \"$1\"").arg("sh");
+            let bun = bun.arg(&script).inherit_env(&["PATH", "TMPDIR", "BUN"]);
+            let mut printed = String::new();
+            ManagedChild::spawn(&bun).unwrap().take_stdout().unwrap().read_to_string(&mut printed).unwrap();
+            serde_json::from_str(&printed).unwrap()
+        };
+        assert_eq!(asks("a", &["a", "b"]), Some(service_credential(&service("a"))), "it has not moved yet");
+        assert_eq!(asks("b", &["a", "b"]), Some(service_credential(&service("b"))));
+        assert_eq!(asks("a", &["b"]), None, "an engine that read the address before gets no key of the new one");
+        sh("rm -r \"$1\"", &root);
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

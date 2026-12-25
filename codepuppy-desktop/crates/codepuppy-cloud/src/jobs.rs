@@ -279,6 +279,8 @@ pub(crate) struct Ledger {
     pub(crate) tries: BTreeMap<CloudJobId, Tries>,
     /// Runs of the current account that left the ledger in this process.
     recent: VecDeque<RunActivity>,
+    /// The jobs whose end was on record when the ledger was read.
+    ended_earlier: BTreeSet<CloudJobId>,
 }
 
 impl Ledger {
@@ -438,9 +440,10 @@ impl Eq for CloudJobService {}
 
 impl CloudJobService {
     fn of(document: PendingRunsDocument) -> Self {
+        let ended_earlier = document.due.iter().map(|due| due.job.clone()).collect();
         Self {
             shared: Arc::new(Shared {
-                ledger: Mutex::new(Ledger { document, ..Ledger::default() }),
+                ledger: Mutex::new(Ledger { document, ended_earlier, ..Ledger::default() }),
                 writer: Mutex::new(()),
                 video: Mutex::new(VideoCloudRecovery::new(TRANSCRIPTS)),
                 keywords: Mutex::new(ModerationKeywordStore::new()),
@@ -509,6 +512,12 @@ impl CloudJobService {
             ledger.recent.iter().filter(|run| run.epoch == epoch).cloned().chain(due).chain(running).collect();
         activity.sort_by_key(|run| std::cmp::Reverse(run.created_at));
         activity
+    }
+
+    /// Whether the end of `job` was known before the ledger was read: that it ended is no news, although its
+    /// files may still come.
+    pub fn ended_earlier(&self, job: &CloudJobId) -> bool {
+        self.ledger().ended_earlier.contains(job)
     }
 
     /// Applies a state change from the composition root.
@@ -744,6 +753,7 @@ impl CloudJobService {
         }
         if run.order.is_none() {
             let ended = RunActivity {
+                kind: status.kind.clone(),
                 failure: status.failure.clone(),
                 ended_at: Some(ctx.clock.now_utc()),
                 ..RunActivity::of(&run, RunPhase::Job(status.phase))
@@ -888,8 +898,7 @@ impl CloudJobService {
             ledger.asked.remove(job);
             let run = ledger.document.runs.remove(index);
             ledger.remember(&run, job, failure);
-            let due = |status: &JobStatus| DueRun::of(&run, status.phase, status.failure.clone(), ctx.clock.now_utc());
-            let due = status.and_then(due);
+            let due = status.and_then(|status| DueRun::of(&run, status, ctx.clock.now_utc()));
             ledger.document.due.extend(due);
             run
         };

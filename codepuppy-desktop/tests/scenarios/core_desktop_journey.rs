@@ -45,18 +45,18 @@ use codepuppy_preview::{
     ReadCheck,
 };
 use codepuppy_session::timeline::{
-    EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
-    PartPayload, TextPart, TimelineEvent,
+    EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageFacts,
+    MessageRole, PartPayload, TextPart, TimelineEvent,
 };
 use codepuppy_session::tool_display::{
-    ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding, TrustedBindingSet,
+    CallFacts, ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding, TrustedBindingSet,
 };
 use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetchState};
 use codepuppy_storage::PolicyDocument;
-use codepuppy_ui::components::Markdown;
+use codepuppy_ui::components::{AttachmentChip, Markdown, QuestionBubble, StepDetail, TurnStep};
 use codepuppy_ui::host::Runtime;
-use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, approval_part_key};
-use feature_conversation::{COMPOSER, TimelineScroll};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
+use feature_conversation::{ATTACHED_FILES, COMPOSER};
 use feature_workspace::{ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, UnifiedDiffHunkView};
 use fixtures::*;
 use support::*;
@@ -78,26 +78,29 @@ fn digest(byte: u8) -> Sha256Digest {
     Sha256Digest::from_bytes([byte; 32])
 }
 
-/// The badge text a page node shows under `key`.
-fn badge(page: &Node, key: &str) -> Option<String> {
-    match page.find(key)? {
-        Node::Badge { label: ChoiceLabel::Message(message), .. } => Some((*message).to_owned()),
-        Node::Badge { label: ChoiceLabel::Text(text), .. } => Some(text.clone()),
+/// What the questions and answers on `page` read, from the top to the bottom.
+fn said(page: &Node) -> Vec<&str> {
+    if let Ok(question) = <&QuestionBubble>::try_from(page) {
+        return vec![&question.text];
+    }
+    if let Ok(answer) = <&Markdown>::try_from(page) {
+        return vec![&answer.text];
+    }
+    page.children().iter().flat_map(said).collect()
+}
+
+/// The line of the tool call `part` on `page`.
+fn step<'a>(page: &'a Node, part: &str) -> &'a TurnStep {
+    page.component::<TurnStep>(&format!("conversation/item-{part}")).unwrap()
+}
+
+/// Whose `step` says its tool is.
+fn origin(step: &TurnStep) -> &str {
+    let origin = step.detail.iter().find_map(|detail| match detail {
+        StepDetail::Origin(ChoiceLabel::Text(origin)) => Some(origin.split(" · ").next().unwrap()),
         _ => None,
-    }
-}
-
-/// What the body or title of a timeline row reads. An answer is Markdown.
-fn said<'a>(page: &'a Node, row: &str) -> Option<&'a str> {
-    match page.find(&format!("{row}:body")) {
-        Some(Node::Text { text, .. }) => Some(text),
-        other => <&Markdown>::try_from(other?).ok().map(|answer| answer.text.as_str()),
-    }
-}
-
-/// The slot of the first timeline row whose body or title reads `text`.
-fn row_with(page: &Node, text: &str) -> Option<String> {
-    (0..24).map(|slot| format!("conversation/item-{slot:02}")).find(|row| said(page, row) == Some(text))
+    });
+    origin.unwrap()
 }
 
 fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary: &str) -> ReportedToolCall {
@@ -110,6 +113,7 @@ fn tool_report(origin: ToolOrigin, claimed: ToolAuthority, title: &str, summary:
         status: ToolCallStatus::Running,
         title: title.to_owned(),
         summary: summary.to_owned(),
+        facts: CallFacts::default(),
     }
 }
 
@@ -257,9 +261,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         .unwrap();
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    assert_eq!(badge(&page, "conversation/chip-0").as_deref(), Some("会议.mp4"));
-    assert_eq!(badge(&page, "conversation/chip-0:status").as_deref(), Some(Message::ConversationTranscriptReady.key()));
-    assert!(element(&rt, "conversation/chip-0").is_some(), "the chip is drawn");
+    let chip_key = format!("{ATTACHED_FILES}#0");
+    let chip = page.component::<AttachmentChip>(&chip_key).unwrap();
+    assert_eq!((chip.name.as_str(), &chip.detail), ("会议.mp4", &Some(Message::ConversationTranscriptReady.into())));
+    assert!(element(&rt, &chip_key).is_some(), "the chip is drawn");
 
     press(&mut rt, COMPOSER);
     type_text(&mut rt, PROMPT);
@@ -338,8 +343,8 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     );
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    assert!(row_with(&page, "需求一：导出报表").is_some(), "the streamed text is one growing row");
-    assert!(element(&rt, "conversation/streaming").is_some());
+    assert_eq!(said(&page), ["需求一：导出报表"], "the streamed text is one growing answer");
+    assert!(element(&rt, "conversation/stop").is_some());
 
     // AC-09 / ADR-041 / #587: a verified first-party tool keeps its badge and summary; a third
     // party claiming the same authority with an unverified digest is drawn metadata-only.
@@ -382,25 +387,16 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     );
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    let verified = (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text, .. }) if text == "云端搜索"))
-        .unwrap();
-    assert_eq!(badge(&page, &format!("{verified}:provenance")).as_deref(), Some(Message::ToolProvenanceCloud.key()));
-    assert!(
-        matches!(page.find(&format!("{verified}:detail")), Some(Node::Text { text, .. }) if text == "关键词：季度营收")
-    );
-    let spoofed = (0..24)
-        .map(|slot| format!("conversation/item-{slot:02}"))
-        .find(|row| matches!(page.find(&format!("{row}:body")), Some(Node::Text { text, .. }) if text == "冒充的搜索"))
-        .unwrap();
-    assert_eq!(
-        badge(&page, &format!("{spoofed}:provenance")).as_deref(),
-        Some(Message::ToolProvenanceThirdParty.key())
-    );
-    assert!(page.find(&format!("{spoofed}:detail")).is_none(), "a downgraded card shows no call content");
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    let verified = step(&page, "prt_tool_cloud");
+    assert_eq!(origin(verified), catalog.text(Message::StepFromCloud));
+    assert_eq!(verified.object.as_deref(), Some("关键词：季度营收"));
+    let spoofed = step(&page, "prt_tool_spoof");
+    assert_eq!(origin(spoofed), catalog.text(Message::StepFromThirdParty));
+    assert_eq!(spoofed.object.as_deref(), Some("web_search"), "it is called what the engine calls it");
+    assert!(!format!("{page:?}").contains("hunter2"), "a downgraded call shows nothing of what it was given");
     let rendered: String = rendered(&rt).iter().filter_map(|drawn| drawn.text.clone()).collect();
-    assert!(!rendered.contains("hunter2"), "nothing of a downgraded call is drawn");
+    assert!(rendered.contains("关键词：季度营收") && !rendered.contains("hunter2"), "{rendered}");
 
     // AC-08 / #1478: an approval bar that blocks nothing. Tabs switch, the timeline stays, the
     // composer takes text, and only then is it answered.
@@ -413,7 +409,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     press(&mut rt, "nav/workspace");
     assert!(host_of(&rt).shows(window, Surface::Workspace), "the rail opens beside the chat");
     assert!(element(&rt, "conversation/approval").is_some(), "the request is still waiting");
-    assert!(row_with(&host_of(&rt).page(window).unwrap(), "需求一：导出报表").is_some());
+    assert!(said(&host_of(&rt).page(window).unwrap()).contains(&"需求一：导出报表"));
     press(&mut rt, COMPOSER);
     type_text(&mut rt, "先写一点");
     assert_eq!(host_of(&rt).draft(window), "先写一点");
@@ -508,6 +504,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
                 id: user_message.clone(),
                 role: MessageRole::User,
                 turn_id: Some(turn.clone()),
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart {
                     id: id(PartId::new("prt_user")),
                     payload: PartPayload::Text(TextPart { text: PROMPT.to_owned() }),
@@ -517,6 +514,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
                 id: answer.clone(),
                 role: MessageRole::Assistant,
                 turn_id: Some(turn.clone()),
+                facts: MessageFacts::default(),
                 parts: vec![HistoryPart {
                     id: text_part.clone(),
                     payload: PartPayload::Text(TextPart { text: String::from("需求一：导出报表") }),
@@ -537,53 +535,59 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert_eq!(host_of(&rt).session_snapshot().timelines[&session].status(), &ExecutionStatus::Idle);
     refresh(&mut rt);
     let page = host_of(&rt).page(window).unwrap();
-    assert_eq!(
-        (0..24).filter(|slot| {
-            matches!(page.find(&format!("conversation/item-{slot:02}:body")), Some(Node::Text { text, .. }) if text == PROMPT)
-        }).count(),
-        1,
-        "the admitted prompt is shown once"
-    );
+    assert_eq!(said(&page), [PROMPT, "需求一：导出报表"], "the admitted prompt is shown once");
 
-    // A long answer: more rows than the timeline shows. The user scrolls back, switches to the
-    // settings page and returns to the same place, then goes back to the newest message.
+    // A long chat: more turns than the page has. The user scrolls back, switches to the settings page
+    // and returns to the same place, then goes back to the newest message.
     let mut seq = 9;
-    for reply in 0..30 {
-        let message = id(MessageId::new(format!("msg_long_{reply:02}")));
-        for event in [
-            TimelineEvent::MessageStarted { message_id: message.clone(), role: MessageRole::Assistant, turn_id: None },
-            TimelineEvent::TextDelta {
-                message_id: message,
-                part_id: id(PartId::new(format!("prt_long_{reply:02}"))),
-                delta: format!("第{reply:02}条"),
-            },
+    for number in 0..60 {
+        for (role, name, text) in [
+            (MessageRole::User, "asked", format!("第{number:02}问")),
+            (MessageRole::Assistant, "answered", format!("第{number:02}条")),
         ] {
-            seq += 1;
-            host_of(&rt).session_live_event(session.clone(), live(seq, event));
+            let message = id(MessageId::new(format!("msg_{name}_{number:02}")));
+            for event in [
+                TimelineEvent::MessageStarted { message_id: message.clone(), role, turn_id: None },
+                TimelineEvent::TextDelta {
+                    message_id: message,
+                    part_id: id(PartId::new(format!("prt_{name}_{number:02}"))),
+                    delta: text,
+                },
+            ] {
+                seq += 1;
+                host_of(&rt).session_live_event(session.clone(), live(seq, event));
+            }
         }
     }
     refresh(&mut rt);
-    let newest = |rt: &Runtime<codepuppy_desktop::WindowShell>| row_with(&host_of(rt).page(window).unwrap(), "第29条");
-    assert!(newest(&rt).is_some(), "the timeline follows the newest message");
-    assert!(element(&rt, "conversation/history").is_some(), "a history longer than the view can be scrolled");
-    press(&mut rt, "conversation/history-older");
+    let newest = |rt: &Runtime<codepuppy_desktop::WindowShell>| {
+        said(&host_of(rt).page(window).unwrap()).last().copied() == Some("第59条")
+    };
+    let next = |rt: &mut Runtime<codepuppy_desktop::WindowShell>| {
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    };
+    assert!(newest(&rt), "the page follows the newest message");
+    let [left, top, width, height] = element(&rt, "conversation/root:log").unwrap().rect;
+    for turned in 0.. {
+        assert!(turned < 200, "scrolling back leaves the newest message");
+        rt.wheel(left + width / 2.0, top + height / 2.0, 240.0);
+        next(&mut rt);
+        if !newest(&rt) {
+            break;
+        }
+    }
     let scrolled = host_of(&rt).page(window).unwrap();
-    assert!(row_with(&scrolled, "第29条").is_none(), "scrolling back leaves the newest message");
-    let first_shown = (0..24).find_map(|slot| said(&scrolled, &format!("conversation/item-{slot:02}"))).unwrap();
     host_of(&rt).set_surface(window, Surface::Settings);
-    refresh(&mut rt);
+    next(&mut rt);
+    assert!(element(&rt, "conversation/root:log").is_none());
     host_of(&rt).set_surface(window, Surface::Conversation);
-    refresh(&mut rt);
+    next(&mut rt);
     let back = host_of(&rt).page(window).unwrap();
-    assert_eq!(
-        said(&back, "conversation/item-00"),
-        Some(first_shown),
-        "the place in the history outlives the page switch"
-    );
-    assert!(row_with(&back, "第29条").is_none());
-    host_of(&rt).scroll_conversation(window, TimelineScroll::Latest).unwrap();
-    refresh(&mut rt);
-    assert!(newest(&rt).is_some(), "back to the newest message");
+    assert_eq!(said(&back), said(&scrolled), "the place in the history outlives the page switch");
+    press(&mut rt, "conversation/root:log:jump");
+    assert!(newest(&rt), "back to the newest message");
 
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);

@@ -2,7 +2,7 @@
 // candidate chooses the build once, by the argument of the builder; everything after that only says what it finds. No setting, no
 // variable of an environment and no second attempt chooses again.
 import { join } from "node:path"
-import { ENGINE_FILES, RUST_SDK, RUST_SDK_MODULE } from "./candidate"
+import { ENGINE_FILES, RUST_SDK, RUST_SDK_MODULE, WATCHER_MODULE } from "./candidate"
 import { NODE_VERSION } from "./node-runtime"
 import type { RuntimeManifest } from "./sbom"
 
@@ -16,6 +16,8 @@ export const SHIPPED: BuildId = "native267"
 export const ENGINE_VERSION = "2.6.7"
 /** Where the engine says which build it is, for whoever asks the process that runs it. */
 export const BUILD_MARK = "codepuppy.engine.build"
+/** Where `build-engine.ts` writes which files of the engine it repaired (`RepairedFile`), beside the engine. */
+export const REPAIRED_FILES = "repaired.json"
 
 export interface SourceTree {
   /** The version of `packages/core`. */
@@ -85,7 +87,7 @@ export function turnProblems(bodies: readonly string[], told: Told): string[] {
 /** Why `manifest` is none that says which build an engine is. */
 export function manifestProblems(manifest: Partial<RuntimeManifest> | null | undefined): string[] {
   if (manifest?.schemaVersion !== 2) return [`the runtime manifest has the version ${manifest?.schemaVersion}, and only version 2 names its build`]
-  const { buildId, sdkMode, version, node, engine, files, components } = manifest
+  const { buildId, sdkMode, version, node, engine, files, repaired, components } = manifest
   if (!buildId || !(buildId in BUILDS)) return [`the runtime manifest names the build ${buildId}`]
   return [
     ...(sdkMode === BUILDS[buildId] ? [] : [`the runtime manifest says that ${buildId} asks models through ${sdkMode}`]),
@@ -95,6 +97,7 @@ export function manifestProblems(manifest: Partial<RuntimeManifest> | null | und
     ...(components?.length ? [] : ["the runtime manifest does not say what the services beside the engine are made of"]),
     // Said by the files too, so a build without its module is known before it runs.
     ...((files ?? []).filter((file) => RUST_SDK.test(file.path)).map((file) => file.path).join() === (BUILDS[buildId] === "rust" ? RUST_SDK_MODULE : "") ? [] : [`the files of ${buildId} ${BUILDS[buildId] === "rust" ? "lack" : "hold"} the module of the Rust AI SDK`]),
+    ...((files ?? []).some((file) => file.path === WATCHER_MODULE && !repaired?.some((own) => own.path === file.path && "sha256" in file && own.sha256 === file.sha256)) ? [`the file watcher of ${buildId} is not the one we built, and another ends the engine when files change`] : []),
   ]
 }
 

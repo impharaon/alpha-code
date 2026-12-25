@@ -25,7 +25,7 @@ use codepuppy_account::AuthState;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
@@ -44,7 +44,7 @@ use codepuppy_workspace::{
 };
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
+use feature_conversation::FeatureAction as ConversationAction;
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{CustomProviderField, FeatureAction as ModelsAction, PickerAction};
 use feature_settings::FeatureAction as SettingsAction;
@@ -185,6 +185,17 @@ fn clear_of(host: &DesktopHost, window: WindowId, level: ClearLevel) -> ClearPha
 /// Presses for a data clear in `window` and stops it as it begins to remove. It goes on once what this
 /// returns was told.
 fn hold_the_wipe(host: &DesktopHost, window: WindowId, terminals: &Terminals) -> Sender<()> {
+    hold_the_wipe_behind(host, window, terminals, || {})
+}
+
+/// The same with `meanwhile`, which is done while the clear still ends what runs.
+fn hold_the_wipe_behind(
+    host: &DesktopHost,
+    window: WindowId,
+    terminals: &Terminals,
+    meanwhile: impl FnOnce(),
+) -> Sender<()> {
+    let mut meanwhile = Some(meanwhile);
     let (mut tell, told) = channel();
     *terminals.told.lock().unwrap() = Some(told);
     let before = terminals.looks.load(Ordering::SeqCst);
@@ -195,6 +206,7 @@ fn hold_the_wipe(host: &DesktopHost, window: WindowId, terminals: &Terminals) ->
         if matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
             break;
         }
+        meanwhile.take().into_iter().for_each(|meanwhile| meanwhile());
         let (next, told) = channel();
         *terminals.told.lock().unwrap() = Some(told);
         tell.send(()).unwrap();
@@ -727,7 +739,6 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!(host.draft(other), "");
     act(ConversationAction::EditDraft(String::from("typed meanwhile")));
     act(ConversationAction::SelectTier(PermissionTier::ReadOnly));
-    type_into(&host, other, ATTACHMENT_INPUT, "/a path");
     attach("after.md");
     let model = model_key(ModelSource::Byok, BYOK, "deepseek-reasoner");
     host.models_action(other, ModelsAction::Select(model.clone())).unwrap();
@@ -742,7 +753,6 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!((draft.text.as_str(), names), ("typed before\n\ntyped meanwhile", vec!["before.md", "after.md"]));
     assert_eq!(kept.tier(&key), Some(PermissionTier::ReadOnly));
     assert_eq!(kept.picked_models.get(&key).map(|pick| &pick.model), Some(&model));
-    assert!(format!("{:?}", host.page(other).unwrap()).contains("/a path"));
 }
 
 /// A window that went to another folder while the clear began to remove stays there when nothing goes. What it
@@ -760,7 +770,6 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let act = |action| host.conversation_action(other, action).unwrap();
     host.open_chat_session(other, Some(session.clone())).unwrap();
     act(ConversationAction::EditDraft(String::from("of one")));
-    type_into(&host, other, ATTACHMENT_INPUT, "/of one");
     let notes = outside.folder.path.join("one/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
@@ -770,16 +779,14 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let wipe = hold_the_wipe(&host, window, &terminals);
     go_to_folder(&host, &outside, other, "two");
     act(ConversationAction::EditDraft(String::from("of two")));
-    type_into(&host, other, ATTACHMENT_INPUT, "/of two");
     terminals.left.store(1, Ordering::SeqCst);
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
     let chat = host.chat(other).unwrap();
     assert!(chat.directory.as_str().ends_with("/two"));
-    assert_eq!((chat.session, host.draft(other).as_str()), (None, "of two"));
-    let page = format!("{:?}", host.page(other).unwrap());
-    assert!(page.contains("/of two") && !page.contains("/of one"), "what was typed since is not written over");
+    let kept = (chat.session, host.draft(other));
+    assert_eq!(kept, (None, String::from("of two")), "what was typed since is not written over");
 
     go_to_folder(&host, &outside, other, "one");
     host.open_chat_session(other, Some(session)).unwrap();
@@ -812,6 +819,8 @@ fn goes_with_the_clear(
             load.is_held || load.held() == 0
         });
     }
+    // A page that shows the models asks an engine for them again once the clear is over, and what that says is kept.
+    let starts = outside.engine.hold_starts();
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{name}: {:?}", host.clear_phase());
@@ -827,7 +836,7 @@ fn goes_with_the_clear(
         }
         _ => assert!(is_empty(&root) && text.is_empty(), "{name}: {left:?}"),
     }
-    // A page that shows the models asks an engine for them again once the clear is over.
+    starts.release(usize::MAX);
     poll_until(&host, "the engine that was asked for", |host| {
         !host.resource_states(ResourceKind::Engine).contains(&RuntimeState::Starting)
     });
@@ -896,28 +905,55 @@ fn the_last_folder_opened_while_a_clear_removes_goes_with_it() {
     );
 }
 
-#[test]
-fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
-    let fields = [
+/// `window` adds a service of its own on the models page.
+fn save_an_endpoint(host: &DesktopHost, window: WindowId) {
+    host.set_surface(window, Surface::Models);
+    host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+    for (field, text) in [
         (CustomProviderField::Id, "acme"),
         (CustomProviderField::Name, "Acme"),
         (CustomProviderField::BaseUrl, "https://api.acme.test/v1"),
         (CustomProviderField::Model, "acme-large"),
-    ];
-    goes_with_the_clear(
-        "endpoint",
-        "host",
-        |_, _| {},
-        |host, window| {
-            host.set_surface(window, Surface::Models);
-            host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
-            for (field, text) in fields {
-                type_into(host, window, field.key(), text);
-            }
-            host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
-        },
-        |host| host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty()),
-    );
+    ] {
+        type_into(host, window, field.key(), text);
+    }
+    host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
+}
+
+fn has_an_endpoint(host: &DesktopHost) -> bool {
+    host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty())
+}
+
+#[test]
+fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
+    goes_with_the_clear("endpoint", "host", |_, _| {}, save_an_endpoint, has_an_endpoint);
+}
+
+/// An engine that is to register the models of an endpoint starts on the data root. While a clear runs nobody
+/// starts one; when the clear could not remove anything it starts behind it.
+#[test]
+fn an_endpoint_saved_while_a_clear_fails_is_registered_behind_it() {
+    let root = TempRoot::new("clear-endpoint-stays", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(&[("deepseek", "deepseek-chat")]);
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Models);
+    // The page has what it asks an engine for by itself.
+    poll_until(&host, "the models", |host| host.models_snapshot().engine.facts != EngineModelFacts::NotReady);
+    let before = outside.engine.start_count();
+    let wipe = hold_the_wipe_behind(&host, window, &terminals, || {
+        save_an_endpoint(&host, other);
+        // Only the step of the clear is still to come.
+        poll_until(&host, "the endpoint", |host| has_an_endpoint(host) && host.pending_background_jobs() == 1);
+    });
+    assert_eq!(outside.engine.start_count(), before, "an engine started meanwhile");
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+    poll_until(&host, "the engine that registers it", |_| outside.engine.start_count() == before + 1);
+    assert!(has_an_endpoint(&host));
 }
 
 /// The Production host of `root` with a window on the settings, and what the pages of the wallet stored with the

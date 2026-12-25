@@ -634,6 +634,7 @@ fn following_reads_each_end_by_the_original_ids_and_sends_nothing_again() {
         (TurnOutcome::Failed, RunPhase::Failed { reason: RunFailureReason::TurnFailed }),
         (TurnOutcome::BlockedByModeration, RunPhase::Failed { reason: RunFailureReason::BlockedByModeration }),
         (TurnOutcome::Cancelled, RunPhase::Cancelled),
+        (TurnOutcome::CutOff, RunPhase::Failed { reason: RunFailureReason::EngineGone }),
     ] {
         let harness = Harness::at(START);
         let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));

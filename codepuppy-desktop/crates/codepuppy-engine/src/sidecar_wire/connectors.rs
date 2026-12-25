@@ -76,26 +76,19 @@ pub enum ConnectorLaunchRequest {
     /// The launchers of the start command, once every file of them was found to be what was packed.
     ResolveAssets,
     /// The programs of the user the installed package says it needs.
-    RuntimeDependencies {
-        identity: LaunchIdentity,
-    },
+    RuntimeDependencies { identity: LaunchIdentity },
     /// A way out of the fence whose connections are told apart from every other's.
-    BeginEgress {
-        identity: LaunchIdentity,
-    },
+    BeginEgress { identity: LaunchIdentity },
     /// Where the application listens now that the connector talks to.
-    AppEndpoints {
-        identity: LaunchIdentity,
-        app: ConnectorApp,
-    },
+    AppEndpoints { identity: LaunchIdentity, app: ConnectorApp },
     ContainerStart {
         identity: LaunchIdentity,
         start: ContainerStart,
+        /// Somebody waits for it: a use in a chat, or the user's own test. The engine makes others by itself.
+        asked: bool,
     },
     /// Leave for one start of the computer-use connector to call the host that operates the windows.
-    CuaHostGrant {
-        identity: LaunchIdentity,
-    },
+    CuaHostGrant { identity: LaunchIdentity },
 }
 
 impl ConnectorLaunchRequest {

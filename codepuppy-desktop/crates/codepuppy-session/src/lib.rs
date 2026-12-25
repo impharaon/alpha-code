@@ -321,9 +321,11 @@ impl Snapshot {
     /// the chat's last user message. A new chat is [`PermissionTier::Auto`]. `None` for a session whose
     /// last message this host does not know: it goes on as the engine has it until a tier is chosen.
     pub fn tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        if let Some(chosen) = self.chosen_tiers.get(key) {
-            return Some(*chosen);
-        }
+        self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
+    }
+
+    /// The permission tier the last prompt of `key` went out in, whatever was chosen for the next one since.
+    pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
         if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
             return Some(PermissionTier::from_agent_name(Some(agent)));
         }

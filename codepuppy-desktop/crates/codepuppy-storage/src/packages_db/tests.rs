@@ -2,12 +2,63 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 
-use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId};
+use codepuppy_account::{
+    AccessToken, AccountIdentity, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialTable, Edition,
+    PlatformPurposeScope, Ports as AccountPorts, SealError, TokenPurpose,
+};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, EngineGeneration, HostCodeAttemptId};
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
 
 use super::*;
+use crate::CredentialFileStore;
 use crate::test_support::{Counting, Root, root};
+
+/// A reversible test stand-in for the key store, tagged by key id so sealers with different keys
+/// cannot open each other's envelopes.
+struct TaggedSealer {
+    mask: u8,
+    unavailable: AtomicBool,
+}
+
+impl TaggedSealer {
+    fn new(mask: u8) -> Arc<Self> {
+        Arc::new(Self { mask, unavailable: AtomicBool::new(false) })
+    }
+
+    fn set_unavailable(&self, unavailable: bool) {
+        self.unavailable.store(unavailable, Ordering::SeqCst);
+    }
+}
+
+impl CredentialSealer for TaggedSealer {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(SealError::Unavailable);
+        }
+        let mut out = Vec::with_capacity(1 + plaintext.len());
+        out.push(self.mask);
+        out.extend(plaintext.iter().map(|byte| byte ^ self.mask));
+        Ok(out)
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(SealError::Unavailable);
+        }
+        let (&tag, body) = sealed.split_first().ok_or(SealError::Unreadable)?;
+        if tag != self.mask {
+            return Err(SealError::Unreadable);
+        }
+        Ok(body.iter().map(|byte| byte ^ self.mask).collect())
+    }
+}
+
+fn test_sealer() -> Arc<dyn CredentialSealer> {
+    TaggedSealer::new(0xA5)
+}
 
 const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
 
@@ -59,13 +110,13 @@ fn key(id: &str, scope: &LedgerScope) -> PackageKey {
 
 fn open(name: &str) -> (Root, ResolvedDataLayout, Arc<Counting>, PackagesDb) {
     let (root, layout, hardening) = root(name);
-    let db = PackagesDb::open(&layout, hardening.clone()).unwrap();
+    let db = PackagesDb::open_with_sealer(&layout, hardening.clone(), test_sealer()).unwrap();
     db.recover_incomplete_transactions(AT).unwrap();
     (root, layout, hardening, db)
 }
 
 fn reopen(layout: &ResolvedDataLayout, hardening: &Arc<Counting>) -> PackagesDb {
-    PackagesDb::open(layout, hardening.clone()).unwrap()
+    PackagesDb::open_with_sealer(layout, hardening.clone(), test_sealer()).unwrap()
 }
 
 fn tx_state(db: &PackagesDb, tx: &TxId) -> String {
@@ -454,18 +505,38 @@ fn config(options: &[(&str, &str)], secrets: &[(&str, &str)]) -> PackageConfig {
 /// The rows of a table of two texts.
 type Rows = Vec<(String, String)>;
 
-/// What the ledger holds of the one package's options and credentials, with the text of each credential.
+/// What the ledger holds of the packages' options and credentials, opening each credential through
+/// the ledger's sealer and verifying no raw file holds plaintext.
 fn saved(db: &PackagesDb) -> (Rows, Rows) {
-    db.with_connection(|connection| {
-        let rows = |sql: &str| -> Vec<(String, String)> {
-            let mut statement = connection.prepare(sql).unwrap();
-            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-            rows.collect::<Result<_, _>>().unwrap()
-        };
-        let secrets = rows("SELECT secret_id, credential_path FROM package_secrets ORDER BY secret_id");
-        let read = |(id, path)| (id, std::fs::read_to_string::<String>(path).unwrap());
-        (rows("SELECT key, value_json FROM package_options ORDER BY key"), secrets.into_iter().map(read).collect())
-    })
+    let (options, secret_rows) = db.with_connection(|connection| {
+        let mut opt_stmt = connection.prepare("SELECT key, value_json FROM package_options ORDER BY key").unwrap();
+        let options: Rows =
+            opt_stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        let mut sec_stmt = connection
+            .prepare(
+                "SELECT p.package_id, p.scope, p.scope_key, s.secret_id, s.credential_path
+                 FROM package_secrets s JOIN packages p ON p.pkg = s.pkg ORDER BY s.secret_id",
+            )
+            .unwrap();
+        type SecRow = (String, String, String, String, String);
+        let secret_rows: Vec<SecRow> = sec_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (options, secret_rows)
+    });
+    let secrets = secret_rows
+        .into_iter()
+        .map(|(pkg_id, scope, scope_key, secret_id, path)| {
+            let pkg_key =
+                PackageKey { id: PackageId::new(pkg_id).unwrap(), scope: install_scope(&scope, scope_key).unwrap() };
+            let raw = std::fs::read(&path).unwrap();
+            let opened = db.open_secret(&pkg_key, &secret_id, &raw).unwrap();
+            (secret_id, opened.expose_secret().clone())
+        })
+        .collect();
+    (options, secrets)
 }
 
 /// The credential files below the store, whether a row names them or not.
@@ -868,4 +939,235 @@ fn timestamps_use_the_published_store_text_form() {
     for bad in ["", "2025-12-21", "2025-13-01T00:00:00.000Z", "2025-02-30T00:00:00.000Z", "2025-12-21T00:00:00Z"] {
         assert_eq!(parse_iso_utc(bad), None, "{bad}");
     }
+}
+
+/// Every regular file below `dir`, recursively.
+fn all_files_below(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_saved_package_secret_never_appears_in_plaintext_anywhere_below_the_data_root() {
+    const SECRET: &str = "FAKE-custody-secret-9481";
+    let (root, layout, hardening, db) = open("db-secret-sealed");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    let committed =
+        db.save_package_config(&alpha, &config(&[("region", r#""eu""#)], &[("token", SECRET)]), AT).unwrap();
+    let tx_debug = format!("{committed:?}");
+    db.finish(committed, AT).unwrap();
+
+    let files = all_files_below(&root.0);
+    assert!(!files.is_empty(), "the data root holds stored files");
+    for path in &files {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            !bytes.windows(SECRET.len()).any(|window| window == SECRET.as_bytes()),
+            "plaintext secret leaked into {}",
+            path.display()
+        );
+    }
+    assert!(!tx_debug.contains(SECRET));
+    assert!(!format!("{db:?}").contains(SECRET));
+    let db_debug_after = format!("{:?}", saved(&db));
+    assert!(db_debug_after.contains(SECRET), "open_secret recovers the exact value");
+    // After a restart, the sealed credential still opens to the exact value.
+    drop(db);
+    let reopened = reopen(&layout, &hardening);
+    reopened.recover_incomplete_transactions(AT).unwrap();
+    let (_, secrets) = saved(&reopened);
+    assert_eq!(secrets, vec![(String::from("token"), String::from(SECRET))]);
+}
+
+#[test]
+fn sealing_failure_writes_nothing_unsealed_and_keeps_the_earlier_valid_setting() {
+    const FIRST: &str = "FAKE-valid-first-1111";
+    const SECOND: &str = "FAKE-failed-second-2222";
+    let (root, layout, hardening) = root("db-seal-fail");
+    let sealer = TaggedSealer::new(0x5A);
+    let db = PackagesDb::open_with_sealer(&layout, hardening.clone(), sealer.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+
+    let first = db.save_package_config(&alpha, &config(&[("limit", "3")], &[("token", FIRST)]), AT).unwrap();
+    db.finish(first, AT).unwrap();
+    assert_eq!(credential_files(&layout), 1);
+
+    // Key store becomes unavailable while saving a new key: refused cleanly, nothing unsealed written,
+    // earlier valid setting remains intact.
+    sealer.set_unavailable(true);
+    let err = db.save_package_config(&alpha, &config(&[("limit", "9")], &[("token", SECOND)]), AT).unwrap_err();
+    assert_eq!(err, PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable));
+    assert!(!format!("{err} {err:?}").contains(SECOND));
+    assert_eq!(credential_files(&layout), 1, "no half-written secret file left behind");
+    for path in all_files_below(&root.0) {
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.windows(FIRST.len()).any(|w| w == FIRST.as_bytes()), "{}", path.display());
+        assert!(!bytes.windows(SECOND.len()).any(|w| w == SECOND.as_bytes()), "{}", path.display());
+    }
+    sealer.set_unavailable(false);
+    assert_eq!(
+        saved(&db),
+        (vec![(String::from("limit"), String::from("3"))], vec![(String::from("token"), String::from(FIRST))])
+    );
+
+    // Opening without a sealer (PackagesDb::open -> UnavailableSealer) refuses secret writes too.
+    drop(db);
+    let no_sealer = PackagesDb::open(&layout, hardening).unwrap();
+    no_sealer.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(
+        no_sealer.save_package_config(&alpha, &config(&[], &[("token", SECOND)]), AT),
+        Err(PackagesDbError::Storage(StorageFailure::KeyStoreUnavailable))
+    );
+    assert_eq!(credential_files(&layout), 1);
+}
+
+#[test]
+fn purposes_packages_scopes_and_entries_cannot_open_each_others_sealed_values() {
+    let (_root, layout, hardening) = root("db-purpose-separation");
+    let shared_sealer = TaggedSealer::new(0x3C);
+    let db = PackagesDb::open_with_sealer(&layout, hardening.clone(), shared_sealer.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+
+    let proj_a = LedgerScope::Project {
+        project: ProjectId::new("project-a").unwrap(),
+        path: CanonicalDirectory::new("/Users/a/proj-a").unwrap(),
+    };
+    let proj_b = LedgerScope::Project {
+        project: ProjectId::new("project-b").unwrap(),
+        path: CanonicalDirectory::new("/Users/a/proj-b").unwrap(),
+    };
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    installed(&db, "pkg.beta", &LedgerScope::Global);
+    installed(&db, "pkg.alpha", &proj_a);
+    installed(&db, "pkg.alpha", &proj_b);
+
+    let alpha_global = key("pkg.alpha", &LedgerScope::Global);
+    let beta_global = key("pkg.beta", &LedgerScope::Global);
+    let alpha_proj_a = key("pkg.alpha", &proj_a);
+    let alpha_proj_b = key("pkg.alpha", &proj_b);
+
+    // Save secrets for alpha (global) with two entries, and for alpha (proj_a).
+    let committed = db
+        .save_package_config(
+            &alpha_global,
+            &config(&[], &[("entry_a", "FAKE-alpha-a"), ("entry_b", "FAKE-alpha-b")]),
+            AT,
+        )
+        .unwrap();
+    db.finish(committed, AT).unwrap();
+    let committed = db.save_package_config(&alpha_proj_a, &config(&[], &[("entry_a", "FAKE-proj-a")]), AT).unwrap();
+    db.finish(committed, AT).unwrap();
+
+    let raw_for = |pkg: &PackageKey, secret_id: &str| -> Vec<u8> {
+        let (scope, scope_key) = scope_columns(&pkg.scope);
+        let path: String = db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT s.credential_path FROM package_secrets s JOIN packages p ON p.pkg = s.pkg
+                 WHERE p.package_id = ?1 AND p.scope = ?2 AND p.scope_key = ?3 AND s.secret_id = ?4",
+                params![pkg.id.as_str(), scope, scope_key, secret_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        std::fs::read(path).unwrap()
+    };
+
+    let alpha_entry_a = raw_for(&alpha_global, "entry_a");
+    let alpha_entry_b = raw_for(&alpha_global, "entry_b");
+    let proj_a_entry_a = raw_for(&alpha_proj_a, "entry_a");
+
+    // Valid opens succeed.
+    assert_eq!(db.open_secret(&alpha_global, "entry_a", &alpha_entry_a).unwrap().expose_secret(), "FAKE-alpha-a");
+    assert_eq!(db.open_secret(&alpha_global, "entry_b", &alpha_entry_b).unwrap().expose_secret(), "FAKE-alpha-b");
+    assert_eq!(db.open_secret(&alpha_proj_a, "entry_a", &proj_a_entry_a).unwrap().expose_secret(), "FAKE-proj-a");
+
+    // 1. Two packages: alpha's sealed value cannot be opened as beta's.
+    assert_eq!(db.open_secret(&beta_global, "entry_a", &alpha_entry_a), Err(SealError::Unreadable));
+
+    // 2. Two scopes: global cannot open as project, project A cannot open as global or project B.
+    assert_eq!(db.open_secret(&alpha_proj_a, "entry_a", &alpha_entry_a), Err(SealError::Unreadable));
+    assert_eq!(db.open_secret(&alpha_global, "entry_a", &proj_a_entry_a), Err(SealError::Unreadable));
+    assert_eq!(db.open_secret(&alpha_proj_b, "entry_a", &proj_a_entry_a), Err(SealError::Unreadable));
+
+    // 3. Two entries: entry_a cannot be opened as entry_b and vice versa.
+    assert_eq!(db.open_secret(&alpha_global, "entry_b", &alpha_entry_a), Err(SealError::Unreadable));
+    assert_eq!(db.open_secret(&alpha_global, "entry_a", &alpha_entry_b), Err(SealError::Unreadable));
+
+    // 4. Account <-> Package (even when tested against the same underlying sealer!):
+    let account_store = CredentialFileStore::new(&layout, hardening.clone(), shared_sealer);
+    let mut byok = ByokKeyTable::default();
+    byok.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("FAKE-byok-key"))).unwrap();
+    account_store.store(CredentialRecord::ByokKeys(&byok)).unwrap();
+    let mut tokens = std::collections::BTreeMap::new();
+    for scope in PlatformPurposeScope::ROUTE_BUNDLE {
+        tokens.insert(
+            TokenPurpose::platform(scope),
+            AccessToken::new(
+                Redacted::new(format!("FAKE-acc-{}", scope.wire())),
+                UtcTimestamp::from_epoch_millis(9_000),
+            )
+            .unwrap(),
+        );
+    }
+    let table = CredentialTable::from_stored(tokens, Redacted::new(String::from("FAKE-refresh")), None).unwrap();
+    let identity = AccountIdentity {
+        account_id: AccountId::new("acct-1").unwrap(),
+        display_name: String::from("Ada"),
+        masked_phone_or_email: String::from("a@example.com"),
+    };
+    account_store
+        .store(CredentialRecord::Auth {
+            epoch: AccountEpoch::new(1),
+            identity: Some(&identity),
+            edition: Some(Edition::Intl),
+            table: &table,
+        })
+        .unwrap();
+
+    // Account-sealed auth & BYOK bytes cannot be opened as a package secret.
+    let auth_bytes = std::fs::read(layout.path(LayoutKey::Auth)).unwrap();
+    let byok_bytes = std::fs::read(layout.path(LayoutKey::ByokKeys)).unwrap();
+    assert_eq!(db.open_secret(&alpha_global, "entry_a", &auth_bytes), Err(SealError::Unreadable));
+    assert_eq!(db.open_secret(&alpha_global, "entry_a", &byok_bytes), Err(SealError::Unreadable));
+
+    // Package-sealed bytes placed into auth.json or byok-keys.json cannot be opened by the account store.
+    std::fs::write(layout.path(LayoutKey::Auth), &alpha_entry_a).unwrap();
+    std::fs::write(layout.path(LayoutKey::ByokKeys), &alpha_entry_a).unwrap();
+    let report = account_store.read_restored();
+    assert_eq!(report.restored.auth, None);
+    assert!(report.restored.byok.configured_providers().is_empty());
+    assert!(report.unreadable.contains(&LayoutKey::Auth));
+    assert!(report.unreadable.contains(&LayoutKey::ByokKeys));
+}
+
+#[test]
+fn an_unsealed_plaintext_secret_file_is_refused_as_unreadable() {
+    let (_root, _layout, _hardening, db) = open("db-unsealed-refused");
+    let alpha = key("pkg.alpha", &LedgerScope::Global);
+    assert_eq!(db.open_secret(&alpha, "token", b"FAKE-plain-secret"), Err(SealError::Unreadable));
+    assert_eq!(
+        db.open_secret(&alpha, "token", br#"{"v":1,"purpose":"package-secret","value":"FAKE-plain"}"#),
+        Err(SealError::Unreadable)
+    );
+    assert_eq!(
+        db.open_secret(&alpha, "token", br#"{"v":1,"purpose":"package-secret","enc":"not-valid-base64!!"}"#),
+        Err(SealError::Unreadable)
+    );
 }

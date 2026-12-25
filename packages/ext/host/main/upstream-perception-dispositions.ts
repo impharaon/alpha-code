@@ -12,7 +12,7 @@
  *   · plugin         — the commands it adds (name, description, the prompt each one sends), the agents it adds, and
  *                      the system parts its own `context` hooks produce for one probe model per prompt family;
  *   · skill          — name, description and body (a runtime diagnostics section is per machine and left out);
- *   · tool-namespace — the namespace description and every tool's model-visible definition and options.
+ *   · tool-namespace — namespace description and each tool's definition/options (`ShellSelect` pinned to bash; Zsh diff checked).
  * The engine's HTTP routes have a closed list of their own, checked by the same test: `../shared/upstream-routes.ts`.
  * Upstream refresh: rerun that test, read each delta, decide its disposition here (runbook upstream-update.md).
  */

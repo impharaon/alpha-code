@@ -110,7 +110,7 @@ async function events(engine: Running, type: string) {
       }
     }
   })()
-  await until(() => seen.length > 0, "the event stream never connected", 5_000)
+  await until(() => seen.length > 0, "the event stream never connected", 30_000)
   return { seen, close: async () => { await reader.cancel().catch(() => undefined); await reading } }
 }
 

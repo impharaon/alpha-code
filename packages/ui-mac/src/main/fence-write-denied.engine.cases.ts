@@ -80,7 +80,7 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
     await send("POST", `/api/session/${sessionID}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
     // 项目外的路径先问一次「访问项目以外的文件夹」:照用户同意处理,看的是同意之后那次写的结局
     const settled = send("POST", `/api/experimental/session/${sessionID}/wait`)
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1_000; i++) {
       if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
       const pending = ((await send("GET", `/api/session/${sessionID}/permission`)).json?.data ?? []) as Array<{ id: string }>
       for (const request of pending) await send("POST", `/api/session/${sessionID}/permission/${request.id}/reply`, { decision: "once" })

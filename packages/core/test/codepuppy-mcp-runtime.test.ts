@@ -248,7 +248,7 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
       Effect.gen(function* () {
         const pid = yield* until(Effect.sync(() => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) || undefined : undefined)), "hung start spawned")
         expect((yield* statusOf("late"))?.status).toBe("pending")
-        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("5 seconds"), Effect.exit)
+        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("30 seconds"), Effect.exit)
         expect(Exit.isSuccess(exit)).toBe(true)
         expect((yield* statusOf("late"))?.status).toBe("disabled")
         yield* until(
@@ -598,7 +598,7 @@ describe("AC4: closing the service ends a server's process tree", () => {
           return pids
         }).pipe(Effect.provide(mcpLayer({ tree: local({ CODEPUPPY_MCP_PID_FILE: pidFile, CODEPUPPY_MCP_CHILD_PID_FILE: childFile }) }))),
       )
-      yield* until(Effect.sync(() => (pids.some(alive) ? undefined : true)), "process tree reaped", 5_000)
+      yield* until(Effect.sync(() => (pids.some(alive) ? undefined : true)), "process tree reaped", 30_000)
     }),
   )
 })

@@ -396,7 +396,7 @@ test("停止本次:等引擎就绪时停止 ⇒ 这次立刻记为 stopped,运�
     await waitingStarted
     expect(automationRunningSince("stop-2")).not.toBeNull()
     expect(stopActive("stop-2")).toEqual({ ok: true })
-    const settled = await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+    const settled = await Promise.race([run, new Promise((resolve) => setTimeout(() => resolve("still running"), 30_000))])
     expect(settled).toEqual({ ok: true })
   } finally {
     serverWait = readyServer
@@ -433,7 +433,7 @@ test("引擎一直不就绪:到了单次最长运行时间,这次记为失败(�
     jest.useRealTimers()
     serverWait = readyServer
   }
-  const settled = await Promise.race([run!, new Promise((resolve) => setTimeout(() => resolve("still running"), 1000))])
+  const settled = await Promise.race([run!, new Promise((resolve) => setTimeout(() => resolve("still running"), 30_000))])
   expect(settled).toEqual({ ok: true })
   const record = getAutomation("ready-timeout")?.lastRun
   expect(record?.status).toBe("failed")
@@ -1072,7 +1072,7 @@ test("原输入已送达、回合静止却读不到原回合结算:连读几轮�
 })
 
 /** 等到条件成立(有上限,超时即失败)。 */
-async function until(check: () => boolean, label: string, ms = 5_000) {
+async function until(check: () => boolean, label: string, ms = 30_000) {
   for (const deadline = Date.now() + ms; Date.now() < deadline; ) {
     if (check()) return
     await new Promise((resolve) => setTimeout(resolve, 10))

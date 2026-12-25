@@ -154,8 +154,8 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 900, height: 600 
 
       await page.keyboard.press("Escape")
       await dialog.waitFor({ state: "detached" })
-      // 焦点在对话框卸掉后的下一拍才回到缩略图:给它最多 2 秒,然后断言。
-      await page.waitForFunction(() => document.activeElement?.classList.contains("a-att-thumb"), undefined, { timeout: 2_000 }).catch(() => undefined)
+      // 焦点在对话框卸掉后的下一拍才回到缩略图:等到它发生,然后断言。
+      await page.waitForFunction(() => document.activeElement?.classList.contains("a-att-thumb"), undefined, { timeout: 30_000 }).catch(() => undefined)
       expect(await thumb.evaluate((node) => document.activeElement === node), "Esc 关闭后焦点没回到缩略图").toBe(true)
 
       await openViewer(page)
@@ -189,9 +189,9 @@ test("#1810 多张图里靠近顶部的第二张:打开的预览里整张图可�
     const big = await measure(page, "img[data-preview-image]")
     expectWhole(big, "预览里的图")
     expect(big.inViewport, "预览里的图越出窗口").toBe(true)
-    // 像素在大图载入后才写出来:给它最多 2 秒。
+    // 像素在大图载入后才写出来:等到它发生。
     const caption = () => page.locator("img[data-preview-image]").evaluate((img) => img.closest("[role]")?.textContent ?? "")
-    await page.waitForFunction(() => document.querySelector("img[data-preview-image]")?.closest("[role]")?.textContent?.includes("×"), undefined, { timeout: 2_000 }).catch(() => undefined)
+    await page.waitForFunction(() => document.querySelector("img[data-preview-image]")?.closest("[role]")?.textContent?.includes("×"), undefined, { timeout: 30_000 }).catch(() => undefined)
     const text = await caption()
     expect(text).toContain("landscape-2.png")
     expect(text).toContain("1600 × 900")

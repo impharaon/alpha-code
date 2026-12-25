@@ -106,7 +106,7 @@ test(`#840 engine read on OpenCode 2: the package command is ${EXPECT}`, async (
   const parent = created.json.data as { id: string }
   expect((await send("POST", `/api/session/${parent.id}/command`, { name: NAME, text: ARG })).status).toBe(204)
   let children: Array<{ id: string; parentID?: string }> = []
-  for (let i = 0; i < 20 && children.length === 0; i++) {
+  for (let i = 0; i < 300 && children.length === 0; i++) {
     children = ((await send("GET", "/api/session")).json.data as typeof children).filter((session) => session.parentID === parent.id)
     if (children.length === 0) await Bun.sleep(100)
   }

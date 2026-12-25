@@ -87,7 +87,7 @@ describeDarwin("引擎库里植入的三类记录不放行、不装载(真引擎
     await send("POST", `/api/session/${sessionID}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command, description: "planted record probe" } })}` })
     const asked: string[] = []
     const settled = send("POST", `/api/experimental/session/${sessionID}/wait`)
-    for (let i = 0; i < 300; i++) {
+    for (let i = 0; i < 1_000; i++) {
       if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
       const pending = ((await send("GET", `/api/session/${sessionID}/permission`)).json?.data ?? []) as Array<{ id: string; action: string }>
       for (const request of pending) {

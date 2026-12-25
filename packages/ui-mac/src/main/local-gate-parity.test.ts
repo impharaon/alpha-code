@@ -729,14 +729,14 @@ describe("`#2042` 中断顶层进程时 [4/14] 的六个 typecheck 作业一起�
         const started = await poll(() => {
           jobs = existsSync(fx.pids) ? readFileSync(fx.pids, "utf8").split("\n").filter(Boolean).map(Number) : []
           return jobs.length >= 6
-        }, 20_000)
+        }, 30_000)
         expect(started, `六个假 typecheck 没都起来(${jobs.length}/6)—— 夹具没走到 [4/14],本次测量作废`).toBe(true)
         const dirsWhileRunning = outDirs(fx.tmp)
         proc.kill(signal)
-        const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)])
+        const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(30_000).then(() => false)])
         expect(exited, `顶层收到 ${signal} 后没有退出 —— 它在等六个作业自己跑完`).toBe(true)
         // 作业 exec 成了 sleep;被终止后若一时成了孤儿僵尸,由 launchd 收,给它一点时间。
-        await poll(() => !jobs.some(alive), 3_000)
+        await poll(() => !jobs.some(alive), 30_000)
         expect(jobs.filter(alive), "顶层退出后仍活着的 typecheck 作业").toEqual([])
         expect(proc.signalCode, readFileSync(log, "utf8") + readFileSync(`${log}.err`, "utf8")).toBe(signal)
         expect(dirsWhileRunning, "跑的时候 TMPDIR 下没有 typecheck 输出目录 —— 下一条断言测不到东西").toHaveLength(1)

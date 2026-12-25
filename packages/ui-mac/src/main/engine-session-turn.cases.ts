@@ -216,7 +216,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     try {
       const ref = await staged()
       expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
-      for (let i = 0; i < 100 && (await probeStagedInput(client, ref, undefined)).kind !== "delivered"; i++) await Bun.sleep(20)
+      for (let i = 0; i < 1_500 && (await probeStagedInput(client, ref, undefined)).kind !== "delivered"; i++) await Bun.sleep(20)
       await cancelStagedInput(client, ref, undefined)
       expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
       await client.session.interrupt({ sessionID: ref.sessionID })

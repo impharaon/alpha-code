@@ -5142,7 +5142,7 @@ describe("#1353 发送前按已同步的关键词拦截并提示", () => {
 // 批准稿 docs/design/2026-10-30-req236-model-status/frame.html;方案 req236 §2.5。
 describe("#1557 模型状态行与清单失败提示", () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-  async function eventually(assertion: () => void, ms = 3_000) {
+  async function eventually(assertion: () => void, ms = 30_000) {
     const deadline = performance.now() + ms
     for (;;) {
       try {

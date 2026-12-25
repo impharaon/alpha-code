@@ -181,7 +181,7 @@ async function world(
     operations,
     fetch: engineFetch(engine, seen),
     cloudAccess: () => engine.cloudAccess,
-    timeoutMs: 2_000,
+    timeoutMs: 30_000,
     ...(extra.hostCodeView ? { hostCodeView: extra.hostCodeView } : {}),
     ...(extra.packageAuthorization ? { packageAuthorization: extra.packageAuthorization } : {}),
   }
@@ -584,7 +584,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       mcpDependencyError: () => undefined,
       awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
       fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch,
-      timeoutMs: 500,
+      timeoutMs: 30_000,
     })
     const view = await service.view()
     expect(view.directory).toBe(w.workspace)

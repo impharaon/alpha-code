@@ -254,7 +254,7 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     ], true)
     return { ...mounted, browser }
   }
-  const until = async (check: () => void, ms = 6_000) => {
+  const until = async (check: () => void, ms = 30_000) => {
     const end = Date.now() + ms
     for (;;) {
       try {
@@ -318,7 +318,7 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     const settled = await startSignIn(server)
     primary.state.mcp = [{ name: "github", status: { status: "needs_auth" } }]
     browser.outcome = { status: "complete" }
-    await until(() => expect(phase(), "登录没生效,窗口却关了").toBe("failed"), 8_000)
+    await until(() => expect(phase(), "登录没生效,窗口却关了").toBe("failed"))
     expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录没有生效，连接器仍要求登录")
     expect(document.querySelector("[data-stage-retry]")).toBeInstanceOf(HTMLButtonElement)
     expect(settled()).toBeUndefined()

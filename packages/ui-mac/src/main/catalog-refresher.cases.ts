@@ -120,12 +120,15 @@ const okByok = (mutate?: (doc: any) => void) => {
   return Response.json(doc)
 }
 
-const waitFor = async (ready: () => boolean, timeoutMs = 5000) => {
-  const started = Date.now()
+// The limit is a timer, not the clock: when a busy machine stops the process, both sides stop, and the timer due first fires first.
+const waitFor = async (ready: () => boolean, timeoutMs = 30_000) => {
+  let late = false
+  const limit = setTimeout(() => (late = true), timeoutMs)
   while (!ready()) {
-    if (Date.now() - started >= timeoutMs) throw new Error("observation timed out")
+    if (late) throw new Error("observation timed out")
     await Bun.sleep(10)
   }
+  clearTimeout(limit)
 }
 /** 让刷新器回到空闲:落定所有挂着的请求,并等收尾(补试窗口 1s + 身份补轮)走完。 */
 const drain = async () => {

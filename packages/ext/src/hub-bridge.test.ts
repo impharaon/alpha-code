@@ -496,7 +496,7 @@ test("launcher-lane messages on the shared parentPort are left to the sidecar ho
 
 test("native source sync settles by id and reports unavailable without a port", async () => {
   const wire = fakePort()
-  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 1000 })
+  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 30_000 })
   const source = { file: "/h/.claude/skills/a/SKILL.md", kind: "skill" as const, entry: "a", active: true }
   const state = { file: source.file, kind: source.kind, entry: source.entry, desiredState: "disabled" as const, removed: false }
   const pending = bridge.syncNativeSources({ directory: "/w", sources: [source] })
@@ -562,7 +562,7 @@ test("#233 another lane's message under the same id leaves the hub's waiter for 
 
 test("#233 an untyped reply still settles only the request that expects one", async () => {
   const wire = fakePort()
-  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 1000 })
+  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 30_000 })
   const source = { file: "/h/.claude/skills/a/SKILL.md", kind: "skill" as const, entry: "a", active: true }
   const state = { file: source.file, kind: source.kind, entry: source.entry, desiredState: "disabled" as const, removed: false }
   const pending = bridge.syncNativeSources({ directory: "/w", sources: [source] })

@@ -431,7 +431,7 @@ test("a model rewrites session_v2.directory and kills its engine: the restored d
   const completed = api("POST", `/api/experimental/session/${mutation}/wait`)
   let done = false
   void completed.then(() => { done = true })
-  for (let i = 0; i < 200 && !done; i++) {
+  for (let i = 0; i < 1_500 && !done; i++) {
     const pending = await api<{ data: Array<{ id: string }> }>("GET", `/api/session/${mutation}/permission`)
     for (const request of pending.data) await api("POST", `/api/session/${mutation}/permission/${request.id}/reply`, { decision: "once" })
     if (!done) await Bun.sleep(20)

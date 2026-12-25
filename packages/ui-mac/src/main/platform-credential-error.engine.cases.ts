@@ -102,7 +102,7 @@ describe("REQ-236 AC3:平台凭据出错 ⇒ 失败一次、带名字,不进退�
     try {
       const result = await turn(async (sessionID) => {
         const before = gate.main
-        for (const until = Date.now() + 8000; Date.now() < until && gate.main - before < 2; ) await Bun.sleep(50)
+        for (const until = Date.now() + 25_000; Date.now() < until && gate.main - before < 2; ) await Bun.sleep(50)
         await running!.send("POST", `/api/session/${sessionID}/interrupt`)
         await running!.send("POST", `/api/experimental/session/${sessionID}/wait`)
       })

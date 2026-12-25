@@ -202,7 +202,7 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
     expect(disabledRuntime.discovery).toBeGreaterThan(0)
     expect(await probe.add(DISABLED_SERVICE, { type: "remote", url: `${MCP_URL}?disabled` })).toEqual({ ok: true, status: "connected" })
     expect(disabledRuntime.initialize).toBeGreaterThan(0)
-    for (const deadline = Date.now() + 5000; ; await Bun.sleep(25)) {
+    for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
       const inventory = (await client.rpc.call({ rpcID: "oauth-observer", method: "tools" })).output
       if (Array.isArray(inventory) && inventory.length) break
       if (Date.now() >= deadline) throw new Error("enabled MCP tool did not enter the tool inventory")

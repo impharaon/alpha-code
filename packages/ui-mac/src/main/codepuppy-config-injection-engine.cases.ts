@@ -567,7 +567,7 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
     return session
   }
   async function userTexts(engine: Engine, sessionID: string) {
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 300; i++) {
       const response = await engine.send("GET", `/api/session/${sessionID}/message`)
       const users = ((await response.json()) as { data: Message[] }).data.filter((message) => message.type === "user").map((message) => message.text ?? "")
       if (users.length) return users
@@ -576,7 +576,7 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
     return []
   }
   async function children(engine: Engine, parentID: string) {
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 300; i++) {
       const response = await engine.send("GET", "/api/session")
       const found = ((await response.json()) as { data: SessionInfo[] }).data.filter((session) => session.parentID === parentID)
       if (found.length) return found

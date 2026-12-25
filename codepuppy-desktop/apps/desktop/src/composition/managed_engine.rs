@@ -38,12 +38,12 @@ use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
     CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
-    EgressProxyEnv, EngineReload, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
-    HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
-    HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
-    NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, PluginRefusal, ReloadOutcome,
-    SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion,
+    EgressProxyEnv, EngineReload, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError,
+    HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply, HubStatusReply,
+    HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply,
+    NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment, PackageManagerReply,
+    PermissionStep, PinnedFileDelivery, PlatformBootstrap, PluginRefusal, ReloadOutcome, SkillConsentFailure,
+    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UnfenceRequest, UserFilesQuestion,
     VideoUnderstandReply, WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
     WriteScopeResult, WriteScopeUnavailable,
 };
@@ -63,12 +63,13 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::egress_notice::EgressNotice;
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
-use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal, WorkOrigin};
 use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
 use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
@@ -445,7 +446,7 @@ struct KnownEngine {
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
-    work: Mutex<OpenWork>,
+    work: Mutex<EngineWork>,
     /// Decides about its connections, where they are held.
     egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
@@ -473,23 +474,6 @@ struct KnownEngine {
     /// It could not load its configuration again the last time it was to.
     failed_to_load: AtomicBool,
     gone: AtomicBool,
-}
-
-/// What runs in an engine that may connect.
-#[derive(Default)]
-struct OpenWork {
-    work: EngineWork,
-    /// The sessions it was of so far, each with those it works for. That never changes.
-    lineages: BTreeMap<SessionId, Vec<SessionId>>,
-}
-
-impl OpenWork {
-    /// Whether anything runs for `session` still, its subagents included.
-    fn is_at_work_for(&self, session: &SessionId) -> bool {
-        self.work.sessions().any(|at_work| {
-            at_work == session || self.lineages.get(at_work).is_some_and(|lineage| lineage.contains(session))
-        })
-    }
 }
 
 /// The tables an engine was handed since its start.
@@ -696,10 +680,18 @@ impl KnownEngine {
         }
     }
 
-    /// `session` and the ones it works for, as the engine itself has them.
-    fn lineage(&self, session: &EngineSessionRef) -> Option<Vec<SessionId>> {
+    /// The step a call goes back to that wants to leave the fence, as the engine itself has it.
+    fn origin(&self, asked: &UnfenceRequest) -> Option<WorkOrigin> {
         let (_, connection) = self.running.get()?;
-        connection.session_lineage(&SessionId::new(session.session_id.as_str()).ok()?, &session.directory)
+        let session = SessionId::new(asked.session.session_id.as_str()).ok()?;
+        connection.origin_of_call(&session, &asked.session.directory, &MessageId::new(asked.message_id.as_str()).ok()?)
+    }
+
+    /// Tells the engine what became of a connection nobody had allowed, for the assistant to read.
+    fn tell_of(&self, notice: EgressNotice) {
+        if let Some((process, _)) = self.running.get() {
+            process.notify(&HostNotice::Egress(notice)).ok();
+        }
     }
 
     /// Tells the engine the proxy of the user as it is now, for the call that is about to leave the fence.
@@ -721,16 +713,9 @@ impl KnownEngine {
             });
             runs == Some(false)
         };
-        let work = work.without(is_over);
-        for session in work.running().iter().map(RunningWork::session) {
-            if !lock(&self.work).lineages.contains_key(&session.session)
-                && let Some((_, connection)) = self.running.get()
-                && let Some(lineage) = connection.session_lineage(&session.session, session.directory.as_str())
-            {
-                lock(&self.work).lineages.insert(session.session.clone(), lineage);
-            }
-        }
-        let ok = lock(&self.work).work.take(self.generation.get(), seq, work);
+        // Asks the engine, so not under the lock.
+        let work = work.without(is_over).traced(|work| self.running.get()?.1.origin_of(work));
+        let ok = lock(&self.work).take(self.generation.get(), seq, work);
         self.vouch();
         NetworkActivityReply { seq, ok }
     }
@@ -751,18 +736,19 @@ impl KnownEngine {
     }
 
     fn turn_ended(&self, session: &SessionId) {
-        let leaves_work = lock(&self.work).is_at_work_for(session);
+        let leaves_work = lock(&self.work).is_for(session);
         lock(&self.sessions).turn_ended(session, leaves_work);
     }
 
-    /// Says whether its connections need a question now: that depends on what runs and on the tier of each.
+    /// Says what runs in it, and whether its connections need a question now: that depends on the step each goes
+    /// back to.
     fn vouch(&self) {
         let Some(egress) = &self.egress else { return };
         // Held until it was said, so that the last to look is the last to speak.
-        let open = lock(&self.work);
-        let sessions = lock(&self.sessions).clone();
-        let tier = |session: &SessionId| sessions.tier(open.lineages.get(session)?);
-        egress.set_pass_basis(self.generation, open.work.basis(tier).filter(|_| !self.is_gone()));
+        let work = lock(&self.work);
+        egress.set_running(self.generation, work.running().cloned().collect());
+        let basis = work.basis_by_step(&lock(&self.sessions)).filter(|_| !self.is_gone());
+        egress.set_pass_basis(self.generation, basis);
     }
 }
 
@@ -850,9 +836,8 @@ impl Question {
                 })
             }
             (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
-                let lineage = || engine.lineage(&asked.session);
                 let sessions = || lock(&engine.sessions).clone();
-                let decided = answers.unfence(admitted, &engine.asking(), asked, lineage, sessions);
+                let decided = answers.unfence(admitted, &engine.asking(), asked, || engine.origin(asked), sessions);
                 if decided.0.is_ok() {
                     engine.tell_user_proxy();
                 }
@@ -2368,6 +2353,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if let Some(documents) = &known.documents {
             let process = process.clone();
             documents.speak_by(Box::new(move |notice| drop(process.notify(&HostNotice::Document(notice)))));
+        }
+        if let Some(egress) = self.egress.get() {
+            let of = Arc::downgrade(&known);
+            let tell = move |notice| {
+                if let Some(engine) = of.upgrade() {
+                    engine.tell_of(notice);
+                }
+            };
+            egress.speak_to(start.generation, Arc::new(tell));
         }
         process.notify(&HostNotice::NetworkAttached).ok();
         if lock(&known.handed).last.table.is_none() {

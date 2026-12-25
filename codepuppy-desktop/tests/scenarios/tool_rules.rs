@@ -35,6 +35,7 @@ use codepuppy_ui::components::{SaveStatus, Select, SettingRow, Text};
 use codepuppy_ui::host::{ElementInfo, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, list_item_key};
 use entrypoints::*;
+use feature_conversation::{COMPOSER, TIER_BUTTON};
 use feature_settings::allowed::SITES;
 use serde_json::Value;
 use support::*;
@@ -270,5 +271,57 @@ fn a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_bac
     until(&mut run.tools, "no site", |rt| lists(rt, "settings/site").is_none());
     let (asked, is_through) = run.connects("after", asked_about, &["allow-once", "deny"]);
     assert_eq!((asked.last(), is_through), (Some(&place(asked_about)), false), "the site is asked about again");
+    run.quits();
+}
+
+/// BR-09 and AC-18 (`deny`, `private`): `curl` keeps to itself what a proxy says, and the model is told all the same
+/// why its command got nowhere and where the user can allow it. Nobody is asked a second time.
+#[test]
+fn the_model_reads_why_a_connection_was_refused_and_where_to_allow_it() {
+    let machine = machine("tool-rules-refused");
+    let mut run = Run::start(&machine);
+    let command = |site: &str| format!("curl -s -m 20 https://{site}/; echo \"ended=$?\"");
+    let (asked, told) = run.runs("private", &command("10.0.0.9"), &[]);
+    assert!(asked.is_empty() && told.starts_with("ended=56"), "{told}");
+    assert!(told.contains("Code Puppy 的联网保护") && told.contains("改为「请求审批」后再访问"), "{told}");
+
+    press(&mut run.chat, TIER_BUTTON);
+    press(&mut run.chat, "conversation/tier-ask");
+    let (asked, told) = run.runs("denied", &command("www.denied.test"), &["allow-once", "deny"]);
+    assert_eq!(asked.last().map(String::as_str), Some("www.denied.test:443"));
+    assert_eq!(asked.len(), 2, "the command and its connection, and no more: {asked:?}");
+    assert!(told.starts_with("ended=56") && told.contains("用户拒绝了这次联网"), "{told}");
+    assert!(told.contains("再访问，对话里会重新询问"), "{told}");
+    run.quits();
+}
+
+/// AC-15 (`steps`, `sameRoot`): the user changes the tier while a command of a step that asks is at work. What it
+/// connects to is still asked about, and the next step goes out by itself.
+#[test]
+fn a_command_at_work_is_asked_about_after_its_chat_was_given_the_automatic_tier() {
+    let machine = machine("tool-rules-steps");
+    let mut run = Run::start(&machine);
+    press(&mut run.chat, TIER_BUTTON);
+    press(&mut run.chat, "conversation/tier-ask");
+    let waits =
+        "while [ ! -e go ]; do sleep 0.1; done; curl -s -m 20 -w 'proxy said %{http_connect}' https://late.test/";
+    run.is_asked("late", waits);
+    press(&mut run.chat, &card("allow-once"));
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the command", |rt| element(rt, &card("title")).is_none());
+
+    press(&mut run.chat, TIER_BUTTON);
+    press(&mut run.chat, "conversation/tier-auto");
+    machine.gateway.says_next("said after both");
+    fill(&mut run.chat, COMPOSER, "go on by yourself");
+    press(&mut run.chat, "conversation/send");
+    until(&mut run.chat, "the message", |rt| host_of(rt).pending_background_jobs() == 0);
+    write(&Path::new(machine.world.directory().as_str()).join("go"), b"");
+    until_within(&mut run.chat, ENGINE_PATIENCE, "a card, or the end of it", |rt| {
+        element(rt, &card("title")).is_some() || shows(rt, "said after both")
+    });
+    assert_eq!(text_of(&run.chat, &card("title")).as_deref(), Some("late.test:443"), "it still asks");
+    press(&mut run.chat, &card("deny"));
+    until_within(&mut run.chat, ENGINE_PATIENCE, "the answer", |rt| shows(rt, "said after both"));
+    assert_eq!(run.connects("next", "next.test", &[]), (Vec::new(), true), "the next step works by itself");
     run.quits();
 }

@@ -545,27 +545,9 @@ impl SidecarAnswers {
         })
     }
 
-    /// Whether the one call `request` asks about leaves the fence of `engine`. `lineage` is the session
-    /// that makes the call and the ones it works for, as the engine itself names them, or `None` when it
-    /// does not; `sessions` is what the host knows of them by the time they are known.
+    /// Whether the one call `request` asks about leaves the fence of `engine`. `origin` is the step it goes back to as
+    /// the engine itself names it, or `None` when it does not; `sessions` is what the host knows of its chat by then.
     pub fn unfence(
-        &self,
-        admitted: &AdmittedAnswer,
-        engine: &AskingEngine,
-        request: &UnfenceRequest,
-        lineage: impl FnOnce() -> Option<Vec<SessionId>>,
-        sessions: impl FnOnce() -> EngineSessions,
-    ) -> UnfenceReply {
-        let registered = request.session.generation == engine.generation.get();
-        let lineage = if registered { lineage() } else { None };
-        let decided = sessions().may_leave_fence(&request.tool, &lineage.unwrap_or_default());
-        // The data root may have been emptied, and every choice with it.
-        UnfenceReply(decided.and(if admitted.is_current() { Ok(()) } else { Err(UnfenceRefusal::UnknownSession) }))
-    }
-
-    /// The same by the step the call goes back to: `origin` is that step as the engine itself names it, or `None`
-    /// when it does not.
-    pub fn unfence_step(
         &self,
         admitted: &AdmittedAnswer,
         engine: &AskingEngine,
@@ -1019,16 +1001,12 @@ mod tests {
                 Some(WorkOrigin { lineage: vec![chat.clone()], agent: agent.to_owned(), is_driven: true })
             };
             let by_step = |origin: Option<WorkOrigin>| {
-                answers.unfence_step(admitted, &engine(), &request, || origin, || sessions.clone()).0
+                answers.unfence(admitted, &engine(), &request, || origin, || sessions.clone()).0
             };
             // `steps`: a step from before the user took the chat out, and one the engine does not name.
             assert!(by_step(origin("codepuppy-ask")).is_err());
             assert_eq!(by_step(None), Err(UnfenceRefusal::UnknownSession));
-            let decided = by_step(origin(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
-            let by_chat =
-                answers.unfence(admitted, &engine(), &request, || Some(vec![chat.clone()]), || sessions.clone());
-            assert_eq!(decided, by_chat.0);
-            decided
+            by_step(origin(codepuppy_permissions::unfence::UNSANDBOXED_AGENT))
         };
         let before = answers.admit().unwrap();
         assert_eq!((unfence(&before, 3), unfence(&before, 2)), (Ok(()), Err(UnfenceRefusal::UnknownSession)));

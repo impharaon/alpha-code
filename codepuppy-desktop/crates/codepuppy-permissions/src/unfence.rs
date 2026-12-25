@@ -164,7 +164,7 @@ impl EngineSessions {
 
     /// Whether one call of `tool` may leave the fence. `lineage` is the session that makes it and the
     /// ones it works for, up to the chat of the user: a subagent goes by the choice for that chat.
-    pub fn may_leave_fence(&self, tool: &str, lineage: &[SessionId]) -> Result<(), UnfenceRefusal> {
+    fn may_leave_fence(&self, tool: &str, lineage: &[SessionId]) -> Result<(), UnfenceRefusal> {
         if !SESSION_TOOLS.contains(&tool) {
             return Err(UnfenceRefusal::OtherTool);
         }

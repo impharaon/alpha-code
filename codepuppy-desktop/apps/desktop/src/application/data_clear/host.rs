@@ -81,6 +81,9 @@ impl HostCore {
     /// Starts the clear `window` pressed for and returns at once.
     fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
         self.kernel.lanes.engine.has_room()?;
+        if level == ClearLevel::Data {
+            self.runtimes.stop();
+        }
         let answers = (level == ClearLevel::Data).then(|| self.cloud.answering().shut());
         let running = Running { answers, ..self.running(level) };
         let step =
@@ -315,6 +318,7 @@ impl HostCore {
         self.extensions_cleared(extensions);
         self.automations_cleared(automation);
         self.settings_cleared();
+        self.look_at_runtimes().ok();
         self.kernel.redraw();
     }
 }
@@ -341,6 +345,9 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.data_clear.clear.coordinator.begin(level, core.kernel.clock.monotonic(), deadline_ms)?;
+        if level == ClearLevel::Data {
+            core.runtimes.stop();
+        }
         let shut = (level == ClearLevel::Data).then(|| core.cloud.answering().shut());
         if !shut.as_ref().is_none_or(|shut| shut.drained(until)) {
             core.data_clear.clear.coordinator.report_failed(generation, ClearSubsystem::EngineSidecars)?;

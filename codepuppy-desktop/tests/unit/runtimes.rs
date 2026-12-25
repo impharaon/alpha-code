@@ -249,3 +249,27 @@ fn an_installation_for_another_computer_has_no_office_program_and_one_without_a_
         [RuntimeState::Unsupported, RuntimeState::Unsupported]
     );
 }
+
+#[test]
+fn stop_all_drops_cached_measurements_so_cleared_runtimes_report_current_disk_state() {
+    let bench = Bench::new("reset-measured", "darwin-arm64");
+    let declared = Sha256Digest::hash_bytes(content(OFFICE).as_bytes()).to_hex();
+    let place = bench.unpacks("26.8.3", &declared);
+    let runtimes = bench.runtimes();
+    let initial = of(&runtimes, RuntimeId::Documents);
+    assert_eq!(initial.0, RuntimeState::Ready);
+
+    // Clear the unpacked folder, reset via stop_all, and confirm look() reports Missing.
+    fs::remove_dir_all(&place).unwrap();
+    runtimes.stop_all();
+    runtimes.look();
+    assert_eq!(of(&runtimes, RuntimeId::Documents).0, RuntimeState::Missing);
+
+    // Re-unpack with a larger payload and confirm the old cached byte count is not reused.
+    let place2 = bench.unpacks("26.8.3", &declared);
+    fs::write(place2.join("LibreOffice/Contents/MacOS/soffice"), "a much larger program binary").unwrap();
+    runtimes.look();
+    let refreshed = of(&runtimes, RuntimeId::Documents);
+    assert_eq!(refreshed.0, RuntimeState::Ready);
+    assert!(refreshed.1 > initial.1, "expected fresh byte count {} > {}", refreshed.1, initial.1);
+}

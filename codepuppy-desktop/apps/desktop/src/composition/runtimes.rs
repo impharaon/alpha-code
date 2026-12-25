@@ -105,6 +105,10 @@ impl RuntimesPort for PinnedRuntimes {
         // Without a thread it is not on its way, and the user can press again.
         thread::Builder::new().name(String::from("codepuppy-runtime-fetch")).spawn(bring).ok();
     }
+
+    fn reset(&self) {
+        self.measured.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
 }
 
 /// Counts a look at the disk on the thread that draws.
@@ -116,6 +120,10 @@ impl RuntimesPort for Watched<dyn RuntimesPort> {
 
     fn fetch(&self, fetch: RuntimeFetch) {
         self.seam.fetch(fetch);
+    }
+
+    fn reset(&self) {
+        self.seam.reset();
     }
 }
 

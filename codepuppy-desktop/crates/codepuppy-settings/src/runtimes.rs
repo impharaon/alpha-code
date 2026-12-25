@@ -70,6 +70,8 @@ pub trait RuntimesPort: Send + Sync {
     fn look(&self, id: RuntimeId) -> Option<(Declared, OnDisk)>;
     /// Comes back at once, and has the one `fetch` is of fetched and checked meanwhile.
     fn fetch(&self, fetch: RuntimeFetch);
+    /// Drops any cached on-disk measurements (for example, when the data root is cleared).
+    fn reset(&self) {}
 }
 
 /// Where one of them is.
@@ -201,11 +203,12 @@ impl Runtimes {
         true
     }
 
-    /// The application ends, and with it what is on its way.
+    /// The application ends or clears its data root: gives up what is on its way and clears cached sizes.
     pub fn stop_all(&self) {
         RuntimeId::ALL.into_iter().for_each(|id| {
             self.stop(id);
         });
+        self.port.reset();
     }
 }
 

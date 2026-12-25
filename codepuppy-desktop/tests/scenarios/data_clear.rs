@@ -1084,3 +1084,116 @@ fn quitting_during_a_credentials_clear_keeps_unsent_drafts_and_unsaved_files() {
     let (reopened, window2, _rt2) = start(&outside, &root, &Arc::default());
     assert_eq!(reopened.draft(window2), "draft during credentials clear");
 }
+
+/// Clearing all data stops any in-flight runtime fetch and refreshes runtime statuses so cleared components
+/// no longer claim to be Ready once their files are gone from the data root.
+#[test]
+fn a_data_clear_stops_running_runtime_fetches_and_refreshes_runtime_status() {
+    use codepuppy_settings::runtimes::{
+        Declared, FetchEnd, OnDisk, RuntimeFetch, RuntimeId, RuntimeState as FetchedState, RuntimesPort,
+    };
+
+    struct DiskRuntimes {
+        root: PathBuf,
+        hold_documents: Arc<AtomicBool>,
+        documents_stopped: Arc<AtomicBool>,
+        documents_started: Arc<AtomicBool>,
+    }
+
+    impl DiskRuntimes {
+        fn file(&self, id: RuntimeId) -> PathBuf {
+            let name = match id {
+                RuntimeId::Documents => "documents.bin",
+                RuntimeId::Speech => "speech.bin",
+            };
+            self.root.join("runtimes/pinned-files").join(name)
+        }
+    }
+
+    impl RuntimesPort for DiskRuntimes {
+        fn look(&self, id: RuntimeId) -> Option<(Declared, OnDisk)> {
+            let on_disk = if self.file(id).exists() { OnDisk::Whole(128) } else { OnDisk::Nothing };
+            Some((Declared { version: String::from("1.0.0"), bytes: 128 }, on_disk))
+        }
+
+        fn fetch(&self, fetch: RuntimeFetch) {
+            let path = self.file(fetch.id());
+            let hold = Arc::clone(&self.hold_documents);
+            let stopped = Arc::clone(&self.documents_stopped);
+            let started = Arc::clone(&self.documents_started);
+            std::thread::spawn(move || {
+                started.store(true, Ordering::SeqCst);
+                while hold.load(Ordering::SeqCst) {
+                    if !fetch.goes_on(64) {
+                        stopped.store(true, Ordering::SeqCst);
+                        fetch.ends(FetchEnd::Stopped);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if !fetch.goes_on(128) {
+                    stopped.store(true, Ordering::SeqCst);
+                    fetch.ends(FetchEnd::Stopped);
+                    return;
+                }
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).ok();
+                }
+                fs::write(&path, b"resurrected").ok();
+                fetch.ends(FetchEnd::There);
+            });
+        }
+    }
+
+    let root = TempRoot::new("clear-runtimes", BuildChannel::Dev);
+    let speech_file = root.path.join("runtimes/pinned-files/speech.bin");
+    fs::create_dir_all(speech_file.parent().unwrap()).unwrap();
+    fs::write(&speech_file, b"speech-model").unwrap();
+
+    let hold_documents = Arc::new(AtomicBool::new(true));
+    let documents_stopped = Arc::new(AtomicBool::new(false));
+    let documents_started = Arc::new(AtomicBool::new(false));
+    let port = Arc::new(DiskRuntimes {
+        root: root.path.clone(),
+        hold_documents: Arc::clone(&hold_documents),
+        documents_stopped: Arc::clone(&documents_stopped),
+        documents_started: Arc::clone(&documents_started),
+    });
+
+    let outside = Outside::new(CountingEngine::managed());
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    composed.environment.pty = Some(Arc::<Terminals>::default());
+    composed.environment.runtimes = Some(port);
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    after_the_warm_up(&host, &outside);
+
+    host.look_at_runtimes().unwrap();
+    poll_until(&host, "initial runtimes look", |host| !host.runtimes().is_empty());
+    let state_of = |id: RuntimeId| {
+        host.runtimes().into_iter().find(|status| status.id == id).map(|status| status.state)
+    };
+    assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Ready));
+    assert_eq!(state_of(RuntimeId::Documents), Some(FetchedState::Missing));
+
+    assert!(host.fetch_runtime(window, RuntimeId::Documents));
+    poll_until(&host, "documents fetch started", |_| documents_started.load(Ordering::SeqCst));
+
+    let done = clear(&host, window);
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    let stop_by = Instant::now() + Duration::from_millis(500);
+    while !documents_stopped.load(Ordering::SeqCst) && Instant::now() < stop_by {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hold_documents.store(false, Ordering::SeqCst);
+    assert!(documents_stopped.load(Ordering::SeqCst), "data clear must stop in-flight runtime fetch");
+    host.flush_background();
+    let refresh_by = Instant::now() + Duration::from_secs(2);
+    while state_of(RuntimeId::Speech) != Some(FetchedState::Missing) && Instant::now() < refresh_by {
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state_of(RuntimeId::Speech), Some(FetchedState::Missing), "cleared runtime must not stay Ready");
+    assert!(!speech_file.exists());
+    assert!(!root.path.join("runtimes/pinned-files/documents.bin").exists());
+}

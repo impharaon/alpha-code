@@ -2027,6 +2027,31 @@
       ]
     },
     {
+      "id": "file-change-bounded-comparison",
+      "decision": "A change to a large file never holds the engine: edit, write, patch and Code Mode compare the old and the new text only up to 3,000 lines taken away and added together; past that the change is given whole (every old line away, every new line added, nothing left out, nobody refused). The limit is a number of lines, so the same change always has the same patch.",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "alpha-work#366 WATCHER",
+      "takeovers": [
+        "packages/core/src/tool/plugin/file-diff.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/tool/plugin/codepuppy-whole-change.ts",
+        "ladder": "L3 (taken over by the orchestrator's ruling of 2026-12-25; no owner's words): the tools compare inside themselves before the approval, no plugin seam reaches it; the taken-over file passes the limit and calls the Code Puppy-owned file at its codepuppy(alpha-work#366) mark."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-file-diff-limit.test.ts",
+          "name": "with every line changed ends in time, and its patch holds both files"
+        },
+        {
+          "file": "packages/core/test/codepuppy-file-diff-limit.test.ts",
+          "name": "one more, and the change is given whole: every old line away, every new line added, nothing left out"
+        }
+      ]
+    },
+    {
       "id": "project-file-change-events",
       "decision": "Files created, edited or deleted anywhere in the project, including outside the app, reach the file panel as file change events, as the current release does (0.1.26 project-wide watch).",
       "adr": [

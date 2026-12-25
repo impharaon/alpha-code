@@ -217,6 +217,11 @@ UPSTREAM_EXCLUDES=(
   # 消息开启的回合(后台子任务空闲后完成)的改动;SessionDiff.turn 只认 user 锚点,插件改不了。接管面三处 `codepuppy(UI parity)` 标注。
   # 判据 packages/core/test/codepuppy-session-diff-synthetic.test.ts。
   ':(exclude)packages/core/src/session/diff.ts'
+  # 大文件的改动不把引擎停住(alpha-work#366;编排器 2026-12-25 裁定接管,没有 owner 原话):`edit`、`write`、`patch` 与 Code Mode 写文件前先把
+  # 新旧两份文本逐行比较,上游没给上限,引擎唯一的线程在比完之前什么都不做 —— 打包引擎实测 1 MB 全行改写停 54 秒,5 MB 150 秒仍未结束。
+  # 比较在工具内部,没有插件挂点。接管面只有 `codepuppy(alpha-work#366)` 标注处(传上限、越限时改给整份改动);上限与整份改动的写法在自有的
+  # tool/plugin/codepuppy-whole-change.ts。判据 packages/core/test/codepuppy-file-diff-limit.test.ts。
+  ':(exclude)packages/core/src/tool/plugin/file-diff.ts'
   # 界面与当前正式版一致(#1666 Unit F;owner 2026-11-12 经编排器转达:「同意，多接管两个上游文件，需要再唯一权威中记录多接管的内容。」):文件面板要收到整个项目的文件
   # 变化(0.1.26 在主进程打开 OPENCODE_EXPERIMENTAL_FILEWATCHER 时监视整个项目);2.x 的 LocationWatcher 只监视分支文件,没有插件挂点。
   # 接管面只在 `codepuppy(UI parity)` 标注块,开关与忽略表在自有的 codepuppy-project-watch.ts。判据 packages/core/test/codepuppy-project-watch.test.ts。

@@ -1083,7 +1083,7 @@ mod tests {
         fn a_size_told_while_a_terminal_sets_itself_up_is_the_one_its_program_finds() {
             for waits in ["", "/bin/sleep 0.4; "] {
                 let (terminals, (wake, woken)) = (supervisor(), channel());
-                terminals.wake_on_output(Arc::new(move || drop(wake.send(()))));
+                terminals.wake_on_output(Arc::new(move || wake.send(()).unwrap_or_default()));
                 let asked = shell(&["-c", "read _; stty size; echo done=1."]);
                 let (program, mut args) = on_a_terminal(asked.program, asked.args, asked.size);
                 let boot = args.iter().position(|arg| arg == BOOT).unwrap();

@@ -2,112 +2,50 @@
 //! runs outside the fence (`software-install-command.ts`; what brew may do is in `package-manager-plan.ts`).
 
 use super::PlannedKind;
+use super::managers::{Installs, Manager, told_to_brew};
 
-/// The manager `words` installs a program with for the whole computer: `pip` also for pip3 and `python -m pip`.
-/// `None` when they do something else (`globalInstallManager`).
-pub(super) fn global_manager<'a>(words: &[&'a str]) -> Option<&'a str> {
-    let (name, args) = words.split_first()?;
-    let manager = if *name == "pip3" { "pip" } else { name };
-    let own = positionals(manager, args);
+/// The manager `words` install a program with for the whole computer, and what they say to it beside its name: `pip`
+/// also for `python -m pip`. `None` when they do something else (`globalInstallManager`).
+pub(super) fn global_install<'a, 'w>(words: &'a [&'w str]) -> Option<(&'static Manager, &'a [&'w str])> {
+    let (manager, args) = match words {
+        ["python" | "python3", "-m", module, args @ ..] if *module == "pip" => (Manager::called(module)?, args),
+        [name, args @ ..] => (Manager::called(name)?, args),
+        [] => return None,
+    };
+    let (_, own) = parted(manager, args);
     let verb = own.first().copied().unwrap_or_default();
-    let next = own.get(1).copied().unwrap_or_default();
-    let installs = match manager {
-        "brew" => ["install", "instal", "reinstall"].contains(&verb),
-        "npm" => NPM_INSTALL.contains(&verb) && is_global(manager, args),
-        "pnpm" | "bun" => ["add", "install", "i"].contains(&verb) && is_global(manager, args),
-        "yarn" => verb == "global" && next == "add",
-        "uv" => verb == "tool" && next == "install",
-        "pip" => verb == "install" && args.contains(&"--user"),
-        "python" | "python3" => {
-            let ["-m", "pip", of_pip @ ..] = args else { return None };
-            return global_manager(&[&["pip"], of_pip].concat());
-        }
-        "pipx" => verb == "install" || verb == "ensurepath",
-        "go" | "cargo" | "gem" | "port" | "mas" => verb == "install",
-        _ => false,
+    let installs = match manager.installs {
+        Installs::By(verbs) => verbs.contains(&verb),
+        Installs::Globally(verbs) => verbs.contains(&verb) && is_global(manager, args),
+        Installs::Within(group, command) => own.starts_with(&[group, command]),
+        Installs::With(command, option) => verb == command && args.contains(&option),
     };
-    installs.then_some(manager)
+    installs.then_some((manager, args))
 }
 
-const NPM_INSTALL: [&str; 12] =
-    ["install", "i", "in", "ins", "inst", "insta", "instal", "isnt", "isnta", "isntal", "isntall", "add"];
-
-/// The flags of one letter a manager has. A word with one dash is several of them only when each letter is one:
-/// `-gD` is `-g -D`, but `-loglevel` an option of its own.
-fn short_flags(manager: &str) -> &'static str {
-    match manager {
-        "npm" => "adqsncfgLlmpCSBDEOPHhvwy",
-        "pnpm" => "gDPOErwsCFhvy",
-        "bun" => "gdDEyfphc",
-        _ => "g",
-    }
-}
-
-/// The options whose value is the next word, which is then no command of the manager.
-fn takes_a_value(manager: &str, option: &str) -> bool {
-    let options: &[&str] = match manager {
-        "npm" => &[
-            "--location",
-            "-L",
-            "--prefix",
-            "-C",
-            "--registry",
-            "-reg",
-            "--cache",
-            "--userconfig",
-            "--globalconfig",
-            "--workspace",
-            "-w",
-            "--loglevel",
-            "--tag",
-            "--omit",
-            "--include",
-            "--install-strategy",
-        ],
-        "pnpm" => {
-            &["--dir", "-C", "--filter", "-F", "--registry", "--store-dir", "--config-dir", "--loglevel", "--reporter"]
-        }
-        "bun" => &["--cwd", "--registry", "--cache-dir", "--config", "-c", "--backend"],
-        "yarn" => &["--cwd", "--registry", "--cache-folder", "--modules-folder", "--global-folder", "--prefix"],
-        "uv" => &["--directory", "--project", "--cache-dir", "--python", "-p", "--config-file", "--color"],
-        "pip" => &[
-            "--proxy",
-            "--cert",
-            "--client-cert",
-            "--cache-dir",
-            "--log",
-            "--timeout",
-            "--retries",
-            "--exists-action",
-            "--python",
-        ],
-        _ => &[],
-    };
-    options.contains(&option)
-}
-
-/// The words that are neither options nor values of some.
-fn positionals<'a>(manager: &str, args: &[&'a str]) -> Vec<&'a str> {
-    let mut own = Vec::new();
+/// The options among `args`, with the values of those that have one, and the words that are neither.
+pub(super) fn parted<'w>(manager: &Manager, args: &[&'w str]) -> (Vec<&'w str>, Vec<&'w str>) {
+    let (mut options, mut own) = (Vec::new(), Vec::new());
     let mut rest = args.iter().copied();
     while let Some(arg) = rest.next() {
         if arg == "--" {
             own.extend(rest);
             break;
         }
-        if arg.starts_with('-') || (manager == "cargo" && arg.starts_with('+')) {
-            if takes_a_value(manager, arg) {
-                rest.next();
+        if arg.starts_with('-') || (manager.name() == "cargo" && arg.starts_with('+')) {
+            options.push(arg);
+            if manager.valued.contains(&arg) {
+                options.extend(rest.next());
             }
         } else {
             own.push(arg);
         }
     }
-    own
+    (options, own)
 }
 
 /// Whether `manager` installs for the whole computer with `args`, as npm reads them: the last word on it counts.
-fn is_global(manager: &str, args: &[&str]) -> bool {
+fn is_global(manager: &Manager, args: &[&str]) -> bool {
     let mut global = false;
     let mut location = None;
     let mut rest = args.iter().copied();
@@ -117,14 +55,12 @@ fn is_global(manager: &str, args: &[&str]) -> bool {
             "--" => break,
             "--global" | "--global=true" => global = true,
             "--no-global" | "--global=false" => global = false,
-            _ if flags.is_some_and(|flags| flags.chars().all(|flag| short_flags(manager).contains(flag))) => {
-                global = true;
-            }
+            _ if flags.is_some_and(|flags| flags.chars().all(|flag| manager.flags.contains(flag))) => global = true,
             "--location" | "-L" => location = rest.next(),
             _ => {
                 if let Some(value) = arg.strip_prefix("--location=") {
                     location = Some(value);
-                } else if takes_a_value(manager, arg) {
+                } else if manager.valued.contains(&arg) {
                     rest.next();
                 }
             }
@@ -169,6 +105,11 @@ pub(super) fn program_index<S: AsRef<str>>(words: &[S]) -> usize {
     at
 }
 
+/// Whether what follows `in_front` runs as if it stood alone, but for the variables that are given a value there.
+pub(super) fn runs_as_written(in_front: &[String]) -> bool {
+    in_front.iter().all(|word| assigned_name(word).is_some() || NEUTRAL.contains(&word.as_str()))
+}
+
 /// Whether the user who agreed to `approved` agreed to `runs`, word for word (`approvesCommand`).
 fn approves(approved: &[String], runs: &[&str]) -> bool {
     let (in_front, own) = approved.split_at(program_index(approved));
@@ -183,7 +124,7 @@ fn approves(approved: &[String], runs: &[&str]) -> bool {
 /// installation and the command of an extension need it word for word. What else brew does asks nobody.
 pub(super) fn may_leave(kind: PlannedKind, runs: &[&str], approved: &[Vec<String>]) -> bool {
     let of_brew = || [&["brew"], runs.get(1..).unwrap_or_default()].concat();
-    (kind == PlannedKind::Homebrew && global_manager(&of_brew()).is_none())
+    (kind == PlannedKind::Homebrew && global_install(&of_brew()).is_none())
         || approved.iter().any(|words| approves(words, runs))
 }
 
@@ -264,18 +205,8 @@ const BREW_COMMANDS: &[&str] = &[
 /// Whether a command may give brew a value for `name`: one that makes neither brew nor what it runs load anything
 /// from elsewhere (`SAFE_ASSIGNMENTS`).
 pub(super) fn may_be_given(name: &str) -> bool {
-    [
-        "PWD",
-        "OLDPWD",
-        "LANG",
-        "HOMEBREW_NO_AUTO_UPDATE",
-        "HOMEBREW_BOTTLE_DOMAIN",
-        "HOMEBREW_API_DOMAIN",
-        "HOMEBREW_NO_INSTALL_CLEANUP",
-        "HOMEBREW_NO_ANALYTICS",
-        "HOMEBREW_NO_ENV_HINTS",
-    ]
-    .contains(&name)
+    ["PWD", "OLDPWD", "LANG"].contains(&name)
+        || told_to_brew().contains(&name)
         || name.starts_with("LC_")
         || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].contains(&name.to_ascii_uppercase().as_str())
 }

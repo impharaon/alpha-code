@@ -5,14 +5,14 @@
 
 use std::ffi::OsString;
 
-use codepuppy_platform::package_managers::Variables;
+use codepuppy_platform::package_managers::{Variables, told_by_the_user};
 use codepuppy_platform::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES, proxy_variables};
 use codepuppy_platform::{HostTarget, ProcessSpec, host_target, user_variable};
 
 use super::{ManagedEngineSpec, ManagedNodeRuntime};
 
-/// What the engine, git, the package managers and the user's shell need of the variables of the user.
-/// The names are those of `packages/ext/host/main/sidecar-env.ts`.
+/// What the engine, git and the user's shell need of the variables of the user. The names are those of
+/// `packages/ext/host/main/sidecar-env.ts`; beside them passes what the user tells their package managers.
 const PASSED: &[&str] = &[
     "PATH",
     "USER",
@@ -74,7 +74,8 @@ fn outside(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>)
 /// What passes of the variables of the user, which `ambient` reads.
 fn passed(ambient: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let system = if host_target() == HostTarget::Windows { PASSED_ON_WINDOWS } else { &[] };
-    PASSED.iter().chain(system).filter_map(|name| ambient(name).map(|value| (*name, value))).collect()
+    let named = PASSED.iter().chain(system).filter_map(|name| ambient(name).map(|value| (*name, value)));
+    named.chain(told_by_the_user(&ambient)).collect()
 }
 
 /// The environment of the engine process; `ambient` reads the variables of the user.

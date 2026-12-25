@@ -1,16 +1,23 @@
 //! One bounded run of a system tool: arguments carry no secret, secret input goes over stdin, the
 //! output is captured up to a cap and the run is killed at its deadline. Helpers of the key store,
-//! the HTTPS client, the browser launcher and process termination share it.
+//! the HTTPS client, the browser launcher and process termination share it. A program of the user that is only to say
+//! something is asked by [`printed_by`].
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::process::{ManagedChild, ProcessSpec};
+
 /// Interval between exit checks of a running tool.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// How long the rest of what a program said is waited for once it has ended: another one it left running may hold the
+/// pipe for good.
+const REST: Duration = Duration::from_millis(200);
 /// How long a killed tool is given to be reaped before it is left behind.
 const KILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bytes of stderr kept; stderr is never surfaced, only its presence.
@@ -75,6 +82,68 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
         let _ = handle.join();
     }
     Ok(RunOutput { status, stdout, truncated })
+}
+
+/// Why a program of the user said nothing that counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Silent {
+    /// It did not start, or did not end as it should.
+    Failed,
+    /// It was ended before it was done.
+    TooLate,
+}
+
+/// What the program `spec` prints when it is given nothing to read, up to `cap` bytes. It is ended with everything it
+/// started once `limit` has passed, and as soon as `is_waited_for` says no more.
+pub(crate) fn printed_by(
+    spec: &ProcessSpec,
+    limit: Duration,
+    cap: usize,
+    is_waited_for: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, Silent> {
+    let mut child = ManagedChild::spawn(spec).map_err(|_| Silent::Failed)?;
+    let deadline = Instant::now() + limit;
+    drop(child.take_stdin());
+    // What it complains about is read so that it never waits for that, and kept nowhere.
+    let complaints = child.take_stderr().map(|pipe| follow(pipe, usize::MAX));
+    let printed = child.take_stdout().map(|pipe| follow(pipe, cap)).ok_or(Silent::Failed)?;
+    drop(complaints);
+    let status = loop {
+        match child.try_status() {
+            Ok(Some(status)) => break status,
+            Ok(None) if is_waited_for() && Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                child.stop(Duration::ZERO);
+                return Err(Silent::TooLate);
+            }
+            Err(_) => return Err(Silent::Failed),
+        }
+    };
+    let mut said = Vec::new();
+    while let Ok(part) = printed.recv_timeout(REST) {
+        said.extend(part);
+    }
+    if status.success() { Ok(said) } else { Err(Silent::Failed) }
+}
+
+/// Reads `pipe` on a thread of its own up to its end, or until it told more than `cap` bytes.
+fn follow(mut pipe: impl Read + Send + 'static, cap: usize) -> mpsc::Receiver<Vec<u8>> {
+    let (tell, told) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut chunk, mut left) = ([0_u8; 16 * 1024], cap);
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(read) if read > 0 && read <= left => {
+                    left -= read;
+                    // Nobody listens to what it complains about.
+                    tell.send(chunk[..read].to_vec()).ok();
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                _ => return,
+            }
+        }
+    });
+    told
 }
 
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, RunError> {

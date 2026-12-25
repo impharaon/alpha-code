@@ -129,6 +129,27 @@ test("the question carries what the approval lets out of the fence, and the comm
   expect(source).not.toContain("codepuppy_proof_0a_20")
 })
 
+// INSTALL: an install that stays in the fence runs as it is written, with the folder open that its card named, and the host says
+// at its end where the programs are.
+test("an install in the fence runs under the fence the host gives it, and what came of it is kept for the answer", async () => {
+  const { recordInstallApproval, settleInstall } = await import("./policy/install-approval")
+  const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
+  let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
+  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge, planner)
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_f", messageID: "msg_f", callID: "call_f", command: "npm i -g x", cwd: "/project", shell: "/bin/sh" }
+  recordInstallApproval(input, [["npm", "i", "-g", "x"]], ["npm i -g x"], ["npm i -g x"])
+  const pending = handler!(input)
+  const lease = { executionID: "0a", nodes: [], helperService: "service", helper: "/app/helper", awaited: true as const, fence: "(version 1)", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
+  wire.deliver(buildPackageManagerControlReply(1, { ok: true, lease }))
+  const delegate = (await pending)!
+  expect({ fence: delegate.fence, source: delegate.executionSource, input: delegate.privateInput }).toEqual({ fence: "(version 1)", source: undefined, input: undefined })
+  const installs = [{ manager: "npm", folder: "/n/bin", isTheirs: true, found: ["x"], hidden: [], shadowed: [] }]
+  const finish = delegate.finish()
+  wire.deliver(buildPackageManagerControlReply(2, { ok: true, installs }))
+  await finish
+  expect([settleInstall(input, true), settleInstall(input, true)]).toEqual([installs, []])
+})
+
 test("a failed authorization keeps the original spawn; failed cancel/finish never fail the Shell's own timeout or cleanup", async () => {
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>

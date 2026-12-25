@@ -924,6 +924,8 @@ scripts/native-architecture/baseline/contracts.json	alpha-web/contracts/catalog-
 scripts/native-architecture/baseline/contracts.json	alpha-web/contracts/catalog-channels/snapshot.v1.schema.json	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/baseline/verify_contracts.mjs	alpha-code	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/baseline/source.lock.json	impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
+scripts/native-architecture/baseline/permission-acceptance.json	impharaon/alpha-code:SPEC-safety-4tier-scheme-b@3 impharaon/alpha-code:SPEC-tool-network-egress@5 impharaon/alpha-work:SPEC-codepuppy-native-upgrade@0	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
+scripts/native-package/permissions.ts	impharaon/alpha-code@	1	external-anchor	权限证据写明候选包来自哪个仓库的哪个提交；仓库标识是固定外部锚点
 scripts/native-architecture/records-before-native.json	2026-08-31-req144-1197-login-minted-mcp-access/results/deploy-alpha-cloud.json	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
 scripts/native-architecture/records-before-native.json	2026-08-31-req144-1197-login-minted-mcp-access/results/deploy-alpha-gateway.json	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
 scripts/native-architecture/snapshot.ts	impharaon/alpha-work/	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对

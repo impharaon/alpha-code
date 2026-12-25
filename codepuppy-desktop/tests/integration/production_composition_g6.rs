@@ -1596,7 +1596,9 @@ fn an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_go
           waiting.push({{ left: 1, received: [], answers: {{ resolve: ({{ received }}) => {{
             if (!received[0].result.ok) return
             writeFileSync({hangs:?}, "")
-            for (;;);
+            // It ends by itself when nobody is left to end it, as after a test run that was ended from outside.
+            for (const until = Date.now() + 120_000; Date.now() < until;);
+            process.exit(1)
           }} }} }})
           port.postMessage({begin})
         }}, 5)"#

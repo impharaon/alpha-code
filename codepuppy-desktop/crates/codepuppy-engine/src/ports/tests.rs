@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -575,28 +576,24 @@ fn interrupt() -> EngineControl {
 fn controls_reach_their_routes_and_report_what_became_of_them() {
     let session = SessionId::new("ses_1").unwrap();
     let item = InboxItemId::new("msg_1").unwrap();
-    let steer =
-        EngineControl::SetDelivery { session: session.clone(), item: item.clone(), delivery: PromptDelivery::Steer };
     let cancel = EngineControl::CancelQueued { session: session.clone(), item };
     let rename = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
     let delete = EngineControl::Delete { session };
     let server = LoopbackServer::start(|_| no_content());
     let engine = external(&server);
-    for control in [&interrupt(), &steer, &cancel, &rename, &delete] {
+    for control in [&interrupt(), &cancel, &rename, &delete] {
         assert_eq!(engine.control(control), Ok(()));
     }
     assert_eq!(
         server.lines(),
         [
             "POST /api/session/ses_1/interrupt",
-            "PATCH /api/session/ses_1/inbox/msg_1",
             "DELETE /api/session/ses_1/inbox/msg_1",
             "PATCH /api/session/ses_1",
             "DELETE /api/session/ses_1",
         ]
     );
-    assert_eq!(server.requests()[1].json(), json!({ "delivery": "steer" }));
-    assert_eq!(server.requests()[3].json(), json!({ "title": "周报" }));
+    assert_eq!(server.requests()[2].json(), json!({ "title": "周报" }));
 
     let outcome = |control: &EngineControl, reply: fn() -> Reply| {
         let server = LoopbackServer::start(move |_| reply());
@@ -604,16 +601,91 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
         assert_eq!(server.lines().len(), 1, "sent once");
         result
     };
-    let conflict = || error(409, "ConflictError");
     let gone = || error(404, "SessionNotFoundError");
-    assert_eq!(outcome(&steer, conflict), Err(ControlFailure::Refused), "no longer queued");
-    assert_eq!(outcome(&steer, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, gone), Ok(()), "nothing is queued in a session that is gone");
     assert_eq!(outcome(&delete, gone), Ok(()), "somebody else deleted it");
     assert_eq!(outcome(&rename, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&interrupt(), gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, || Reply::Drop), Err(ControlFailure::Unconfirmed));
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
+}
+
+fn send_now(tier: Option<PermissionTier>) -> EngineControl {
+    let session = SessionId::new("ses_1").unwrap();
+    let key = codepuppy_session::DraftKey {
+        window: codepuppy_contracts::entities::WindowId::new(1),
+        workspace: WorkspaceId::new("ws_1").unwrap(),
+        session: Some(session.clone()),
+    };
+    EngineControl::SendNow(SendNow { key, session, item: InboxItemId::new("msg_1").unwrap(), tier })
+}
+
+/// The tier the user sees is in force before the message goes out. When it does not go out the chat keeps the one
+/// it had.
+#[test]
+fn a_waiting_message_goes_out_in_the_tier_that_shows() {
+    const AGENT: &str = "POST /api/session/ses_1/agent";
+    const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    let asked = |tier: PermissionTier, had: Value, goes_on: bool| {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": had })),
+            GO_ON if !goes_on => error(500, "UnknownError"),
+            GO_ON => ok(json!({ "interrupted": true })),
+            _ => no_content(),
+        });
+        let result = external(&server).control(&send_now(Some(tier)));
+        let asked = server.requests();
+        let agents =
+            asked.iter().filter(|request| request.line() == AGENT).map(|request| request.json()["agent"].take());
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
+        (result.is_ok(), agents.collect::<Vec<_>>(), first)
+    };
+    let (readonly, build) = (json!("codepuppy-readonly"), json!("build"));
+    let agent = Some(AGENT.to_owned());
+    assert_eq!(asked(PermissionTier::ReadOnly, Value::Null, true), (true, vec![readonly.clone()], agent.clone()));
+    assert_eq!(asked(PermissionTier::Auto, readonly.clone(), true), (true, vec![build.clone()], agent.clone()));
+    assert_eq!(asked(PermissionTier::ReadOnly, readonly.clone(), true), (true, vec![], Some(GO_ON.to_owned())));
+    assert_eq!(asked(PermissionTier::ReadOnly, build.clone(), false), (false, vec![readonly, build], agent));
+}
+
+/// The turn is ended before the message goes out: one that had taken it in would be ended with it. Whoever let it
+/// steer, and once it is in the chat, it needs no more. The statuses are those of
+/// `packages/server/src/handlers/session.ts`.
+#[test]
+fn a_waiting_message_ends_the_turn_and_goes_out() {
+    const END: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    const CHANGE: &str = "PATCH /api/session/ses_1/inbox/msg_1";
+    const LOOK: &str = "GET /api/session/ses_1/inbox";
+    let send = send_now(None);
+    // What the engine says to the interruption, to the change, and what waits there then.
+    let asked = |ends: fn() -> Reply, changes: fn() -> Reply, waits: Option<&'static str>| {
+        let server = LoopbackServer::start(move |request| match request.method.as_str() {
+            "PATCH" => {
+                assert_eq!(request.json(), json!({ "delivery": "steer" }));
+                changes()
+            }
+            "GET" => {
+                let entry = |delivery| json!({ "id": "msg_1", "sessionID": "ses_1", "delivery": delivery });
+                ok(waits.map(entry).into_iter().collect())
+            }
+            _ => ends(),
+        });
+        (external(&server).control(&send), server.lines())
+    };
+    let ended = || ok(json!({ "interrupted": true }));
+    let conflict = || error(409, "ConflictError");
+    let lost = || error(500, "UnknownError");
+    let said = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>();
+
+    assert_eq!(asked(ended, no_content, None), (Ok(()), said(&[END, CHANGE])));
+    for refused in [conflict, lost] {
+        let expected = (Ok(()), said(&[END, CHANGE, LOOK]));
+        assert_eq!(asked(ended, refused, Some("steer")), expected, "it steers already");
+        assert_eq!(asked(ended, refused, None), expected, "it went out");
+    }
+    let waits = (Err(ControlFailure::Unconfirmed), said(&[END, CHANGE, LOOK]));
+    assert_eq!(asked(ended, lost, Some("queue")), waits);
+    assert_eq!(asked(lost, no_content, None), (Err(ControlFailure::Unconfirmed), said(&[END])), "it waits as before");
 }
 
 /// The statuses are those of `packages/server/src/handlers/session.ts`.
@@ -1278,7 +1350,8 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
     let server = LoopbackServer::start(folder);
     let engine = external(&server);
     let directory = CanonicalDirectory::new("/work/repo").unwrap();
-    let called: Vec<_> = ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name)).collect();
+    let called: Vec<_> =
+        ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name, None)).collect();
     assert_eq!(called, [Ok(Some(CallKind::Skill)), Ok(Some(CallKind::Command)), Ok(None)]);
 
     let mentioned = PromptPartSnapshotV1::Agent {
@@ -1299,18 +1372,43 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
     let call = |kind, name| SlashCall { kind, name, said: "@general now" };
     assert_eq!(engine.call(&sent, &call(CallKind::Command, "review")), PromptAdmission::Admitted);
     let agents = json!([{ "name": "general" }]);
-    let expected = json!({ "name": "review", "text": "@general now", "delivery": "queue", "agents": agents });
+    let expected = json!({ "name": "review", "text": "@general now", "delivery": "steer", "agents": agents });
     assert_eq!(bodies(&server, "POST /api/session/ses_1/command"), [expected]);
     assert_eq!(engine.call(&sent, &call(CallKind::Skill, "pdf")), PromptAdmission::Admitted);
     assert_eq!(engine.submit(&sent), PromptAdmission::Admitted);
     let mention = json!({ "start": 9, "end": 17, "text": "@general" });
     let expected = [
-        json!({ "id": "msg_1", "text": "@general now", "delivery": "queue", "skills": [{ "id": "pdf" }],
+        json!({ "id": "msg_1", "text": "@general now", "delivery": "steer", "skills": [{ "id": "pdf" }],
             "agents": agents }),
         json!({ "id": "msg_1", "text": "/review @general now", "delivery": "steer",
             "agents": [{ "name": "general", "mention": mention }] }),
     ];
     assert_eq!(bodies(&server, "POST /api/session/ses_1/prompt"), expected);
+}
+
+/// Of a skill and a command of one name the engine is asked for the one the user picked, also while the folder still
+/// gets the plugins that bring it. One that has gone since leaves the other.
+#[test]
+fn what_was_picked_is_called_and_not_the_other_of_its_name() {
+    let is_open = Arc::new(AtomicBool::new(false));
+    let opens = Arc::clone(&is_open);
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/skill" => ok(json!([{ "id": "review" }, { "id": "gone" }])),
+        "/api/plugin" => {
+            opens.store(true, Ordering::SeqCst);
+            folder(request)
+        }
+        "/api/command" if !opens.load(Ordering::SeqCst) => ok(json!([])),
+        _ => folder(request),
+    });
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let called = |name, picked| engine.called(&directory, name, picked).unwrap();
+    assert_eq!(called("review", None), Some(CallKind::Skill));
+    assert!(!is_open.load(Ordering::SeqCst));
+    assert_eq!(called("review", Some(CallKind::Command)), Some(CallKind::Command));
+    assert_eq!(called("review", Some(CallKind::Skill)), Some(CallKind::Skill));
+    assert_eq!(called("gone", Some(CallKind::Command)), Some(CallKind::Skill));
 }
 
 /// The engine names what it refuses, also a command that ended with an error, which it says with the status of
@@ -1510,13 +1608,13 @@ fn a_call_is_no_text_while_the_engine_does_not_say_what_there_is() {
             if request.target.starts_with(failing) { error(500, "UnknownError") } else { folder(request) }
         });
         let engine = external(&server);
-        assert_eq!(engine.called(&sent.directory, "nothing"), Err(CallsUnread), "{failing}");
+        assert_eq!(engine.called(&sent.directory, "nothing", None), Err(CallsUnread), "{failing}");
         let receipt = send_prepared(&*engine, &sent, None);
         assert_eq!((receipt.held_back, prompts(&server)), (Some(HeldBack::CommandUnread), 0));
     }
     let server = LoopbackServer::start(folder);
     let engine = external(&server);
-    assert_eq!(engine.called(&sent.directory, "nothing"), Ok(None));
+    assert_eq!(engine.called(&sent.directory, "nothing", None), Ok(None));
     assert_eq!(send_prepared(&*engine, &sent, None).admission, PromptAdmission::Admitted);
     assert_eq!(prompts(&server), 1);
 }

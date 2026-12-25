@@ -168,7 +168,7 @@ impl PromptTransportPort for Calls {
         self.0.submit(submission)
     }
 
-    fn called(&self, _: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(&self, _: &CanonicalDirectory, name: &str, _: Option<CallKind>) -> Result<Option<CallKind>, CallsUnread> {
         Ok(match name {
             "deploy" => Some(CallKind::Command),
             "pdf" => Some(CallKind::Skill),

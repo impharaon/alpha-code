@@ -600,6 +600,7 @@ pub enum FeatureAction {
     Stop,
     /// Check read-only whether the last send was accepted.
     ReconcileNow,
+    /// Send a queued follow-up at once, whatever the chat does now.
     SteerQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
@@ -1282,12 +1283,11 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         },
         UiIntent::Choose { listbox, index } if listbox == QUEUE => {
             let queued = props.queued.get(index / QUEUE_BUTTONS.len())?;
-            if index % QUEUE_BUTTONS.len() == 0 {
-                (props.running() && queued.delivery == PromptDelivery::Queue)
-                    .then(|| FeatureAction::SteerQueued(queued.id.clone()))
+            Some(if index % QUEUE_BUTTONS.len() == 0 {
+                FeatureAction::SteerQueued(queued.id.clone())
             } else {
-                Some(FeatureAction::CancelQueued(queued.id.clone()))
-            }
+                FeatureAction::CancelQueued(queued.id.clone())
+            })
         }
         UiIntent::Choose { listbox, index } if OFFER_GROUPS.iter().any(|keys| keys.lines == listbox) => {
             let groups = &props.offers.as_ref()?.groups;

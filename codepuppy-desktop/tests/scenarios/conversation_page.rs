@@ -549,6 +549,43 @@ fn a_command_is_picked_from_the_list_and_run() {
     quit(host, vec![rt]);
 }
 
+/// A folder can have a command that is called like one of its skills. The list shows both, and the one that was
+/// picked runs.
+#[test]
+fn of_a_skill_and_a_command_of_one_name_the_picked_one_runs() {
+    let world = World::new("chat-commands-named-alike");
+    furnish(&world);
+    let print = json!([{ "name": "pdf", "description": "Prints it", "template": "Print to PDF:" }]);
+    world.engine.state().has.insert("command", print);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let alike = |rt: &Runtime<WindowShell>| {
+        offered(rt).into_iter().filter(|(text, _)| text.starts_with("/pdf")).collect::<Vec<_>>()
+    };
+    let pick = |rt: &mut Runtime<WindowShell>, says: &str| {
+        empty(rt, COMPOSER);
+        fill(rt, COMPOSER, "/pd");
+        until(rt, "both of the name", |rt| alike(rt).len() == 2);
+        let (_, control) = alike(rt).into_iter().find(|(text, _)| text.contains(says)).unwrap();
+        press(rt, &control);
+        fill(rt, COMPOSER, says);
+    };
+    pick(&mut rt, "Prints it");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the message of the command", |rt| shows(rt, "Print to PDF: Prints it"));
+    let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
+    world.engine.end_turn(session.as_str());
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+
+    pick(&mut rt, "Reads a document");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "the prompt", |_| world.engine.prompts_of("Reads a document") == 1);
+    assert_eq!(last_prompt(&world)["skills"], json!([{ "id": "pdf" }]));
+    assert_eq!(world.engine.state().commanded.len(), 1);
+    quit(host, vec![rt]);
+}
+
 /// A command the engine does not run is said to have failed, and its text is in the composer again. Any other
 /// text with a `/` is a message.
 #[test]
@@ -830,6 +867,42 @@ fn a_command_goes_by_its_own_answer_and_not_by_what_else_the_chat_gets() {
     quit(host, vec![rt]);
 }
 
+/// The answer that was on its way ends for the message. When the engine then does not let it go, it waits on and
+/// the next press sends it, as it sends one that a stop left waiting.
+#[test]
+fn a_waiting_message_can_be_sent_at_once_again_after_a_press_that_failed() {
+    const QUEUE: &str = "conversation/queue";
+    let world = World::new("chat-now-again");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "hello");
+    let turns = |outcome: &str| {
+        let state = world.engine.state();
+        state.chats[&session].messages.iter().filter(|message| message["outcome"] == outcome).count()
+    };
+    for text in ["first", "second"] {
+        fill(&mut rt, COMPOSER, text);
+        press(&mut rt, "conversation/send-queue");
+        until(&mut rt, "the queue", |rt| entries(rt, QUEUE).last().is_some_and(|last| last == text));
+    }
+    world.engine.state().keeps_next_queued = true;
+    press(&mut rt, &action_list_key(QUEUE, 0, "steer"));
+    until(&mut rt, "that it failed", |rt| element(rt, WINDOW_ERROR_KEY).is_some());
+    assert_eq!((entries(&rt, QUEUE), turns("interrupted")), (vec!["first".to_owned(), "second".to_owned()], 1));
+    press(&mut rt, &action_list_key(QUEUE, 0, "steer"));
+    until(&mut rt, "the message", |rt| entries(rt, QUEUE) == ["second"] && node(rt, STOP).is_some());
+    assert!(shows(&rt, "first") && turns("interrupted") == 1);
+
+    press(&mut rt, STOP);
+    until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+    assert_eq!(entries(&rt, QUEUE), ["second"]);
+    press(&mut rt, &action_list_key(QUEUE, 0, "steer"));
+    until(&mut rt, "the message", |rt| entries(rt, QUEUE).is_empty() && node(rt, STOP).is_some());
+    assert_eq!(turns("interrupted"), 2, "the one that was stopped is not stopped again");
+    quit(host, vec![rt]);
+}
+
 /// A turn that is stopped while it waits for the user asks nothing any more, which the engine does not say.
 #[test]
 fn the_card_of_a_stopped_turn_goes() {
@@ -941,6 +1014,13 @@ fn a_file_goes_along_exactly_where_the_text_names_it() {
     assert_eq!(value(&rt, COMPOSER), "");
     key(&mut rt, Key::Command('z'), Mods::CMD);
     assert_eq!(sends(&mut rt, "@notes.md is mine"), ["notes.md"]);
+
+    // Said again in other words.
+    let (row, _) = drawn(&rt).into_iter().rfind(|(_, said)| said == "@notes.md is mine").unwrap();
+    press(&mut rt, &row.replace(":body", ":edit"));
+    until(&mut rt, "the text again", |rt| value(rt, COMPOSER) == "@notes.md is mine");
+    fill(&mut rt, COMPOSER, ", too");
+    assert_eq!(sends(&mut rt, "@notes.md is mine, too"), ["notes.md"]);
 
     mention(&mut rt, "notes.md");
     fill(&mut rt, COMPOSER, "again");

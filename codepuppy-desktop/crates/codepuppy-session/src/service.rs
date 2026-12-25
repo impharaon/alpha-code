@@ -27,8 +27,10 @@ use codepuppy_contracts::session::{
 };
 
 use crate::comments::{Claim, OpenClaims, without_comments};
-use crate::composer::{CallKind, ENGINE_AGENT, Picked, SentCommand, SlashCall, Then, mention_parts, slash_call};
-use crate::dock::{CancelQueuedRequest, request_stop};
+use crate::composer::{
+    CallKind, ENGINE_AGENT, Picked, SentCommand, SlashCall, Then, files_named_in, mention_parts, slash_call,
+};
+use crate::dock::{CancelQueuedRequest, SendNow, request_stop};
 use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
@@ -196,10 +198,16 @@ pub fn send_prepared(
     }
     let kind = match earlier {
         Some(_) => Some(CallKind::Command),
-        None => match ports.called(&submission.directory, name) {
-            Ok(kind) => kind,
-            Err(CallsUnread) => return PromptReceipt::held_back(HeldBack::CommandUnread),
-        },
+        None => {
+            let picked = submission.parts.iter().find_map(|part| match part {
+                PromptPartSnapshotV1::Call { kind } => Some(*kind),
+                _ => None,
+            });
+            match ports.called(&submission.directory, name, picked) {
+                Ok(kind) => kind,
+                Err(CallsUnread) => return PromptReceipt::held_back(HeldBack::CommandUnread),
+            }
+        }
     };
     let Some(kind) = kind else { return looked_up(ports, submission, None, ports.submit(submission), false) };
     let command = match kind {
@@ -367,11 +375,23 @@ impl SessionService {
             Command::SetScrollAnchor { viewport, anchor } => {
                 self.snapshot.viewports.insert(viewport, anchor);
             }
-            Command::RequestSteer { session, item } => {
+            Command::SendNow { key, item } => {
+                let session = self.snapshot.session_of(&key).ok_or(DomainError::UnknownSession)?;
+                let last = self.snapshot.last_agents.get(&session);
+                let submitted = last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref()));
+                let tier = self.snapshot.chosen_tiers.get(&key).copied().filter(|tier| submitted != Some(*tier));
                 let timeline = self.snapshot.timelines.get_mut(&session).ok_or(DomainError::UnknownSession)?;
-                let (dock, status) = timeline.dock_and_status_mut();
-                if let Some(effect) = dock.request_steer(&session, &item, status).map_err(DomainError::Dock)? {
+                let request = SendNow { key, session, item, tier };
+                if let Some(effect) = timeline.dock_mut().send_now(request).map_err(DomainError::Dock)? {
                     self.effects.push(SessionEffect::Dock(effect));
+                }
+            }
+            Command::SendNowAnswered { request: SendNow { key, session, item, tier }, result } => {
+                if let Some(timeline) = self.snapshot.timelines.get_mut(&session) {
+                    timeline.dock_mut().send_now_answered(&item);
+                }
+                if let (Some(tier), Ok(())) = (tier, result) {
+                    self.tier_submitted(&key, &session, &item, tier);
                 }
             }
             Command::RequestStop { session } => {
@@ -822,12 +842,20 @@ impl SessionService {
     }
 
     /// The user edits the message `message` of the chat of `key` to send it again. The chat goes back to before
-    /// it, which is the engine's to do; the composer gets its text then. `None` when there is nothing to edit,
-    /// or this chat already moves.
-    pub fn edit_message(&mut self, key: &DraftKey, message: &MessageId) -> Option<EngineControl> {
+    /// it, which is the engine's to do; the composer gets its text then, which goes on mentioning the files it did.
+    /// `address` is the address of a file by its path in the folder of the chat. `None` when there is nothing to
+    /// edit, or this chat already moves.
+    pub fn edit_message(
+        &mut self,
+        key: &DraftKey,
+        message: &MessageId,
+        address: impl Fn(&str) -> String,
+    ) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
-        let text = self.snapshot.timeline(session)?.written_in(message)?;
-        let edited = Some((text, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
+        let chat = self.snapshot.timeline(session)?;
+        let text = chat.written_in(message)?;
+        let mentions = files_named_in(&text, chat.sent_with(message), address);
+        let edited = Some((text, mentions, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
         self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited });
         Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
     }
@@ -837,10 +865,8 @@ impl SessionService {
     pub fn undo_edit(&mut self, key: &DraftKey) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
         self.snapshot.timeline(session)?.checkpoint()?;
-        for (_, aside) in self.aside.iter_mut().filter(|(of, _)| of.session.as_ref() == Some(session)) {
-            aside.is_undone = true;
-        }
         self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited: None });
+        self.set_undone(session, true);
         Some(EngineControl::Unrevert { session: session.clone() })
     }
 
@@ -849,14 +875,12 @@ impl SessionService {
     /// attached something since: the message can be edited again.
     fn checkpoint_answered(&mut self, session: &SessionId, result: Result<(), ControlFailure>) {
         let Some(MovingChat { key, edited }) = self.snapshot.moving.remove(session) else { return };
-        let Some((text, before)) = edited else {
+        let Some((text, mentions, before)) = edited else {
             match result {
                 Ok(()) => self.edits_undone(session),
                 // Its chat says what became of it.
                 Err(ControlFailure::Unconfirmed) => {}
-                Err(ControlFailure::Refused | ControlFailure::EngineOffline) => {
-                    self.aside.values_mut().for_each(|aside| aside.is_undone = false);
-                }
+                Err(ControlFailure::Refused | ControlFailure::EngineOffline) => self.set_undone(session, false),
             }
             return;
         };
@@ -878,6 +902,7 @@ impl SessionService {
         self.edit_draft(key, |draft| {
             draft.text = text;
             draft.attachments.clear();
+            draft.mentions = mentions;
         });
     }
 
@@ -889,12 +914,19 @@ impl SessionService {
         keys.into_iter().for_each(|key| self.end_edit(key));
     }
 
+    /// Whether the user takes the edits of the chat `session` back.
+    fn set_undone(&mut self, session: &SessionId, is_undone: bool) {
+        let of_session = self.aside.iter_mut().filter(|(key, _)| key.session.as_ref() == Some(session));
+        of_session.for_each(|(_, aside)| aside.is_undone = is_undone);
+    }
+
     /// Puts what was in the composer of `key` before the edit there again.
     fn end_edit(&mut self, key: DraftKey) {
         let Some(aside) = self.aside.remove(&key) else { return };
         self.edit_draft(key, |now| {
             if now.text == aside.edited {
                 now.text.clear();
+                now.mentions.clear();
             }
             let Draft { text, attachments, mentions, .. } = aside.draft;
             now.put_before(text, attachments, mentions);
@@ -1174,6 +1206,18 @@ impl SessionService {
             let last = LastAgent { message_id: submission.message_id.clone(), agent: submission.agent.clone() };
             self.snapshot.last_agents.insert(session.clone(), last);
         }
+    }
+
+    /// The user submitted `tier` in the chat `key` with the queued message `item`, which is older than what was sent
+    /// after it: every message that starts from now on runs in the tier.
+    fn tier_submitted(&mut self, key: &DraftKey, session: &SessionId, item: &InboxItemId, tier: PermissionTier) {
+        if self.snapshot.chosen_tiers.get(key) == Some(&tier) {
+            self.snapshot.chosen_tiers.remove(key);
+        }
+        let known = self.snapshot.last_agents.get(session).map(|last| last.message_id.clone());
+        let Some(message_id) = MessageId::new(item.as_str()).ok().max(known) else { return };
+        let agent = tier.agent_name().map(str::to_owned);
+        self.snapshot.last_agents.insert(session.clone(), LastAgent { message_id, agent });
     }
 
     /// The history of `session` says what its last prompt went to. What this host sent since counts more,

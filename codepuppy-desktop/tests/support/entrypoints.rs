@@ -623,6 +623,8 @@ pub struct EngineState {
     /// The next command is not answered once its message is there. The answer stays with the test.
     pub holds_answer: bool,
     pub held: Vec<Sender<Reply>>,
+    /// It does not say what became of the next change of a queued prompt, and changes nothing.
+    pub keeps_next_queued: bool,
     /// It does not take the next model a chat is given.
     pub refuses_next_model: bool,
     /// It cannot say what a turn changed.
@@ -664,7 +666,10 @@ pub struct Engine {
 fn taken_in(file: &Value) -> Value {
     let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
     inline.map_or_else(
-        || file.clone(),
+        || {
+            let source = json!({ "type": "uri", "uri": file["uri"] });
+            json!({ "data": "", "mime": "text/plain", "source": source, "name": file["name"] })
+        },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )
 }
@@ -1017,17 +1022,26 @@ impl Engine {
                 if chat.running {
                     state.end_turn(id, "interrupted");
                 }
+                // It goes on with what steers, and leaves the rest waiting.
+                let steers = |queued: &Value| queued["delivery"] == "steer" && asked.query == "resume=true";
+                let waiting = state.chats[id].inbox.clone();
+                for queued in waiting.iter().filter(|queued| steers(queued)) {
+                    state.deliver(id, queued);
+                }
                 done()
             }
             ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
+            ("PATCH", ["inbox", _]) if std::mem::take(&mut state.keeps_next_queued) => refused(500, "UnknownError"),
             ("PATCH", ["inbox", item]) => {
-                let Some(queued) = chat.inbox.iter_mut().find(|queued| queued["id"] == *item) else {
-                    return refused(409, "ConflictError");
-                };
-                queued["delivery"] = asked.body["delivery"].clone();
-                if asked.body["delivery"] == "steer" {
-                    let queued = queued.clone();
-                    state.deliver(id, &queued);
+                let delivery = &asked.body["delivery"];
+                let changes = |queued: &&mut Value| queued["id"] == *item && queued["delivery"] != *delivery;
+                let Some(queued) = chat.inbox.iter_mut().find(changes) else { return refused(409, "ConflictError") };
+                queued["delivery"] = delivery.clone();
+                let changed = json!({ "sessionID": id, "inboxID": item, "delivery": delivery });
+                let begins = (*delivery == "steer" && !chat.running).then(|| queued.clone());
+                state.publish("session.inbox.delivery.changed", &changed, id);
+                if let Some(item) = begins {
+                    state.deliver(id, &item);
                 }
                 done()
             }

@@ -1593,7 +1593,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
     };
     let run = |name: &str, said: &str| {
         let sent = command(&format!("/{name} {said}"));
-        assert_eq!(engine.called(&directory, name), Ok(Some(CallKind::Command)), "{name}");
+        assert_eq!(engine.called(&directory, name, None), Ok(Some(CallKind::Command)), "{name}");
         let before = engine.before_command(&sent, name).unwrap();
         assert_eq!(engine.probe_command(&sent, &before), ReconcileOutcome::Absent, "{name}");
         let admission = engine.call(&sent, &SlashCall { kind: CallKind::Command, name, said });

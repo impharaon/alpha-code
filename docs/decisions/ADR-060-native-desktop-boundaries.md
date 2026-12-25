@@ -57,7 +57,7 @@ retired_clauses: {}
 
 ## 意图继承与行为验收
 
-2026-12-24 · 依据 [联合升级 U-35](https://github.com/impharaon/alpha-work/blob/main/docs/intents/originals/INT-codepuppy-native-upgrade.chat.md#u-35)，细化 `boundaries` 第 2、6 项，适用于原生桌面所有模块及其引擎、扩展和外部接缝。已完成迁移的能力同样适用。以后更换实现、修正业务规则或演进模块时沿用。
+2026-12-24 · 依据 [联合升级 U-35](https://github.com/impharaon/alpha-work/blob/main/docs/intents/originals/INT-codepuppy-native-upgrade.U34-U35.chat.md#u-35)，细化 `boundaries` 第 2、6 项，适用于原生桌面所有模块及其引擎、扩展和外部接缝。已完成迁移的能力同样适用。以后更换实现、修正业务规则或演进模块时沿用。
 
 同一团队编写的旧实现、测试和新实现可能共享错误。只做差分会固化历史缺陷，只按新实现自验又容易丢失既有能力。因此继承用户已经确认的目标、能力与限制。决定权仍在原属主。实现流程、临时补丁、旧快照和历史测试均是待检验的证据，不能单独决定用户应当得到什么结果。
 

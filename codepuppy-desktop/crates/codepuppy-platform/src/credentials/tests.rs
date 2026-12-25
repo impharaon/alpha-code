@@ -121,6 +121,44 @@ fn without_a_key_store_or_entropy_nothing_is_sealed() {
 }
 
 #[test]
+fn purposes_derive_distinct_keys_and_separate_labels_outlive_each_other() {
+    let store = Arc::new(InMemoryMasterKeyStore::new());
+    // Same master key, different purposes: neither opens the other's ciphertext.
+    let account_same_key = sealer(store.clone());
+    let package_same_key = sealer(store.clone()).with_purpose("package-secrets");
+    let wallet_same_key = sealer(store.clone()).with_purpose("wallet-session");
+
+    let account_sealed = account_same_key.seal(&auth_payload()).unwrap();
+    let package_sealed = package_same_key.seal(b"FAKE-plugin-secret").unwrap();
+    let wallet_sealed = wallet_same_key.seal(b"FAKE-wallet-cookie").unwrap();
+
+    assert_eq!(account_same_key.open(&account_sealed).unwrap(), auth_payload());
+    assert_eq!(package_same_key.open(&package_sealed).unwrap(), b"FAKE-plugin-secret");
+    assert_eq!(wallet_same_key.open(&wallet_sealed).unwrap(), b"FAKE-wallet-cookie");
+
+    assert_eq!(package_same_key.open(&account_sealed), Err(SealError::Unreadable));
+    assert_eq!(account_same_key.open(&package_sealed), Err(SealError::Unreadable));
+    assert_eq!(wallet_same_key.open(&package_sealed), Err(SealError::Unreadable));
+    assert_eq!(package_same_key.open(&wallet_sealed), Err(SealError::Unreadable));
+
+    // Separate KeyStoreLabels (production layout): revoking the account's master key does not
+    // touch the package sealer's key or its sealed values.
+    let pkg_label = KeyStoreLabel::new(label().service(), "master-key.packages").unwrap();
+    let pkg_sealer =
+        PlatformCredentialSealer::new(store.clone(), pkg_label.clone(), Arc::new(CountingSource::default()))
+            .with_purpose("package-secrets");
+    let pkg_value = pkg_sealer.seal(b"FAKE-plugin-independent").unwrap();
+    store.remove(&label());
+    assert_eq!(account_same_key.open(&account_sealed), Err(SealError::Unreadable), "account key is gone");
+    assert_eq!(
+        pkg_sealer.open(&pkg_value).unwrap(),
+        b"FAKE-plugin-independent",
+        "package key survives account master-key loss"
+    );
+    assert!(store.load_key(&pkg_label).unwrap().is_some());
+}
+
+#[test]
 fn labels_refuse_option_like_or_quoting_characters() {
     assert!(KeyStoreLabel::new("com.tide.codepuppy", "master_key-1").is_ok());
     for (service, account) in [("", "a"), ("-s", "a"), ("svc", "a b"), ("svc", "a\"b"), ("svc", "a\nb"), ("svc", "ü")]
@@ -402,6 +440,17 @@ mod real_keychain {
         let renewed = sealer.seal(&auth_payload()).unwrap();
         assert_eq!(sealer.open(&renewed).unwrap(), auth_payload());
         assert_eq!(sealer.open(&sealed), Err(SealError::Unreadable), "a new key does not bring the old one back");
+
+        // Independent package-secrets label and purpose in the isolated throwaway keychain:
+        // losing the account master key leaves plugin keys intact, and neither opens the other.
+        let pkg_account = format!("{}.packages", label().account());
+        let pkg_sealer = keychain.sealer(&pkg_account).with_purpose("package-secrets");
+        let pkg_sealed = pkg_sealer.seal(b"FAKE-plugin-token").unwrap();
+        assert_eq!(sealer.open(&pkg_sealed), Err(SealError::Unreadable));
+        assert_eq!(pkg_sealer.open(&renewed), Err(SealError::Unreadable));
+        keychain.succeed(&["delete-generic-password", "-s", label().service(), "-a", label().account()]);
+        assert_eq!(sealer.open(&renewed), Err(SealError::Unreadable));
+        assert_eq!(pkg_sealer.open(&pkg_sealed).unwrap(), b"FAKE-plugin-token");
     }
 
     /// What `security <question>` says of the keychains of whoever runs the tests: it names no file on purpose

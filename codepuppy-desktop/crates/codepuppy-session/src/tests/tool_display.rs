@@ -300,3 +300,19 @@ fn the_timeline_stores_only_host_checked_cards_and_keeps_the_first_provenance() 
     assert_eq!((card.origin, card.authority.clone()), (ToolOrigin::Plugin, cloud(0xab)));
     assert_eq!(card.status, ToolCallStatus::Completed);
 }
+
+/// An engine that finds a call of the one before it knows no more of whose tool that was: the provenance is stored with
+/// the end of a call. What the card says of it stays, and nothing of such a report is shown.
+#[test]
+fn a_report_that_vouches_for_nothing_says_only_how_the_call_stands() {
+    let mut sessions = SessionService::new();
+    sessions.apply(Command::SetTrustedToolBindings { bindings: trusted() }).unwrap();
+    let mut card_after = |seq, origin, claim, status| {
+        sessions.apply_live_event(session("ses_1"), live(1, seq, tool_event(origin, claim, status)));
+        card_of(&sessions)
+    };
+    let ours = card_after(1, ToolOrigin::Plugin, cloud(0xab), ToolCallStatus::Running);
+    assert!(!ours.summary.is_empty() && !ours.is_metadata_only());
+    let later = card_after(2, ToolOrigin::Plugin, ToolAuthority::NotAsserted, ToolCallStatus::Unknown);
+    assert_eq!(later, ToolDisplaySnapshotV1 { status: ToolCallStatus::Unknown, ..ours });
+}

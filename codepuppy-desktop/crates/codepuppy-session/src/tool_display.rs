@@ -293,17 +293,22 @@ impl ToolDisplaySnapshotV1 {
 
     /// A later report of the same call. Identity, origin, authority and location stay as first
     /// written (only Code Puppy mints provenance, once); status, risk and text follow the report
-    /// under the same redaction. A finished call never returns to running.
+    /// under the same redaction. One that vouches for nothing has no text of its own and takes back
+    /// none. A finished call never returns to running.
     pub fn merge_update(&mut self, later: Self) {
         if self.status.is_terminal() && !later.status.is_terminal() {
             return;
         }
         self.status = later.status;
         self.risk = later.risk;
+        let time = self.facts.time.then(later.facts.time);
+        if later.is_metadata_only() && !self.is_metadata_only() {
+            self.facts.time = time;
+            return;
+        }
         if !later.title.is_empty() {
             self.title = later.title;
         }
-        let time = self.facts.time.then(later.facts.time);
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts::default()),
             false => (later.summary, later.facts),

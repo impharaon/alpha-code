@@ -439,6 +439,7 @@ fn a_package_hears_what_it_misses_except_for_what_its_launcher_brings() {
     let of = |needed: &[&str], command: &[&str]| ConnectorPrograms {
         needed: needed.iter().map(|program| (*program).to_owned()).collect(),
         command: command.iter().map(|word| Some((*word).to_owned())).collect(),
+        is_contained: false,
     };
     let find = |program: &str| (program == "git").then(|| PathBuf::from("/usr/bin/git"));
     let found = dependencies(&of(&["git", "uv", "jq", "git"], &["uvx", "some-connector"]), find);

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::super::computer::{ComputerDriver, DriverPlan};
 use super::super::containers::LinePipe;
-use super::super::launches::{AskingLaunch, Launches, Proxied};
+use super::super::launches::{AskingLaunch, ConnectorPrograms, Launches, Proxied};
 use super::super::pinned_files::PinnedFiles;
 use super::*;
 
@@ -318,6 +318,21 @@ fn docker_is_missed_opened_once_for_all_and_found_without_a_new_start_of_this_ap
     assert_eq!(why(contain(&launches, "two", &Engine::new())), json!({ "kind": "docker", "state": "not-running" }));
     assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
 
+    // The engine looks once more before a connector that failed for it is used: is one there now?
+    let is_there = || {
+        let app = json!({ "bundleId": "com.docker.docker" });
+        let asked = ConnectorLaunchRequest::AppEndpoints {
+            identity: identity("two"),
+            app: serde_json::from_value(app).unwrap(),
+        };
+        let programs = |_: &LaunchIdentity| Some(ConnectorPrograms { is_contained: true, ..Default::default() });
+        let by = AskingLaunch { programs: &programs, report: Arc::new(|_| {}), may_write: &|_| false, opens: &|| None };
+        let ConnectorLaunchReply::AppEndpoints(places) = launches.answer(&asked, &by) else { panic!() };
+        assert!(places.loopback_ports.is_empty());
+        places.unix_sockets
+    };
+    assert_eq!(is_there(), Vec::<String>::new());
+
     can_open.store(1, Ordering::SeqCst);
     thread::scope(|scope| {
         let waiting = ["three", "four"].map(|attempt| scope.spawn(|| contain(&launches, attempt, &Engine::new())));
@@ -332,6 +347,7 @@ fn docker_is_missed_opened_once_for_all_and_found_without_a_new_start_of_this_ap
         assert!(is_started(&three.join().unwrap()));
     });
     assert_eq!(bench.opened.load(Ordering::SeqCst), 2, "once in vain, and once for both");
+    assert_eq!(is_there(), [bench.socket().to_str().unwrap()]);
     launches.close();
     let state = lock(&playing);
     assert!(state.as_ref().unwrap().is_empty());

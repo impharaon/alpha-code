@@ -154,16 +154,18 @@ fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[Connector
 }
 
 /// What the package of the connector the engine calls `name` in `folder` says of it. `None` when none that is on
-/// brings it.
+/// brings it, or when it is a service elsewhere.
 pub(super) fn programs_of(answers: &SidecarAnswers, name: &str, folder: &str) -> Option<ConnectorPrograms> {
     let (on, folder) = (answers.connectors_on()?, CanonicalDirectory::new(folder).ok()?);
     let launch = on.iter().find(|launch| name_of(launch) == Some(name) && counts(launch, &folder, &on))?;
-    let (ConnectorEndpoint::Stdio { command } | ConnectorEndpoint::LocalApp { command, .. }) =
-        &launch.connector.endpoint
-    else {
-        return None;
-    };
-    Some(ConnectorPrograms { needed: answers.programs_needed_by(&launch.package), command: command.clone() })
+    match &launch.connector.endpoint {
+        ConnectorEndpoint::Stdio { command } | ConnectorEndpoint::LocalApp { command, .. } => {
+            let needed = answers.programs_needed_by(&launch.package);
+            Some(ConnectorPrograms { needed, command: command.clone(), is_contained: false })
+        }
+        ConnectorEndpoint::Container { .. } => Some(ConnectorPrograms { is_contained: true, ..Default::default() }),
+        ConnectorEndpoint::Http { .. } => None,
+    }
 }
 
 /// The connector of `launch` as a process that works in `folder`, with what `app` has for it. `None` when it is

@@ -313,6 +313,12 @@ impl Containers {
         }
     }
 
+    /// Where a Docker answers that a container could run in.
+    pub fn answers_at(self: &Arc<Self>, may_write: &dyn Fn(&Path) -> bool) -> Option<String> {
+        let (_, docker) = self.look(may_write).ok()?;
+        docker?.socket().to_str().map(str::to_owned)
+    }
+
     /// How it is with Docker, and Docker itself when it answers.
     fn look(
         self: &Arc<Self>,

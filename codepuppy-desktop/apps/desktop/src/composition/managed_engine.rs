@@ -1321,12 +1321,16 @@ impl ManagedEngineActivator {
     }
 
     /// The same, whose connectors run in the containers of the Docker that listens at one of `places`. `opens`
-    /// opens it, and says no when that did not begin. The applications are those in the home of its user. Without
-    /// this there are neither, and nothing opens one.
+    /// opens it, and says no when that did not begin. Installed are the applications in `folder`. Without this
+    /// there are neither, and nothing opens one.
     #[must_use]
-    pub fn containing_with(self, places: Vec<PathBuf>, opens: Box<dyn Fn() -> bool + Send + Sync>) -> Self {
-        let applications = self.home().unwrap_or_default().join("Applications");
-        Self { reach: LocalReach::new(DockerPlan::at(places, opens, applications)), ..self }
+    pub fn containing_with(
+        self,
+        places: Vec<PathBuf>,
+        opens: Box<dyn Fn() -> bool + Send + Sync>,
+        folder: PathBuf,
+    ) -> Self {
+        Self { reach: LocalReach::new(DockerPlan::at(places, opens, folder)), ..self }
     }
 
     /// The same, which shows the user by `shows` what its computer driver may do only once they switched it on.

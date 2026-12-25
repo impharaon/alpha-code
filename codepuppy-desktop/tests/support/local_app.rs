@@ -29,7 +29,12 @@ pub struct Opened {
 
 impl LocalApps {
     pub fn new(name: &str) -> Self {
-        let folder = std::env::temp_dir().join(format!("cp-app-{name}-{}", std::process::id()));
+        Self::under(&std::env::temp_dir(), name)
+    }
+
+    /// The same below `place`: what the commands of an engine may write counts as no application.
+    pub fn under(place: &Path, name: &str) -> Self {
+        let folder = place.join(format!("cp-app-{name}-{}", std::process::id()));
         fs::remove_dir_all(&folder).ok();
         fs::create_dir_all(&folder).unwrap();
         let folder = fs::canonicalize(folder).unwrap();

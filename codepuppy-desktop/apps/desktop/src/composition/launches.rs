@@ -35,6 +35,8 @@ pub(super) struct ConnectorPrograms {
     /// The programs of the user it needs.
     pub needed: Vec<String>,
     pub command: Vec<Option<String>>,
+    /// It runs in a container.
+    pub is_contained: bool,
 }
 
 /// The proxy the connectors of an engine leave through.
@@ -225,19 +227,25 @@ impl Launches {
                 }),
             ),
             ConnectorLaunchRequest::BeginEgress { identity } => self.begin_egress(identity, Arc::clone(&by.report)),
-            ConnectorLaunchRequest::AppEndpoints { app, .. } => {
-                match self.reach.listens(&app.bundle_id, by.may_write) {
-                    // One that listens nowhere is let to nothing, and the connector says so itself.
-                    Some(state) => {
-                        let AppPlacesNow { ports, sockets } =
-                            if let AppState::Listens(places) = state { places } else { AppPlacesNow::default() };
-                        ConnectorLaunchReply::AppEndpoints(AppEndpoints {
-                            loopback_ports: ports.into_iter().collect(),
-                            unix_sockets: sockets.into_iter().collect(),
-                        })
-                    }
-                    None => ConnectorLaunchReply::Failed(String::from("this system does not say what runs")),
+            ConnectorLaunchRequest::AppEndpoints { identity, app } => {
+                // What a container waits for is a Docker that answers, whichever application that is.
+                if (by.programs)(identity).is_some_and(|of| of.is_contained) {
+                    let unix_sockets = self.reach.containers.answers_at(by.may_write).into_iter().collect();
+                    return ConnectorLaunchReply::AppEndpoints(AppEndpoints {
+                        unix_sockets,
+                        ..AppEndpoints::default()
+                    });
                 }
+                let Some(state) = self.reach.listens(&app.bundle_id, by.may_write) else {
+                    return ConnectorLaunchReply::Failed(String::from("this system does not say what runs"));
+                };
+                // One that listens nowhere is let to nothing, and the connector says so itself.
+                let AppPlacesNow { ports, sockets } =
+                    if let AppState::Listens(places) = state { places } else { AppPlacesNow::default() };
+                ConnectorLaunchReply::AppEndpoints(AppEndpoints {
+                    loopback_ports: ports.into_iter().collect(),
+                    unix_sockets: sockets.into_iter().collect(),
+                })
             }
             ConnectorLaunchRequest::ContainerStart { identity, start } => {
                 let leaving = lock(&self.leaving).get(identity).map(|leaving| leaving.credential.clone());

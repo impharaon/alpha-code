@@ -784,7 +784,7 @@ fn package_credential_sealer(
 ) -> Result<Arc<PlatformCredentialSealer>, CompositionError> {
     let keys = Watched { seam: Arc::clone(&seams.key_store), diagnostics: Arc::clone(diagnostics) };
     let account = key_label(layout)?;
-    let label = KeyStoreLabel::new(account.service(), format!("{}.packages", account.account()))
+    let label = KeyStoreLabel::new(KEY_SERVICE, format!("{}.packages", account.account()))
         .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })?;
     let sealer = PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))
         .with_purpose("package-secrets");

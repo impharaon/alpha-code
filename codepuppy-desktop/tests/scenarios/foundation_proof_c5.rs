@@ -970,7 +970,8 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     desk.turn();
     assert_eq!(text_of(&desk.windows[second].1, &format!("{COMPOSER}:text")).as_deref(), Some(UNTOUCHED));
     assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Starting], "nothing waited for it");
-    assert_eq!(desk.host.draft(one), TYPED, "a draft leaves its window when the engine has it");
+    assert_eq!(desk.host.draft(one), "", "a message leaves the composer at the press");
+    assert_eq!(on_its_way(&desk.host, one), [TYPED]);
     assert_eq!(desk.frame_waits(), (0, 0));
 
     let idle = |desk: &Desk| desk.idle(first);

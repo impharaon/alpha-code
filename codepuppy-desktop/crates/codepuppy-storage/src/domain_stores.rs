@@ -1,6 +1,6 @@
 //! Owner-only, atomically replaced documents of the remaining controlled paths: the engine's runtime
-//! snapshot, custom providers, policy documents, automation definitions and runs, cloud state and the texts
-//! that were not sent.
+//! snapshot, custom providers, policy documents, automation definitions and runs, cloud state, the texts
+//! that were not sent and what was typed in files and not saved.
 //! Reads never create, rename or repair anything; each commit is one [`write_durable`]. The stores own
 //! paths and durability; a document's encoding is the domain's, except the published wire documents this
 //! crate checks for the engine and the published reader (the runtime snapshot, custom providers).
@@ -15,6 +15,7 @@ use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout}
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_session::UnsentTexts;
+use codepuppy_workspace::UnsavedFiles;
 
 use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvidersInvalid};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
@@ -475,6 +476,37 @@ impl UnsentTextsFileStore {
     }
 }
 
+/// The document of the unsaved files inside the data root's state.
+const UNSAVED_FILES_FILE: &str = "unsaved-files.json";
+
+/// What was typed in files and is not in them. A data clear takes it with the rest.
+#[derive(Clone, Debug)]
+pub struct UnsavedFilesStore {
+    file: DocumentFile,
+}
+
+impl UnsavedFilesStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { file: DocumentFile::new(&layout.path(LayoutKey::State).join(UNSAVED_FILES_FILE), hardening) }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+
+    /// The files as they are kept. There are none where nothing can be read.
+    pub fn read(&self) -> UnsavedFiles {
+        match self.file.read() {
+            Ok(RawReadOutcome::Bytes(bytes)) => UnsavedFiles::decode(&bytes),
+            Ok(RawReadOutcome::Missing) | Err(_) => UnsavedFiles::default(),
+        }
+    }
+
+    pub fn commit(&self, files: &UnsavedFiles) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file.commit(&files.encode())
+    }
+}
+
 /// Cloud-owned state (D3): pending runs and the chat archive cursor live in the cloud state directory,
 /// never in the application lifecycle file.
 #[derive(Clone)]
@@ -529,6 +561,21 @@ mod tests {
     use crate::test_support::root;
 
     const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
+
+    #[test]
+    fn unsaved_files_are_kept_for_their_owner_and_read_without_making_anything() {
+        let (root, layout, hardening) = root("stores-unsaved");
+        let store = UnsavedFilesStore::new(&layout, hardening.clone());
+        assert_eq!(store.read(), UnsavedFiles::default());
+        assert!(!root.0.exists(), "reading makes nothing");
+        let files = UnsavedFiles::decode(
+            br#"{"v":1,"files":[{"directory":"/repo","path":"a.txt","base":"one\n","text":"mine\n","line":0}]}"#,
+        );
+        assert_ne!(files, UnsavedFiles::default());
+        store.commit(&files).unwrap();
+        assert_eq!((store.path(), store.read()), (root.0.join("state").join("unsaved-files.json").as_path(), files));
+        assert!(hardening.restricted() > 0);
+    }
 
     #[test]
     fn unsent_texts_are_kept_for_their_owner_and_read_without_making_anything() {

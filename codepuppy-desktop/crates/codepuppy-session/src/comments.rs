@@ -1,9 +1,10 @@
 //! What the user wrote on lines of the changes of a turn. It waits in the draft's window and goes behind the next
-//! message there, as the released client sends it (`stores/session-review-comments.ts`): a comment is gone once the
-//! engine has that message, unless it was changed meanwhile. A message that calls something goes without them, and
-//! so do they not go with it. Like a picked file they do not outlive the application.
+//! message there, as the released client sends it (`stores/session-review-comments.ts`), and comes back with it when
+//! it does not arrive. A message that calls something goes without them: of what may be a call they stay until it is
+//! known that it was none, and are gone then unless they were changed meanwhile. Like a picked file they do not
+//! outlive the application.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::MessageId;
 use codepuppy_contracts::session::{
@@ -39,24 +40,42 @@ impl ReviewComment {
 /// The comments a message takes along, each as it was then.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Claim {
-    taken: Vec<(CommentId, u32)>,
+    taken: Vec<ReviewComment>,
     /// Whether they really go with it: what looks like a call is only known once the engine was asked.
-    is_sure: bool,
+    pub(crate) is_sure: bool,
+    /// Those about lines of an older turn.
+    outdated: BTreeSet<CommentId>,
 }
 
 impl Claim {
     pub fn is_empty(&self) -> bool {
         self.taken.is_empty()
     }
+
+    /// It without what went along with `other`.
+    pub(crate) fn without(&self, other: &Claim) -> Claim {
+        let is_there = |comment: &ReviewComment| other.is_sure && other.taken.iter().any(|sent| sent.id == comment.id);
+        Claim { taken: self.taken.iter().filter(|comment| !is_there(comment)).cloned().collect(), ..self.clone() }
+    }
+
+    /// How the model reads it, behind the other parts of its message.
+    pub(crate) fn part(&self) -> Option<PromptPartSnapshotV1> {
+        let told = self.taken.iter().map(|comment| told(comment, self.outdated.contains(&comment.id)));
+        joined(told.collect()).map(|text| PromptPartSnapshotV1::Text { text })
+    }
 }
 
 /// The claims of messages the engine has while it is not known whether they called something, by message.
 pub(crate) type OpenClaims = BTreeMap<MessageId, (DraftKey, Claim)>;
 
+fn joined(told: Vec<String>) -> Option<String> {
+    (!told.is_empty()).then(|| format!("{OPENS}\n{}\n{CLOSES}", told.join("\n")))
+}
+
 const OPENS: &str = "<review-comments>";
 const CLOSES: &str = "</review-comments>";
 
-fn is_comments(part: &PromptPartSnapshotV1) -> bool {
+pub(crate) fn is_comments(part: &PromptPartSnapshotV1) -> bool {
     matches!(part, PromptPartSnapshotV1::Text { text } if text.starts_with(OPENS) && text.ends_with(CLOSES))
 }
 
@@ -102,7 +121,7 @@ impl Snapshot {
     pub fn comments_text(&self, key: &DraftKey, is_outdated: &dyn Fn(&CommentedLine) -> bool) -> Option<String> {
         let comments = self.comments_of(key).iter();
         let told: Vec<String> = comments.map(|comment| told(comment, is_outdated(&comment.line))).collect();
-        (!told.is_empty()).then(|| format!("{OPENS}\n{}\n{CLOSES}", told.join("\n")))
+        joined(told)
     }
 
     /// `parts` of a message from the draft of `key` with the comments behind them in place of those it had, and
@@ -114,10 +133,29 @@ impl Snapshot {
         mut parts: Vec<PromptPartSnapshotV1>,
         is_outdated: &dyn Fn(&CommentedLine) -> bool,
     ) -> (Vec<PromptPartSnapshotV1>, Claim) {
+        let outdated = self.comments_of(key).iter().filter(|comment| is_outdated(&comment.line));
+        let outdated = outdated.map(|comment| comment.id).collect();
+        let claim = Claim { taken: self.comments_of(key).to_vec(), is_sure: slash_call(text).is_none(), outdated };
         parts.retain(|part| !is_comments(part));
-        parts.extend(self.comments_text(key, is_outdated).map(|text| PromptPartSnapshotV1::Text { text }));
-        let taken = self.comments_of(key).iter().map(|comment| (comment.id, comment.revision)).collect();
-        (parts, Claim { taken, is_sure: slash_call(text).is_none() })
+        parts.extend(claim.part());
+        (parts, claim)
+    }
+
+    /// The comments of `claim` are over the composer of `key` no more, except what was changed since.
+    pub(crate) fn without_comments_of(&mut self, key: &DraftKey, claim: &Claim) {
+        let is_taken = |comment: &ReviewComment| {
+            claim.taken.iter().any(|taken| (taken.id, taken.revision) == (comment.id, comment.revision))
+        };
+        self.change_comments(key, |comments| comments.retain(|comment| !is_taken(comment)));
+    }
+
+    /// The comments of `claim` are over the composer of `key` again, before those written since.
+    pub(crate) fn comments_back(&mut self, key: &DraftKey, claim: &Claim) {
+        self.change_comments(key, |comments| {
+            let is_there = |taken: &&ReviewComment| comments.iter().any(|comment| comment.id == taken.id);
+            let back: Vec<_> = claim.taken.iter().filter(|taken| !is_there(taken)).cloned().collect();
+            comments.splice(..0, back);
+        });
     }
 
     fn change_comments(&mut self, key: &DraftKey, change: impl FnOnce(&mut Vec<ReviewComment>)) {
@@ -156,8 +194,7 @@ impl SessionService {
     /// The engine has the message `message` from the draft of `key`, and with it what `claim` says.
     pub(crate) fn comments_sent(&mut self, message: &MessageId, key: &DraftKey, claim: Claim) {
         if claim.is_sure {
-            let is_sent = |comment: &ReviewComment| claim.taken.contains(&(comment.id, comment.revision));
-            self.snapshot.change_comments(key, |comments| comments.retain(|comment| !is_sent(comment)));
+            self.snapshot.without_comments_of(key, &claim);
         } else if !claim.is_empty() {
             self.open_claims.insert(message.clone(), (key.clone(), claim));
         }

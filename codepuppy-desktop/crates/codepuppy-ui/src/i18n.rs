@@ -2267,6 +2267,7 @@ messages! {
         zh: "命令还在运行，结束后自动发送",
         en: "A command is still running. Your message goes out when it ends."
     }
+    ConversationWaitsToGo = "conversation.waits.send" { zh: "等待发送", en: "Waiting to be sent" }
     ConversationRejected = "conversation.rejected" {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."

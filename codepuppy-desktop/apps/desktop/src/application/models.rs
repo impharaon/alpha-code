@@ -2087,7 +2087,7 @@ mod tests {
                     (&keys.marks, &keys.services) != (&now.marks, &now.services)
                 }
                 Aspect::Files => *document != read(&self.0.document),
-                Aspect::Folders | Aspect::Packages => false,
+                Aspect::Folders | Aspect::Packages | Aspect::Projects => false,
             }
         }
     }

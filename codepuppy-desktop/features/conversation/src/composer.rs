@@ -206,7 +206,7 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
                 gone.action(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND)
             }
             // The turn of the next message is another one.
-            ExecutionView::CutOff if props.sending.is_none() => {
+            ExecutionView::CutOff if props.sending.is_empty() => {
                 ComposerNotice::new(CUT_OFF, Message::ConversationCutOff)
             }
             ExecutionView::CutOff | ExecutionView::Idle | ExecutionView::Running | ExecutionView::Stopping => {

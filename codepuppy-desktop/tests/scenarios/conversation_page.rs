@@ -384,6 +384,76 @@ fn an_unsent_text_and_its_file_are_there_again_after_an_edit() {
     quit(host, vec![rt]);
 }
 
+/// What was typed before an old message was edited in its place is still there after a restart in the middle of the
+/// edit: the edit is taken back, or goes out.
+#[test]
+fn an_unsent_text_outlives_a_restart_in_the_middle_of_an_edit() {
+    for is_sent in [false, true] {
+        let world = World::new("chat-edit-restart");
+        let host = world.start();
+        let mut rt = window(&host);
+        let session = talk(&world, &mut rt);
+        fill(&mut rt, COMPOSER, "half a thought");
+        let edit = edit_button(&rt, TALK[2]);
+        press(&mut rt, &edit);
+        until(&mut rt, "the text of the message", |rt| value(rt, COMPOSER) == TALK[2]);
+        until(&mut rt, "the way back", |rt| says(rt, REVERTED).is_some());
+        quit(host, vec![rt]);
+
+        let host = world.start();
+        let mut rt = window(&host);
+        go_back_to(&host, &mut rt, &session);
+        until(&mut rt, "the way back", |rt| says(rt, REVERTED).is_some());
+        assert_eq!(value(&rt, COMPOSER), TALK[2]);
+        if is_sent {
+            fill(&mut rt, COMPOSER, " exactly");
+            press(&mut rt, "conversation/send");
+            until(&mut rt, "the edited message", |_| world.engine.prompts_of(&format!("{} exactly", TALK[2])) == 1);
+        } else {
+            press(&mut rt, UNDO_EDIT);
+        }
+        until(&mut rt, "what was there", |rt| value(rt, COMPOSER) == "half a thought");
+        quit(host, vec![rt]);
+    }
+}
+
+/// The files that went beside an old message are in the composer with its text: what is there is what is sent.
+#[test]
+fn the_files_of_an_edited_message_go_along_again() {
+    let world = World::new("chat-edit-files");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let folder = PathBuf::from(world.directory().as_str());
+    for name in ["table.csv", "plan.docx", "talk.mp4"] {
+        std::fs::write(folder.join(name), name).unwrap();
+        attach(&mut rt, &folder.join(name));
+    }
+    let failed = Message::ConversationTranscriptFailed.key();
+    until(&mut rt, "what becomes of the clip", |rt| said_of_file(rt, 2) == Some(failed));
+    asked(&world, &mut rt, TALK[0], TALK[1]);
+    assert_eq!(attached(&rt), [""; 0]);
+    let first = last_prompt(&world)["files"].clone();
+    assert_eq!(first.as_array().unwrap().len(), 3);
+
+    let edit = edit_button(&rt, TALK[0]);
+    press(&mut rt, &edit);
+    until(&mut rt, "the message", |rt| value(rt, COMPOSER) == TALK[0]);
+    assert_eq!(attached(&rt), ["table.csv", "plan.docx", "talk.mp4"]);
+    until(&mut rt, "the way back", |rt| says(rt, REVERTED).is_some());
+    until(&mut rt, "the clip is read again", |rt| said_of_file(rt, 2) == Some(failed));
+    std::fs::remove_file(folder.join("plan.docx")).unwrap();
+    fill(&mut rt, COMPOSER, " and saturday");
+    press(&mut rt, "conversation/send");
+    let said = format!("{} and saturday", TALK[0]);
+    until(&mut rt, "the edited message", |_| world.engine.prompts_of(&said) == 1);
+    let again = last_prompt(&world)["files"].clone();
+    // The document goes along as the copy the first message made of it, which has a place of its own again.
+    let names = |files: &Value| files.as_array().unwrap().iter().map(|file| file["name"].clone()).collect::<Vec<_>>();
+    assert_eq!((names(&again), &again[0], &again[2]), (names(&first), &first[0], &first[2]));
+    quit(host, vec![rt]);
+}
+
 /// The answer to another message is on its way: it is stopped for the edit, and what it said until then
 /// is shown until the edited message is sent.
 #[test]
@@ -820,7 +890,7 @@ fn a_command_goes_by_its_own_answer_and_not_by_what_else_the_chat_gets() {
     };
     tells("msg_notice_1");
     until(&mut rt, "the report", |rt| shows(rt, "The review is done"));
-    assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER).as_str()), (None, "/deploy to staging"));
+    assert_eq!((says(&rt, "conversation/rejected"), value(&rt, COMPOSER).as_str()), (None, ""), "it is on its way");
     let waiting = world.engine.state().waiting.remove(0);
     let refusal = json!({ "_tag": "CommandExecutionError", "message": "the server of the prompt is gone" });
     waiting.answer.send(Reply::Json(500, refusal)).unwrap();
@@ -831,7 +901,7 @@ fn a_command_goes_by_its_own_answer_and_not_by_what_else_the_chat_gets() {
     world.engine.state().holds_answer = true;
     press(&mut rt, "conversation/send");
     until(&mut rt, "the message of the command", |rt| shows(rt, "Deploy the site: to staging"));
-    assert!(is_at_work(&rt) && value(&rt, COMPOSER) == "/deploy to staging");
+    assert!(is_at_work(&rt) && value(&rt, COMPOSER).is_empty());
     world.engine.state().held.remove(0).send(Reply::Json(204, Value::Null)).unwrap();
     until(&mut rt, "the empty composer", |rt| value(rt, COMPOSER).is_empty());
     world.engine.end_turn(&session);

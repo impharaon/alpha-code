@@ -140,6 +140,7 @@ mod engine_events;
 pub mod extensions_host;
 mod frame;
 mod input;
+mod kept;
 mod kernel;
 mod links;
 mod local_import;
@@ -382,6 +383,7 @@ impl DesktopHost {
             automations,
             cloud_state,
             unsent_texts,
+            unsaved_files,
             preview_reader,
             engine,
             workspace_fs,
@@ -482,6 +484,7 @@ impl DesktopHost {
             app_state,
             projects,
             user_files,
+            unsaved: unsaved_files,
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
@@ -510,6 +513,7 @@ impl DesktopHost {
             runtimes: RuntimesScope::start(runtimes),
         };
         if !is_staged {
+            core.workspace.start_with_unsaved();
             core.load_custom_providers();
         }
         // A restored sign-in is the account's current state: every subscriber hears it before the

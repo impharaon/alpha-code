@@ -228,6 +228,7 @@ impl HostCore {
     /// no file.
     fn show_what_is_left(&mut self, domains: Option<Box<ClearedDomains>>) {
         self.data_clear.left = None;
+        self.workspace.unsaved_is_uncertain();
         self.sign_in_cleared();
         if let Some(domains) = domains {
             self.show_cleared(*domains);
@@ -261,6 +262,7 @@ impl HostCore {
     fn return_to_data_root(&mut self) {
         let Some(Left { chats, windows }) = self.data_clear.left.take() else { return };
         self.workspaces_returned();
+        self.workspace.unsaved_is_uncertain();
         self.arrangement_returned();
         self.language_returned();
         for (window, left) in windows {

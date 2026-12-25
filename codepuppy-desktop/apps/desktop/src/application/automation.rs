@@ -1558,7 +1558,7 @@ mod tests {
                     let state = self.state.lock().unwrap();
                     return state.services.get(&instance).is_some_and(|read| *read != self.services());
                 }
-                Aspect::Packages => return false,
+                Aspect::Packages | Aspect::Projects => return false,
             }
             if self.inbox.takes_back.swap(false, Ordering::SeqCst) {
                 self.folder_taken_back();

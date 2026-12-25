@@ -1175,6 +1175,59 @@ fn has_on_record(world: &World, rt: &mut Runtime<WindowShell>, folders: &[Canoni
     until(rt, &format!("{folders:?} on record"), |_| world.root.compose().projects.folders() == folders);
 }
 
+/// A project that was closed is open to no engine any more once the one that has it did its work. Until then it goes on,
+/// and what is sent meanwhile waits for nothing. One that is open again needs no other engine.
+#[test]
+fn the_next_engine_does_without_a_project_that_was_closed() {
+    let (world, (shop, notes), _roots) = world_with_projects("shell-closed-project", 1);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    ready_to_chat(&world, &mut rt, "sam");
+    let goes_to = |rt: &mut Runtime<WindowShell>, id: &str, folder: &CanonicalDirectory| {
+        press(rt, &chat(id));
+        until(rt, id, |rt| host_of(rt).chat(id_of(rt)).is_some_and(|shown| shown.directory == *folder));
+    };
+    let says = |rt: &mut Runtime<WindowShell>, text: &str| {
+        fill(rt, COMPOSER, text);
+        press(rt, "conversation/send");
+        until(rt, text, |_| world.engine.prompts_of(text) == 1);
+        world.engine.state().starts.len()
+    };
+    let close = |rt: &Runtime<WindowShell>| {
+        host_of(rt).workspace_action(id_of(rt), WorkspaceAction::CloseWorkspace).unwrap();
+    };
+    goes_to(&mut rt, "ses_shop0", &shop);
+    let on_record = |rt: &mut Runtime<WindowShell>, is_there: bool| {
+        until(rt, "the record", |_| world.root.compose().projects.folders().contains(&notes) == is_there);
+    };
+    let first = says(&mut rt, "what is in the shop");
+
+    let mut beside = window(&host, Surface::Conversation, WINDOW_SIZE.0);
+    goes_to(&mut beside, "ses_notes", &notes);
+    on_record(&mut beside, true);
+    close(&beside);
+    on_record(&mut beside, false);
+    goes_to(&mut beside, "ses_shop0", &shop);
+    press(&mut beside, NEW_CHAT_KEY);
+    assert_eq!(says(&mut beside, "while the shop is at work"), first, "it is not held up");
+    let begun = host.chat(id_of(&beside)).unwrap().session.unwrap();
+    for session in ["ses_shop0", begun.as_str()] {
+        world.engine.end_turn(session);
+    }
+    until(&mut beside, "the end of the turns", |rt| element(rt, "conversation/stop").is_none());
+    until(&mut rt, "the end of the turns", |rt| element(rt, "conversation/stop").is_none());
+    assert_eq!(says(&mut rt, "and after that"), first + 1, "this one never had the notes open");
+    world.engine.end_turn("ses_shop0");
+    until(&mut rt, "the end of the turn", |rt| element(rt, "conversation/stop").is_none());
+
+    goes_to(&mut beside, "ses_notes", &notes);
+    close(&beside);
+    on_record(&mut beside, false);
+    goes_to(&mut beside, "ses_notes", &notes);
+    on_record(&mut beside, true);
+    assert_eq!(says(&mut rt, "once it is open again"), first + 1);
+}
+
 /// The folder for whoever is in no project, which nobody made yet.
 fn default_folder(home: &TempRoot) -> CanonicalDirectory {
     std::fs::create_dir_all(&home.path).unwrap();

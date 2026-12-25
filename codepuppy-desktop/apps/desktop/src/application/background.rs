@@ -81,11 +81,11 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
-        self.unsent_is_due();
+        self.kept_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
         let awaited = || LaneName::ALL.into_iter().filter(awaited);
         while self.finish_waiting_sends()
-            || self.store_unsent()
+            || self.store_kept()
             || awaited().any(|lane| self.kernel.lane(lane).pending() > 0)
         {
             for lane in awaited() {
@@ -191,7 +191,7 @@ impl DesktopHost {
         changed |= core.follow_runtimes();
         core.follow_palette();
         core.follow_preview_views();
-        core.store_unsent();
+        core.store_kept();
         changed
     }
 

@@ -482,6 +482,11 @@ impl SessionTimeline {
         self.checkpoint.as_ref()
     }
 
+    /// The engine said that the chat goes on from its end. Until its history is read or it moves nobody knows.
+    pub(crate) fn is_at_end(&self) -> bool {
+        self.checkpoint_seq.is_some() && self.checkpoint.is_none()
+    }
+
     /// How many messages of the user the next prompt discards. `None` for a chat that was not taken back,
     /// and for one whose history here does not reach back to where it was.
     pub fn discards(&self) -> Option<usize> {
@@ -499,14 +504,14 @@ impl SessionTimeline {
         Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
     }
 
-    /// The files that went along with the message `id` and have a name, each with its address.
-    pub fn sent_with(&self, id: &MessageId) -> Vec<(&str, &str)> {
+    /// The files that went along with the message `id`.
+    pub fn sent_with(&self, id: &MessageId) -> Vec<&AttachmentPart> {
         let parts = self.message(id).into_iter().flat_map(|message| &message.parts);
-        let named = parts.filter_map(|part| match &part.content {
-            PartContent::Attachment(file) => Some((file.url.as_str(), file.filename.as_deref()?)),
+        let files = parts.filter_map(|part| match &part.content {
+            PartContent::Attachment(file) => Some(file),
             _ => None,
         });
-        named.collect()
+        files.collect()
     }
 
     /// The highest sequence applied in the current generation; it never moves back within one.

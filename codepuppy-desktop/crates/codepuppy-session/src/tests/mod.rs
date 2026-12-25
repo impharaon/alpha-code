@@ -10,6 +10,7 @@ mod elicitation;
 mod facts;
 mod media_prefetch;
 mod model;
+mod on_its_way;
 mod prompt;
 mod record;
 mod recovery;

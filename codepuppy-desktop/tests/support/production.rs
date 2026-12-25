@@ -345,7 +345,7 @@ impl EngineActivatorPort for CountingEngine {
                 self.is_configured_anew.load(Ordering::SeqCst)
                     || self.started_with.lock().unwrap()[&instance].endpoints != self.endpoints()
             }
-            Aspect::Folders | Aspect::Packages => false,
+            Aspect::Folders | Aspect::Packages | Aspect::Projects => false,
         }
     }
 }

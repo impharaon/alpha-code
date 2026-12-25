@@ -2521,6 +2521,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 self.user_config.is_written_since()
                     || engine.endpoints != FileMark::of(self.layout.path(LayoutKey::CustomProviders))
             }
+            Aspect::Projects => false,
         }
     }
 

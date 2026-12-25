@@ -1846,7 +1846,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!((running(&host).map(|(at, _)| at), process().pid()), (Some(earlier), pid), "the turn goes on");
-    assert_eq!(host.draft(second), "hello engine", "nothing of it was sent yet");
+    assert_eq!(on_its_way(&host, second), ["hello engine"], "nothing of it was sent yet");
     assert_eq!(processes_of(&entry), 1);
 
     std::fs::write(&go, "").unwrap();

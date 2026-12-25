@@ -21,6 +21,7 @@ mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
+mod unsaved;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -68,6 +69,7 @@ pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSele
 pub use terminal_input::{
     MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,
 };
+pub use unsaved::UnsavedFiles;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,
@@ -192,6 +194,25 @@ struct LastFolder {
     settled: bool,
 }
 
+/// What is in the middle of being done on the workspace pages.
+#[derive(Default)]
+struct Work {
+    /// Of a window that closed only what it typed in files and did not save is left, until another one shows the
+    /// file.
+    windows: BTreeMap<WindowId, WindowWork>,
+    /// What was typed in files in earlier runs and not saved, until a window shows the file.
+    earlier: Vec<(DraftKey, FileDraft)>,
+}
+
+impl Work {
+    /// What was typed in files and is not in them, that of earlier runs first.
+    fn unsaved(&self) -> impl Iterator<Item = (&DraftKey, &FileDraft)> {
+        let earlier = self.earlier.iter().map(|(key, draft)| (key, draft));
+        let now = self.windows.values().flat_map(|work| &work.drafts);
+        earlier.chain(now).filter(|(_, draft)| draft.is_changed())
+    }
+}
+
 /// Serial owner of the workspace registry. Identity resolution and lease release run outside
 /// the registry lock, so an adapter call never blocks a reader of the registry.
 pub struct WorkspaceService<P> {
@@ -200,9 +221,7 @@ pub struct WorkspaceService<P> {
     registry: Mutex<WorkspaceRegistry>,
     /// The terminals of held leases; one goes with its lease.
     terminals: Mutex<BTreeMap<LeaseId, Arc<HeldTerminal>>>,
-    /// What each window is in the middle of on its workspace page. Of a window that closed only what it typed in
-    /// files and did not save is left, until another one shows the file.
-    work: Mutex<BTreeMap<WindowId, WindowWork>>,
+    work: Mutex<Work>,
     last: Mutex<LastFolder>,
 }
 
@@ -286,7 +305,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         !std::mem::replace(&mut self.last().settled, true)
     }
 
-    fn work(&self) -> MutexGuard<'_, BTreeMap<WindowId, WindowWork>> {
+    fn work(&self) -> MutexGuard<'_, Work> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -297,37 +316,56 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
 
     /// Lets `act` read or change what `window` is in the middle of.
     pub fn with_work<R>(&self, window: WindowId, act: impl FnOnce(&mut WindowWork) -> R) -> R {
-        act(self.work().entry(window).or_default())
+        act(self.work().windows.entry(window).or_default())
     }
 
-    /// Gives `window` what was typed in the file `key` in a window that closed since, unless it edits that file
-    /// itself. One that is still being saved waits for how that ends. `false` when there is none.
+    /// Gives `window` what was typed in the file `key` in a window that closed since, or in an earlier run, unless it
+    /// edits that file itself. One that is still being saved waits for how that ends. `false` when there is none.
     pub fn take_up(&self, window: WindowId, key: &DraftKey) -> bool {
-        let mut all = self.work();
+        let Work { windows: all, earlier } = &mut *self.work();
         if all.get(&window).is_some_and(|work| work.drafts.contains_key(key)) {
             return false;
         }
         let settled = all.values_mut().filter(|work| work.closed && work.save != SaveState::Saving);
-        let Some(draft) = settled.rev().find_map(|work| work.drafts.remove(key)) else { return false };
+        let of_earlier = || Some(earlier.remove(earlier.iter().rposition(|(of, _)| of == key)?).1);
+        let Some(draft) = settled.rev().find_map(|work| work.drafts.remove(key)).or_else(of_earlier) else {
+            return false;
+        };
         all.retain(|_, work| !work.closed || !work.drafts.is_empty());
         all.entry(window).or_default().drafts.insert(key.clone(), draft);
         true
     }
 
-    /// The files of `directory` with something typed in a window that closed since.
+    /// The files of `directory` with something typed in a window that closed since, or in an earlier run.
     pub fn left_in(&self, directory: &CanonicalDirectory) -> BTreeSet<String> {
-        let all = self.work();
-        let left = all.values().filter(|work| work.closed).flat_map(|work| work.drafts.keys());
+        let Work { windows, earlier } = &*self.work();
+        let left = windows.values().filter(|work| work.closed).flat_map(|work| work.drafts.keys());
+        let left = left.chain(earlier.iter().map(|(key, _)| key));
         left.filter(|key| key.directory == *directory).map(|key| key.path.clone()).collect()
     }
 
     /// `save` of a window that closed meanwhile ended with `outcome`.
     pub fn settle_closed(&self, window: WindowId, save: FileSave, outcome: SaveOutcome) {
-        let mut all = self.work();
+        let all = &mut self.work().windows;
         if let Some(work) = all.get_mut(&window).filter(|work| work.closed) {
             work.settle_save(save, outcome);
-            keep_unsaved(&mut all, window);
+            keep_unsaved(all, window);
         }
+    }
+
+    /// What was typed in files and is not in them, in whatever window, for the next run.
+    pub fn unsaved(&self) -> UnsavedFiles {
+        UnsavedFiles::of(self.work().unsaved())
+    }
+
+    /// Whether that is what `files` keep.
+    pub fn unsaved_are(&self, files: &UnsavedFiles) -> bool {
+        files.are(self.work().unsaved())
+    }
+
+    /// Earlier runs left `files` unsaved.
+    pub fn unsaved_read(&self, files: UnsavedFiles) {
+        self.work().earlier.splice(..0, files.into_drafts());
     }
 
     /// Takes what the engine that watches an open folder reported. `false` when it is no news: no
@@ -383,11 +421,11 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             Command::SwitchActive { workspace, window } => (None, self.registry().switch_active(&workspace, window)?),
             Command::Detach { workspace, window } => {
                 let released = self.registry().detach(&workspace, window)?;
-                self.work().get_mut(&window).and_then(|work| work.parked.remove(&workspace));
+                self.work().windows.get_mut(&window).and_then(|work| work.parked.remove(&workspace));
                 (None, released)
             }
             Command::CloseWindow { window } => {
-                keep_unsaved(&mut self.work(), window);
+                keep_unsaved(&mut self.work().windows, window);
                 (None, self.registry().close_window(window))
             }
             Command::AcquireLease { workspace, lease } => {
@@ -400,7 +438,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             }
             Command::Release { workspace } => {
                 let released = self.registry().release(&workspace)?;
-                self.work().values_mut().for_each(|work| drop(work.parked.remove(&workspace)));
+                self.work().windows.values_mut().for_each(|work| drop(work.parked.remove(&workspace)));
                 (None, released)
             }
         };
@@ -613,12 +651,24 @@ mod work {
     impl FileDraft {
         /// A draft of a file that holds `base` now; `None` when that is no text.
         pub fn open(base: Vec<u8>) -> Option<Self> {
-            let line = |(text, end): (&str, _)| Line { text: text.to_owned(), end };
-            let mut lines: Vec<Line> = text_lines(&base)?.map(line).collect();
-            if lines.is_empty() {
+            let lines = lines_of(text_in(&base)?);
+            Some(Self { base: Some(base), problem: None, lines, selected: 0, first: 0 })
+        }
+
+        /// What was typed in an earlier run in a file that held `base` then: `text`, last in its line `selected`.
+        pub(crate) fn of_an_earlier_run(base: Option<Vec<u8>>, text: &str, selected: usize) -> Self {
+            let mut lines = lines_of(text);
+            if selected == lines.len() && text.ends_with('\n') {
+                // The empty line below the last one was typed in.
                 lines.push(Line::default());
             }
-            Some(Self { base: Some(base), problem: None, lines, selected: 0, first: 0 })
+            let selected = selected.min(lines.len() - 1);
+            Self { base, problem: None, first: selected.saturating_sub(DRAFT_ROWS / 2), lines, selected }
+        }
+
+        /// What the file held as the draft was made of it, as far as that is text.
+        pub(crate) fn base_text(&self) -> Option<&str> {
+            std::str::from_utf8(self.base.as_deref()?).ok()
         }
 
         /// Why the last save of it did not work; `None` when it did or there was none.
@@ -639,14 +689,24 @@ mod work {
             self.lines.iter().flat_map(|line| [line.text.as_bytes(), line.end.as_bytes()]).flatten().copied().collect()
         }
 
+        /// [`Self::bytes`] as the text they are.
+        pub(crate) fn text(&self) -> String {
+            self.lines.iter().flat_map(|line| [&*line.text, line.end]).collect()
+        }
+
         /// Whether it says something its file does not.
         pub fn is_changed(&self) -> bool {
-            let Some(mut rest) = self.in_file() else { return true };
+            self.in_file().is_none_or(|file| !self.says(file))
+        }
+
+        /// Whether a save writes `bytes`.
+        pub(crate) fn says(&self, bytes: &[u8]) -> bool {
+            let mut rest = bytes;
             for part in self.lines.iter().flat_map(|line| [line.text.as_bytes(), line.end.as_bytes()]) {
-                let Some(left) = rest.strip_prefix(part) else { return true };
+                let Some(left) = rest.strip_prefix(part) else { return false };
                 rest = left;
             }
-            !rest.is_empty()
+            rest.is_empty()
         }
 
         /// How many lines it has: at least one.
@@ -729,7 +789,7 @@ mod work {
         /// Everything a save would change in the file as it is known now, from the top. `None` when the file holds no
         /// text any more: nobody can say what of it changes.
         pub fn changed_parts(&self) -> Option<Vec<ChangedPart>> {
-            let before: Vec<(&str, &str)> = text_lines(self.in_file().unwrap_or_default())?.collect();
+            let before: Vec<(&str, &str)> = lines_in(text_in(self.in_file().unwrap_or_default())?).collect();
             let mut after: Vec<(&str, &str)> = self.lines.iter().map(|line| (&*line.text, line.end)).collect();
             // An empty last line that is not ended is nothing in the file.
             after.pop_if(|line| *line == ("", ""));
@@ -790,13 +850,26 @@ mod work {
         lines.iter().map(|(text, _)| (LineChange::Stays, (*text).to_owned()))
     }
 
-    /// The lines of `bytes`, each with the characters that end it. `None` when it is no text.
-    fn text_lines(bytes: &[u8]) -> Option<impl Iterator<Item = (&str, &'static str)>> {
-        let text = std::str::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))?;
-        Some(text.split_inclusive('\n').map(|line| {
+    /// The text `bytes` are, if they are any.
+    fn text_in(bytes: &[u8]) -> Option<&str> {
+        std::str::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))
+    }
+
+    /// The lines of `text`, each with the characters that end it.
+    fn lines_in(text: &str) -> impl Iterator<Item = (&str, &'static str)> {
+        text.split_inclusive('\n').map(|line| {
             let end = ["\r\n", "\n"].into_iter().find(|end| line.ends_with(end)).unwrap_or_default();
             (line.strip_suffix(end).unwrap_or(line), end)
-        }))
+        })
+    }
+
+    /// The lines of a draft that says `text`: at least one.
+    fn lines_of(text: &str) -> Vec<Line> {
+        let mut lines: Vec<Line> = lines_in(text).map(|(text, end)| Line { text: text.to_owned(), end }).collect();
+        if lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines
     }
 
     #[cfg(test)]

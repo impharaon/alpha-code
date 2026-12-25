@@ -269,10 +269,13 @@ pub enum Aspect {
     Packages,
     /// The files it reads as it starts: the user's configuration, his endpoints and the lists of models.
     Files,
+    /// The projects of the user: one he closed since may still be open in it. The activator does not know that.
+    Projects,
 }
 
 /// Nothing new begins on an engine that is behind in one of these: the user allows that no longer. With earlier files or
-/// packages it takes the work all the same while something else runs in it, as the released client has it.
+/// packages, or a project that was closed, it takes the work all the same while something else runs in it, as the
+/// released client has it.
 const CLOSING: [Aspect; 2] = [Aspect::Account, Aspect::Folders];
 
 impl Aspect {
@@ -591,6 +594,8 @@ struct Generations {
     lists: AtomicU64,
     /// Says what the engine of a start registers its models for, for a host that keeps them.
     registers_for: OnceLock<RegistersFor>,
+    /// The projects of the user ([`EngineOnDemand::open_projects`]).
+    projects: OnceLock<UserProjects>,
     clock: Arc<dyn ClockPort>,
     restarts: Mutex<Restarts>,
     /// The last one that ended by itself, until it is [asked for](LazyEngine::take_loss).
@@ -611,6 +616,8 @@ struct Instance {
     registers_for: Option<RegisteredFor>,
     /// How many lists of models had been kept by then.
     lists: u64,
+    /// How often the user had closed a project just before it was started.
+    closings: u64,
 }
 
 impl Generations {
@@ -630,8 +637,17 @@ impl Generations {
         let (key, lease) = (context.key.clone(), context.generation);
         let registers_for = self.registers_for.get().map(|now| now());
         let lists = self.lists.load(Ordering::SeqCst);
-        let instance = Instance { key, generation: lease, engine: None, lost: false, live: None, registers_for, lists };
+        let closings = self.projects.get().map_or(0, UserProjects::closings);
+        let (engine, lost, live) = (None, false, None);
+        let instance = Instance { key, generation: lease, engine, lost, live, registers_for, lists, closings };
         self.instances().insert(generation, instance);
+    }
+
+    /// Whether `engine` may have a project open the user closed since it was started.
+    fn has_a_closed_project(&self, engine: EngineInstanceId) -> bool {
+        let instances = self.instances();
+        let closings = instances.values().find(|instance| instance.engine == Some(engine)).map(|it| it.closings);
+        closings.zip(self.projects.get()).is_some_and(|(closings, projects)| projects.closed_since(closings))
     }
 
     fn restarts(&self) -> MutexGuard<'_, Restarts> {
@@ -833,8 +849,6 @@ pub struct LazyEngine {
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
     /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
     folders: OnceLock<Box<PrepareFolder>>,
-    /// The projects of the user ([`Self::open_projects`]).
-    projects: OnceLock<UserProjects>,
 }
 
 type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
@@ -942,6 +956,7 @@ impl LazyEngine {
             instances: Mutex::new(BTreeMap::new()),
             lists: AtomicU64::default(),
             registers_for: OnceLock::new(),
+            projects: OnceLock::new(),
             clock: Arc::clone(&watch),
             restarts: Mutex::default(),
             lost: Mutex::default(),
@@ -971,7 +986,6 @@ impl LazyEngine {
             brought_back: Mutex::default(),
             at_rest: None,
             folders: OnceLock::new(),
-            projects: OnceLock::new(),
         }
     }
 
@@ -1010,7 +1024,7 @@ impl LazyEngine {
     /// Whoever works in one of `projects` writes there: every engine has it open before a turn begins in it.
     pub(crate) fn open_projects(&self, projects: UserProjects) {
         // The composition hands them over once.
-        self.projects.set(projects).ok();
+        self.generations.projects.set(projects).ok();
     }
 
     /// A window went to `folder`: the engine that runs has it open from now on, if it is a project of the user.
@@ -1022,7 +1036,7 @@ impl LazyEngine {
     }
 
     fn open_project(&self, live: &dyn EngineLivePort, folder: &CanonicalDirectory) {
-        if self.projects.get().is_some_and(|projects| projects.holds(folder)) {
+        if self.generations.projects.get().is_some_and(|projects| projects.holds(folder)) {
             live.open_project(folder, FENCE_REVISION);
         }
     }
@@ -1303,6 +1317,7 @@ impl LazyEngine {
     fn is_behind(&self, engine: EngineInstanceId, aspect: Aspect) -> bool {
         self.activator.is_behind(engine, aspect)
             || aspect == Aspect::Files && self.generations.has_earlier_lists(engine)
+            || aspect == Aspect::Projects && self.generations.has_a_closed_project(engine)
     }
 
     /// Stops the engine of the conversations if it has read other files than there are now, whoever still reads from
@@ -1323,7 +1338,7 @@ impl LazyEngine {
         self.activator.refresh_models(instance);
         let is_behind = |aspect: Aspect| aspect.is_of(demand) && self.is_behind(instance, aspect);
         let is_closed = CLOSING.into_iter().any(is_behind);
-        if !is_closed && ![Aspect::Packages, Aspect::Files].into_iter().any(is_behind) {
+        if !is_closed && ![Aspect::Packages, Aspect::Files, Aspect::Projects].into_iter().any(is_behind) {
             return false;
         }
         // Whether anything holds it is decided as it is stopped, so no work gets in between.

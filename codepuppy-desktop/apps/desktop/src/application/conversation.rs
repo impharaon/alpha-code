@@ -1320,6 +1320,10 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::OpenBlock { info, source } => {
+                let mut core = self.core.borrow_mut();
+                return core.open_answer_block(window, info, &source);
+            }
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.

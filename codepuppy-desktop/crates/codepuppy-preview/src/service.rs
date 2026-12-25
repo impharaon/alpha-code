@@ -861,7 +861,7 @@ fn authorise(
             grant.location.as_ref().is_some_and(|location| lies_within(&location.root, &location.real_path))
         }
         // A part of a message is a rich block or, like the report of a run, a text of its own.
-        (PreviewResourceRef::RunArtifact { .. }, ReadPlan::Bytes { .. })
+        (PreviewResourceRef::RunArtifact { .. } | PreviewResourceRef::AnswerBlock { .. }, ReadPlan::Bytes { .. })
         | (PreviewResourceRef::RichBlock { .. }, ReadPlan::RichBlock { .. } | ReadPlan::Bytes { .. }) => true,
         (PreviewResourceRef::McpAppView { view_id }, ReadPlan::McpApp { view_id: granted }) => view_id == granted,
         _ => false,

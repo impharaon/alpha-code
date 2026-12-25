@@ -495,6 +495,12 @@ messages! {
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
     WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
+    WorkspaceBlockDiagram = "workspace.preview.block.diagram" { zh: "流程图", en: "Diagram" }
+    WorkspaceBlockChart = "workspace.preview.block.chart" { zh: "图表", en: "Chart" }
+    WorkspaceBlockTable = "workspace.preview.block.table" { zh: "数据表", en: "Table" }
+    WorkspaceBlockCallout = "workspace.preview.block.callout" { zh: "提示", en: "Note" }
+    WorkspaceBlockFormula = "workspace.preview.block.formula" { zh: "公式", en: "Formula" }
+    WorkspaceBlockOther = "workspace.preview.block.other" { zh: "回答内容", en: "From the answer" }
     WorkspacePreviewEmpty = "workspace.preview.empty" { zh: "选择文件后在此预览", en: "Choose a file to preview it here" }
     WorkspaceIntegrityMismatch = "workspace.preview.integrity-mismatch" {
         zh: "文件内容与记录不一致，没有显示预览",
@@ -1512,6 +1518,7 @@ messages! {
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerOpenBlock = "answer.block.open" { zh: "在预览中打开", en: "Open in the preview" }
     CodeUnnamed = "code.unnamed" { zh: "代码", en: "Code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }

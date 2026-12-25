@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::components::{Markdown, markdown_link};
+use codepuppy_ui::components::{Markdown, markdown_block, markdown_link};
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
 
 pub use elicitation::{
@@ -603,6 +603,11 @@ pub enum FeatureAction {
     /// Leave the chat as it was before it was taken back.
     UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Open a block of an answer by itself in the preview: its text, and the words after its fence.
+    OpenBlock {
+        info: String,
+        source: String,
+    },
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -657,6 +662,8 @@ struct SlotKeys {
     risk: &'static str,
     status: &'static str,
     body: &'static str,
+    /// The buttons that open a figure of the answer by itself.
+    figures: &'static str,
     detail: &'static str,
     actions: &'static str,
     /// The button that edits the message, and the command only it has.
@@ -672,6 +679,7 @@ macro_rules! slot_keys {
             risk: concat!("conversation/item-", $slot, ":risk"),
             status: concat!("conversation/item-", $slot, ":status"),
             body: concat!("conversation/item-", $slot, ":body"),
+            figures: concat!("conversation/item-", $slot, ":figures"),
             detail: concat!("conversation/item-", $slot, ":detail"),
             actions: concat!("conversation/item-", $slot, ":actions"),
             edit: concat!("conversation/item-", $slot, ":edit"),
@@ -757,7 +765,7 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView, moving: bool) -> N
     let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
     let children = match item {
         TimelineItemView::AssistantText { text: content, is_streaming } => {
-            vec![Markdown::new(keys.body, content).streaming(*is_streaming).into()]
+            vec![Markdown::new(keys.body, content).streaming(*is_streaming).opens(keys.figures).into()]
         }
         TimelineItemView::UserText { text: content, .. } => vec![
             text(content),
@@ -1291,6 +1299,12 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
+        UiIntent::Choose { listbox, index } if SLOTS.iter().any(|keys| keys.figures == listbox) => {
+            let TimelineItemView::AssistantText { text, .. } = mounted(props, |keys| keys.figures == listbox)? else {
+                return None;
+            };
+            markdown_block(text, index).map(|(info, source)| FeatureAction::OpenBlock { info, source })
+        }
         UiIntent::Choose { listbox, index } => {
             match mounted(props, |keys| [keys.body, keys.actions].contains(&listbox))? {
                 TimelineItemView::AssistantText { text, .. } => markdown_link(text, index).map(FeatureAction::OpenLink),

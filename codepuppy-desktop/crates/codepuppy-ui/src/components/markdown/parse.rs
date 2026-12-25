@@ -42,6 +42,16 @@ pub(super) enum Block {
     Rule,
 }
 
+impl Block {
+    /// The language and the text of a drawing, a chart or a table written as data. The released client has a
+    /// button on those that opens them by themselves.
+    pub fn figure(&self) -> Option<(&str, &str)> {
+        let Block::Code { language, code } = self else { return None };
+        let is_figure = ["mermaid", "chart", "datatable"].iter().any(|name| language.eq_ignore_ascii_case(name));
+        is_figure.then_some((language, code))
+    }
+}
+
 /// How a piece of the words looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Look {

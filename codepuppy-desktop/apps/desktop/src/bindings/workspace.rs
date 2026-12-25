@@ -178,6 +178,10 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewResourceRef::WorkspaceFile { relative_path, .. } => Some(relative_path.clone()),
         _ => None,
     });
+    let answer = pane.current().and_then(|entry| match &entry.resource {
+        PreviewResourceRef::AnswerBlock { info, .. } => Some(codepuppy_preview::answer_language(info)),
+        _ => None,
+    });
     let state = match &pane.status {
         PreviewStatus::Empty => PreviewPaneState::Empty,
         PreviewStatus::Loading { kind, progress, .. } => {
@@ -223,6 +227,7 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         can_back: pane.can_go_back(),
         can_forward: pane.can_go_forward(),
         file,
+        answer,
         zoom: zoom_view(pane),
         laying_out: pane.laying_out.is_some(),
         state,

@@ -22,14 +22,14 @@ use crate::{
 /// Its tab: the mark of its kind, its name and the button that closes it.
 pub(crate) fn tab(props: &ViewProps) -> Item {
     let name = props.preview.file.as_deref().map(|path| path.rsplit('/').next().unwrap_or(path));
-    let label = name.map_or(ChoiceLabel::from(Message::WorkspacePreviewLabel), |name| ChoiceLabel::Text(name.into()));
-    Item::new(label).mark(mark(&props.preview, name)).closes(CLOSE_PREVIEW_COMMAND)
+    Item::new(title(&props.preview)).mark(mark(&props.preview, name)).closes(CLOSE_PREVIEW_COMMAND)
 }
 
 /// The mark of a file by its ending, and of anything else by what it is shown as.
 fn mark(preview: &PreviewPaneView, name: Option<&str>) -> Mark {
     let ending = name.and_then(|name| name.rsplit_once('.')).map(|(_, ending)| ending.to_ascii_lowercase());
     let icon = match ending.as_deref() {
+        _ if preview.answer.is_some() => IconName::Chart,
         Some("doc" | "docx") => return BrandName::Word.into(),
         Some("xls" | "xlsx") => return BrandName::Excel.into(),
         Some("ppt" | "pptx") => return BrandName::Ppt.into(),
@@ -131,10 +131,11 @@ pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
 /// How many lines stand for a document that is laid out, as in the released client.
 const LAID_OUT_LINES: usize = 6;
 
-/// Whether something the chat produced is what was recorded of it. A file of the folder has no record.
+/// Whether something the chat produced is what was recorded of it. A file of the folder has no record, and
+/// neither has a block of an answer.
 fn checked(preview: &PreviewPaneView, integrity: Option<IntegrityBadge>) -> Option<(Status, Message)> {
     match integrity? {
-        _ if preview.file.is_some() => None,
+        _ if preview.file.is_some() || preview.answer.is_some() => None,
         IntegrityBadge::Verified => Some((Status::Success, Message::WorkspacePreviewVerified)),
         IntegrityBadge::Unverified => Some((Status::Warning, Message::WorkspacePreviewUnverified)),
     }
@@ -238,12 +239,30 @@ fn editor(props: &ViewProps, draft: &DraftView) -> Node {
 
 /// The name of the file that is open, or what its tab is called.
 fn title(preview: &PreviewPaneView) -> ChoiceLabel {
-    let name = preview.file.as_deref().map(|path| path.rsplit('/').next().unwrap_or(path));
-    name.map_or(ChoiceLabel::from(Message::WorkspacePreviewLabel), |name| ChoiceLabel::Text(name.to_owned()))
+    if let Some(path) = &preview.file {
+        return ChoiceLabel::Text(path.rsplit('/').next().unwrap_or(path).to_owned());
+    }
+    preview.answer.as_deref().map_or(Message::WorkspacePreviewLabel, block_name).into()
 }
 
-/// The ending of the name of the file that is open, which tells its language.
+/// What a block of an answer is called, by its language.
+fn block_name(language: &str) -> Message {
+    match language {
+        "mermaid" => Message::WorkspaceBlockDiagram,
+        "chart" => Message::WorkspaceBlockChart,
+        "datatable" => Message::WorkspaceBlockTable,
+        "callout" => Message::WorkspaceBlockCallout,
+        "math" => Message::WorkspaceBlockFormula,
+        _ => Message::WorkspaceBlockOther,
+    }
+}
+
+/// What tells the language of the text that is open: the ending of the name of a file, or what the fence of a
+/// block said.
 fn ending(preview: &PreviewPaneView) -> Option<String> {
+    if let Some(language) = &preview.answer {
+        return Some(language.clone()).filter(|language| !language.is_empty());
+    }
     let name = preview.file.as_deref()?.rsplit('/').next()?;
     name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase())
 }
@@ -269,6 +288,9 @@ fn document(pages: &[DocumentPageView], more: bool) -> Node {
 
 /// The room around a text that is read.
 const PAGE: [u16; 4] = [16; 4];
+
+/// The room around a block of an answer.
+const BLOCK_PAGE: [u16; 4] = [12; 4];
 
 /// What lies around a text that is read.
 const READ_PAGE: [u16; 4] = [28, 32, 56, 32];
@@ -375,7 +397,7 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
     if let Some((status, words)) = checked(preview, integrity) {
         frame = frame.status(status, words);
     }
-    let is_apart = is_native && preview.file.is_none();
+    let is_apart = is_native && preview.file.is_none() && preview.answer.is_none();
     if is_apart && matches!(format, PreviewFormat::HtmlSandbox | PreviewFormat::McpApp) {
         frame = frame.isolated();
     }
@@ -397,6 +419,8 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
                 paper(TableView::new("workspace/preview-table", title(preview), Arc::clone(rows)).into())
             } else if let TextLaid::Tree { rows, .. } = laid {
                 paper(JsonView::new("workspace/preview-json", title(preview), rows.as_slice()).into())
+            } else if format == PreviewFormat::Markdown && preview.is_drawn_block() {
+                around(BLOCK_PAGE, Markdown::new(MARKDOWN_KEY, &**text).into())
             } else if let (TextLaid::Page(file), false) = (laid, props.shows_source) {
                 around(READ_PAGE, Markdown::of_file(MARKDOWN_KEY, file.clone()).into())
             } else {

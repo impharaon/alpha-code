@@ -3,9 +3,11 @@
 
 use std::borrow::Cow;
 use std::hash::Hash;
+use std::rc::Rc;
 
-use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, col, el, memo, row};
+use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, TxHandler, col, el, memo, row};
 
+use super::code::code_block;
 use super::draw::Draw;
 use super::layout::{TextSize, Weight};
 use super::{Fact, Part};
@@ -53,11 +55,12 @@ pub struct Markdown {
     pub text: String,
     pub is_streaming: bool,
     pub file: Option<MarkdownFile>,
+    pub opens: Option<&'static str>,
 }
 
 impl Markdown {
     pub fn new(key: &'static str, text: impl Into<String>) -> Markdown {
-        Markdown { key, text: text.into(), is_streaming: false, file: None }
+        Markdown { key, text: text.into(), is_streaming: false, file: None, opens: None }
     }
 
     /// What a file says: set as a page that is read, with its notes, and its HTML as it is written.
@@ -68,6 +71,10 @@ impl Markdown {
     with! {
         /// Whether it is still being written: a cursor stands under it.
         fn streaming(is_streaming: bool) => is_streaming = is_streaming;
+        /// The blocks that are drawings, charts and tables written as data have a button that opens them by
+        /// themselves. A press on it arrives as [`UiIntent::Choose`] with `list` and a number;
+        /// [`markdown_block`] tells which block that is.
+        fn opens(list: &'static str) => opens = Some(list);
     }
 }
 
@@ -84,6 +91,13 @@ fn link_in(blocks: &[Block], number: usize) -> Option<String> {
         address = address.take().or_else(|| link.map(|link| link.address.clone()));
     });
     address
+}
+
+/// The language and the text of the block for the button with this number in `text`.
+pub fn markdown_block(text: &str, number: usize) -> Option<(String, String)> {
+    let blocks = blocks(shown(text));
+    let (language, source) = blocks.get(number)?.figure()?;
+    Some((language.to_owned(), source.to_owned()))
 }
 
 /// The key of the link with this number in the text `key`.
@@ -122,14 +136,16 @@ impl Part for Markdown {
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
-        tell(Fact::Sends(Some(UiIntent::Choose { listbox: self.key, index: 0 })));
+        for listbox in [Some(self.key), self.opens] {
+            tell(Fact::Sends(listbox.map(|listbox| UiIntent::Choose { listbox, index: 0 })));
+        }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let key = self.key;
         let send = draw.memory.sender(key, &draw.send);
         let is_file = self.file.is_some();
-        let form = (self.is_streaming, self.file.as_ref().map(MarkdownFile::mark));
+        let form = (self.is_streaming, self.file.as_ref().map(MarkdownFile::mark), self.opens);
         let version = (&self.text, form, look(draw), draw.memory.copied_in(key));
         memo(key, version, || {
             let words = shown(&self.text);
@@ -137,11 +153,13 @@ impl Part for Markdown {
                 Some(file) => (Cow::Borrowed(file.blocks()), file.is_cut()),
                 None => (Cow::Owned(blocks(words)), words.len() < self.text.len()),
             };
+            let opens = Rc::clone(&send);
             let press = LinkHandler::from_erased(move |state, link, _| {
                 if let Some(index) = number_of(link) {
                     send(state, UiIntent::Choose { listbox: key, index });
                 }
             });
+            let ends = blocks.len();
             let page = Page::new(draw, key, if is_file { &FILE } else { &ANSWER }, press);
             let mut last: Option<f32> = None;
             let drawn = blocks.iter().enumerate().map(|(index, block)| {
@@ -150,8 +168,21 @@ impl Part for Markdown {
                 let first = if is_file { 0.0 } else { above };
                 let gap = last.replace(under).map_or(first, |last| last.max(above));
                 let key = format!("{key}:block{index}");
-                let version = (block, is_file, gap.to_bits(), look(draw), draw.memory.copied_in(&key));
-                memo(key.clone(), version, || page.block(&key, block, 0).mt(gap))
+                // What is still being written cannot be drawn yet.
+                let is_whole = !self.is_streaming || index + 1 < ends;
+                let figure = self.opens.filter(|_| is_whole).zip(block.figure());
+                let version =
+                    (block, is_file, figure.is_some(), gap.to_bits(), look(draw), draw.memory.copied_in(&key));
+                memo(key.clone(), version, || {
+                    let Some((listbox, (language, source))) = figure else {
+                        return page.block(&key, block, 0).mt(gap);
+                    };
+                    let send = Rc::clone(&opens);
+                    let open = TxHandler::from_erased(move |state, _| {
+                        send(state, UiIntent::Choose { listbox, index });
+                    });
+                    code_block(draw, &key, source, language, Some(open)).mt(gap)
+                })
             });
             let widest = if is_file { WIDEST_FILE } else { WIDEST };
             let mut whole = col().w_full().max_w(widest).role(Role::Group.aria()).selection_group(true).children(drawn);

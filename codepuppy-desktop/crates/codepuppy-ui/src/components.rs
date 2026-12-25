@@ -127,7 +127,7 @@ pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
 pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
-pub use markdown::{Markdown, MarkdownFile, markdown_link};
+pub use markdown::{Markdown, MarkdownFile, markdown_block, markdown_link};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};

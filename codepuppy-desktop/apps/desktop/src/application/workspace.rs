@@ -34,6 +34,7 @@ use super::*;
 use crate::composition::local::protected_for_user;
 use crate::runtime::LeaseBook;
 
+mod answers;
 mod chat_reads;
 mod pictures;
 mod produced;
@@ -92,6 +93,8 @@ pub(super) struct WorkspaceScope {
     app_state: AppStateFileStore,
     folders: user_files::UserFolders,
     previews: PreviewScope,
+    /// The blocks of answers that are open in them.
+    answers: answers::AnswerBlocks,
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
 }
@@ -369,6 +372,7 @@ impl WorkspaceScope {
                 views,
                 had_views: false,
             },
+            answers: answers::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
         }
@@ -1028,6 +1032,9 @@ impl HostCore {
     /// What reads the bytes `grant` is for: the reader those of a file, and the timeline has the text of a
     /// message. `None` leaves the read to another adapter.
     fn preview_source(&self, grant: &codepuppy_preview::ReadGrant) -> Option<PreviewSource> {
+        if let Some((_, text)) = self.workspace.answers.text_of(&grant.resource) {
+            return Some(Box::new(move || Ok(vec![text.into_bytes()])));
+        }
         // Only a part of a message has such a text; the authority is asked about nothing else again.
         if let Some(text) = self.message_text(&grant.resource)
             && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
@@ -1131,7 +1138,8 @@ impl HostCore {
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, codepuppy_preview::DomainError> {
         let (session, reports) = (self.conversation.snapshot(), &self.automation);
-        let ports = MessageTexts { granted: self.workspace.previews.authority.as_ref(), session, reports };
+        let (granted, answers) = (self.workspace.previews.authority.as_ref(), &self.workspace.answers);
+        let ports = MessageTexts { granted, session, reports, answers };
         self.workspace.previews.service.apply(command, &ports)
     }
 
@@ -1887,12 +1895,14 @@ fn message_text<'a>(
     }
 }
 
-/// What the host's authority grants and, besides, the texts of the messages the host holds: the
-/// report of an automation run is one. Its digest is taken from the very text that is then read.
+/// What the host's authority grants and, besides, the texts the host holds: those of messages, of which the
+/// report of an automation run is one, and the blocks of answers that are open. Its digest is taken from the very
+/// text that is then read.
 struct MessageTexts<'a> {
     granted: &'a dyn codepuppy_preview::Ports,
     session: &'a codepuppy_session::Snapshot,
     reports: &'a AutomationScope,
+    answers: &'a answers::AnswerBlocks,
 }
 
 impl codepuppy_preview::Ports for MessageTexts<'_> {
@@ -1902,15 +1912,17 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
         fence: &EpochFence,
     ) -> Result<codepuppy_preview::AuthorisedResource, codepuppy_preview::DomainError> {
         self.granted.authorise(resource, fence).or_else(|refused| {
-            let text = message_text(self.session, self.reports, resource).ok_or(refused)?;
+            let markdown = || codepuppy_preview::ContentFacts {
+                claimed_media_type: Some(String::from("text/markdown")),
+                ..Default::default()
+            };
+            let message = || Some((markdown(), message_text(self.session, self.reports, resource)?.to_owned()));
+            let (facts, text) = self.answers.text_of(resource).or_else(message).ok_or(refused)?;
             Ok(codepuppy_preview::AuthorisedResource {
                 fence: fence.clone(),
                 location: None,
                 plan: codepuppy_preview::ReadPlan::Bytes {
-                    facts: codepuppy_preview::ContentFacts {
-                        claimed_media_type: Some(String::from("text/markdown")),
-                        ..Default::default()
-                    },
+                    facts,
                     integrity: codepuppy_preview::ExpectedIntegrity {
                         total_bytes: Some(text.len() as u64),
                         final_digest: Some(codepuppy_platform::crypto::sha256(text.as_bytes())),

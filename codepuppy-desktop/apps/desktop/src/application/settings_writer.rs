@@ -23,6 +23,7 @@ use std::time::Instant;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_engine::configuration::InEffect;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityEditError, CapabilityEditService, ClashingPlace, DomainError as SettingsError,
 };
@@ -145,10 +146,16 @@ impl CapabilityDesk {
     }
 
     /// The document with `typed`, the text of the window it is shown in, which met `clashes` when it was saved.
-    pub fn view(&self, typed: Option<&String>, clashes: &[ClashingPlace]) -> Option<CapabilityDocumentView> {
+    /// What is stored counts from `in_effect` on.
+    pub fn view(
+        &self,
+        typed: Option<&String>,
+        clashes: &[ClashingPlace],
+        in_effect: InEffect,
+    ) -> Option<CapabilityDocumentView> {
         let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
         let file = self.service.as_ref()?.ports().path();
-        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, clashes, file))
+        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving, clashes, file, in_effect))
     }
 
     /// Whether what was last read has no effect: the engine goes on with the last one it could use.

@@ -116,6 +116,8 @@ pub struct CapabilityDocumentView {
     pub status: CapabilityDocumentStatus,
     /// The text shown and edited (the window's own once the user types).
     pub text: String,
+    /// From when what is stored counts, when that is not now.
+    pub counts: Option<Message>,
     /// Why what is stored has no effect or cannot be shown.
     pub problem: Option<CapabilityProblemView>,
     /// Where the window's text and another change of the document meet.

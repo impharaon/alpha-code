@@ -49,6 +49,7 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState,
 };
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_engine::configuration::{ConfigurationUse, HandOver, InEffect};
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
@@ -323,6 +324,8 @@ pub struct ExtensionsView {
     pub requested: Vec<RequestedView>,
     /// The skills of connectors that wait for the user's consent.
     pub skills: Vec<AskedSkill>,
+    /// From when the user's own configuration counts as it is stored.
+    pub configuration: InEffect,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
@@ -481,6 +484,12 @@ pub trait ConnectorLauncher: Send + Sync {
     /// runs that has loaded any. Waits for nothing.
     fn load_packages(&self, _builtin: Map<String, Value>) -> Option<u64> {
         None
+    }
+
+    /// Hands the user's own configuration, as it is stored now, to whatever runs the packages, with `builtin`
+    /// as in [`Self::load_packages`], which has it loaded.
+    fn hand_over_configuration(&self, _builtin: Map<String, Value>) -> HandOver {
+        HandOver::NoneRuns
     }
 
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
@@ -1237,6 +1246,8 @@ pub struct ExtensionsHost {
     snapshot: ExtensionRuntimeSnapshotStore,
     /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
     roots: Option<PackageRoots>,
+    /// Whether the engines that run work by the user's own configuration, which they load with the packages.
+    configuration: ConfigurationUse,
     supervisor: HostCodeSupervisor,
     /// Quarantines the supervisor tripped that the ledger has not recorded yet; retried before the
     /// next change so a crashing package never stays live in the snapshot by accident.
@@ -1527,6 +1538,7 @@ impl ExtensionsHost {
             create,
             snapshot,
             roots,
+            configuration: ConfigurationUse::default(),
             supervisor,
             unsaved: Vec::new(),
             manifest_scans: Cell::new(0),
@@ -1638,6 +1650,15 @@ impl ExtensionsHost {
         match self.services.launcher.as_ref().and_then(|launcher| launcher.load_packages(builtin)) {
             Some(change) => self.unloaded.extend(packages.into_iter().map(|package| (package, change))),
             None => self.unloaded.clear(),
+        }
+    }
+
+    /// Has the engines that run load the user's own configuration, where it says something else by now.
+    pub fn follow_configuration(&mut self) {
+        let Some(launcher) = self.services.launcher.clone() else { return };
+        let builtin = self.committed.builtin.engine_config();
+        if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
+            self.configuration.asked(launcher.load_packages(builtin));
         }
     }
 
@@ -1991,6 +2012,7 @@ impl ExtensionsHost {
             consents: consents.collect(),
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
+            configuration: self.configuration.in_effect(),
             turned: self.turned.clone(),
             builtin: self.committed.builtin.clone(),
             is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
@@ -2295,9 +2317,10 @@ impl ExtensionsHost {
     /// Every engine that runs works by the packages as they were with `change`. Returns whether one waited for
     /// that.
     pub fn engine_loaded(&mut self, change: u64) -> bool {
+        let is_configured = self.configuration.loaded(change);
         let waited = self.unloaded.len();
         self.unloaded.retain(|_, wanted| *wanted > change);
-        self.unloaded.len() < waited
+        is_configured || self.unloaded.len() < waited
     }
 
     /// What the user changed about the abilities the engine brings itself.

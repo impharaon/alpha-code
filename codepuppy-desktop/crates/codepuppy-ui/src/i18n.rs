@@ -565,6 +565,14 @@ messages! {
         en: "Engine and capability configuration"
     }
     SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
+    SettingsCapabilityCountsOnceIdle = "settings.capability.counts.once-idle" {
+        zh: "已保存，正在运行的任务结束后生效",
+        en: "Saved. It takes effect once the tasks that are running have ended."
+    }
+    SettingsCapabilityCountsNextStart = "settings.capability.counts.next-start" {
+        zh: "已保存，重新打开应用后生效",
+        en: "Saved. It takes effect the next time the app is opened."
+    }
     SettingsCapabilityBroken = "settings.capability.broken" {
         zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
         en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."

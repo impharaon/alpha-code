@@ -267,6 +267,8 @@ pub(super) enum ExtensionsEffect {
     TellAgain(Vec<ConnectorTurn>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
+    /// The user's own configuration may say something else now, and the engines that run are to work by it.
+    FollowConfiguration,
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -623,6 +625,10 @@ impl HostCore {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
+            ExtensionsEffect::FollowConfiguration => {
+                // A lane that is full is asked again when the document is read again.
+                self.submit(self.extensions.view_job(ExtensionsHost::follow_configuration, |_, ()| None))?;
+            }
         }
         Ok(())
     }

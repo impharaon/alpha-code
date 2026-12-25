@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
+use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_settings::{
@@ -133,13 +134,15 @@ pub struct WindowSettings {
 }
 
 /// The capability document in `file` as one window shows it: `stored` as last read, and the window's own
-/// `typed` text, which may be on its way to the disk or say something else in `clashes`.
+/// `typed` text, which may be on its way to the disk or say something else in `clashes`. What is stored counts from
+/// `in_effect` on.
 pub fn capability_view(
     stored: &Result<CapabilityDocument, CapabilityEditError>,
     typed: Option<&String>,
     saving: bool,
     clashes: &[ClashingPlace],
     file: &Path,
+    in_effect: InEffect,
 ) -> CapabilityDocumentView {
     let problem = |reason| Some(CapabilityProblemView { reason, file: file.display().to_string() });
     let stored = match stored {
@@ -147,7 +150,7 @@ pub fn capability_view(
         Err(error) => {
             let (status, text) = (CapabilityDocumentStatus::Unavailable, String::new());
             let problem = problem(status::capability_error(error));
-            return CapabilityDocumentView { status, text, problem, clashes: Vec::new() };
+            return CapabilityDocumentView { status, text, counts: None, problem, clashes: Vec::new() };
         }
     };
     let text = typed.unwrap_or(&stored.text).clone();
@@ -158,6 +161,13 @@ pub fn capability_view(
     } else {
         CapabilityDocumentStatus::Edited
     };
+    let counts = match in_effect {
+        InEffect::Now => None,
+        InEffect::OnceIdle => Some(Message::SettingsCapabilityCountsOnceIdle),
+        InEffect::NextStart => Some(Message::SettingsCapabilityCountsNextStart),
+    };
+    // Of a text that is not stored, or has no effect at all, that says nothing.
+    let counts = counts.filter(|_| status == CapabilityDocumentStatus::Stored && stored.is_usable);
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
     // Taken back to what is stored, the text meets nothing.
@@ -166,7 +176,7 @@ pub fn capability_view(
         stored: place.stored.clone(),
         typed: place.typed.clone(),
     });
-    CapabilityDocumentView { status, text, problem, clashes: clashes.collect() }
+    CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
 }
 
 /// What the page says of the export of the logs; `downloads` is the folder the words have a name for.

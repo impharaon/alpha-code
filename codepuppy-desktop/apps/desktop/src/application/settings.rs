@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_platform::system::sounds::SoundPort;
-use codepuppy_settings::{CapabilityEditError, ClashingPlace};
+use codepuppy_settings::{CapabilityDocument, CapabilityEditError, ClashingPlace};
 use codepuppy_workspace::{MemoryError, MemoryProjection};
 use feature_settings::EditorChoice;
 
@@ -289,6 +289,14 @@ impl SettingsScope {
 }
 
 impl Own<'_, SettingsScope> {
+    /// The capability document as it was read now, by which the engines that run are to work when they can.
+    fn capability_read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>, effects: &mut Effects) {
+        if found.as_ref().is_ok_and(|document| document.is_usable) {
+            effects.look_again(ExtensionsEffect::FollowConfiguration);
+        }
+        self.writer.capability.read(found);
+    }
+
     /// Takes over the end of the save `seq` of the capability document that `window` asked for with `text`.
     fn capability_saved(&mut self, window: WindowId, seq: u64, text: String, saved: Result<(), CapabilityEditError>) {
         self.writer.capability.save_ended(window);
@@ -347,6 +355,7 @@ impl HostCore {
             capability: self.settings.writer.capability.view(
                 part.text_drafts.get(&SettingsTextField::Capability),
                 part.typed_over.as_ref().map_or(&[], |typed_over| &typed_over.clashes),
+                self.extensions.view().configuration,
             ),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
@@ -662,8 +671,8 @@ impl HostCore {
         let Some(service) = self.settings.writer.capability.service() else { return };
         let read = move || -> Settle<SettingsScope> {
             let found = service.read_document();
-            Box::new(move |own, _, _| {
-                own.writer.capability.read(found);
+            Box::new(move |own, _, effects| {
+                own.capability_read(found, effects);
                 None
             })
         };
@@ -714,9 +723,9 @@ impl HostCore {
         let save = move || -> Settle<SettingsScope> {
             let saved = service.replace(&base, &text).map(|_| ());
             let found = service.read_document();
-            Box::new(move |own, _, _| {
+            Box::new(move |own, _, effects| {
                 own.capability_saved(window, seq, text, saved);
-                own.writer.capability.read(found);
+                own.capability_read(found, effects);
                 None
             })
         };
@@ -1002,6 +1011,7 @@ mod tests {
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_contracts::settings::SettingsWriteError;
     use codepuppy_contracts::storage::RawReadOutcome;
+    use codepuppy_engine::configuration::HandOver;
     use codepuppy_engine::projection::EngineConfigStore;
     use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
     use codepuppy_models::EngineModelsSnapshot;
@@ -1013,12 +1023,15 @@ mod tests {
     use feature_settings::CAPABILITY_CLASHES;
 
     use super::*;
+    use crate::application::extensions_host::{
+        ConnectorInstance, ConnectorLaunch, ConnectorLauncher, CustomizationServices,
+    };
     use crate::composition::engine::{
         EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
-    use crate::runtime::{ResourceKind, StartFailure, StopReport};
+    use crate::runtime::{ResourceKind, StartContext, StartFailure, StopReport};
 
     /// Terminals that run nothing. `left` is what a shutdown leaves; each one waits for the next of
     /// `until_told`, and ends its worker when the test went away instead.
@@ -1547,6 +1560,83 @@ mod tests {
         assert_eq!(root.config_text(), "{ \"model\": \"b/two\", \"share\": \"manual\" }");
     }
 
+    /// The engine that runs, as far as it is told of the configuration.
+    struct Running {
+        /// What handing it over comes to.
+        comes_to: Mutex<HandOver>,
+        /// How often it was asked to load it.
+        asked: Mutex<u64>,
+    }
+
+    impl ConnectorLauncher for Running {
+        fn launch(&self, _: &ConnectorLaunch, _: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+            Err(StartFailure::clean("no-connector"))
+        }
+
+        fn load_packages(&self, _: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+            let mut asked = self.asked.lock().unwrap();
+            *asked += 1;
+            Some(*asked)
+        }
+
+        fn hand_over_configuration(&self, _: serde_json::Map<String, serde_json::Value>) -> HandOver {
+            *self.comes_to.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_saved_capability_document_says_from_when_the_engine_that_runs_works_by_it() {
+        let root = Root::new("counts");
+        let (host, [window, _]) = editing(&root);
+        let running = Arc::new(Running { comes_to: Mutex::new(HandOver::Same), asked: Mutex::new(0) });
+        let services = CustomizationServices { launcher: Some(running.clone()), ..Default::default() };
+        host.connect_customization(services).unwrap();
+        let says = || match node(&host, window, "settings/capability-counts") {
+            Some(Node::Notice { message, .. }) => message,
+            None => "",
+            other => panic!("{other:?}"),
+        };
+        let asked = || *running.asked.lock().unwrap();
+        let comes_to = |came| *running.comes_to.lock().unwrap() = came;
+        let loaded = |change| host.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(change));
+        const ONCE_IDLE: &str = codepuppy_ui::Message::SettingsCapabilityCountsOnceIdle.key();
+        const NEXT_START: &str = codepuppy_ui::Message::SettingsCapabilityCountsNextStart.key();
+
+        comes_to(HandOver::Changed);
+        assert_eq!(save(&host, window, "{ \"model\": \"a/one\" }"), None);
+        assert_eq!((says(), asked()), (ONCE_IDLE, 1));
+        comes_to(HandOver::Same);
+        host.window_focused();
+        host.flush_background();
+        assert_eq!((says(), asked()), (ONCE_IDLE, 1), "it was asked already");
+        typed(&host, window, "{ \"model\": ");
+        assert_eq!(says(), "", "what is typed is not saved");
+        typed(&host, window, "{ \"model\": \"a/one\" }");
+        assert!(loaded(1));
+        assert_eq!(says(), "");
+
+        // It has the one before when it could not be handed this one, until that works or another starts.
+        comes_to(HandOver::Failed);
+        assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
+        assert_eq!((says(), asked()), (NEXT_START, 1));
+        comes_to(HandOver::Same);
+        host.window_focused();
+        host.flush_background();
+        assert_eq!((says(), asked()), (ONCE_IDLE, 2));
+        assert!(loaded(2));
+
+        // What the user breaks in another application is not handed over: the page says that it has no effect.
+        comes_to(HandOver::Changed);
+        root.0.capability_config.commit_config(b"[").unwrap();
+        host.window_focused();
+        host.flush_background();
+        assert_eq!((says(), asked()), ("", 2));
+        assert!(node(&host, window, "settings/capability-problem").is_some());
+        comes_to(HandOver::NoneRuns);
+        assert_eq!(save(&host, window, "{ \"model\": \"c/three\" }"), None);
+        assert_eq!((says(), asked()), ("", 2), "the next engine starts with it");
+    }
+
     #[test]
     fn a_broken_capability_document_is_mended_in_the_page_and_the_engine_keeps_its_last_good() {
         let root = Root::new("last-good");
@@ -1574,7 +1664,6 @@ mod tests {
         host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.flush_background();
         assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
-        assert!(last_good().unwrap().contains("a/one"), "until the next start");
         assert!(start().unwrap().contains("b/two"));
 
         // An edit that is no document never reaches the disk, so the engine loses nothing.

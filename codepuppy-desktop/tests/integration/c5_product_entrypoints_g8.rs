@@ -1239,8 +1239,8 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     assert_eq!(saved(&host), expected);
     assert_eq!(value(&rt, "settings/font-size"), "17");
 
-    // The capability document, typed on the page. The one engine takes a copy when it starts, for the
-    // conversations and the automation runs alike.
+    // The capability document, typed on the page. No engine runs: the next one takes a copy as it starts, for the
+    // conversations and the automation runs alike. One that runs follows it (`wave2_extensions_automation_cloud`).
     let kept = || {
         let path = composition.engine_config.last_good_path();
         std::fs::read_to_string(path).unwrap_or_default()
@@ -1260,10 +1260,9 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     write(&mut rt, &server("docs"));
     assert_eq!(project(), ProjectionOutcome::Written);
     write(&mut rt, &server("search"));
-    let before = kept();
-    assert!(before.contains("docs.example.test") && !before.contains("search.example.test"), "{before}");
     assert_eq!(project(), ProjectionOutcome::Written);
-    assert!(kept().contains("search.example.test"));
+    let now = kept();
+    assert!(now.contains("search.example.test") && !now.contains("docs.example.test"), "{now}");
     std::fs::write(composition.layout.path(LayoutKey::Config), "{ \"mcp\": ").unwrap();
     assert!(matches!(project(), ProjectionOutcome::KeptLastGood { .. }));
     assert!(kept().contains("search.example.test"), "it keeps the last one it could use");

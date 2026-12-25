@@ -85,6 +85,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         capability: Some(CapabilityDocumentView {
             status: CapabilityDocumentStatus::Edited,
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
+            counts: None,
             problem: None,
             clashes: Vec::new(),
         }),
@@ -905,6 +906,11 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
     assert_eq!(open, Some(FeatureAction::OpenCapabilityFile));
     assert!(tree.find("settings/capability-open").is_some());
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
+    // From when what was saved counts is said under the text.
+    assert!(tree.find("settings/capability-counts").is_none());
+    props.capability.as_mut().unwrap().counts = Some(Message::SettingsCapabilityCountsOnceIdle);
+    let counts = view(&props).find("settings/capability-counts").cloned();
+    assert!(matches!(counts, Some(Node::Notice { message: "settings.capability.counts.once-idle", .. })), "{counts:?}");
     // What a save met is shown under the text: what is stored, and what was typed.
     let clash = |place: &str, stored: &str, typed: Option<&str>| ClashView {
         place: String::from(place),

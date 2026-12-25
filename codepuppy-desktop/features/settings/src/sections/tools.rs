@@ -20,6 +20,8 @@ const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", messa
 pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
 const CAPABILITY_SAVE: &str = "settings.capability.apply";
 const CAPABILITY_OPEN: &str = "settings.capability.open";
+/// Says from when the engine works by what was saved.
+const CAPABILITY_COUNTS: &str = "settings/capability-counts";
 /// What is stored and what was typed, where a save met another change of the document.
 pub const CAPABILITY_CLASHES: &str = "settings/capability-clashes";
 
@@ -57,6 +59,7 @@ fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> SettingGr
     }
     let label = Message::SettingsCapabilityLabel;
     parts.push(text_field(props, SettingsTextField::Capability, label, label));
+    parts.extend(document.counts.map(|counts| Node::Notice { key: CAPABILITY_COUNTS, message: counts.key() }));
     if !document.clashes.is_empty() {
         let lines: Vec<_> = document.clashes.iter().flat_map(ClashView::lines).collect();
         parts.push(Node::Code { key: CAPABILITY_CLASHES, face: CodeFace::Code, text: lines.join("\n") });

@@ -240,12 +240,14 @@ mod tests {
             LoginShell::at(program.into(), &self.0, given.collect()).unwrap()
         }
 
-        /// A shell that is the program `text` of `sh`. It is asked as `$1`.
+        /// A shell that is the program `text` of `sh`. It is asked as `$1`. The system looks at a program that was just
+        /// written before it runs for the first time, and beside a build that can take longer than a shell the user has
+        /// had all along may.
         fn made(&self, text: &str) -> LoginShell {
             let program = self.0.join("shell");
             write(&program, format!("#!/bin/sh\n{text}\n")).unwrap();
             set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
-            self.shell(program.to_str().unwrap(), &[])
+            LoginShell { limit: Duration::from_secs(60), ..self.shell(program.to_str().unwrap(), &[]) }
         }
     }
 
@@ -332,10 +334,10 @@ mod tests {
     #[test]
     fn what_a_shell_leaves_running_is_not_waited_for() {
         let home = Home::new();
-        let stays = "/usr/bin/perl -e 'use POSIX; exit if fork; setsid; sleep 8' &\nwait\nA=1 /usr/bin/env -0";
+        let stays = "/usr/bin/perl -e 'use POSIX; exit if fork; setsid; sleep 90' &\nwait\nA=1 /usr/bin/env -0";
         let since = Instant::now();
         assert_eq!(told(&home.made(stays).ask(|| true).unwrap(), "A").as_deref(), Some("1"));
-        assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+        assert!(since.elapsed() < Duration::from_secs(60), "{:?}", since.elapsed());
     }
 
     #[test]

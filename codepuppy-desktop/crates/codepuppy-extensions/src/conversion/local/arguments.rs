@@ -236,19 +236,36 @@ fn words(name: &str) -> Vec<String> {
 }
 
 /// Whether what goes by `name` is a credential. It is the last word that says what a thing is: a `token-file`
-/// is a file, and `max-tokens` a number.
+/// is a file, and `max-tokens` a number. Trailing numeric suffixes (e.g. `OPENAI_API_KEY_2`) are ignored.
 pub fn is_credential(name: &str) -> bool {
     const ENDINGS: &[&str] =
         &["token", "secret", "password", "passwd", "passphrase", "apikey", "accesskey", "secretkey", "privatekey"];
-    let words = words(name);
+    let mut words = words(name);
+    while words.len() > 1 && words.last().is_some_and(|word| word.bytes().all(|b| b.is_ascii_digit())) {
+        words.pop();
+    }
     let Some((last, before)) = words.split_last() else { return false };
     let before = before.last().map(String::as_str);
     match last.as_str() {
         _ if words.first().is_some_and(|word| word == "no") => false,
         "key" => !matches!(before, Some("public" | "primary" | "foreign" | "sort" | "partition")),
+        "keys" => matches!(before, Some("api" | "access" | "secret" | "auth")),
         "pass" | "pwd" | "pat" | "jwt" | "authorization" | "cookie" => true,
         last => last.starts_with("credential") || ENDINGS.iter().any(|ending| last.ends_with(ending)),
     }
+}
+
+/// Whether an environment-variable or HTTP-header name holds a credential: either [`is_credential`]
+/// or the legacy substring match (`token`, `secret`, `password`, `apikey`, `api_key`, `api-key`,
+/// `authorization`, `cookie`).
+pub(super) fn is_credential_field(name: &str) -> bool {
+    const SUBSTRINGS: &[&str] =
+        &["token", "secret", "password", "apikey", "api_key", "api-key", "authorization", "cookie"];
+    if is_credential(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    SUBSTRINGS.iter().any(|word| lower.contains(word))
 }
 
 /// Whether `value`, which goes by `name`, is the file a key is in.
@@ -277,7 +294,7 @@ fn has_scheme(value: &str) -> bool {
 }
 
 /// Whether `value` only names what is to be put there.
-fn only_refers(value: &str) -> bool {
+pub(super) fn only_refers(value: &str) -> bool {
     let is_literal = |text: &str| {
         let mut offset = 0;
         let mut kept = String::new();

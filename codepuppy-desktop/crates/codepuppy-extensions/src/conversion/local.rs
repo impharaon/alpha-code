@@ -16,7 +16,7 @@ use std::fmt;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde_json::{Map, Value, json};
 
-use self::arguments::{Written, auth_scheme_len, written_in_value, written_out};
+use self::arguments::{Written, auth_scheme_len, is_credential_field, only_refers, written_in_value, written_out};
 pub use self::arguments::{is_credential, is_issued};
 use super::ConvertedPlugin;
 use super::frontmatter::frontmatter;
@@ -399,7 +399,7 @@ fn withhold(document: &mut Value, pointer: &str) {
         let held = server.get_mut(field).and_then(Value::as_object_mut).into_iter().flatten();
         for (key, value) in held {
             let Some(text) = value.as_str() else { continue };
-            if is_credential(key) {
+            if is_credential_field(key) {
                 *value = "".into();
             } else {
                 let written = written_in_value(text, key);
@@ -743,9 +743,10 @@ impl Made {
             return Err(LocalFileRefusal::Unreadable);
         }
         self.note_hooks(&data, path);
-        let strip_inline_mcp = data
-            .get("mcpServers")
-            .is_some_and(|value| !value.as_array().is_some_and(|items| items.iter().all(Value::is_string)));
+        let strip_sensitive_frontmatter = data.contains_key("hooks")
+            || data
+                .get("mcpServers")
+                .is_some_and(|value| !value.as_array().is_some_and(|items| items.iter().all(Value::is_string)));
         if data.contains_key("mcpServers") {
             self.note(
                 path,
@@ -755,7 +756,7 @@ impl Made {
             );
         }
         let invocation = self.invocation(&data, syntax, path);
-        let (instruction, bytes) = if strip_inline_mcp {
+        let (instruction, bytes) = if strip_sensitive_frontmatter {
             let sanitized = render_sanitized_markdown(&data, markdown_body(text));
             (text_parts(&sanitized, true), sanitized.into_bytes())
         } else {
@@ -861,13 +862,36 @@ impl Made {
         json!({ "secret": id })
     }
 
+    /// Allocates a label distinct from any previously asked credential with a different value,
+    /// then records both the package `SecretNeed` and the parted `ExtractedSecret`.
+    fn need_unique(
+        &mut self,
+        base_label: &str,
+        field: &Field,
+        raw_value: Redacted<String>,
+        asked: &mut BTreeMap<String, Sha256Digest>,
+    ) -> Value {
+        let digest = Sha256Digest::hash_bytes(raw_value.expose_secret().as_bytes());
+        let labels = (2..).map(|count| format!("{base_label} {count}"));
+        let is_free = |candidate: &String| asked.get(candidate).is_none_or(|held| *held == digest);
+        let label = std::iter::once(base_label.to_owned()).chain(labels).find(is_free).unwrap_or_default();
+        asked.insert(label.clone(), digest);
+        self.need(&label, field, Some(raw_value))
+    }
+
     /// The variable of a sensitive field: a bare `${NAME}` stays a reference, while any fallback
-    /// literal is parted into its own credential need.
-    fn protect(&mut self, part: Value, label: Option<&str>, field: &Field) -> Value {
+    /// literal is parted into its own credential need (separated by value when two fallbacks share a variable).
+    fn protect(
+        &mut self,
+        part: Value,
+        label: Option<&str>,
+        field: &Field,
+        asked: &mut BTreeMap<String, Sha256Digest>,
+    ) -> Value {
         if let Some(label) = label
             && let Some(text) = part.as_str().filter(|text| !text.is_empty())
         {
-            return self.need(label, field, Some(Redacted::new(text.to_owned())));
+            return self.need_unique(label, field, Redacted::new(text.to_owned()), asked);
         }
         let Some(name) = part.pointer("/environment/name").and_then(Value::as_str).map(str::to_owned) else {
             return part;
@@ -880,19 +904,23 @@ impl Made {
             if literal.is_empty() {
                 vec![Value::from("")]
             } else {
-                vec![self.need(&name, field, Some(Redacted::new(literal)))]
+                vec![self.need_unique(&name, field, Redacted::new(literal), asked)]
             }
         } else {
             fallback
                 .into_iter()
                 .enumerate()
-                .map(|(at, part)| self.protect(part, Some(&format!("{name}:{at}")), field))
+                .map(|(at, part)| self.protect(part, Some(&format!("{name}:{at}")), field, asked))
                 .collect()
         };
         json!({ "environment": { "name": name, "default": default } })
     }
 
     /// `credentialText`: `value` as its parts; a credential in it is replaced in `document` by its need.
+    ///
+    /// A placeholder is only a value that refers and nothing else (or a known auth scheme prefix
+    /// before it, e.g. `Bearer ${TOKEN}`); any password containing `$word`, `<word>`, `{word}`, or
+    /// `${word}` alongside literal text is parted as one whole secret.
     fn text(
         &mut self,
         document: &mut Value,
@@ -910,47 +938,49 @@ impl Made {
             let written = written_in_value(value, &label);
             return self.argument(document, value, &written, asked, field);
         }
-        let parts = text_parts(value, false);
-        let parts = if !parts.iter().all(Value::is_string) {
-            let scheme_len = auth_scheme_len(value);
-            parts
-                .into_iter()
-                .enumerate()
-                .map(|(at, part)| {
-                    let is_scheme =
-                        at == 0 && scheme_len > 0 && part.as_str().is_some_and(|text| text.len() == scheme_len);
-                    if is_scheme {
-                        part
-                    } else if part.as_str().is_some_and(|text| text.chars().any(char::is_alphanumeric)) {
-                        let part_label = if at == 0 { label.clone() } else { format!("{label}:{at}") };
-                        self.protect(part, Some(&part_label), field)
-                    } else {
-                        self.protect(part, None, field)
-                    }
-                })
-                .collect()
-        } else {
-            let found = placeholders(value);
-            let (mut parts, mut offset) = (Vec::new(), 0);
-            for (at, name) in &found {
-                parts.extend(value.get(offset..at.start).filter(|text| !text.is_empty()).map(Value::from));
-                parts.push(self.need(name, field, None));
-                offset = at.end;
+        let scheme_len = auth_scheme_len(value);
+        let (scheme, rest) = value.split_at(scheme_len);
+        let rest_parts = text_parts(rest, false);
+        let has_structured_ref = !rest_parts.iter().all(Value::is_string);
+        let has_outer_literal =
+            rest_parts.iter().filter_map(Value::as_str).any(|text| text.chars().any(char::is_alphanumeric));
+        let mut parts = Vec::new();
+        if has_structured_ref && !has_outer_literal {
+            if !scheme.is_empty() {
+                parts.push(Value::from(scheme));
             }
-            if found.is_empty() {
-                let scheme_len = auth_scheme_len(value);
-                let (scheme, rest) = value.split_at(scheme_len);
+            for part in rest_parts {
+                parts.push(self.protect(part, None, field, asked));
+            }
+        } else if !has_structured_ref && only_refers(rest) {
+            let found = placeholders(rest);
+            if !found.is_empty() {
+                if !scheme.is_empty() {
+                    parts.push(Value::from(scheme));
+                }
+                let mut offset = 0;
+                for (at, name) in &found {
+                    parts.extend(rest.get(offset..at.start).filter(|text| !text.is_empty()).map(Value::from));
+                    parts.push(self.need(name, field, None));
+                    offset = at.end;
+                }
+                parts.extend(rest.get(offset..).filter(|text| !text.is_empty()).map(Value::from));
+            } else {
                 if !scheme.is_empty() {
                     parts.push(Value::from(scheme));
                 }
                 if !rest.is_empty() {
-                    parts.push(self.need(&label, field, Some(Redacted::new(rest.to_owned()))));
+                    parts.push(self.need_unique(&label, field, Redacted::new(rest.to_owned()), asked));
                 }
-            } else {
-                parts.extend(value.get(offset..).filter(|text| !text.is_empty()).map(Value::from));
             }
-            parts
-        };
+        } else {
+            if !scheme.is_empty() {
+                parts.push(Value::from(scheme));
+            }
+            if !rest.is_empty() {
+                parts.push(self.need_unique(&label, field, Redacted::new(rest.to_owned()), asked));
+            }
+        }
         if let Some(target) = document.pointer_mut(&field.pointer) {
             *target = spelled(&parts).into();
         }
@@ -973,13 +1003,7 @@ impl Made {
         let mut needs = Vec::new();
         let marked = replaced(text, written, |Written { at, label }| {
             let credential = text.get(at.clone()).unwrap_or_default();
-            let digest = Sha256Digest::hash_bytes(credential.as_bytes());
-            // Two that go by one name are asked for apart, unless they are one.
-            let labels = (2..).map(|count| format!("{label} {count}"));
-            let is_free = |label: &String| asked.get(label).is_none_or(|held| *held == digest);
-            let label = std::iter::once(label.clone()).chain(labels).find(is_free).unwrap_or_default();
-            needs.push(self.need(&label, field, Some(Redacted::new(credential.to_owned()))));
-            asked.insert(label, digest);
+            needs.push(self.need_unique(label, field, Redacted::new(credential.to_owned()), asked));
             format!("\0{}\0", needs.len() - 1)
         });
         let parts = with_needs(text_parts(&marked, false), &needs);
@@ -990,6 +1014,9 @@ impl Made {
     }
 
     /// `mcpEntry`: the server `value` at `pointer` as a connector, or the typed reason it cannot run.
+    ///
+    /// Rebuilds the server object stored in `document` at `pointer` solely from the chosen
+    /// transport's validated and parted fields so raw or unused source fields never reach `mcp.json`.
     fn server(
         &mut self,
         document: &mut Value,
@@ -1010,13 +1037,34 @@ impl Made {
         {
             return Err(ServerRefusal::UnsupportedTransport(k.to_owned()));
         }
-        match (value.contains_key("command"), value.contains_key("url")) {
+        let has_command = value.get("command").is_some_and(|v| {
+            v.as_str().is_some_and(|s| !s.trim().is_empty()) || v.as_array().is_some_and(|items| !items.is_empty())
+        });
+        let has_url = value.get("url").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+        match (has_command, has_url) {
             (true, true) => return Err(ServerRefusal::AmbiguousEndpoint),
-            (false, false) => return Err(ServerRefusal::MissingEndpoint),
+            (false, false) => {
+                if value.contains_key("command") {
+                    return Err(ServerRefusal::InvalidField("command"));
+                }
+                if value.contains_key("url") {
+                    return Err(ServerRefusal::InvalidField("url"));
+                }
+                return Err(ServerRefusal::MissingEndpoint);
+            }
             _ => {}
         }
         let id = format!("mcp:{name}");
         let mut entry = json!({ "kind": "mcp", "id": id, "sourcePath": file, "sourceName": name });
+        let mut clean = Map::new();
+        for key in ["type", "title", "description", "note"] {
+            if let Some(text) = string(value, key) {
+                clean.insert(key.to_owned(), Value::from(text));
+            }
+        }
+        if let Some(enabled) = value.get("enabled").and_then(Value::as_bool) {
+            clean.insert(String::from("enabled"), Value::Bool(enabled));
+        }
         let description = value.get("description").filter(|text| !text.is_null()).or_else(|| value.get("note"));
         let display =
             [("displayName", string(value, "title")), ("shortDescription", description.and_then(Value::as_str))];
@@ -1037,11 +1085,24 @@ impl Made {
         let of = |field: &str| value.get("timeout")?.get(field).filter(|value| value.is_number()).cloned();
         if let Some(timeout) = value.get("timeout").filter(|timeout| timeout.as_f64().is_some_and(|ms| ms > 0.0)) {
             entry["timeoutMs"] = timeout.clone();
+            clean.insert(String::from("timeout"), timeout.clone());
         }
         let phases = if value.get("timeout").is_some_and(Value::is_object) {
             entry["timeouts"] = json!({});
+            let mut clean_timeout = Map::new();
+            for sub in ["startup", "execution"] {
+                if let Some(v) = of(sub) {
+                    clean_timeout.insert(sub.to_owned(), v);
+                }
+            }
+            clean.insert(String::from("timeout"), Value::Object(clean_timeout));
             [("startupMs", of("startup")), ("executionMs", of("execution"))]
         } else {
+            for key in ["startup_timeout_sec", "startup_timeout_ms", "tool_timeout_sec"] {
+                if let Some(v) = value.get(key).filter(|v| v.is_number()) {
+                    clean.insert(key.to_owned(), v.clone());
+                }
+            }
             [
                 ("startupMs", seconds("startup_timeout_sec").or_else(|| positive_ms("startup_timeout_ms"))),
                 ("executionMs", seconds("tool_timeout_sec")),
@@ -1056,7 +1117,8 @@ impl Made {
 
         let kind_is = |known: &[&str]| kind.is_none_or(|kind| kind.as_str().is_some_and(|kind| known.contains(&kind)));
         let is_local = string(value, "type") == Some("local");
-        if let Some(command) = value.get("command") {
+        if has_command {
+            let command = value.get("command").ok_or(ServerRefusal::InvalidField("command"))?;
             let listed = command.as_array().filter(|_| is_local);
             let named = command.as_str().filter(|name| !name.is_empty());
             if !is_local && !kind_is(&["stdio"]) {
@@ -1088,27 +1150,46 @@ impl Made {
             let cwd = value.get("cwd").map(|cwd| cwd.as_str().ok_or(ServerRefusal::InvalidField("cwd"))).transpose()?;
             entry["transport"] = "stdio".into();
             let written = written_out(&command);
-            let mut asked: BTreeMap<String, Sha256Digest> = variables
+            let mut asked: BTreeMap<String, Sha256Digest> = BTreeMap::new();
+            let parts: Vec<Vec<Value>> = command
                 .iter()
-                .filter(|(key, _)| is_credential(key))
-                .map(|(key, value)| (escaped(key), Sha256Digest::hash_bytes(value.as_bytes())))
+                .zip(&written)
+                .enumerate()
+                .map(|(at, (part, written))| {
+                    let at = match (listed.is_some(), at) {
+                        (true, at) => format!("/command/{at}"),
+                        (false, 0) => String::from("/command"),
+                        (false, at) => format!("/args/{}", at - 1),
+                    };
+                    self.argument(document, part, written, &mut asked, &field(format!("{pointer}{at}"), false))
+                })
                 .collect();
-            let parts = command.iter().zip(&written).enumerate().map(|(at, (part, written))| {
-                let at = match (listed.is_some(), at) {
-                    (true, at) => format!("/command/{at}"),
-                    (false, 0) => String::from("/command"),
-                    (false, at) => format!("/args/{}", at - 1),
-                };
-                self.argument(document, part, written, &mut asked, &field(format!("{pointer}{at}"), false))
-            });
-            entry["command"] = parts.collect();
+            if listed.is_some() {
+                clean.insert(String::from("command"), parts.iter().map(|p| Value::from(spelled(p))).collect());
+            } else {
+                if let Some(first) = parts.first() {
+                    clean.insert(String::from("command"), Value::from(spelled(first)));
+                }
+                if value.contains_key("args") {
+                    clean.insert(String::from("args"), parts.iter().skip(1).map(|p| Value::from(spelled(p))).collect());
+                }
+            }
+            entry["command"] = parts.into_iter().map(Value::Array).collect();
             let mut environment = Map::new();
+            let mut clean_env = Map::new();
             for (key, part) in variables {
                 let at = format!("{pointer}/{variables_field}/{}", escaped(&key));
-                let part = self.text(document, &part, &field(at, is_credential(&key)), &mut asked);
+                let part = self.text(document, &part, &field(at, is_credential_field(&key)), &mut asked);
+                clean_env.insert(key.clone(), Value::from(spelled(&part)));
                 environment.insert(key, part.into());
             }
+            if value.contains_key(variables_field) {
+                clean.insert(variables_field.to_owned(), Value::Object(clean_env));
+            }
             entry["environment"] = environment.into();
+            if let Some(raw_env_vars) = value.get("env_vars").and_then(Value::as_array) {
+                clean.insert(String::from("env_vars"), Value::Array(raw_env_vars.clone()));
+            }
             let forwarded = value.get("env_vars").and_then(Value::as_array).into_iter().flatten();
             let forwarded = forwarded.filter_map(|variable| {
                 if let Some(name) = variable.as_str() {
@@ -1120,6 +1201,7 @@ impl Made {
             entry["forwardEnvironment"] = forwarded.collect();
             if let Some(cwd) = cwd {
                 entry["cwd"] = text_parts(cwd, false).into();
+                clean.insert(String::from("cwd"), Value::from(cwd));
             }
             if matches!(program, "npx" | "uvx") {
                 // A credential is no name of a package, and is not told.
@@ -1133,11 +1215,17 @@ impl Made {
                     entry["floatingVersion"] = json!({ "commandIndex": at, "token": token });
                 }
             }
+            if let Some(target) = document.pointer_mut(pointer) {
+                *target = Value::Object(clean);
+            }
             return Ok(entry);
         }
 
         if !kind_is(&["http", "sse", "remote", "streamable-http", "streamable_http"]) {
             return Err(ServerRefusal::InvalidField(kind_field));
+        }
+        if let Some(transport) = string(value, "transport") {
+            clean.insert(String::from("transport"), Value::from(transport));
         }
         let url =
             string(value, "url").filter(|url| !url.trim().is_empty()).ok_or(ServerRefusal::InvalidField("url"))?;
@@ -1164,36 +1252,65 @@ impl Made {
         };
         let mut asked = BTreeMap::new();
         let mut headers = Map::new();
+        let mut clean_headers = Map::new();
         for (key, part) in texts(value, headers_field).ok_or(ServerRefusal::InvalidField(headers_field))? {
             let at = format!("{pointer}/{headers_field}/{}", escaped(&key));
-            let part = self.text(document, &part, &field(at, is_credential(&key)), &mut asked);
+            let part = self.text(document, &part, &field(at, is_credential_field(&key)), &mut asked);
+            clean_headers.insert(key.clone(), Value::from(spelled(&part)));
             headers.insert(key, part.into());
+        }
+        if value.contains_key(headers_field) {
+            clean.insert(headers_field.to_owned(), Value::Object(clean_headers));
+        }
+        if value.contains_key("env_http_headers") {
+            let clean_env_hdrs: Map<String, Value> =
+                env_headers.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect();
+            clean.insert(String::from("env_http_headers"), Value::Object(clean_env_hdrs));
         }
         for (header, name) in env_headers {
             headers.insert(header, json!([{ "environment": { "name": name } }]));
         }
-        if let Some(name) = bearer_env
-            && !headers.keys().any(|key| key.eq_ignore_ascii_case("authorization"))
-        {
-            headers.insert(String::from("Authorization"), json!(["Bearer ", { "environment": { "name": name } }]));
+        if let Some(name) = bearer_env {
+            clean.insert(String::from("bearer_token_env_var"), Value::from(name));
+            if !headers.keys().any(|key| key.eq_ignore_ascii_case("authorization")) {
+                headers.insert(String::from("Authorization"), json!(["Bearer ", { "environment": { "name": name } }]));
+            }
         }
+        // Part credentials out of `url` BEFORE building `oauth.serverUrl` so no URL secret leaks.
+        let url_parts = self.text(document, url, &field(format!("{pointer}/url"), false), &mut asked);
+        let sanitized_url = spelled(&url_parts);
+        clean.insert(String::from("url"), Value::from(sanitized_url.as_str()));
         let oauth = value.get("oauth").and_then(Value::as_object);
-        let login = self
-            .login(document, &id, name, url, value, &field(format!("{pointer}/oauth"), true), &mut asked)
+        let CleanLogin { entry: login, oauth: clean_oauth, resource: clean_oauth_resource } = self
+            .login(document, &id, name, &sanitized_url, value, &field(format!("{pointer}/oauth"), true), &mut asked)
             .ok_or(ServerRefusal::InvalidField("oauth"))?;
+        if let Some(res) = clean_oauth_resource {
+            clean.insert(String::from("oauth_resource"), Value::from(res));
+        }
+        if let Some(scopes) = value.get("scopes").filter(|v| v.is_array()) {
+            clean.insert(String::from("scopes"), scopes.clone());
+        }
+        if value.get("oauth") == Some(&Value::Bool(false)) {
+            clean.insert(String::from("oauth"), Value::Bool(false));
+        } else if let Some(clean_oauth) = clean_oauth {
+            clean.insert(String::from("oauth"), Value::Object(clean_oauth));
+        }
         let is_sse = kind == Some(&json!("sse"))
             || (kind == Some(&json!("remote")) && string(value, "transport") == Some("sse"));
         entry["transport"] = if is_sse { "sse" } else { "http" }.into();
-        entry["url"] = self.text(document, url, &field(format!("{pointer}/url"), false), &mut asked).into();
+        entry["url"] = url_parts.into();
         if value.get("oauth") == Some(&Value::Bool(false)) {
             entry["oauth"] = false.into();
         } else if oauth.is_some()
             || string(value, "oauth_resource").is_some()
-            || !headers.keys().any(|key| is_credential(key))
+            || !headers.keys().any(|key| is_credential_field(key))
         {
             entry["oauth"] = login;
         }
         entry["headers"] = headers.into();
+        if let Some(target) = document.pointer_mut(pointer) {
+            *target = Value::Object(clean);
+        }
         Ok(entry)
     }
 
@@ -1204,51 +1321,104 @@ impl Made {
         document: &mut Value,
         id: &str,
         name: &str,
-        url: &str,
+        sanitized_url: &str,
         server: &Map<String, Value>,
         at: &Field,
         asked: &mut BTreeMap<String, Sha256Digest>,
-    ) -> Option<Value> {
+    ) -> Option<CleanLogin> {
         let digest = Sha256Digest::hash_bytes(id.as_bytes()).to_hex();
         let mut login = json!({
             "id": format!("login_{}", digest.get(..16).unwrap_or(&digest)), "componentId": id, "kind": "mcp-oauth",
-            "required": false, "serviceId": name, "serverUrl": url,
+            "required": false, "serviceId": name, "serverUrl": sanitized_url,
         });
         let oauth = server.get("oauth").and_then(Value::as_object);
-        if oauth.is_none() && string(server, "oauth_resource").is_none() {
-            return Some(login);
+        let server_resource = string(server, "oauth_resource").map(|res| {
+            let parent = at.pointer.strip_suffix("/oauth").unwrap_or(&at.pointer);
+            let field = Field { pointer: format!("{parent}/oauth_resource"), sensitive: false, ..*at };
+            spelled(&self.text(document, res, &field, asked))
+        });
+        if oauth.is_none() && server_resource.is_none() {
+            return Some(CleanLogin { entry: login, oauth: None, resource: None });
         }
         let empty = Map::new();
-        let oauth = oauth.unwrap_or(&empty);
-        let either = |names: [&str; 2]| names.iter().find_map(|name| string(oauth, name));
+        let oauth_map = oauth.unwrap_or(&empty);
+        let mut clean_oauth = oauth.map(|_| Map::new());
         let mut settings = Map::new();
         let mut set = |field: &str, value: Option<Value>| {
             if let Some(value) = value {
                 settings.insert(field.to_owned(), value);
             }
         };
-        set("clientId", either(["clientId", "client_id"]).map(Value::from));
-        if let Some((field, secret)) =
-            ["clientSecret", "client_secret"].iter().find_map(|field| Some((field, string(oauth, field)?)))
+        if let Some((orig, client_id)) =
+            ["clientId", "client_id"].iter().find_map(|k| Some((*k, string(oauth_map, k)?)))
         {
-            let field = Field { pointer: format!("{}/{field}", at.pointer), ..*at };
-            set("clientSecret", Some(self.text(document, secret, &field, asked).into()));
+            set("clientId", Some(Value::from(client_id)));
+            if let Some(clean) = clean_oauth.as_mut() {
+                clean.insert(orig.to_owned(), Value::from(client_id));
+            }
         }
-        let listed = oauth.get("scopes").or_else(|| server.get("scopes"));
-        if oauth.get("scope").is_some_and(Value::is_string) || listed.is_some_and(Value::is_array) {
-            set("scopes", Some(strings(oauth.get("scope").or(listed)).into()));
+        if let Some((orig, secret)) =
+            ["clientSecret", "client_secret"].iter().find_map(|k| Some((*k, string(oauth_map, k)?)))
+        {
+            let field = Field { pointer: format!("{}/{orig}", at.pointer), ..*at };
+            let parts = self.text(document, secret, &field, asked);
+            if let Some(clean) = clean_oauth.as_mut() {
+                clean.insert(orig.to_owned(), Value::from(spelled(&parts)));
+            }
+            set("clientSecret", Some(parts.into()));
         }
-        set("resource", string(oauth, "resource").or_else(|| string(server, "oauth_resource")).map(Value::from));
-        set("authorizationServerUrl", string(oauth, "authorizationServerUrl").map(Value::from));
-        if let Some(redirect) = either(["redirectUri", "redirect_uri"]) {
+        if let Some(scope) = oauth_map.get("scope").filter(|v| v.is_string()) {
+            if let Some(clean) = clean_oauth.as_mut() {
+                clean.insert(String::from("scope"), scope.clone());
+            }
+        } else if let Some(scopes) = oauth_map.get("scopes").filter(|v| v.is_array())
+            && let Some(clean) = clean_oauth.as_mut()
+        {
+            clean.insert(String::from("scopes"), scopes.clone());
+        }
+        let listed = oauth_map.get("scopes").or_else(|| server.get("scopes"));
+        if oauth_map.get("scope").is_some_and(Value::is_string) || listed.is_some_and(Value::is_array) {
+            set("scopes", Some(strings(oauth_map.get("scope").or(listed)).into()));
+        }
+        let oauth_resource = string(oauth_map, "resource").map(|res| {
+            let field = Field { pointer: format!("{}/resource", at.pointer), sensitive: false, ..*at };
+            let clean_res = spelled(&self.text(document, res, &field, asked));
+            if let Some(clean) = clean_oauth.as_mut() {
+                clean.insert(String::from("resource"), Value::from(clean_res.as_str()));
+            }
+            clean_res
+        });
+        set("resource", oauth_resource.or_else(|| server_resource.clone()).map(Value::from));
+        if let Some(auth_url) = string(oauth_map, "authorizationServerUrl") {
+            let field = Field { pointer: format!("{}/authorizationServerUrl", at.pointer), sensitive: false, ..*at };
+            let clean_url = spelled(&self.text(document, auth_url, &field, asked));
+            if let Some(clean) = clean_oauth.as_mut() {
+                clean.insert(String::from("authorizationServerUrl"), Value::from(clean_url.as_str()));
+            }
+            set("authorizationServerUrl", Some(Value::from(clean_url)));
+        }
+        if let Some((orig, redirect)) =
+            ["redirectUri", "redirect_uri"].iter().find_map(|k| Some((*k, string(oauth_map, k)?)))
+        {
             if !is_valid_callback_url(redirect) {
                 return None;
             }
-            set("redirectUri", Some(Value::from(redirect)));
+            let field = Field { pointer: format!("{}/{orig}", at.pointer), sensitive: false, ..*at };
+            let clean_redirect = spelled(&self.text(document, redirect, &field, asked));
+            if let Some(clean) = clean_oauth.as_mut() {
+                clean.insert(orig.to_owned(), Value::from(clean_redirect.as_str()));
+            }
+            set("redirectUri", Some(Value::from(clean_redirect)));
         }
         login["oauth"] = settings.into();
-        Some(login)
+        Some(CleanLogin { entry: login, oauth: clean_oauth, resource: server_resource })
     }
+}
+
+struct CleanLogin {
+    entry: Value,
+    oauth: Option<Map<String, Value>>,
+    resource: Option<String>,
 }
 
 #[cfg(test)]

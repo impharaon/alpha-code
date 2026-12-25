@@ -30,7 +30,6 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use packages::pid;
 use plugin::{begins_to_load, install_plugin, loads};
 use support::*;
 
@@ -71,7 +70,11 @@ impl Desk {
     fn passes(&mut self, millis: u32) {
         for _ in 0..millis / LOOK {
             self.world.clock.advance_millis(LOOK);
-            self.host.poll_background();
+            // A look that finds the packages in use is made again with the next poll, and a window polls all the time.
+            for _ in 0..5 {
+                self.host.poll_background();
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         self.rt.invalidate();
         self.rt.frame(1.0 / 60.0);
@@ -96,9 +99,16 @@ impl Desk {
         self.host.poll_background();
         assert_eq!(self.ended(), ended, "it may only be slow");
         self.passes(10_000);
+        self.is_ended(ended + 1);
+        assert!(!self.world.engine.state().hung);
+    }
+
+    /// The host has ended `count` engines that hung, and shows what came of that.
+    #[track_caller]
+    fn is_ended(&mut self, count: usize) {
         let world = &self.world;
-        until(&mut self.rt, "the end of the engine", |_| world.engine.state().ended_hung.len() == ended + 1);
-        assert!(!world.engine.state().hung);
+        until(&mut self.rt, "the end of the engine", |_| world.engine.state().ended_hung.len() == count);
+        self.host.flush_background();
     }
 
     fn is_held_back(&self) -> bool {
@@ -144,11 +154,7 @@ fn plugin_code_that_does_not_return_ends_its_engine_and_is_held_back_the_second_
     assert_eq!(send(&desk.world, &mut desk.rt, NEXT), session);
     desk.loads();
     desk.hangs_and_is_ended();
-    until(&mut desk.rt, "the plugin that is held back", |rt| {
-        let state = host_of(rt).package_state(&pid("acme:guard"), &InstallScope::Global);
-        matches!(state, Some(PackageRuntimeState::Quarantined(_)))
-    });
-    assert!(desk.page_names_it(), "{:?}", drawn(&desk.rt));
+    assert!(desk.is_held_back() && desk.page_names_it(), "{:?}", drawn(&desk.rt));
 
     assert_eq!(send(&desk.world, &mut desk.rt, "and now"), session);
     assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
@@ -177,8 +183,7 @@ fn plugin_code_that_never_ends_loading_is_held_back_at_once() {
     desk.passes(55_000);
     assert!(!desk.is_held_back() && desk.ended() == 0, "it may only be slow");
     desk.passes(10_000);
-    let world = &desk.world;
-    until(&mut desk.rt, "the end of the engine", |_| world.engine.state().ended_hung.len() == 1);
+    desk.is_ended(1);
     assert!(desk.is_held_back() && desk.page_names_it());
     assert_eq!(send(&desk.world, &mut desk.rt, NEXT), session);
     assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::Quarantined));

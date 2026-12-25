@@ -125,9 +125,10 @@ export type ConnectorLaunchHost = {
   /**
    * The launch of an installed, enabled container entry; undefined when this server is not one (or `requested.command[0]` is not
    * `docker`). A container entry that cannot start throws a ConnectorLaunchFailure. It may take minutes (an image to fetch,
-   * Docker to open); `signal` gives it back meanwhile. Asked again for the same launch once the earlier one was released.
+   * Docker to open); `by.signal` gives it back meanwhile. Asked again for the same launch once the earlier one was released.
+   * `by.asked`: somebody waits for it (a use in a chat, the user's own connect). Without it a Docker the user closed stays closed.
    */
-  container?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, signal?: AbortSignal): Promise<{ launch: ContainerLaunch; release(): void } | undefined>
+  container?(identity: LaunchIdentity, requested: ConnectorLaunchRequest, by?: { signal?: AbortSignal; asked: boolean }): Promise<{ launch: ContainerLaunch; release(): void } | undefined>
 }
 /** #2000: a local server's configured launch, before preparation rewrites it to the prepared executable. */
 export type ConnectorLaunchRequest = { command: readonly string[]; environment: Readonly<Record<string, string>> }
@@ -509,7 +510,7 @@ export type ConnectorLaunchHostRequest =
   | { operation: "begin-egress"; identity: LaunchIdentity }
   | { operation: "app-endpoints"; identity: LaunchIdentity; app: ConnectorAppRef }
   /** Answered with ContainerStartedV1 and one transferred MessagePort, the container's channel. */
-  | { operation: "container-start"; identity: LaunchIdentity; start: ContainerStartV1 }
+  | { operation: "container-start"; identity: LaunchIdentity; start: ContainerStartV1; asked: boolean }
   /** DESIGN-computer-use §4.2: answered with CuaHostGrantV1 for the verified computer-use bridge launch. */
   | { operation: "cua-host-grant"; identity: LaunchIdentity }
 /** The computer-use host's constant endpoint and this launch's token; Darwin also names the socket the fence must allow. */
@@ -549,8 +550,8 @@ export function parseConnectorLaunchSidecarMessage(value: unknown): ConnectorLau
     if (request.operation === "app-endpoints" && Object.keys(request).length === 3 && isLaunchIdentity(request.identity) &&
       record(request.app) && Object.keys(request.app).length === 1 && typeof request.app.bundleId === "string")
       return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "app-endpoints", identity: request.identity, app: { bundleId: request.app.bundleId } } }
-    if (request.operation === "container-start" && Object.keys(request).length === 3 && isLaunchIdentity(request.identity) && isContainerStart(request.start))
-      return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "container-start", identity: request.identity, start: request.start } }
+    if (request.operation === "container-start" && Object.keys(request).length === 4 && isLaunchIdentity(request.identity) && isContainerStart(request.start) && typeof request.asked === "boolean")
+      return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "container-start", identity: request.identity, start: request.start, asked: request.asked } }
     return undefined
   }
   if (value.type === "codepuppy.connector-launch.diagnostic.result" && record(value.result)) {

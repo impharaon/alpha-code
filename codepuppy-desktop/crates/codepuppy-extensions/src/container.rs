@@ -349,6 +349,13 @@ impl DockerState {
     }
 }
 
+/// Whether Docker may be opened for a start. The first one that needs it opens it (`connector-local-reach` C-2). What
+/// the user closed after it `has_answered` stays closed for what the engine starts by itself: only a use of the
+/// connector or a test opens it again, which `is_asked_for` says.
+pub const fn may_open(is_asked_for: bool, has_answered: bool) -> bool {
+    is_asked_for || !has_answered
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

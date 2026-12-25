@@ -2113,6 +2113,17 @@ impl PromptReconcilePort for WatchedPrompts {
     }
 }
 
+impl ManagedEngineActivator {
+    /// Has the containers of a run that crashed taken away while `engine` starts. Docker is not asked by an app that
+    /// has nothing in it.
+    fn clean_up_beside(&self, engine: &Arc<KnownEngine>) {
+        if self.desk.answers.get().is_some_and(SidecarAnswers::has_a_contained_connector) {
+            let engine = Arc::clone(engine);
+            thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
+        }
+    }
+}
+
 impl EngineActivatorPort for ManagedEngineActivator {
     fn engine_owner(&self) -> ServerOwner {
         ServerOwner::Managed
@@ -2144,6 +2155,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         // It asks its host while it starts already.
         let known = Arc::new(known);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
+        self.clean_up_beside(&known);
         let started = self.start_unless_cancelled(&spec, start);
         let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
             .inspect_err(|_| {

@@ -298,6 +298,8 @@ pub(super) enum ExtensionsEffect {
     TellAgain(Vec<ConnectorTurn>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
+    /// The user's own configuration may say something else now, and the engines that run are to work by it.
+    FollowConfiguration,
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -656,6 +658,10 @@ impl HostCore {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
+            ExtensionsEffect::FollowConfiguration => {
+                // A lane that is full is asked again when the document is read again.
+                self.submit(self.extensions.view_job(ExtensionsHost::follow_configuration, |_, ()| None))?;
+            }
         }
         Ok(())
     }
@@ -1279,7 +1285,7 @@ impl HostCore {
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
         };
-        Ok(self.extensions.step(press, save, move |own, saved, _| {
+        let save = self.extensions.step(press, save, move |own, saved, _| {
             if let Some(page) = own.window(window).filter(|page| page.selected() == Some(&item)) {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
@@ -1288,7 +1294,9 @@ impl HostCore {
                 }
             }
             Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
-        }))
+        });
+        // A key among them is the account's, and is not stored once that has gone.
+        Ok(save.for_its_account())
     }
 
     /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
@@ -3847,7 +3855,7 @@ mod tests {
         press_only(&mut rt, &install);
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
 
-        host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         let pressed = std::time::Instant::now();
         until(&mut rt, "the clear goes on", |rt| {
             let phase = host(rt).clear_phase();

@@ -2,34 +2,16 @@
   "v": 1,
   "ui": {
     "general": {
-      "autoSave": true,
       "releaseNotes": true,
       "followup": "queue",
-      "showFileTree": false,
-      "showNavigation": false,
-      "showSearch": false,
-      "showStatus": false,
-      "showTerminal": false,
-      "showReasoningSummaries": false,
-      "shellToolPartsExpanded": false,
-      "editToolPartsExpanded": false,
-      "showSessionProgressBar": true,
       "showCustomAgents": false,
-      "openFilesWith": "",
-      "mobileTitlebarPosition": "top",
-      "shouldDisplayTabsToast": false
+      "openFilesWith": ""
     },
     "appearance": {
       "fontSize": 14,
-      "mono": "",
-      "sans": "",
-      "terminal": "",
       "colorScheme": "system"
     },
     "keybinds": {},
-    "permissions": {
-      "autoApprove": false
-    },
     "memory": {
       "inject": true,
       "maxItems": 5

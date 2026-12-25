@@ -290,7 +290,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复有发布版的导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，还没有文档转换组件、本地语音识别模型和命令行工具三行。通知开关、「显示自定义助手」和「更新后显示版本说明」只保存，没有功能读取它们；提示音还不能试听。没有存储占用。候选包上只走过字号。"
+      "gap": "十个分区按发布版的四组排列，都能读写并保存；常规、外观、通知、快捷键四页的每一行与发布版一致；诊断与恢复与发布版一致，是导出日志、重启引擎和未恢复问题；运行环境有版本、复制和检查更新，还没有文档转换组件、本地语音识别模型和命令行工具三行。通知开关、「显示自定义助手」和「更新后显示版本说明」只保存，没有功能读取它们；提示音还不能试听。没有存储占用。候选包上只走过字号。"
     },
     {
       "id": "overlay.session-search",
@@ -340,19 +340,19 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/bindings/dialog.rs",
         "codepuppy-desktop/apps/desktop/src/application/shell.rs",
-        "codepuppy-desktop/features/settings/src/sections/diagnostics.rs"
+        "codepuppy-desktop/apps/desktop/src/application/data_clear/host.rs"
       ],
-      "requiredSymbols": ["ChatDialog", "answer_dialog", "clear_controls"],
+      "requiredSymbols": ["ChatDialog", "answer_dialog", "ask_what_to_clear"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_renamed_and_deleted_from_the_sidebar",
         "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs::a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller",
-        "codepuppy-desktop/features/settings/src/full/tests.rs::each_clear_has_its_own_button_and_none_starts_while_one_runs"
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_clear_is_asked_about_before_anything_goes"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_is_renamed_and_deleted_from_the_sidebar",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "改名和删除对话有对话框。清除数据按一次就开始，没有二次确认；安装确认写在页面里。"
+      "gap": "改名、删除对话和清除数据有对话框；安装确认写在页面里。"
     },
     {
       "id": "boot.recovery",
@@ -1992,10 +1992,10 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-storage/src/data_wipe.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/app_state.rs",
-        "codepuppy-desktop/apps/desktop/src/application/settings.rs",
-        "codepuppy-desktop/features/settings/src/sections/diagnostics.rs"
+        "codepuppy-desktop/apps/desktop/src/application/data_clear/host.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/dialog.rs"
       ],
-      "requiredSymbols": ["ClearLevel", "press_clear", "CLEAR_DATA", "DataRootWiper"],
+      "requiredSymbols": ["ClearLevel", "press_clear", "CLEAR_DATA_KEY", "DataRootWiper"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::a_clear_is_asked_about_before_anything_goes",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
@@ -2501,10 +2501,10 @@
       "nativeCommands": ["ClearData"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/settings/src/sections/diagnostics.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/dialog.rs",
         "codepuppy-desktop/apps/desktop/src/application/data_clear/host.rs"
       ],
-      "requiredSymbols": ["CLEAR_DATA", "press_clear"],
+      "requiredSymbols": ["ClearQuestion", "ask_what_to_clear", "press_clear"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::a_clear_is_asked_about_before_anything_goes",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
@@ -2515,7 +2515,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "菜单打开设置页的清除按钮，问过才清除，清完应用不退出。"
+      "gap": "入口与正式版相同：菜单「数据 ▸ 清除数据…」，先问清除级别，再问一次才清除。清完应用不退出。"
     },
     {
       "id": "help.static",
@@ -2751,7 +2751,7 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-storage/src/data_wipe.rs",
         "codepuppy-desktop/crates/codepuppy-workspace/src/app_state.rs",
-        "codepuppy-desktop/apps/desktop/src/application/settings.rs"
+        "codepuppy-desktop/apps/desktop/src/application/data_clear/host.rs"
       ],
       "requiredSymbols": ["ClearLevel", "press_clear", "DataRootWiper"],
       "verificationTests": [

@@ -27,6 +27,7 @@ use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
@@ -52,6 +53,7 @@ use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
+use codepuppy_workspace::ClearLevel;
 use feature_conversation::COMPOSER;
 use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
@@ -811,6 +813,10 @@ pub struct EngineState {
     pub sign_ins: BTreeMap<String, String>,
     /// It does not let go of a sign-in.
     pub clings: bool,
+    /// While set, its answers to what sign-ins it keeps wait here: what it says was so as it was asked.
+    pub lists: Option<Arc<StepGate>>,
+    /// The user agrees to a sign-in only as it is being given up.
+    pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
     /// The repositories it knows, as it lists them.
@@ -940,7 +946,8 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
-            let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
             drop(state);
             gate.iter().for_each(|gate| gate.pass());
@@ -1032,7 +1039,10 @@ impl Engine {
             ("POST", ["integration", id, "connect", "oauth"]) => {
                 data(json!({ "attemptID": "con_1", "url": format!("https://{id}.example.test/authorize?state=s") }))
             }
-            ("GET", ["integration", id, "connect", "oauth", _]) => {
+            ("GET", ["integration", _, "connect", "oauth", _]) if state.agrees_late => {
+                data(json!({ "status": "pending" }))
+            }
+            ("GET" | "DELETE", ["integration", id, "connect", "oauth", _]) => {
                 // The user agreed on the page: the engine holds the token from now on.
                 state.connectors.insert((*id).to_owned(), "disabled");
                 state.sign_ins.insert(format!("cred_{id}"), (*id).to_owned());
@@ -1686,6 +1696,20 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
         Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
         other => panic!("{key}: {other:?}"),
     }
+}
+
+/// Asks for a clear of `level` as the user does: 「清除数据…」 of the menu, and what is to go. The question whether it
+/// is to go waits for its answer.
+#[track_caller]
+pub fn ask_to_clear(rt: &mut Runtime<WindowShell>, level: ClearLevel) {
+    host_of(rt).run_command(id_of(rt), codepuppy_ui::Command::ClearData).unwrap();
+    let key = match level {
+        ClearLevel::Credentials => CLEAR_CREDENTIALS_KEY,
+        ClearLevel::Data => CLEAR_DATA_KEY,
+    };
+    until(rt, "what is to go", |rt| element(rt, key).is_some());
+    press_only(rt, key);
+    until(rt, "the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
 }
 
 /// Shows `surface` in the window by its tab.

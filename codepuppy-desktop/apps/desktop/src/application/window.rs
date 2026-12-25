@@ -93,9 +93,6 @@ impl HostCore {
     }
 }
 
-/// The section of the settings where the user clears what this computer keeps.
-const CLEARS_DATA: SettingsSectionTab = SettingsSectionTab::Diagnostics;
-
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
@@ -324,10 +321,7 @@ impl DesktopHost {
             CommandRoute::UninstallHelp => self.core.borrow_mut().open_uninstall_help(window),
             CommandRoute::Licences => return self.core.borrow_mut().open_licences(window),
             CommandRoute::About => return self.core.borrow_mut().show_about(window, true),
-            CommandRoute::ClearData => {
-                self.set_surface(window, Surface::Settings);
-                self.settings_action(window, SettingsAction::SelectSection(CLEARS_DATA))?;
-            }
+            CommandRoute::ClearData => return self.core.borrow_mut().ask_what_to_clear(window),
         }
         Ok(())
     }

@@ -2845,7 +2845,7 @@ mod tests {
         let (window, _rt) = open(&host);
         rest(&host);
         assert_eq!(jobs.times(), each_hour());
-        host.core.borrow_mut().press_clear(window, ClearLevel::Data).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         let deadline = Instant::now() + PATIENCE;
         // Nobody looks at the schedule again before the process ends.
         while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {

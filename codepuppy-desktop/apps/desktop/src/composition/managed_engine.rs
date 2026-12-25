@@ -32,6 +32,7 @@ use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
@@ -891,6 +892,13 @@ impl EngineDesk {
         self.admitted().map(|(answers, admitted)| answers.builtin_config(&admitted)).unwrap_or_default()
     }
 
+    /// Has the packages of the host say so to an engine that starts when none was ever installed.
+    fn tell_nothing_installed(&self) {
+        if let Some((answers, admitted)) = self.admitted() {
+            answers.tell_nothing_installed(&admitted);
+        }
+    }
+
     /// Whether the cloud tools would answer `engine` now: what it is told when it asks that itself.
     fn cloud_ready(&self, engine: &AskingEngine) -> bool {
         let Some((answers, admitted)) = self.admitted() else { return false };
@@ -1642,7 +1650,7 @@ impl ManagedEngineActivator {
         &self,
         installed: BTreeSet<String>,
         builtin: Map<String, Value>,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<HandOver, StartFailure> {
         let factory = self.config.install.factory_skills().iter().map(|skills| text(skills)).collect::<Vec<_>>();
         let factory = factory.into_iter().collect::<Result<Vec<_>, _>>()?;
         let skills: Vec<_> = factory.into_iter().chain(installed).chain([PROJECT_SKILLS.to_owned()]).collect();
@@ -1651,17 +1659,16 @@ impl ManagedEngineActivator {
         let layers = ConfigLayers { below: below.into_iter().collect(), above: builtin };
         match project_user_engine_config(&self.user_config, Some(&layers)).outcome {
             ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
-            ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
-                Ok(())
-            }
+            ProjectionOutcome::Written => Ok(HandOver::Changed),
+            ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
         }
     }
 
     /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
     /// engine would take up the one it has and call that a success.
-    fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<(), StartFailure>) {
+    fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<HandOver, StartFailure>) {
         match handed {
-            Ok(()) => engine.load_packages(change),
+            Ok(_) => engine.load_packages(change),
             Err(_) => self.desk.not_loaded(engine, change),
         }
     }
@@ -2063,6 +2070,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
+        self.desk.tell_nothing_installed();
         if !self.desk.ownership.end_left_behind(self.config.limits.drain) {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
@@ -2204,6 +2212,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn connect_with(&self, connectors: Arc<dyn ConnectorCredentials>) {
         self.desk.credentials.connectors.set(connectors).ok();
+    }
+
+    fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
+        if lock(&self.desk.engines).is_empty() {
+            return HandOver::NoneRuns;
+        }
+        self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
     }
 
     /// The engine reads the platform's credential for every call. The keys of the providers it reads

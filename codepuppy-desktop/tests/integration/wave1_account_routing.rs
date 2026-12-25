@@ -88,10 +88,10 @@ use codepuppy_platform::{
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Message, format_money};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use feature_settings::FeatureAction as SettingsAction;
 use fixtures::*;
 use serde_json::{Value, json};
 use support::*;
@@ -155,18 +155,18 @@ fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four
     assert!(composition.layout.path(LayoutKey::DiscoveredEndpoints).exists());
 
     // A manual pin in the settings document beats the discovery, key by key.
-    host.settings_action(
-        window,
-        SettingsAction::SetEndpoint(EndpointKind::Platform, Some("https://manual-gw.test".into())),
-    )
-    .unwrap();
-    host.flush_settings();
+    let pinned = |endpoints: serde_json::Value| {
+        let document = serde_json::json!({ "v": 1, "ui": {}, "endpoints": endpoints });
+        write(composition.layout.path(LayoutKey::Settings), document.to_string().as_bytes());
+        host.settings_action(window, SettingsAction::Reload).unwrap();
+        host.flush_settings();
+    };
+    pinned(serde_json::json!({ "platform": "https://manual-gw.test" }));
     let route = host.resolve_endpoints().unwrap();
     assert_eq!(route.source, EndpointSource::Manual);
     assert_eq!(route.preferred.platform.as_str(), "https://manual-gw.test");
     assert_eq!(route.preferred.account.as_str(), "https://found-account.test", "unpinned keys keep the discovery");
-    host.settings_action(window, SettingsAction::ResetEndpoints).unwrap();
-    host.flush_settings();
+    pinned(serde_json::json!({}));
     assert_eq!(host.resolve_endpoints().unwrap().source, EndpointSource::Discovery);
 
     // Sign-out ends the account but keeps the discovery, like the desktop baseline.
@@ -1110,7 +1110,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
 /// account were found nor which models it was offered. A credentials clear leaves both, as a sign-out does.
 #[test]
 fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
-    for (action, is_data) in [(SettingsAction::ClearCredentials, false), (SettingsAction::ClearData, true)] {
+    for level in [ClearLevel::Credentials, ClearLevel::Data] {
         let root = TempRoot::new("w1-traces", BuildChannel::Dev);
         let composition = sealed_composition(&root);
         let website = Arc::new(Website::default());
@@ -1132,7 +1132,7 @@ fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
         assert_eq!(of_account.0.source, EndpointSource::Discovery);
         assert!(first.0 != of_account.0 && first.1 != of_account.1, "{first:?} {of_account:?}");
 
-        host.settings_action(rt.state.window(), action).unwrap();
+        host.clear_as_asked(rt.state.window(), level).unwrap();
         let deadline = std::time::Instant::now() + StepGate::PATIENCE;
         while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
             assert!(std::time::Instant::now() < deadline, "{:?}", host.clear_phase());
@@ -1142,7 +1142,7 @@ fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
         host.flush_background();
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
         assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
-        assert_eq!(known(&host), if is_data { first } else { of_account });
+        assert_eq!(known(&host), if level == ClearLevel::Data { first } else { of_account });
     }
 }
 

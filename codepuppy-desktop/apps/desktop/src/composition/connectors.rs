@@ -25,6 +25,7 @@ use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGene
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
 use codepuppy_engine::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnectionHandle, EngineConnector, EngineReadError,
@@ -780,6 +781,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
 
     fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>, is_new: bool) -> Option<u64> {
         self.0.engine.load_packages(builtin, is_new)
+    }
+
+    fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
+        self.0.engine.hand_over_configuration(builtin)
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {

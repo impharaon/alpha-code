@@ -1435,12 +1435,13 @@ mod with_the_engine_of_this_repository {
     use std::time::Duration;
 
     use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
+    use codepuppy_contracts::layout::LayoutKey;
     use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
     use codepuppy_engine::{ConnectorState, ManagedNodeRuntime};
     use codepuppy_ui::Message;
     use codepuppy_ui::components::open_key;
     use codepuppy_ui::host::{Env, Runtime};
-    use codepuppy_workspace::ClearPhase;
+    use codepuppy_workspace::{ClearLevel, ClearPhase};
     use feature_conversation::COMPOSER;
     use feature_customization::{OPTIONS_SAVE, option_input};
     use serde_json::json;
@@ -1598,6 +1599,97 @@ mod with_the_engine_of_this_repository {
         machine.world.nothing_left_this_computer();
     }
 
+    /// The engine that runs works by the user's own configuration file as it is now: saved on the page, once the
+    /// answer on its way is there, and changed in another application, once the user is back.
+    #[test]
+    fn the_connectors_of_the_users_own_file_follow_it_while_the_engine_runs() {
+        const TEXT: &str = "settings/capability-text";
+        let machine = Machine::new("own-connectors");
+        let folder = machine.world.directory();
+        let tool = Path::new(folder.as_str()).join("own-tool");
+        let program = tool.join("server.mjs");
+        write(&program, PROGRAM.as_bytes());
+        let ManagedNodeRuntime::Node(node_program) = &machine.install.runtime else { panic!("it runs on Node") };
+        let document = |name: &str| {
+            let server = json!({
+                "type": "local",
+                "command": [node_program, program, tool.join("started"), "nobody", tool.join("ending")],
+                "environment": { "NOTE": name, "API_KEY": "FAKE-key" },
+            });
+            json!({ "mcp": { "servers": { name: server } } }).to_string()
+        };
+        let file = machine.world.root.compose().layout.path(LayoutKey::Config).to_path_buf();
+        write(&file, document("docs").as_bytes());
+
+        let (host, activator) = machine.start();
+        let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Account);
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_own");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
+        wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
+        choose(&mut rt, platform.0, platform.1);
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", folder.as_str());
+        press(&mut rt, "workspace/open-folder");
+        wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
+        machine.gateway.says_next("hello");
+        asks(&mut rt, "hi", "hello");
+        let engines = machine.engine_processes();
+        let engine = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let state = |name: &str| engine.connector(name, Some(&folder)).unwrap().map(|found| found.state);
+        let has = |name: &str| state(name).is_some();
+        assert!(!has("search"));
+        wait(&mut rt, "the connection", |_| state("docs") == Some(ConnectorState::Connected));
+        let ledger = machine.world.root.compose().layout.path(LayoutKey::PackagesDb).to_path_buf();
+        assert!(!ledger.exists(), "it needs no extension that was ever installed");
+
+        // Saved while an answer is on its way, it says from when it counts.
+        let held = machine.gateway.holds_next();
+        go(&mut rt, Surface::Conversation);
+        fill(&mut rt, COMPOSER, "tell me more");
+        press_only(&mut rt, "conversation/send");
+        held.say("there is");
+        wait(&mut rt, "the answer begins", |rt| shows(rt, "there is"));
+        go(&mut rt, Surface::Settings);
+        press(&mut rt, "settings/tab-tools");
+        wait(&mut rt, "the document", |rt| element(rt, TEXT).is_some());
+        empty(&mut rt, TEXT);
+        type_text(&mut rt, &document("search"));
+        press(&mut rt, "settings/capability-save");
+        assert_eq!(host.job_error(id_of(&rt)), None);
+        let waits = |rt: &Runtime<WindowShell>| element(rt, "settings/capability-counts").is_some();
+        wait(&mut rt, "the page says so", waits);
+        assert_eq!((has("docs"), has("search")), (true, false));
+        held.say(" more");
+        held.end();
+        wait(&mut rt, "it counts", |rt| !waits(rt));
+        assert_eq!((has("docs"), has("search")), (false, true));
+        wait(&mut rt, "the connection", |_| state("search") == Some(ConnectorState::Connected));
+        let uses = |rt: &mut Runtime<WindowShell>, name: &str| {
+            let read = json!({ "code": format!("return await tools.{name}.read({{}})") });
+            machine.gateway.calls_next(&format!("call_{name}"), "execute", &read);
+            machine.gateway.says_next(&format!("{name} says it"));
+            asks(rt, &format!("ask {name}"), &format!("{name} says it"));
+            machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+        };
+        let heard = uses(&mut rt, "search");
+        assert!(heard.contains("the note says search with 8 letters"), "{heard}");
+
+        write(&file, document("docs").as_bytes());
+        rt.window_focus(false);
+        rt.window_focus(true);
+        wait(&mut rt, "the file as it is now", |_| state("docs") == Some(ConnectorState::Connected) && !has("search"));
+        let heard = uses(&mut rt, "docs");
+        assert!(heard.contains("the note says docs with 8 letters"), "{heard}");
+        assert_eq!(machine.engine_processes(), engines, "all by the same engine");
+        let report = host.shutdown(PATIENCE);
+        drop((rt, host));
+        assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+        machine.world.nothing_left_this_computer();
+    }
+
     /// A clear of the credentials has the engine take back the sign-ins it keeps, also when none runs yet, and
     /// leaves the chats alone.
     #[test]
@@ -1651,12 +1743,8 @@ mod with_the_engine_of_this_repository {
         }
 
         let (host, mut rt) = start();
-        go(&mut rt, Surface::Settings);
-        press(&mut rt, "settings/tab-diagnostics");
         assert_eq!(sign_ins(), "2");
-        scroll_to(&mut rt, "settings/clear-credentials");
-        press_only(&mut rt, "settings/clear-credentials");
-        until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(&mut rt, ClearLevel::Credentials);
         press_only(&mut rt, "app/clear-dialog:confirm");
         until_within(&mut rt, ENGINE_PATIENCE, "the end of the clear", |rt| {
             matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })

@@ -49,6 +49,7 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState,
 };
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_engine::configuration::{ConfigurationUse, HandOver, InEffect};
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
@@ -327,6 +328,8 @@ pub struct ExtensionsView {
     pub requested: Vec<RequestedView>,
     /// The skills of connectors that wait for the user's consent.
     pub skills: Vec<AskedSkill>,
+    /// From when the user's own configuration counts as it is stored.
+    pub configuration: InEffect,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
@@ -488,6 +491,12 @@ pub trait ConnectorLauncher: Send + Sync {
     /// for nothing.
     fn load_packages(&self, _builtin: Map<String, Value>, _is_new: bool) -> Option<u64> {
         None
+    }
+
+    /// Hands the user's own configuration, as it is stored now, to whatever runs the packages, with `builtin`
+    /// as in [`Self::load_packages`], which has it loaded.
+    fn hand_over_configuration(&self, _builtin: Map<String, Value>) -> HandOver {
+        HandOver::NoneRuns
     }
 
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
@@ -1270,6 +1279,8 @@ pub struct ExtensionsHost {
     snapshot: ExtensionRuntimeSnapshotStore,
     /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
     roots: Option<PackageRoots>,
+    /// Whether the engines that run work by the user's own configuration, which they load with the packages.
+    configuration: ConfigurationUse,
     supervisor: HostCodeSupervisor,
     /// Quarantines the supervisor tripped that the ledger has not recorded yet; retried before the
     /// next change so a crashing package never stays live in the snapshot by accident.
@@ -1601,6 +1612,7 @@ impl ExtensionsHost {
             create,
             snapshot,
             roots,
+            configuration: ConfigurationUse::default(),
             supervisor,
             unsaved: Vec::new(),
             manifest_scans: Cell::new(0),
@@ -1726,6 +1738,16 @@ impl ExtensionsHost {
                 self.unloaded.clear();
                 self.not_loaded = None;
             }
+        }
+    }
+
+    /// Has the engines that run load the user's own configuration, where it says something else by now.
+    pub fn follow_configuration(&mut self) {
+        let Some(launcher) = self.services.launcher.clone() else { return };
+        let builtin = self.committed.builtin.engine_config();
+        if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
+            // It is no other code of a package, so the engine that runs can load it.
+            self.configuration.asked(launcher.load_packages(builtin, false));
         }
     }
 
@@ -2086,6 +2108,7 @@ impl ExtensionsHost {
             consents: consents.collect(),
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
+            configuration: self.configuration.in_effect(),
             turned: self.turned.clone(),
             builtin: self.committed.builtin.clone(),
             is_not_loaded: self.not_loaded.is_some(),
@@ -2103,6 +2126,16 @@ impl ExtensionsHost {
         // What cannot be removed now is with the next change.
         db.sweep_skills(snapshot);
         Ok(())
+    }
+
+    /// Says to the engine that starts that nothing is installed, where there is no ledger: nothing was published
+    /// then, and without any snapshot it runs none of the connectors of the user's own configuration either.
+    pub fn tell_nothing_installed(&self) {
+        if matches!(self.ledger, Ledger::NotCreated) {
+            // A folder it cannot be written to takes the configuration of the engine no more either, which ends
+            // that start.
+            self.snapshot.publish_nothing_installed().ok();
+        }
     }
 
     /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
@@ -2230,6 +2263,12 @@ impl ExtensionsHost {
         let committed = self.db(at)?.save_package_config(key, &config, at)?;
         self.forget_connector(&key.id);
         self.settle(committed, at)
+    }
+
+    /// Ends the sign-in that waits for the user as cancelled. Returns the number of this turn, each one more than the
+    /// one before; a sign-in the user asks for takes one as well.
+    pub(super) fn end_sign_in(&self) -> u64 {
+        self.services.authorizer.as_ref().map_or(0, |authorizer| authorizer.take_turn())
     }
 
     /// Takes back every credential the packages were given and every sign-in of their connectors the ledger
@@ -2395,10 +2434,11 @@ impl ExtensionsHost {
     /// Every engine that runs works by the packages as they were with `change`. Returns whether one waited for
     /// that.
     pub fn engine_loaded(&mut self, change: u64) -> bool {
+        let is_configured = self.configuration.loaded(change);
         let waited = self.unloaded.len();
         self.unloaded.retain(|_, wanted| *wanted > change);
         let failed = self.not_loaded.take_if(|failed| *failed <= change);
-        self.unloaded.len() < waited || failed.is_some()
+        is_configured || self.unloaded.len() < waited || failed.is_some()
     }
 
     /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.

@@ -420,6 +420,11 @@ impl SidecarAnswers {
         self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
     }
 
+    /// See [`ExtensionsHost::tell_nothing_installed`].
+    pub fn tell_nothing_installed(&self, admitted: &AdmittedAnswer) {
+        self.extensions(admitted, |host| host.tell_nothing_installed());
+    }
+
     /// Every engine that runs works by the packages as they were with `change`, or none runs.
     pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
         if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {

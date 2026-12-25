@@ -58,8 +58,8 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
-use codepuppy_workspace::AppStateCommand;
-use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
+use codepuppy_workspace::{AppStateCommand, ClearLevel};
+use feature_settings::SettingsSectionTab;
 use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
 use serde_json::{Value, json};
@@ -201,7 +201,7 @@ impl Played {
                     self.clears.set(true);
                     let host = self.host.borrow();
                     let host = host.as_ref().unwrap();
-                    host.settings_action(host.open_windows()[0].window(), SettingsAction::ClearData).unwrap();
+                    host.clear_as_asked(host.open_windows()[0].window(), ClearLevel::Data).unwrap();
                 }
                 Ok(link) if link.starts_with("codepuppy:") => opened(&link),
                 Ok(_) => self.outside.clock.advance_millis(3_600_000),

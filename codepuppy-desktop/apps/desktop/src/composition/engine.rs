@@ -35,6 +35,7 @@ use codepuppy_contracts::session::{
     PromptSubmissionSnapshot,
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
+use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
@@ -273,6 +274,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the credentials of the connectors its engines run, once, before the first start. An
     /// activator that does not configure its engines has no use for them.
     fn connect_with(&self, _connectors: Arc<dyn ConnectorCredentials>) {}
+    /// Hands the user's own configuration, as it is stored now, to the engines that run, with `builtin` in it. They
+    /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
+    fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
+        HandOver::NoneRuns
+    }
     /// Brings a running engine up to date with what its account calls models with now, as far as it
     /// takes that while it runs, and without waiting for it. `false` when only an engine started anew
     /// would call them that way throughout. An engine this activator does not configure is always up
@@ -1051,6 +1057,12 @@ impl LazyEngine {
         let waiting = running.into_iter().filter(|(.., engine)| waits(*engine));
         // Whether anything holds it is decided as it is stopped.
         waiting.filter(|(key, generation, _)| self.registry.expire_idle(key, *generation).is_ok()).count() > 0
+    }
+
+    /// Hands the user's own configuration to every engine that runs
+    /// ([`EngineActivatorPort::hand_over_configuration`]).
+    pub fn hand_over_configuration(&self, builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
+        self.activator.hand_over_configuration(builtin)
     }
 
     /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;

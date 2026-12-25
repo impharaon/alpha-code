@@ -31,7 +31,7 @@ mod wave2;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -40,7 +40,8 @@ use codepuppy_account::PlatformPurposeScope;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
-    AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId, PreviewResourceRef,
+    AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
+    PreviewResourceRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -58,7 +59,7 @@ use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{StartContext, StartFailure, StopReport};
-use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
+use codepuppy_desktop::{AccountEpochSink, DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallTool, HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError,
     HostCodeRequestId,
@@ -66,10 +67,11 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
+use codepuppy_platform::web_surface::{EpochWipeReport, WalletOwner};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key, list_item_key};
-use codepuppy_workspace::{ClearAbortReason, ClearPhase};
+use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_customization::{OPTIONS_SAVE, option_input};
@@ -772,12 +774,8 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     let is_noted = || !world.agreed().ends_with(" []");
     assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
 
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-diagnostics");
     let clear = |rt: &mut Runtime<WindowShell>| {
-        scroll_to(rt, "settings/clear-credentials");
-        press_only(rt, "settings/clear-credentials");
-        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(rt, ClearLevel::Credentials);
         press_only(rt, "app/clear-dialog:confirm");
         until(rt, "the end of the clear", |rt| {
             let phase = host_of(rt).clear_phase();
@@ -807,6 +805,111 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     let host = world.start();
     let _rt = window(&host, Surface::Customization);
     assert_eq!((waits(&host), sign_ins(), holds(KEY)), ([true, true], 0, false), "nor after the next start");
+    world.nothing_left_this_computer();
+}
+
+/// The pages of the wallet, whose removal waits at `removing` once it `is_slow`. Nothing may be written meanwhile.
+#[derive(Default)]
+struct SlowPages {
+    is_slow: AtomicBool,
+    removing: StepGate,
+}
+
+impl AccountEpochSink for SlowPages {
+    fn account_epoch_changed(&self, _: AccountEpoch, _: WalletOwner) -> EpochWipeReport {
+        EpochWipeReport::default()
+    }
+
+    fn wipe_ended_epochs(&self) -> EpochWipeReport {
+        if self.is_slow.swap(false, SeqCst) {
+            self.removing.pass();
+        }
+        EpochWipeReport::default()
+    }
+}
+
+/// What the user saves or signs in to while the credentials are removed is not there afterwards: a key is not stored
+/// once the account it was typed under has gone, and the engine is asked again after a sign-in that was made beside.
+/// What was typed is still in its fields and can be saved.
+#[test]
+fn a_key_or_a_sign_in_made_while_the_credentials_go_does_not_come_back() {
+    clear_beside_a_sign_in("g8-clear-beside", false);
+}
+
+/// The same when the service answers a sign-in only as the clear ends it.
+#[test]
+fn a_sign_in_that_is_answered_late_does_not_come_back_after_the_credentials_went() {
+    clear_beside_a_sign_in("g8-clear-late", true);
+}
+
+fn clear_beside_a_sign_in(name: &str, agrees_late: bool) {
+    let world = World::new(name);
+    let payload = publish_catalog(&world.platform);
+    let (pages, lists) = (Arc::new(SlowPages::default()), Arc::new(StepGate::default()));
+    let mut composed = world.compose();
+    composed.environment.web_surfaces = Some(pages.clone());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let [mut rt, mut beside] = [(); 2].map(|()| window(&host, Surface::Customization));
+    let mut models = window(&host, Surface::Models);
+    let (keyed, signed) = (pid("package:github"), pid("package:supabase"));
+    for connector in [&keyed, &signed] {
+        host.install_package(&connector_of(&payload, connector)).unwrap();
+    }
+    for (rt, connector) in [(&mut rt, &keyed), (&mut beside, &signed)] {
+        open_installed(rt, connector);
+    }
+    press(&mut rt, "customization/detail:fill");
+    fill(&mut rt, option_input(0), "FAKE-late-key");
+    press(&mut models, "models/picker");
+    press(&mut models, "models/byok-missing#0:edit");
+    fill(&mut models, "models/custom-key", "FAKE-late-own-key");
+    let has_key = || !host.account_service().unwrap().byok_status().configured.is_empty();
+    let waits = || {
+        let of = |id| host.package_state(id, &InstallScope::Global);
+        [&keyed, &signed].map(|id| matches!(of(id), Some(PackageRuntimeState::NeedsAuth)))
+    };
+    // An engine ran on this data root before.
+    write(&world.engine.state().database.clone(), b"");
+    world.engine.state().lists = Some(lists.clone());
+    world.engine.state().agrees_late = agrees_late;
+    pages.is_slow.store(true, SeqCst);
+    host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+
+    // The engine has just said that no sign-in is left as the user signs in to one.
+    until(&mut rt, "what the engine keeps", |_| lists.entered() == 1);
+    lists.release(1);
+    until(&mut rt, "what the engine still keeps", |_| lists.entered() == 2);
+    let pages_opened = world.browser.opened().len();
+    press_only(&mut beside, "customization/detail:authorize");
+    if agrees_late {
+        until(&mut beside, "the page of the service", |_| world.browser.opened().len() > pages_opened);
+    } else {
+        until(&mut beside, "the sign-in", |_| !world.engine.state().sign_ins.is_empty());
+        until(&mut beside, "its record", |_| !waits()[1]);
+    }
+    lists.release(100);
+    // The credentials go now, and both keys are saved.
+    until(&mut rt, "the removal", |_| pages.removing.entered() == 1);
+    press_only(&mut rt, OPTIONS_SAVE);
+    press_only(&mut models, "models/byok-save");
+    until(&mut rt, "both wait", |rt| {
+        let loads = host_of(rt).runtime_diagnostics().lane_loads();
+        loads["host"].is_held && loads["account"].is_held
+    });
+    pages.removing.release(1);
+    until(&mut rt, "the end of the clear", |rt| {
+        !matches!(host_of(rt).clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. })
+    });
+    settle_writes(&mut rt);
+    settle_writes(&mut models);
+
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+    assert_eq!((waits(), has_key()), ([true, true], false), "stored again after they went");
+    assert_eq!(world.engine.state().sign_ins.len(), 0);
+    press(&mut rt, OPTIONS_SAVE);
+    press(&mut models, "models/byok-save");
+    assert_eq!((waits(), has_key()), ([false, true], true), "nothing has to be typed again");
+    assert_eq!((pages.removing.overstayed(), lists.overstayed()), (0, 0));
     world.nothing_left_this_computer();
 }
 
@@ -1136,8 +1239,8 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     assert_eq!(saved(&host), expected);
     assert_eq!(value(&rt, "settings/font-size"), "17");
 
-    // The capability document, typed on the page. The one engine takes a copy when it starts, for the
-    // conversations and the automation runs alike.
+    // The capability document, typed on the page. No engine runs: the next one takes a copy as it starts, for the
+    // conversations and the automation runs alike. One that runs follows it (`wave2_extensions_automation_cloud`).
     let kept = || {
         let path = composition.engine_config.last_good_path();
         std::fs::read_to_string(path).unwrap_or_default()
@@ -1157,10 +1260,9 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     write(&mut rt, &server("docs"));
     assert_eq!(project(), ProjectionOutcome::Written);
     write(&mut rt, &server("search"));
-    let before = kept();
-    assert!(before.contains("docs.example.test") && !before.contains("search.example.test"), "{before}");
     assert_eq!(project(), ProjectionOutcome::Written);
-    assert!(kept().contains("search.example.test"));
+    let now = kept();
+    assert!(now.contains("search.example.test") && !now.contains("docs.example.test"), "{now}");
     std::fs::write(composition.layout.path(LayoutKey::Config), "{ \"mcp\": ").unwrap();
     assert!(matches!(project(), ProjectionOutcome::KeptLastGood { .. }));
     assert!(kept().contains("search.example.test"), "it keeps the last one it could use");
@@ -1171,10 +1273,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     go(&mut rt, Surface::Workspace);
     let first = terminal(&mut rt);
     assert!(runs(first) && runs(second));
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-diagnostics");
-    press_only(&mut rt, "settings/clear-data");
-    until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+    ask_to_clear(&mut rt, ClearLevel::Data);
     press_only(&mut rt, "app/clear-dialog:confirm");
     until(&mut rt, "the reset", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
     assert!(!runs(first) && !runs(second), "no terminal is left");

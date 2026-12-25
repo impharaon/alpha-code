@@ -757,8 +757,9 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     // The question before a clear stays where a shortcut leads to another page.
     host.set_surface(window, Surface::Settings);
     step(&mut rt);
-    press(&mut rt, "settings/tab-diagnostics");
-    press(&mut rt, "settings/clear-data");
+    host.run_command(window, codepuppy_ui::Command::ClearData).unwrap();
+    step(&mut rt);
+    press(&mut rt, "app/clear-dialog:data");
     support::key(&mut rt, Key::Command('1'), Mods::CMD);
     step(&mut rt);
     let is_asked = |rt: &Runtime<WindowShell>| element(rt, "app/clear-dialog:confirm").is_some();
@@ -1731,7 +1732,7 @@ fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_roo
         assert!(host.begin_clear(ClearLevel::Data, 50).is_err() && recorded());
         assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
 
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         let until = Instant::now() + Duration::from_millis(300);
         while Instant::now() < until {
             host.poll_background();
@@ -2021,7 +2022,7 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     }
     let dialled = dialer.dialled.lock().unwrap().len();
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     assert_eq!(desk.sites().unwrap(), []);
     for earlier in [&engine, &terminal] {
@@ -2054,7 +2055,7 @@ fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     let on_frame = || host.runtime_diagnostics().frame().blocking_io();
     let before = on_frame();
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| {
         rt.borrow_mut().frame(0.0);
         matches!(host.clear_phase(), ClearPhase::Completed { .. })

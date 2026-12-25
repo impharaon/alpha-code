@@ -419,6 +419,22 @@ messages! {
         zh: "连接器的密钥或登录没有清完，还在这台电脑上，请再清一次",
         en: "Some keys or sign-ins of connectors are still on this computer. Clear again."
     }
+    SettingsClearWalletStays = "settings.clear.wallet-stays" {
+        zh: "钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "The sign-in of the wallet pages is still on this computer. Clear again."
+    }
+    SettingsClearConnectorsAndWalletStay = "settings.clear.connectors-and-wallet-stay" {
+        zh: "连接器的密钥或登录、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "Some keys or sign-ins of connectors and the sign-in of the wallet pages are still on this computer. Clear again."
+    }
+    SettingsClearCredentialsStay = "settings.clear.credentials-stay" {
+        zh: "登录凭证或密钥没有清完，还在这台电脑上，请再清一次",
+        en: "Some sign-ins or keys are still on this computer. Clear again."
+    }
+    SettingsClearCredentialsAndWalletStay = "settings.clear.credentials-and-wallet-stay" {
+        zh: "登录凭证或密钥、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "Some sign-ins or keys and the sign-in of the wallet pages are still on this computer. Clear again."
+    }
     SettingsGroupDiagnostics = "settings.group.diagnostics" { zh: "诊断", en: "Diagnostics" }
     SettingsLogsExport = "settings.logs.export" { zh: "导出诊断日志", en: "Export diagnostic logs" }
     SettingsLogsExportNow = "settings.logs.export-now" { zh: "导出", en: "Export" }

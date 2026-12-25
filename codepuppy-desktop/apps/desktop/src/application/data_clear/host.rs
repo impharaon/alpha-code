@@ -186,7 +186,7 @@ impl HostCore {
         let writes = Arc::clone(&self.kernel.writes);
         let (done, domains) = if leave.level() == ClearLevel::Credentials {
             let root = self.cleared_root();
-            let forgotten = root.forget_keys(&leave);
+            let forgotten = [root.forget_keys(&leave), root.forget_wallets()] == [true, true];
             self.extensions_cleared(root.look());
             (forgotten && is_done, None)
         } else if let Some(_alone) = writes.shut(Instant::now()) {
@@ -364,10 +364,10 @@ impl DesktopHost {
     }
 
     /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
-    /// every credential in memory and on disk, those of the connectors too, and starts a new account epoch. A
-    /// data clear also removes everything inside the data root, and nothing outside it, then shows every window
-    /// the first-run state: default settings, no memory, no typed drafts. Nothing goes while an engine or a
-    /// terminal still runs.
+    /// every credential in memory and on disk, those of the connectors and of the wallet pages too, and starts a
+    /// new account epoch. A data clear also removes everything inside the data root, and nothing outside it, then
+    /// shows every window the first-run state: default settings, no memory, no typed drafts. Nothing goes while an
+    /// engine or a terminal still runs.
     pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;

@@ -103,9 +103,9 @@ pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> boo
 
 impl Wipe {
     /// Ends what was started since, forgets the credentials of the account and, for a data clear, empties
-    /// `root`; a clear of nothing else takes those of the connectors with them. Whoever signed in beside an
-    /// earlier wipe of this clear is forgotten with the rest. Nothing goes while something still runs, and
-    /// nothing is written behind `writes` before this is over.
+    /// `root`; a clear of nothing else takes those of the connectors and of the wallet pages with them. Whoever
+    /// signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes while something
+    /// still runs, and nothing is written behind `writes` before this is over.
     pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
         let is_data = self.level == ClearLevel::Data;
@@ -121,7 +121,8 @@ impl Wipe {
         };
         if let Some(subsystem) = runs {
             let ended = if signed_out.is_some() {
-                StepEnded::Forgotten(Forgotten { account: false, connectors: false, extensions: root.look() })
+                let extensions = root.look();
+                StepEnded::Forgotten(Forgotten { account: false, connectors: false, wallets: false, extensions })
             } else {
                 StepEnded::Kept { subsystem, domains: self.again.then(|| root.read()) }
             };
@@ -137,6 +138,7 @@ impl Wipe {
             leave => StepEnded::Forgotten(Forgotten {
                 account: credentials_gone,
                 connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
+                wallets: root.forget_wallets(),
                 extensions: root.look(),
             }),
         };
@@ -150,6 +152,8 @@ pub(super) struct Forgotten {
     pub(super) account: bool,
     /// The keys and the sign-ins of the connectors did.
     pub(super) connectors: bool,
+    /// What the pages of the wallet stored with the system did.
+    pub(super) wallets: bool,
     /// The installed packages as they are now.
     pub(super) extensions: ExtensionsLook,
 }
@@ -157,10 +161,13 @@ pub(super) struct Forgotten {
 impl Forgotten {
     /// What a window says is still there, if anything is.
     pub(super) const fn stays(&self) -> Option<Message> {
-        match (self.account, self.connectors) {
-            (true, true) => None,
-            (true, false) => Some(Message::SettingsClearConnectorsStay),
-            (false, _) => Some(Message::SettingsClearIncomplete),
+        match (self.account, self.connectors, self.wallets) {
+            (true, true, true) => None,
+            (true, false, true) => Some(Message::SettingsClearConnectorsStay),
+            (true, true, false) => Some(Message::SettingsClearWalletStays),
+            (true, false, false) => Some(Message::SettingsClearConnectorsAndWalletStay),
+            (false, _, true) => Some(Message::SettingsClearCredentialsStay),
+            (false, _, false) => Some(Message::SettingsClearCredentialsAndWalletStay),
         }
     }
 }
@@ -251,8 +258,8 @@ impl ClearedRoot {
     }
 
     /// Ends the wallet of whoever was signed in and has what its pages stored with the system removed, which the
-    /// data root still names. Whether nothing is left.
-    fn forget_wallets(&self) -> bool {
+    /// data root still names. Whether nothing is left. The account was forgotten before.
+    pub(super) fn forget_wallets(&self) -> bool {
         let Some(sink) = &self.web_surfaces else { return true };
         if let Some(epoch) = self.account.as_ref().map(|account| account.snapshot().epoch) {
             sink.account_epoch_changed(epoch, WalletOwner::Nobody);

@@ -30,6 +30,7 @@ use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY};
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, WalletOwner};
@@ -174,7 +175,11 @@ fn unheard_wipe(host: &DesktopHost) -> bool {
 
 /// Presses for a data clear in `window` and waits for its end, which it returns.
 fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
-    host.clear_as_asked(window, ClearLevel::Data).unwrap();
+    clear_of(host, window, ClearLevel::Data)
+}
+
+fn clear_of(host: &DesktopHost, window: WindowId, level: ClearLevel) -> ClearPhase {
+    host.clear_as_asked(window, level).unwrap();
     poll_until(host, "the clear", is_over);
     host.clear_phase()
 }
@@ -908,12 +913,9 @@ fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
     );
 }
 
-/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
-/// the window hears that something is left, and the next clear removes it.
-#[test]
-fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
-    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
-    let outside = Outside::new(CountingEngine::managed());
+/// The Production host of `root` with a window on the settings, and what the pages of the wallet stored with the
+/// system, which does not let go of it yet.
+fn start_with_wallet(outside: &Outside, root: &TempRoot) -> (DesktopHost, WindowId, Drawn, Arc<WalletPages>) {
     let partitions = root.path.join("Partitions");
     fs::create_dir_all(partitions.join("wallet-epoch-1-a")).unwrap();
     let pages = Arc::new(WalletPages {
@@ -923,12 +925,22 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
         is_owned: true.into(),
         refuses: true.into(),
     });
-    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    let mut composed = outside.compose(root, CompositionProfile::Production).unwrap();
     composed.environment.pty = Some(Arc::<Terminals>::default());
     composed.environment.web_surfaces = Some(pages.clone());
     let host = composed.desktop_host(outside.config());
-    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    let (window, rt) = open_drawn(&host, Surface::Settings);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    (host, window, rt, pages)
+}
+
+/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
+/// the window hears that something is left, and the next clear removes it.
+#[test]
+fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
+    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt, pages) = start_with_wallet(&outside, &root);
 
     let kept = clear(&host, window);
     host.flush_background();
@@ -943,4 +955,34 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
     assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
     host.flush_background();
     assert_eq!(host.job_error(window), None);
+}
+
+/// The credentials are all that is cleared, and those of the pages of the wallet are among them: they have gone when
+/// the clear is over, or the window names them as what is left. The next clear removes them.
+#[test]
+fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
+    let root = TempRoot::new("clear-wallet-credentials", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, mut rt, pages) = start_with_wallet(&outside, &root);
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_background();
+
+    let kept = clear_of(&host, window, ClearLevel::Credentials);
+    assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
+    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::SettingsClearWalletStays)));
+    assert_eq!(pages.stored.lock().unwrap().len(), 1);
+
+    pages.refuses.store(false, Ordering::SeqCst);
+    host.run_command(window, codepuppy_ui::Command::ClearData).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+    press_only(&mut rt, CLEAR_CREDENTIALS_KEY);
+    press_only(&mut rt, CLEAR_CONFIRM_KEY);
+    poll_until(&host, "the clear", is_over);
+    let cleared = host.clear_phase();
+    assert!(matches!(cleared, ClearPhase::Completed { .. }), "{cleared:?}");
+    assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
+    host.flush_background();
+    assert_eq!(host.job_error(window), None);
+    assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19), "the rest stays");
 }

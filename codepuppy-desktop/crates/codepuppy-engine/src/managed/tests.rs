@@ -1385,7 +1385,7 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
          refused.on('close', (reason) => console.log('refused', reason))
          refused.start()
          told('take', (lines) => {
-           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('message', ({ data }) => data.end ? console.log('ended', JSON.stringify(data)) : lines.postMessage({ message: `<${data.message}>` }))
            lines.on('close', () => console.log('lines closed'))
            lines.start()
          })",
@@ -1402,8 +1402,12 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
     let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
     assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
     assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
-    named.send(b"bye\n").unwrap();
+    // What the host says itself is no message of the connector, nor is what it had begun.
+    named.send(b"half a mess\0{\"exitCode\":3,\"stderrTail\":\"no key\"}\n").unwrap();
+    named.close(StreamCloseReason::Eof);
     assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    let ended = "ended {\"end\":{\"exitCode\":3,\"stderrTail\":\"no key\"}}";
+    eventually("the end is told", || printed(&engine, ended) == 1);
     supervisor.stop_all();
     assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
 }

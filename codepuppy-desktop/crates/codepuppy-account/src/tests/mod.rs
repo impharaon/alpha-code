@@ -10,6 +10,7 @@ mod renewal;
 mod service;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
@@ -117,6 +118,8 @@ pub(crate) enum StoreEvent {
         refresh: Option<String>,
     },
     Cleared(CredentialSlot),
+    /// A stored sign-in of an epoch before this one is over.
+    NotedOver(AccountEpoch),
     /// The platform endpoint of a kept discovery.
     Discovery(String),
 }
@@ -125,6 +128,8 @@ pub(crate) enum StoreEvent {
 pub(crate) struct FakeStore {
     events: Mutex<Vec<StoreEvent>>,
     failure: Mutex<Option<MutationFailure<StorageFailure>>>,
+    /// Nothing can be removed.
+    keeps: AtomicBool,
 }
 
 impl FakeStore {
@@ -134,6 +139,10 @@ impl FakeStore {
 
     pub(crate) fn fail_with(&self, failure: Option<MutationFailure<StorageFailure>>) {
         *self.failure.lock().unwrap() = failure;
+    }
+
+    pub(crate) fn keep(&self, keeps: bool) {
+        self.keeps.store(keeps, Ordering::SeqCst);
     }
 
     fn outcome(&self) -> Persisted {
@@ -162,8 +171,19 @@ impl Ports for Arc<FakeStore> {
     }
 
     fn clear(&self, slot: CredentialSlot) -> Persisted {
+        if self.keeps.load(Ordering::SeqCst) {
+            return Err(MutationFailure::definite(StorageFailure::PermissionDenied));
+        }
         self.events.lock().unwrap().push(StoreEvent::Cleared(slot));
         Ok(())
+    }
+
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted {
+        let outcome = self.outcome();
+        if outcome.is_ok() {
+            self.events.lock().unwrap().push(StoreEvent::NotedOver(epoch));
+        }
+        outcome
     }
 
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted {

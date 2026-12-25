@@ -229,3 +229,29 @@ fn base64_round_trips_every_length() {
     assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
     assert_eq!(decode_base64("Zg="), None);
 }
+
+/// The note lies elsewhere: a folder that lets nothing be removed takes no other file either.
+#[test]
+fn a_note_that_a_sign_in_is_over_goes_with_it_or_with_the_next_one() {
+    let (store, _, root) = store("over", Arc::new(FlipSealer));
+    let (table, identity) = (table(), identity());
+    let sign_in = |epoch| {
+        let epoch = AccountEpoch::new(epoch);
+        let record = CredentialRecord::Auth { epoch, identity: Some(&identity), edition: None, table: &table };
+        store.store(record).unwrap();
+    };
+    let noted = || store.read_restored().restored.over_before;
+    sign_in(7);
+    assert_eq!(noted(), None);
+    store.note_sign_in_over(AccountEpoch::new(8)).unwrap();
+    assert_eq!(noted(), Some(AccountEpoch::new(8)));
+    let note = root.0.join("state").join("signed-out.json");
+    assert_eq!(fs::read_to_string(&note).unwrap(), r#"{"epoch":8,"v":1}"#);
+    store.clear(CredentialSlot::ByokKeys).unwrap();
+    assert!(noted().is_some());
+    sign_in(9);
+    assert_eq!((noted(), note.exists()), (None, false));
+    store.note_sign_in_over(AccountEpoch::new(10)).unwrap();
+    store.clear(CredentialSlot::Auth).unwrap();
+    assert_eq!((noted(), note.exists()), (None, false));
+}

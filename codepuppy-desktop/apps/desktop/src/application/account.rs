@@ -18,7 +18,7 @@
 
 use std::time::Instant;
 
-use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration, ServiceAt};
+use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration, ServiceAt, SignInLeft};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
 use codepuppy_contracts::primitives::MutationFailure;
@@ -230,8 +230,8 @@ impl AccountScope {
     }
 
     /// Notes with the change to `epoch` what the wipe that followed it removed.
-    fn epochs_wiped(&mut self, epoch: AccountEpoch, report: EpochWipeReport, now: MonotonicInstant) {
-        if !report.failures.is_empty() {
+    fn epochs_wiped(&mut self, epoch: AccountEpoch, (report, left): (EpochWipeReport, bool), now: MonotonicInstant) {
+        if left || !report.failures.is_empty() {
             self.wipe_failed(now);
         }
         if let Some(change) = self.epoch_log.iter_mut().rfind(|change| change.epoch == epoch) {
@@ -271,11 +271,23 @@ enum AccountChange {
 
 /// What a change of the sign-in, or the restore of the stored one, came to.
 pub(super) enum AccountDone {
-    Restored { unreadable: Vec<LayoutKey>, pending_nonce: Option<String>, epoch: AccountEpoch },
-    Started { edition: AccountEditionChoice, nonce: String },
+    Restored {
+        unreadable: Vec<LayoutKey>,
+        pending_nonce: Option<String>,
+        epoch: AccountEpoch,
+    },
+    Started {
+        edition: AccountEditionChoice,
+        nonce: String,
+    },
     Cancelled,
-    SignedOut,
-    SignedIn { not_kept: Option<MutationFailure<StorageFailure>> },
+    /// What of the sign-in could not be removed is still stored.
+    SignedOut {
+        left: Option<SignInLeft>,
+    },
+    SignedIn {
+        not_kept: Option<MutationFailure<StorageFailure>>,
+    },
 }
 
 /// What a change of the sign-in works with, on whichever thread it runs.
@@ -295,11 +307,11 @@ impl AccountSeams {
                 Ok(AccountDone::Cancelled)
             }
             AccountChange::SignOut(shown) => {
-                if shown == self.service.snapshot().epoch {
-                    // The tokens are gone in memory even when the file could not be removed.
-                    let _ = self.service.sign_out();
+                let is_shown = shown == self.service.snapshot().epoch;
+                if is_shown {
+                    self.service.sign_out();
                 }
-                Ok(AccountDone::SignedOut)
+                Ok(AccountDone::SignedOut { left: self.service.sign_in_left().filter(|_| is_shown) })
             }
             AccountChange::Callback(callback) => {
                 let exchange = self.service.accept_pkce_callback(callback)?;
@@ -420,7 +432,7 @@ impl HostCore {
         let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
         let snapshot = account.service.snapshot();
         let restored = matches!(ended, Ok(AccountDone::Restored { .. }));
-        let mut not_kept = None;
+        let (mut not_kept, mut left) = (None, None);
         let outcome = match ended {
             Ok(AccountDone::Started { edition, nonce }) => {
                 account.edition = edition;
@@ -443,7 +455,10 @@ impl HostCore {
                 account.pending_nonce = None;
                 return Ok(None);
             }
-            Ok(AccountDone::SignedOut) => None,
+            Ok(AccountDone::SignedOut { left: still_there }) => {
+                left = still_there;
+                None
+            }
             Err(error) => {
                 if !snapshot.sign_in_pending {
                     account.pending_nonce = None;
@@ -473,6 +488,10 @@ impl HostCore {
             self.restore_cloud();
             // Without a cloud connection the balance stays unknown, and the page says so.
             if self.shows_account() { self.account_page_opened() } else { self.look_at_account() }
+        }
+        if let Some(left) = left {
+            // Whoever signed out hears that it is over here, and what is not.
+            return Err(HostError::OperationRefused(status::sign_in_left(left)));
         }
         Ok(outcome)
     }
@@ -609,14 +628,22 @@ impl HostCore {
             self.account.refused_wipes = 0;
         }
         self.account.wipe = EpochWipe::Settled;
-        let Some(sink) = self.account.web_surfaces.clone() else { return };
+        let left = self.account.service().filter(|service| service.sign_in_left().is_some()).cloned();
+        let sink = self.account.web_surfaces.clone();
+        if left.is_none() && sink.is_none() {
+            return;
+        }
+        let wipe = move || {
+            let is_left = left.is_some_and(|service| service.remove_what_is_left().is_some());
+            (sink.map(|sink| sink.wipe_ended_epochs()).unwrap_or_default(), is_left)
+        };
         let epoch = self.account.published_epoch;
         if !self.start.is_staged() {
-            return self.account.epochs_wiped(epoch, sink.wipe_ended_epochs(), clock.monotonic());
+            return self.account.epochs_wiped(epoch, wipe(), clock.monotonic());
         }
         let begun = clock.monotonic();
         let wipe = move || -> Settle<AccountScope> {
-            let wiped = sink.wipe_ended_epochs();
+            let wiped = wipe();
             let ended = clock.monotonic();
             Box::new(move |own, _, _| {
                 own.epochs_wiped(epoch, wiped, ended);

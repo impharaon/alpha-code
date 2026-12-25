@@ -936,6 +936,14 @@ messages! {
         zh: "这次登录没有完成，请重新登录",
         en: "This sign-in wasn’t completed. Sign in again."
     }
+    AccountSignInLeft = "account.sign-in-left" {
+        zh: "已退出登录，但这台电脑上保存的登录信息没能删除，之后会自动重试",
+        en: "You are signed out, but the sign-in stored on this computer couldn’t be removed. It will be tried again."
+    }
+    AccountSignInMayReturn = "account.sign-in-may-return" {
+        zh: "已退出登录，但这台电脑上保存的登录信息没能删除，重新打开后可能仍是登录状态",
+        en: "You are signed out, but the sign-in stored on this computer couldn’t be removed. You may be signed in again after a restart."
+    }
     AccountNotKept = "account.not-kept" {
         zh: "已登录，但不确定有没有存到这台电脑，下次打开可能要重新登录",
         en: "You’re signed in, but it may not be stored on this computer. You may have to sign in again next time."

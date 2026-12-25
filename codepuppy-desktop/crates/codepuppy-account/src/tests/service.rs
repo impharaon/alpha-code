@@ -18,9 +18,9 @@ use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, P
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
     ModelAccess, PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId,
-    RestoredAccount, SignInGrant, StoredAuth,
+    RestoredAccount, SignInGrant, SignInLeft, StoredAuth,
 };
-use crate::{AuthState, Command, CredentialSlot, CredentialWriter, DomainError};
+use crate::{AuthState, Command, CredentialSlot, CredentialTable, CredentialWriter, DomainError};
 
 const CLOUD: TokenPurpose = TokenPurpose::PlatformAccess { scope: PlatformPurposeScope::CloudDispatch };
 
@@ -376,12 +376,13 @@ fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
         epoch,
         identity: identity("a"),
         edition: Some(Edition::Cn),
-        table: crate::CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
+        table: CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
     };
     let mut byok = ByokKeyTable::default();
     byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-restored")).unwrap();
     let restored = RestoredAccount {
         auth: Some(auth),
+        over_before: None,
         pending_sign_in: None,
         byok,
         env_secrets: AllowedEnvSecrets::default(),
@@ -1143,5 +1144,69 @@ fn a_website_that_refuses_the_credentials_is_asked_once_more_with_renewed_ones()
         assert_eq!(session.map(|session| session.ticket.expose_secret().clone()), expected.map(str::to_owned));
         assert_eq!(*website.shown.lock().unwrap(), shown);
         assert_eq!(website.issuer.asked(), 1);
+    }
+}
+
+// ── a stored sign-in that cannot be removed ─────────────────────────────────────────────────
+
+/// What a run that ended under `epoch` left of the sign-in of `tag`.
+fn left_of(tag: &str, epoch: AccountEpoch, over_before: Option<AccountEpoch>) -> RestoredAccount {
+    let table = CredentialTable::from_issued(issued(tag, at(900_000), true)).unwrap();
+    let auth = StoredAuth { epoch, identity: identity(tag), edition: None, table };
+    RestoredAccount { auth: Some(auth), over_before, ..RestoredAccount::default() }
+}
+
+#[test]
+fn a_sign_in_that_is_over_and_cannot_be_removed_is_noted_and_stays_due() {
+    let denied = MutationFailure::definite(StorageFailure::PermissionDenied);
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    assert_eq!(h.service.sign_in_left(), None);
+    h.store.keep(true);
+    let ended = h.service.sign_out();
+    assert_eq!((ended.persisted, ended.snapshot.auth_state), (Err(denied.clone()), AuthState::SignedOut));
+    assert_eq!(h.service.sign_in_left(), Some(SignInLeft::Noted));
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::NotedOver(epoch.next())));
+    assert_eq!(h.service.remove_what_is_left(), Some(SignInLeft::Noted), "it is held still");
+    h.store.fail_with(Some(denied));
+    assert_eq!(h.service.remove_what_is_left(), Some(SignInLeft::Unnoted), "nor can anything be written");
+    h.store.fail_with(None);
+    h.store.keep(false);
+    assert_eq!(h.service.remove_what_is_left(), None);
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
+    let events = h.store.events();
+    assert_eq!((h.service.remove_what_is_left(), h.store.events()), (None, events), "and nothing is left to do");
+
+    // The issuer ends one, and another one is stored in its place.
+    let epoch = h.sign_in("b", None);
+    h.store.keep(true);
+    let ticket =
+        initiated(h.service.begin_or_join_renewal(epoch, CLOUD, h.service.snapshot().credential_generation).unwrap());
+    let refused = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    h.service.settle_renewal(ticket, epoch, refused).unwrap();
+    assert_eq!(h.service.sign_in_left(), Some(SignInLeft::Noted));
+    h.sign_in("c", None);
+    assert_eq!(h.service.sign_in_left(), None);
+}
+
+#[test]
+fn a_noted_sign_in_is_not_taken_up_again_and_every_later_one_is() {
+    let (stored, over) = (AccountEpoch::new(4), AccountEpoch::new(5));
+    let h = harness();
+    let restored = h.service.restore_signed_in(left_of("a", stored, Some(over)));
+    assert_eq!((restored.auth_state, restored.account, restored.epoch), (AuthState::SignedOut, None, over));
+    assert_eq!(h.service.sign_in_left(), Some(SignInLeft::Noted));
+    assert!(h.service.credential_for(CLOUD).is_err());
+    let epoch = h.sign_in("b", None);
+    assert!(epoch > over, "or the note would be about this one too");
+    // It went at last and the note did not: the next one is still none it is about.
+    let h = harness();
+    h.service.restore_signed_in(RestoredAccount { over_before: Some(over), ..RestoredAccount::default() });
+    assert_eq!((h.service.sign_in_left(), h.sign_in("b", None) > over), (None, true));
+    for (stored, over) in [(over, Some(over)), (stored, None)] {
+        let h = harness();
+        let restored = h.service.restore_signed_in(left_of("a", stored, over));
+        assert_eq!((restored.auth_state, restored.epoch), (AuthState::SignedIn, stored), "{over:?}");
+        assert_eq!(h.service.sign_in_left(), None);
     }
 }

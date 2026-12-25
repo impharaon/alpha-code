@@ -2065,6 +2065,10 @@ mod tests {
             Ok(())
         }
 
+        fn note_sign_in_over(&self, _: AccountEpoch) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+
         fn store_discovery(&self, _: &DiscoveredEndpoints) -> codepuppy_account::Persisted {
             Ok(())
         }

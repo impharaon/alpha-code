@@ -51,8 +51,8 @@ pub use overview::{AccountOverview, ActivePlan, QuotaWindow};
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
     AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels, RefreshFailure,
-    RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, StoredAuth,
-    StoredKeysReader,
+    RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, SignInLeft,
+    StoredAuth, StoredKeysReader,
 };
 
 /// Authentication state of the current identity.
@@ -245,6 +245,9 @@ pub trait Ports: Any + Send + Sync {
     fn store(&self, record: CredentialRecord<'_>) -> Persisted;
     /// Removes the slot; removing an absent slot succeeds.
     fn clear(&self, slot: CredentialSlot) -> Persisted;
+    /// Notes apart from the slot that a stored sign-in of an epoch before `epoch` is over, for one that could not be
+    /// removed. The note goes with it, or with the next one that is stored.
+    fn note_sign_in_over(&self, epoch: AccountEpoch) -> Persisted;
     /// Keeps the last accepted login discovery for the next start (a rebuildable cache, not a
     /// credential). Best effort: the in-memory discovery stays authoritative when this fails.
     fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted;

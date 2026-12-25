@@ -65,10 +65,21 @@ pub struct StoredAuth {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestoredAccount {
     pub auth: Option<StoredAuth>,
+    /// A stored sign-in of an epoch before this one is over ([`crate::Ports::note_sign_in_over`]).
+    pub over_before: Option<AccountEpoch>,
     pub pending_sign_in: Option<PkceChallengeState>,
     pub byok: ByokKeyTable,
     pub env_secrets: AllowedEnvSecrets,
     pub discovery: Option<DiscoveredEndpoints>,
+}
+
+/// A stored sign-in that is over and could not be removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInLeft {
+    /// It is noted: no later start takes it up.
+    Noted,
+    /// Nor could that be written, so the next start may.
+    Unnoted,
 }
 
 /// The browser callback of a pending sign-in.
@@ -193,6 +204,8 @@ struct State {
     auth: AuthState,
     edition: Option<Edition>,
     credentials: CredentialTable,
+    /// What is still stored of a sign-in that is over.
+    left: Option<SignInLeft>,
     generation: CredentialGeneration,
     revision: CredentialRevision,
     discovery: Option<DiscoveredEndpoints>,
@@ -370,6 +383,7 @@ impl AccountService {
                 auth: AuthState::SignedOut,
                 edition: None,
                 credentials: CredentialTable::default(),
+                left: None,
                 generation: CredentialGeneration::default(),
                 revision: CredentialRevision::default(),
                 discovery: None,
@@ -430,19 +444,29 @@ impl AccountService {
     /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
     /// A restored identity continues under the newer of its stored epoch and the current one.
     pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
-        let RestoredAccount { auth, pending_sign_in, byok, env_secrets, discovery } = restored;
+        let RestoredAccount { auth, over_before, pending_sign_in, byok, env_secrets, discovery } = restored;
         let mut state = self.state();
-        if let Some(stored) = auth
-            && state.identity.is_none()
-            && state.auth == AuthState::SignedOut
-        {
-            state.epoch = state.epoch.max(stored.epoch);
-            state.identity = Some(stored.identity);
-            state.edition = stored.edition;
-            state.credentials = stored.table;
-            state.generation = state.generation.next();
-            state.revision = state.revision.next();
-            state.auth = AuthState::SignedIn;
+        if state.identity.is_none() && state.auth == AuthState::SignedOut {
+            if let Some(over) = over_before {
+                // Whoever signs in from here on is none the note is about, should it stay.
+                state.epoch = state.epoch.max(over);
+            }
+            match auth {
+                // The user signed out of it, and it could not be removed then.
+                Some(stored) if over_before.is_some_and(|over| stored.epoch < over) => {
+                    state.left = Some(SignInLeft::Noted);
+                }
+                Some(stored) => {
+                    state.epoch = state.epoch.max(stored.epoch);
+                    state.identity = Some(stored.identity);
+                    state.edition = stored.edition;
+                    state.credentials = stored.table;
+                    state.generation = state.generation.next();
+                    state.revision = state.revision.next();
+                    state.auth = AuthState::SignedIn;
+                }
+                None => {}
+            }
         }
         if state.pkce.is_none() {
             state.pkce = pending_sign_in;
@@ -506,7 +530,8 @@ impl AccountService {
         state.env_secrets = AllowedEnvSecrets::default();
         let mut persisted = Ok(());
         for slot in CredentialSlot::ALL {
-            let cleared = self.ports.clear(slot);
+            let cleared =
+                if slot == CredentialSlot::Auth { self.end_stored(&mut state) } else { self.ports.clear(slot) };
             if persisted.is_ok() {
                 persisted = cleared;
             }
@@ -556,7 +581,7 @@ impl AccountService {
         state.edition = grant.edition;
         state.hold(table, self.clock.now_utc());
         self.accept_discovery(&mut state, grant.discovery);
-        let persisted = self.store_auth(&state);
+        let persisted = self.store_auth(&mut state);
         Ok(self.applied(&state, persisted))
     }
 
@@ -569,17 +594,47 @@ impl AccountService {
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
-        let persisted = self.ports.clear(CredentialSlot::Auth);
+        let persisted = self.end_stored(&mut state);
         self.applied(&state, persisted)
     }
 
-    fn store_auth(&self, state: &State) -> Persisted {
-        self.ports.store(CredentialRecord::Auth {
+    /// Removes the stored sign-in, whose epoch has ended: who signed out stays signed out in every later run. One
+    /// that cannot be removed is noted to be over and stays due for [`Self::remove_what_is_left`].
+    fn end_stored(&self, state: &mut State) -> Persisted {
+        let removed = self.ports.clear(CredentialSlot::Auth);
+        state.left = removed.is_err().then(|| match self.ports.note_sign_in_over(state.epoch) {
+            Ok(()) => SignInLeft::Noted,
+            Err(_) => SignInLeft::Unnoted,
+        });
+        removed
+    }
+
+    /// What is still stored of a sign-in that is over.
+    pub fn sign_in_left(&self) -> Option<SignInLeft> {
+        self.state().left
+    }
+
+    /// Tries once more to remove what is still stored of a sign-in that is over. Returns what is left then.
+    pub fn remove_what_is_left(&self) -> Option<SignInLeft> {
+        let mut state = self.state();
+        if state.left.is_some() {
+            self.end_stored(&mut state).ok();
+        }
+        state.left
+    }
+
+    fn store_auth(&self, state: &mut State) -> Persisted {
+        let stored = self.ports.store(CredentialRecord::Auth {
             epoch: state.epoch,
             identity: state.identity.as_ref(),
             edition: state.edition,
             table: &state.credentials,
-        })
+        });
+        if stored.is_ok() {
+            // It took the place of whatever was stored.
+            state.left = None;
+        }
+        stored
     }
 
     /// The credential for exactly `purpose`, refused when absent or expired.
@@ -673,13 +728,13 @@ impl AccountService {
                 state.hold(table, self.clock.now_utc());
                 state.revision = state.revision.next();
                 self.accept_discovery(&mut state, discovery);
-                let persisted = self.store_auth(&state);
+                let persisted = self.store_auth(&mut state);
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
                 state.next_epoch();
                 state.auth = AuthState::ReauthRequired;
-                let persisted = self.ports.clear(CredentialSlot::Auth);
+                let persisted = self.end_stored(&mut state);
                 Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::UnusableResponse }) => {

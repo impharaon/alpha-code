@@ -377,7 +377,7 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
 }
 
 /// Nothing was stored.
-const fn storage_error(failure: StorageFailure) -> Message {
+pub(crate) const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
         StorageFailure::PermissionDenied => Message::AppDataNoPermission,

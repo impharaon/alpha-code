@@ -48,6 +48,7 @@ use codepuppy_storage::{
 use codepuppy_workspace::WorkspaceFsPorts;
 
 use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
+use super::chats::database_of;
 use super::connectors::{EngineConnectorLauncher, EngineConnectors};
 use super::egress::{EgressListener, EngineDestinations, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
@@ -910,8 +911,9 @@ pub(super) fn compose_production(
     instance: RunningInstance,
 ) -> Result<ComposedHost, CompositionError> {
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
-    let storage = resolve_engine_storage(&resolve_data_layout(layout)?, engine_roots, None)?;
-    seams.system = seams.system.kept_by(&diagnostics, &storage);
+    let resolved = resolve_data_layout(layout)?;
+    let storage = resolve_engine_storage(&resolved, engine_roots, None)?;
+    seams.system = seams.system.kept_by(&diagnostics, &storage, database_of(&resolved, engine_roots)?);
     diagnostics.enter_phase(StartupPhase::L0);
     // The thread that composes the application is the one that draws it.
     diagnostics.frame().watch_current_thread();

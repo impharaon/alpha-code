@@ -568,7 +568,7 @@ impl DesktopHost {
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
         let core = self.core.borrow();
         let wake = Arc::new(wake);
-        if let Some(notices) = core.automation.notices() {
+        if let Some(notices) = core.system.notices() {
             let wake = Arc::clone(&wake);
             notices.clicks.on_click(move || wake());
         }
@@ -596,7 +596,7 @@ impl DesktopHost {
             let mut core = self.core.borrow_mut();
             let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches);
             let mut launches = std::mem::take(&mut core.kernel.kept_launches);
-            launches.extend(core.automation.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
+            launches.extend(core.system.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
             (launches, arrived.unwrap_or_default())
         };
         for arrived in arrived {

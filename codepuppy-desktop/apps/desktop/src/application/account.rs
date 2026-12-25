@@ -7,6 +7,8 @@
 //! What a signed-in account has in the cloud (membership, balance, bills, tasks: [`overview`]) and its wallet
 //! session are asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 //!
+//! The credentials are renewed there, too, before they end ([`renewal`]).
+//!
 //! The wallet opens in a window of its own ([`wallet`]) with the session the website answers with for this
 //! account, in a partition of that account's own; the user's browser, which may be signed in as somebody
 //! else, takes no part in it.
@@ -32,6 +34,7 @@ use crate::bindings::status;
 
 pub(crate) mod menu;
 pub(crate) mod overview;
+mod renewal;
 pub(crate) mod wallet;
 
 /// The account domain of a host and its sign-in seams.
@@ -57,6 +60,8 @@ pub(super) struct AccountScope {
     restored_epoch: Option<AccountEpoch>,
     /// The epoch whose membership and balance are being read.
     status_due: Option<AccountEpoch>,
+    /// The credentials are being renewed ahead of their end.
+    is_renewing: bool,
     /// What the account service said to the account of `published_epoch`.
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
@@ -143,6 +148,7 @@ impl AccountScope {
             epoch_log: Vec::new(),
             restored_epoch: None,
             status_due: None,
+            is_renewing: false,
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,

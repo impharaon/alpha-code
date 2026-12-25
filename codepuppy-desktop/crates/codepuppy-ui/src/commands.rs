@@ -50,11 +50,19 @@ pub enum Command {
     FullScreen,
     CheckForUpdates,
     ExportLogs,
+    Relaunch,
+    BackUpChats,
+    ExportChats,
+    OpenBackups,
+    ClearData,
+    UninstallHelp,
+    Licences,
+    About,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 37] = [
+    pub const ALL: [Command; 45] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -92,6 +100,14 @@ impl Command {
         Command::FullScreen,
         Command::CheckForUpdates,
         Command::ExportLogs,
+        Command::Relaunch,
+        Command::BackUpChats,
+        Command::ExportChats,
+        Command::OpenBackups,
+        Command::ClearData,
+        Command::UninstallHelp,
+        Command::Licences,
+        Command::About,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -134,6 +150,14 @@ impl Command {
             Self::FullScreen => "view.toggleFullscreen",
             Self::CheckForUpdates => "app.checkForUpdates",
             Self::ExportLogs => "logs.export",
+            Self::Relaunch => "app.relaunch",
+            Self::BackUpChats => "chats.backup",
+            Self::ExportChats => "chats.export",
+            Self::OpenBackups => "chats.backups.open",
+            Self::ClearData => "data.clear",
+            Self::UninstallHelp => "help.uninstall",
+            Self::Licences => "help.licences",
+            Self::About => "app.about",
         }
     }
 
@@ -192,7 +216,15 @@ impl Command {
             | Self::GoBack
             | Self::GoForward
             | Self::CheckForUpdates
-            | Self::ExportLogs => "",
+            | Self::ExportLogs
+            | Self::Relaunch
+            | Self::BackUpChats
+            | Self::ExportChats
+            | Self::OpenBackups
+            | Self::ClearData
+            | Self::UninstallHelp
+            | Self::Licences
+            | Self::About => "",
         }
     }
 
@@ -236,6 +268,14 @@ impl Command {
             Self::FullScreen => Message::CommandFullScreen,
             Self::CheckForUpdates => Message::CommandCheckForUpdates,
             Self::ExportLogs => Message::CommandExportLogs,
+            Self::Relaunch => Message::CommandRelaunch,
+            Self::BackUpChats => Message::CommandChatsBackUp,
+            Self::ExportChats => Message::CommandChatsExport,
+            Self::OpenBackups => Message::CommandBackupsOpen,
+            Self::ClearData => Message::CommandDataClear,
+            Self::UninstallHelp => Message::CommandUninstallHelp,
+            Self::Licences => Message::CommandLicences,
+            Self::About => Message::MenuAbout,
         }
     }
 }
@@ -451,22 +491,34 @@ pub enum DesktopMenu {
     Application,
     File,
     View,
-    /// macOS has what is in it in the menu of the application.
+    /// What this computer keeps of the chats.
+    Data,
+    /// macOS has the rest of what is in it in the menu of the application.
     Help,
 }
 
 impl DesktopMenu {
-    pub const ALL: [DesktopMenu; 4] = [Self::Application, Self::File, Self::View, Self::Help];
+    pub const ALL: [DesktopMenu; 5] = [Self::Application, Self::File, Self::View, Self::Data, Self::Help];
 
     /// What the menu offers on `platform`, in order. macOS keeps the settings in the application
     /// menu, the others list them with the pages.
     pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
         match (self, platform) {
             (Self::Application, KeyPlatform::Mac) => {
-                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::ExportLogs]
+                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::Relaunch, Command::ExportLogs]
             }
-            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
-            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],
+            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
+            (Self::Help, KeyPlatform::Mac) => &[Command::Licences],
+            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => {
+                &[Command::CheckForUpdates, Command::ExportLogs, Command::About, Command::Licences]
+            }
+            (Self::Data, _) => &[
+                Command::BackUpChats,
+                Command::ExportChats,
+                Command::OpenBackups,
+                Command::ClearData,
+                Command::UninstallHelp,
+            ],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
@@ -507,6 +559,7 @@ impl DesktopMenu {
             Self::Application => None,
             Self::File => Some("File"),
             Self::View => Some("View"),
+            Self::Data => Some("Data"),
             Self::Help => Some("Help"),
         }
     }
@@ -532,7 +585,15 @@ impl DesktopMenu {
                 None => item,
             };
             for command in menu.commands(platform) {
-                if matches!(command, Command::ThemeToggle | Command::ZoomReset | Command::FullScreen) {
+                let begins_a_group = matches!(
+                    command,
+                    Command::ThemeToggle
+                        | Command::ZoomReset
+                        | Command::FullScreen
+                        | Command::OpenBackups
+                        | Command::ClearData
+                );
+                if begins_a_group {
                     items.push(place(MenuItem::separator()));
                 }
                 let entry = MenuItem::with_action(catalog.text(command.label()), move |state, tx| {
@@ -577,6 +638,7 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
             b"File" => Some(Message::MenuFile),
             b"Edit" => Some(Message::MenuEdit),
             b"View" => Some(Message::MenuView),
+            b"Data" => Some(Message::MenuData),
             b"Window" => Some(Message::MenuWindow),
             b"Help" => Some(Message::MenuHelp),
             _ => None,
@@ -851,6 +913,13 @@ mod tests {
                 Command::ZoomIn,
                 Command::ZoomOut,
                 Command::FullScreen,
+                Command::ExportLogs,
+                Command::BackUpChats,
+                Command::ExportChats,
+                Command::OpenBackups,
+                Command::ClearData,
+                Command::UninstallHelp,
+                Command::Licences,
             ] {
                 assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
             }
@@ -897,8 +966,8 @@ mod tests {
     fn the_menus_and_their_standard_entries_are_named_in_chinese() {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let named = |label| menu_label(label).map(|message| zh.text(message));
-        let menus = ["File", "Edit", "View", "Window", "Help"].map(|name| named(Label::Menu(name)));
-        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口"), Some("帮助")]);
+        let menus = ["File", "Edit", "View", "Data", "Window", "Help"].map(|name| named(Label::Menu(name)));
+        assert_eq!(menus, ["文件", "编辑", "视图", "数据", "窗口", "帮助"].map(Some));
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
         assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);

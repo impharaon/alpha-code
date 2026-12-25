@@ -58,6 +58,8 @@ pub(in crate::application) struct Updates {
     is_newest: bool,
     /// The window whose user wants it put in place as soon as that is known.
     installs: Option<WindowId>,
+    /// It is fetched once more because its files were gone when it was to be put in place.
+    is_fetched_again: bool,
     download: Arc<Download>,
     /// How large the release is that is being fetched.
     size: u64,
@@ -73,6 +75,7 @@ impl Updates {
             checked_at: None,
             is_newest: false,
             installs: None,
+            is_fetched_again: false,
             download: Arc::default(),
             size: 0,
         }
@@ -123,6 +126,7 @@ impl HostCore {
     /// The user wants the release that is ready put in place, and says so in `window`.
     pub(in crate::application) fn install_update(&mut self, window: WindowId) -> Result<(), HostError> {
         let UpdateState::Ready { version } = self.system.updates.state.clone() else { return Ok(()) };
+        self.system.updates.is_fetched_again = false;
         if self.system.updates.is_newest && !self.system.updates.is_busy {
             let Some(port) = self.system.updates.port.clone() else { return Ok(()) };
             self.submit(put_in_place(port, version.clone(), window))?;
@@ -130,13 +134,18 @@ impl HostCore {
             self.kernel.redraw();
             return Ok(());
         }
+        self.look_and_install(window);
+        Ok(())
+    }
+
+    /// Looks for the newest release and puts it in place, as the user wants it in `window`.
+    pub(in crate::application) fn look_and_install(&mut self, window: WindowId) {
         self.system.updates.installs = Some(window);
         self.listen(window);
         // One that is on its way goes on with it.
         if !self.system.updates.is_busy {
             self.check_for_updates(Some(window));
         }
-        Ok(())
     }
 
     /// `window` has seen what the check it asked for came to.
@@ -250,18 +259,31 @@ impl DesktopHost {
     }
 }
 
-/// Hands `version` over to what puts it in place when the application has quit. `window` hears why not.
+/// Hands `version` over to what puts it in place when the application has quit. `window` hears why not, unless
+/// its files are gone: then it is fetched once more first.
 fn put_in_place(port: Arc<dyn AppUpdatePort>, version: String, window: WindowId) -> Job<SystemScope> {
     let hand_over = move || -> Settle<SystemScope> {
         let handed = port.install_after_quit();
+        let is_there = handed.is_ok() || port.prepared().is_some_and(|ready| ready.as_str() == version);
         Box::new(move |own, _, effects| {
             own.updates.is_busy = false;
             if handed.is_ok() {
                 effects.settle(SystemEffect::Quit);
                 return None;
             }
-            own.updates.state = UpdateState::Ready { version };
-            Some(HostError::OperationRefused(Message::UpdateFailed))
+            if is_there {
+                own.updates.state = UpdateState::Ready { version };
+                return Some(HostError::OperationRefused(Message::UpdateFailed));
+            }
+            own.updates.is_newest = false;
+            if std::mem::replace(&mut own.updates.is_fetched_again, true) {
+                // The title bar says so, as it does of a check.
+                own.updates.state = UpdateState::Failed;
+            } else {
+                own.updates.state = UpdateState::Idle;
+                effects.settle(SystemEffect::InstallNewest(window));
+            }
+            None
         })
     };
     Job::on(LaneName::Update, hand_over).asked_in(window).within(&[]).if_lost(|own, _, _| own.lost())

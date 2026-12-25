@@ -810,7 +810,7 @@ export function resolvePathExprLayout(
     return resolvePathExprLayout(index, expr.receiver, node, selfPath, localLayouts, docArg)
   }
   if (expr.kind === "method") {
-    if (expr.name === "path" && expr.args[0]) {
+    if ((expr.name === "path" || expr.name === "file") && expr.args[0]) {
       const arg = expr.args[0]
       if (arg.kind === "path" && arg.segments.at(-2) === "LayoutKey") return [{ layoutKey: arg.segments.at(-1)! }]
       if (arg.kind === "path" && arg.segments.at(-2) === "PolicyDocument") {

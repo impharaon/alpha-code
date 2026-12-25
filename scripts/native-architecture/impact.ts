@@ -478,8 +478,8 @@ export function analyzePort(model: WorkspaceModel, query: string) {
     package: pkg,
     layer: layerOf(model.inputs.policy, pkg),
     at: dedupeLocations(calls.map(c => c.at)),
-    calls,
   }))
+  const consumerCalls = [...details.callsByPackage].flatMap(([, calls]) => calls)
   const unresolvedObserved = [...details.unresolvedByPackage].map(([pkg, at]) => ({
     package: pkg,
     layer: layerOf(model.inputs.policy, pkg),
@@ -511,6 +511,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       .filter(use => use.kind === "implements")
       .map((use): WiringSite => ({
         mode: "test-only",
+        handedOn: true,
         package: use.package ?? "tests",
         enclosing: "test",
         implType: "test-impl",
@@ -638,31 +639,24 @@ export function analyzePort(model: WorkspaceModel, query: string) {
         " without naming " + symbol + "; review it as a possible consumer",
     })
   }
-  for (const u of details.unknowns) {
-    if (u.kind !== "unresolved-receiver") {
-      difference.push({ kind: "path-unknown", detail: `${u.kind} at ${u.at.file}:${u.at.line}: ${u.detail}` })
-    }
-  }
   for (const name of observedDependents) {
     if (!allowed.dependents.includes(name)) {
       addWrong("dependent-not-allowed", name + " depends on " + definer.name + " outside architecture.json")
     }
   }
 
-  const activeImplModes = new Set(implementers.filter(i => i.mode === "real" || i.mode === "journal-only").map(i => i.mode))
-  const usage: UsageKind = consumerPackages.size > 0
-    ? (activeImplModes.size === 1 && activeImplModes.has("journal-only") ? "journal-only" : "real")
-    : details.consumerUnknowns.length > 0
-      ? "unknown"
-      : testUses.length > 0
-        ? "test-only"
-        : "none"
+  const activeWiring = wiring.filter(w => w.handedOn && (w.mode === "real" || w.mode === "journal-only"))
+  const builtOnlyWiring = wiring.filter(w => w.mode === "built-not-handed-on")
+  let usage: UsageKind
+  if (consumerPackages.size > 0) {
+    if (activeWiring.some(w => w.mode === "real")) usage = "real"
+    else if (activeWiring.some(w => w.mode === "journal-only")) usage = "journal-only"
+    else if (builtOnlyWiring.length > 0) { usage = "built-not-handed-on"; addWrong("built-not-handed-on", symbol + " impl is constructed in production but not seen handed on", builtOnlyWiring[0]!.at) }
+    else if (wiring.some(w => w.mode === "test-only")) { usage = "wired-in-tests-only"; addWrong("wired-in-tests-only", symbol + " has production calls but real implementation is wired in tests only") }
+    else { usage = "unwired"; addWrong("not-wired-in-production", symbol + " has production calls without observed real production wiring") }
+  } else usage = details.consumerUnknowns.length > 0 ? "unknown" : testUses.length > 0 ? "test-only" : "none"
 
-  const verdictStatus: AnswerStatus = provenWrong.length > 0
-    ? "proven-wrong"
-    : details.unknowns.length > 0
-      ? "unknown"
-      : "known"
+  const verdictStatus: AnswerStatus = provenWrong.length > 0 ? "proven-wrong" : details.unknowns.length > 0 ? "unknown" : "known"
 
   const capabilities = capabilitiesFor(model.inputs, symbol, definer.name)
   const gates = [
@@ -710,6 +704,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       unresolved: unresolvedObserved,
       testOnly: testOnlyConsumers,
     },
+    consumerCalls,
     wiring,
     provider: {
       target: target?.provider ?? null,
@@ -722,6 +717,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       kind: "writes" | "none" | "unknown"
       targets: FinalWriteTarget[]
       conflicts: SecondWriterConflict[]
+      compared: { file: boolean; sqlite: "not-compared" }
     },
     composition: asList(composition),
     allowed: {
@@ -963,43 +959,51 @@ function argument(args: string[], name: string) {
 }
 
 export function compactPort(result: PortImpact, workspace?: string) {
-  const { query, symbol, revision, verdict, usage, definition, allowed, consumer, wiring, provider, implementers, composition, delegation, finalWriters, checks, difference, fallback, tests } = result
+  const { query, symbol, revision, verdict, usage, definition, allowed, consumer, wiring, implementers, composition, delegation, finalWriters, checks, contracts, difference, fallback, tests } = result
+  const base = (file: string) => file.split("/").at(-1) ?? file
+  const groupLines = (items: Array<{ key: string; line: number }>) => {
+    const map = new Map<string, number[]>()
+    for (const { key, line } of items) map.set(key, [...(map.get(key) ?? []), line])
+    return [...map].map(([k, ls]) => `${k}:${[...new Set(ls)].join(",")}`)
+  }
+  const directTests = tests.filter(t => t.kind === "unit" || t.reasons.some(r => !r.includes("(via ")))
+  const byPkg = new Map<string, { lib: boolean; targets: string[] }>()
+  for (const t of directTests) {
+    const e = byPkg.get(t.package) ?? { lib: false, targets: [] }
+    if (t.kind === "unit") e.lib = true
+    else if (!e.targets.includes(t.target)) e.targets.push(t.target)
+    byPkg.set(t.package, e)
+  }
+  const directCmds = [...byPkg].map(([pkg, e]) => `cargo test -p ${pkg}${e.lib ? " --lib" : ""}${e.targets.map(t => ` --test ${t}`).join("")}`)
+  const totalUniqueTests = new Set(tests.map(t => t.command)).size
+  const directUniqueTests = new Set(directTests.map(t => t.command)).size
   return {
-    query,
     symbol,
     revision,
-    verdict,
+    verdict: {
+      status: verdict.status,
+      unknown: groupLines(verdict.unknown.map(u => ({ key: `${u.kind}@${base(u.at.file)}`, line: u.at.line }))),
+      provenWrong: [...new Set(verdict.provenWrong.map(w => w.kind))],
+    },
     usage,
     definition: definition && { package: definition.package, at: definition.at, definesMember: definition.definesMember, methods: definition.methods },
     allowed: { dependents: allowed.dependents, registeredConsumer: allowed.registeredConsumer, registeredProvider: allowed.registeredProvider },
     consumer,
-    wiring: wiring.map(w => `${w.mode}:${w.package}::${w.enclosing}->${w.implType}@${w.at.file}:${w.at.line}`),
-    provider,
+    wiring: groupLines(wiring.map(w => ({ key: `${w.mode}:${w.implType}@${base(w.at.file)}`, line: w.at.line }))),
     implementers,
     composition,
-    delegation: delegation.map(d => ({
-      impl: `${d.package}::${d.type}[${d.mode}]`,
-      method: d.method,
-      forMethod: d.forMethod,
-      hops: d.hops.map(h => `${h.to}@${h.at.file}:${h.at.line}`),
-      guards: d.guards.map(g => `${g.outcome}@${g.at.file}:${g.at.line}`),
-      writes: d.writes.map(w => `${w.package}::${w.type}->${w.path ?? w.layoutKey ?? w.storageKind}`),
-    })),
+    contracts: contracts.map(c => c.name),
+    delegation: delegation.map(d => `${d.type}[${d.mode}].${d.method}:${d.forMethod}${d.hops.length ? `(${d.hops.length}h)` : ""}${d.guards.length ? `[${d.guards.map(g => `${g.outcome}@${g.at.line}`).join(",")}]` : ""}`),
     finalWriters: {
       kind: finalWriters.kind,
-      targets: finalWriters.targets.map(w => ({
-        writer: `${w.package}::${w.type}::${w.method}`,
-        target: w.path ?? w.layoutKey ?? w.storageKind,
-        owner: w.owner ?? null,
-        at: `${w.at.file}:${w.at.line}`,
-        via: w.via,
-      })),
+      compared: finalWriters.compared,
+      targets: finalWriters.targets.map(w => `${w.package}::${w.type}::${w.method}[${w.binding}]@${base(w.at.file)}:${w.at.line}->${w.path ?? w.layoutKey ?? w.storageKind}${w.owner ? `(owner:${w.owner})` : ""} via [${w.via.join("; ")}]`),
       conflicts: finalWriters.conflicts,
     },
-    checks: { gates: checks.gates, capabilities: checks.capabilities.map(c => c.id) },
+    checks: { gates: checks.gates.map(g => g.split(" ")[0]), capabilities: checks.capabilities.map(c => c.id) },
     difference,
     fallback,
-    tests: [...new Set(tests.map(test => test.command))],
+    tests: { direct: directCmds, viaHelper: totalUniqueTests - directUniqueTests },
     fullQuery: ["bun", "scripts/native-architecture/impact.ts", "--port", query, ...(workspace ? ["--workspace", workspace] : [])],
   }
 }

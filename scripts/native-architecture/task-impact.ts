@@ -1060,6 +1060,17 @@ export function analyzeTask(workspace: TaskWorkspace, query: string, options: Ta
 }
 
 export function compactTask(result: TaskImpact, workspace?: string) {
+  const fullQuery = ["bun", "scripts/native-architecture/impact.ts", "--task", result.task.id, ...(workspace ? ["--workspace", workspace] : [])]
+  const writePaths = result.write_paths.paths.map(p => p.path)
+  const touchesOwn = (p: string) => writePaths.some(w => pathsOverlap(w, p))
+  const ownHandoffs = result.shared_files.handoffs.filter(h => touchesOwn(h.path))
+  const ownCrossBindings = result.shared_files.cross_bindings.filter(b => touchesOwn(b.path))
+  const ownHostShared = result.shared_files.host_shared.filter(touchesOwn)
+  const ownGapKinds = new Set<TaskGap["kind"]>([
+    "active-writers-not-checked", "write-conflict", "consumer-not-found", "provider-not-found",
+    "port-definition-missing", "crate-missing", "contract-test-missing", "evidence-missing",
+  ])
+  const ownGaps = result.gaps.filter(g => ownGapKinds.has(g.kind))
   return {
     revision: { snapshot: result.revision.snapshot.slice(0, 12), plan: `${PLAN_SOURCE_REL}@${result.revision.planSha256.slice(0, 10)}`, workspace: result.revision.workspace, where: result.revision.where },
     task: { id: result.task.id, title: result.task.title, ac: result.task.ac, ep: result.task.ep, convergence: result.task.convergence, where: result.task.where },
@@ -1068,9 +1079,9 @@ export function compactTask(result: TaskImpact, workspace?: string) {
     owner: { primary: result.owner.primary, crates: result.owner.crates, convergence: result.owner.convergence_owners.map(c => `${c.id}:${c.owners.join(",")}`), where: result.owner.where },
     write_paths: { paths: result.write_paths.paths.map(p => `${p.path}[${p.kind}]`), where: result.write_paths.where },
     shared_files: {
-      handoffs: result.shared_files.handoffs.map(h => `${h.path}(writer:${h.writer}->${h.consumer}@${h.where})`),
-      cross_bindings: result.shared_files.cross_bindings.map(b => `${b.path}(${b.imports.join(",")})`),
-      host_shared: result.shared_files.host_shared,
+      handoffs: { in_scope: ownHandoffs.map(h => `${h.path}(writer:${h.writer}->${h.consumer}@${h.where})`), outside_scope: result.shared_files.handoffs.length - ownHandoffs.length },
+      cross_bindings: { in_scope: ownCrossBindings.map(b => b.path), outside_scope: result.shared_files.cross_bindings.length - ownCrossBindings.length },
+      host_shared: { in_scope: ownHostShared, outside_scope: result.shared_files.host_shared.length - ownHostShared.length },
       static_overlaps: result.shared_files.static_overlaps.map(o => `${o.task}:${o.paths.join(",")}`),
       active_writers: result.shared_files.active_writers,
       where: result.shared_files.where,
@@ -1091,7 +1102,7 @@ export function compactTask(result: TaskImpact, workspace?: string) {
       adrs: result.evidence.effective_adrs,
       where: result.evidence.where,
     },
-    gaps: result.gaps.map(g => `${g.kind}: ${g.missing} @ ${g.where}`),
-    fullQuery: ["bun", "scripts/native-architecture/impact.ts", "--task", result.task.id, ...(workspace ? ["--workspace", workspace] : [])],
+    gaps: { in_scope: ownGaps.map(g => `${g.kind}: ${g.missing} @ ${g.where}`), other: result.gaps.length - ownGaps.length },
+    fullQuery,
   }
 }

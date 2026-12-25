@@ -111,14 +111,29 @@ test.if(hasRealWorkspace)("impact --task: T04, T05, T15, T24 match plan.md's two
   ]))
 
   const compactText = formatCompactJson({ cargoMetadata: "verified", ...compactTask(t15) })
-  expect(() => JSON.parse(compactText)).not.toThrow()
+  const compactObj = JSON.parse(compactText)
   expect(compactText.split("\n").length).toBeLessThanOrEqual(40)
+  expect(compactText.length).toBeLessThanOrEqual(6000)
+  // Full uncompacted report would fail the 6,000-char compact cap.
+  expect(formatCompactJson({ cargoMetadata: "verified", ...t15 }).length).toBeGreaterThan(6000)
+  // Compact `shared_files` and `gaps` name at most what T15 writes, summarizing outside items as counts with `fullQuery`.
+  expect(compactObj.shared_files.handoffs).toEqual({ in_scope: [], outside_scope: 1 })
+  expect(compactObj.shared_files.cross_bindings).toEqual({ in_scope: [], outside_scope: t15.shared_files.cross_bindings.length })
+  expect(compactObj.shared_files.host_shared).toEqual({ in_scope: [], outside_scope: t15.shared_files.host_shared.length })
+  expect(compactObj.gaps.other).toBeGreaterThan(0)
+  expect(compactObj.gaps.in_scope.length + compactObj.gaps.other).toBe(t15.gaps.length)
+  expect(compactObj.fullQuery).toEqual(["bun", "scripts/native-architecture/impact.ts", "--task", "T15"])
 
   const t24 = analyzeTask(realWs(), "T24")
   expect(t24.prerequisites.start).toEqual(["T05"])
   expect(t24.prerequisites.joint_test).toEqual(["T18", "T19", "T20", "T21", "T22"])
   expect(t24.owner.primary).toEqual(["产品验收负责人"])
   expect(t24.applicable_gates.waits_for_candidate.gates.map(g => g.gate)).toEqual(["G9", "G10"])
+  for (const sample of [t04, t05, t24]) {
+    const text = formatCompactJson({ cargoMetadata: "verified", ...compactTask(sample) })
+    expect(text.split("\n").length).toBeLessThanOrEqual(40)
+    expect(text.length).toBeLessThanOrEqual(6000)
+  }
 })
 
 test.if(hasRealWorkspace)("impact --task: a task spanning several phases lists every batch and stage separately", () => {
